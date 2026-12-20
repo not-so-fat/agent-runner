@@ -455,6 +455,76 @@ export class FixtureTransport {
           capacity: clone(FIXTURE_CAPACITY),
         });
       }
+      case SUBMIT_TYPES.TRANSFER: {
+        const record = recordFor(payload.jobId);
+        if (!record) return notFound(payload.jobId);
+        const authError = this.#authError(payload.auth, record.job);
+        if (authError) return this.#fail(request, authError.code, authError.message, { jobId: payload.jobId });
+        if (!isNonEmptyString(payload.newOwnerId)) {
+          return this.#fail(request, "invalid_job", "newOwnerId must be a non-empty string", { jobId: payload.jobId });
+        }
+        const expected = payload.expectedOwnerId ?? payload.auth.ownerId;
+        const currentOwnerId = record.job.owner?.id;
+        if (expected !== currentOwnerId) {
+          return this.#fail(request, "owner_conflict", "owner transfer conflict: expected owner no longer owns the job", {
+            jobId: payload.jobId,
+          });
+        }
+        if (payload.newOwnerId === currentOwnerId) {
+          return this.#fail(request, "invalid_job", "newOwnerId must differ from the current owner", { jobId: payload.jobId });
+        }
+        // Re-key idempotency under the new owner; a collision with a
+        // different record conflicts the transfer. The collision boundary
+        // is the target owner + idempotency key only (as in the durable
+        // dispatcher): the target's existing job may sit under the
+        // target's own grant, so a scope keyed by this job's old grant
+        // would miss it.
+        const oldScope = idempotencyScope(record.job);
+        const newScope = idempotencyScope({
+          ...record.job,
+          owner: { ...record.job.owner, id: payload.newOwnerId },
+        });
+        const collision = isNonEmptyString(record.job.idempotencyKey)
+          ? [...this.#records.values()].find((other) =>
+              other !== record &&
+              other.job.owner?.id === payload.newOwnerId &&
+              other.job.idempotencyKey === record.job.idempotencyKey)
+          : undefined;
+        if (collision) {
+          return this.#fail(request, "owner_conflict", "new owner already holds a job for this idempotency key", {
+            jobId: payload.jobId,
+          });
+        }
+        const previousOwnerId = currentOwnerId;
+        record.job.owner = { ...record.job.owner, id: payload.newOwnerId };
+        if (oldScope) this.#byIdempotencyKey.delete(oldScope);
+        if (newScope) this.#byIdempotencyKey.set(newScope, record);
+        if (payload.wakeTarget !== undefined) record.wakeTarget = clone(payload.wakeTarget);
+        return ok({
+          jobId: record.job.id,
+          status: this.#withSnapshot(record),
+          previousOwnerId,
+          newOwnerId: payload.newOwnerId,
+          wakeTarget: clone(record.wakeTarget),
+          retargeted: 0,
+        });
+      }
+      case SUBMIT_TYPES.RETARGET_CALLBACK: {
+        const record = recordFor(payload.jobId);
+        if (!record) return notFound(payload.jobId);
+        const authError = this.#authError(payload.auth, record.job);
+        if (authError) return this.#fail(request, authError.code, authError.message, { jobId: payload.jobId });
+        if (payload.wakeTarget === undefined) {
+          return this.#fail(request, "invalid_job", "wakeTarget is required", { jobId: payload.jobId });
+        }
+        record.wakeTarget = clone(payload.wakeTarget);
+        return ok({
+          jobId: record.job.id,
+          status: this.#withSnapshot(record),
+          wakeTarget: clone(record.wakeTarget),
+          retargeted: 0,
+        });
+      }
       case SUBMIT_TYPES.COMPLETE_ATTEMPT: {
         const { completion, auth } = payload;
         const record = recordFor(completion?.jobId);

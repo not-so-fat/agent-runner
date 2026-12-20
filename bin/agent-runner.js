@@ -2,7 +2,8 @@
 // agent-runner CLI.
 //
 // Legacy surface (--version/--help/protocol) is unchanged. The submit
-// commands (submit, status, list, wait, cancel, resume, capacity, drain)
+// commands (submit, status, list, wait, cancel, resume, transfer,
+// retarget, capacity, drain)
 // and the `mcp` stdio server all run through the typed SubmitClient over
 // an injected transport. This zero-dependency build ships the v1 fixture
 // transport (`--fixture`, built from the golden consumer vectors); owner
@@ -45,6 +46,8 @@ Commands:
   wait <runId>      Block until a terminal status, streaming events
   cancel <runId>    Cancel a job and print its terminal result
   resume <runId>    Print events after --cursor, then the next cursor
+  transfer <runId>  Transfer ownership to --to (CAS on --expected-owner)
+  retarget <runId>  Retarget the wake handle given by --wake-target
   capacity          Print aggregate node capacity
   drain             Drain a node (default node unless --node)
   mcp               Serve leader MCP tools as JSON-RPC lines on stdio
@@ -57,6 +60,8 @@ Submit options:
   --wake-target <ref>           Opaque wake handle, passed through untouched
   --owner <id>                  Authenticated owner id (env AGENT_RUNNER_OWNER_ID)
   --node <id>                   Node to drain
+  --to <ownerId>                New owner for transfer
+  --expected-owner <ownerId>    Expected current owner for transfer CAS
 
 Owner credential: AGENT_RUNNER_GRANT_REFERENCE selects the grant reference
 for fixture authentication. It is never printed.`;
@@ -71,7 +76,7 @@ class CliError extends Error {
 function parseArgs(argv) {
   const positionals = [];
   const flags = {};
-  const valueFlags = new Set(["--cursor", "--job", "--wake-target", "--owner", "--node"]);
+  const valueFlags = new Set(["--cursor", "--job", "--wake-target", "--owner", "--node", "--to", "--expected-owner"]);
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (valueFlags.has(arg)) {
@@ -158,7 +163,7 @@ async function main() {
       return 0;
   }
 
-  const known = ["submit", "status", "list", "wait", "cancel", "resume", "capacity", "drain", "mcp"];
+  const known = ["submit", "status", "list", "wait", "cancel", "resume", "transfer", "retarget", "capacity", "drain", "mcp"];
   if (!known.includes(command)) {
     console.error(`unknown argument: ${command}\n\n${USAGE}`);
     return 1;
@@ -224,6 +229,22 @@ async function main() {
           cursor: resumed.cursor,
           status: resumed.status ?? null,
         });
+        return 0;
+      }
+      case "transfer": {
+        const jobId = requireJobId(rest, command);
+        if (!flags.to) throw new CliError("transfer requires --to <ownerId>");
+        print(await client.transfer(jobId, {
+          newOwnerId: flags.to,
+          expectedOwnerId: flags["expected-owner"],
+          wakeTarget: flags["wake-target"],
+        }));
+        return 0;
+      }
+      case "retarget": {
+        const jobId = requireJobId(rest, command);
+        if (!flags["wake-target"]) throw new CliError("retarget requires --wake-target <ref>");
+        print(await client.retargetCallback(jobId, { wakeTarget: flags["wake-target"] }));
         return 0;
       }
       case "capacity":
