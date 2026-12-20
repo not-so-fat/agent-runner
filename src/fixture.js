@@ -148,7 +148,9 @@ export class FixtureTransport {
     );
     // Golden grants plus any caller-supplied grants (multi-owner doubles
     // seed a second owner's grant here so list isolation is testable
-    // through the authenticated submit path).
+    // through the authenticated submit path; leader grants provisioned
+    // with createLeaderGrant are seeded the same way and are then
+    // recognized by the same subject/reference/scope check).
     const extras = Array.isArray(additionalGrants) ? additionalGrants : [];
     for (const grant of [GOLDEN_VECTORS.deckReadonlyGrant, GOLDEN_VECTORS.deckEditGrant, ...extras]) {
       if (isObject(grant) && isNonEmptyString(grant.id)) {

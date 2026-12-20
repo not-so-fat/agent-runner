@@ -12,7 +12,14 @@
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { GOLDEN_VECTORS, PROTOCOL_ID, PROTOCOL_VERSION } from "../src/protocol.js";
+import {
+  GOLDEN_VECTORS,
+  LEADER_OWNER_PREFIX,
+  PROTOCOL_ID,
+  PROTOCOL_VERSION,
+  createLeaderGrant,
+  leaderOwnerId,
+} from "../src/protocol.js";
 import { createSubmitClient } from "../src/client.js";
 import { createFixtureTransport } from "../src/fixture.js";
 import { serveMcpStdio } from "../src/mcp.js";
@@ -72,7 +79,8 @@ Submit options:
   --job <path|->                Job JSON file (default: golden edit fixture)
   --cursor <cursor>             Resume event reading from this cursor
   --wake-target <ref>           Opaque wake handle, passed through untouched
-  --owner <id>                  Authenticated owner id (env AGENT_RUNNER_OWNER_ID)
+  --owner <id>                  Authenticated owner id (env AGENT_RUNNER_OWNER_ID;
+                                  leader:<name> selects a configured leader grant)
   --node <id>                   Node to drain / run (default node-vps-1 for node run-one)
   --to <ownerId>                New owner for transfer
   --expected-owner <ownerId>    Expected current owner for transfer CAS
@@ -85,7 +93,11 @@ Submit options:
   --events                      (fleet) print health events after --cursor
 
 Owner credential: AGENT_RUNNER_GRANT_REFERENCE selects the grant reference
-for fixture authentication. It is never printed.`;
+for fixture authentication. It is never printed.
+Configured leaders: AGENT_RUNNER_LEADERS lists leader names (comma-separated),
+each provisioned a grant (grant-leader-<name>-edit-1 for leader:<name>);
+--owner leader:<name> selects that leader's grant, and an unconfigured
+leader fails owner_unauthorized.`;
 
 class CliError extends Error {
   constructor(message, code = "invalid_argument") {
@@ -124,20 +136,63 @@ function parseArgs(argv) {
   return { positionals, flags };
 }
 
+// Leader names the operator has configured for this process
+// (AGENT_RUNNER_LEADERS, comma-separated). Only these names get a
+// provisioned leader grant; a caller-supplied `--owner leader:<name>`
+// that is not configured here never mints a grant and fails closed.
+function configuredLeaderNames() {
+  const raw = process.env.AGENT_RUNNER_LEADERS;
+  if (!raw) return [];
+  const names = [];
+  for (const part of raw.split(",")) {
+    const name = part.trim();
+    if (!name) throw new CliError("AGENT_RUNNER_LEADERS must list leader names separated by commas");
+    try {
+      leaderOwnerId(name);
+    } catch {
+      throw new CliError(`invalid leader name in AGENT_RUNNER_LEADERS: ${name}`);
+    }
+    if (!names.includes(name)) names.push(name);
+  }
+  return names;
+}
+
 function fixtureClient({ flags }) {
   const now = () => FIXTURE_NOW;
+  const ownerId = flags.owner ?? process.env.AGENT_RUNNER_OWNER_ID ?? undefined;
+  const envReference = process.env.AGENT_RUNNER_GRANT_REFERENCE;
+  // Provision one distinct, edit-scoped grant per configured leader and
+  // seed them into the fixture Runner, which recognizes each through the
+  // same subject/reference/scope check as the golden deck grants. The
+  // fixture reference is a public test double (like the golden grant
+  // references); the selected grant's reference is overridden by
+  // AGENT_RUNNER_GRANT_REFERENCE on both sides when it is set.
+  const leaderGrants = configuredLeaderNames().map((name) => structuredClone(createLeaderGrant(name, {
+    reference: `grant-ref-leader-${name}-edit-1`,
+    issuedAt: FIXTURE_NOW,
+    expiresAt: FIXTURE_NOW + 3_600_000,
+    now,
+  })));
+  let grant;
+  if (ownerId !== undefined && ownerId.startsWith(LEADER_OWNER_PREFIX)) {
+    const selected = leaderGrants.find((candidate) => candidate.subject?.id === ownerId);
+    if (!selected) throw new CliError("owner authentication failed", "owner_unauthorized");
+    grant = selected;
+    if (envReference) grant.reference = envReference;
+  } else {
+    grant = structuredClone(GOLDEN_VECTORS.deckEditGrant);
+    if (envReference) grant.reference = envReference;
+  }
   const transport = createFixtureTransport({
     now,
     availableResumeNodes: flags.fixtureResumeUnavailable ? [] : undefined,
+    additionalGrants: leaderGrants,
   });
-  const grant = structuredClone(GOLDEN_VECTORS.deckEditGrant);
-  const envReference = process.env.AGENT_RUNNER_GRANT_REFERENCE;
-  if (envReference) grant.reference = envReference;
   return createSubmitClient({
     transport,
     now,
     grant,
-    ownerId: flags.owner ?? process.env.AGENT_RUNNER_OWNER_ID ?? undefined,
+    ownerId,
   });
 }
 
