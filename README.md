@@ -18,6 +18,7 @@ requires SQLite).
 | `@not-so-fat/agent-runner/adapters` | Adapter registry plus an in-memory adapter double. |
 | `@not-so-fat/agent-runner/client` | Request/response client over an injected transport. |
 | `@not-so-fat/agent-runner/jobs` | Durable SQLite job queue / loopback dispatcher: authenticated submit/status/list/wait/cancel/resume, idempotent by owner/key, fenced claim/terminal hooks. |
+| `@not-so-fat/agent-runner/leases` | Pull-node client: single-use enrol, identity-bound credential, outbound claim, 15s heartbeat snapshot, 60s fenced lease. |
 
 The package also installs an `agent-runner` binary:
 
@@ -51,6 +52,9 @@ accepted, any other major fails validation):
   validators reject secret-bearing keys anywhere in a payload.
 - **Node** — enrol, heartbeat (with capacity snapshot) and claim, plus the
   lease fence (`fencingToken`) a claim is bound to; stale fences fail.
+  Enrol/heartbeat also carry optional pull-node snapshot fields — `os`,
+  `labels`, `freeCpu`, `freeRamMb`, `freeSlots`, `load`, `cliLogin`,
+  `cliAccount` — and `kind`, where only `local-vps` is supported initially.
 - **Events** — sequenced log/artifact/status/terminal events per job with
   cursor encoding and replay (`createCursor`, `replayEvents`). Statuses are
   `queued` (reason required), `running`, `completed`, `failed`, `canceled`
@@ -89,9 +93,33 @@ plus direct async methods: `submit`, `status`, `list`, `wait`, `cancel`,
 - **Resume affinity** — the first claim records `originalNodeId`; `resume`
   targets only that node, or fails `node_unavailable` without assigning
   elsewhere.
+- **Pull-node enrolment** — `createEnrolmentToken` issues a single-use,
+  node-bound token; `enrolNodeWithToken` consumes it exactly once (reuse
+  fails `enrolment_reused`) and returns an identity-bound credential whose
+  hash alone is stored. Heartbeat and outbound `claimNext` require that
+  credential for bound nodes. The legacy credential-less `enrollNode`
+  upsert remains for pre-registration callers.
+- **Heartbeat and leases** — pull nodes heartbeat every 15s
+  (`HEARTBEAT_INTERVAL_MS`) with OS, labels, free CPU/RAM/slots, load and
+  CLI login/account; each heartbeat renews the 60s lease
+  (`LEASE_MS`, the dispatcher default) of the jobs it reports running,
+  without resurrecting an already-expired lease. `createPullNode`
+  (`@not-so-fat/agent-runner/leases`) bundles enrol, outbound claim and
+  the heartbeat loop with an injectable scheduler.
+- **Drain and remove** — `drainNode` stops new claims
+  (`node_unavailable`) while the current fence finishes normally;
+  `removeNode` revokes the credential (later calls fail `unauthorized`)
+  and marks running jobs `lost`.
+- **Expiry without replay** — `expireStaleNodes` marks a node `offline`
+  and its running jobs `lost` after 60s without a heartbeat
+  (`STALE_AFTER_MS`, boundary inclusive), and likewise expires running
+  jobs whose lease lapsed: exactly one terminal record, fence bumped so
+  late completion fails, partial logs retained, never requeued or
+  auto-retried.
 
 Focused evidence: `node --test test/jobs.test.mjs` (three deterministic
-cases on doubles and virtual time).
+cases on doubles and virtual time) and `node --test test/leases.test.mjs`
+(three deterministic cases for enrolment, drain and the 60s boundary).
 
 ## Local development
 
@@ -102,6 +130,7 @@ No install step is needed (zero dependencies); the committed
 node --test test/package.test.mjs   # focused packaging checks
 node --test test/protocol.test.mjs  # v1 contract / golden-vector checks
 node --test test/jobs.test.mjs      # durable fenced job queue checks
+node --test test/leases.test.mjs    # pull-node enrol/drain/lease-expiry checks
 ```
 
 ## Pack and install locally (offline)
