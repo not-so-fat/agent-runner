@@ -80,3 +80,10 @@ export {
   createMemoryAdapter,
 } from "./adapters.js";
 export { Client, createClient } from "./client.js";
+export {
+  JobDispatcher,
+  JobError,
+  createJobDispatcher,
+  createLoopbackDispatcher,
+  principalOwnerId,
+} from "./jobs.js";

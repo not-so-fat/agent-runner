@@ -14,6 +14,7 @@ The package has zero dependencies and requires Node >= 20.
 | `@not-so-fat/agent-runner/node` | Worker node descriptor, hello/heartbeat messages, explicit start/stop. |
 | `@not-so-fat/agent-runner/adapters` | Adapter registry plus an in-memory adapter double. |
 | `@not-so-fat/agent-runner/client` | Request/response client over an injected transport. |
+| `@not-so-fat/agent-runner/jobs` | Durable SQLite job queue / loopback dispatcher: authenticated submit/status/list/wait/cancel/resume, idempotent by owner/key, fenced claim/terminal hooks. |
 
 The package also installs an `agent-runner` binary:
 
@@ -60,6 +61,32 @@ Golden Deck (readonly/edit) and Dealer (submit/completion, enrol, heartbeat,
 claim, sequenced events) vectors ship as `GOLDEN_VECTORS` from the protocol
 entry point and round-trip in `test/protocol.test.mjs`.
 
+## Durable job queue (`@not-so-fat/agent-runner/jobs`)
+
+`JobDispatcher` persists v1 jobs and their sequenced events in SQLite
+(`node:sqlite`, no dependencies) and exposes an in-process loopback handler
+(`handle({ method, path, query, body, principal })` — no sockets are opened)
+plus direct async methods: `submit`, `status`, `list`, `wait`, `cancel`,
+`resume`, `enrollNode`, `claimNext`, `appendLog`/`appendArtifact`, `complete`.
+
+- **Idempotent submit** — jobs are unique by `(owner.id, idempotencyKey)`, so
+  a repeat submit, including after reopening the same database file, returns
+  the one existing job instead of inserting a second.
+- **Owner authorization** — any session whose principal owner matches the job
+  owner may read/cancel/resume it; a different owner fails `forbidden`.
+- **Resumable stream** — events are sequenced per job; `wait`/`readEvents`
+  with a cursor (`afterSeq` or encoded cursor) deliver just the later events.
+- **Fencing** — claims bump the fencing token (executor selection is
+  serialized on a promise chain inside `BEGIN IMMEDIATE` transactions).
+  Cancel bumps the fence and commits the single terminal record, so a late
+  worker write fails; it never creates a second terminal.
+- **Resume affinity** — the first claim records `originalNodeId`; `resume`
+  targets only that node, or fails `node_unavailable` without assigning
+  elsewhere.
+
+Focused evidence: `node --test test/jobs.test.mjs` (three deterministic
+cases on doubles and virtual time).
+
 ## Local development
 
 No install step is needed (zero dependencies); the committed
@@ -68,6 +95,7 @@ No install step is needed (zero dependencies); the committed
 ```sh
 node --test test/package.test.mjs   # focused packaging checks
 node --test test/protocol.test.mjs  # v1 contract / golden-vector checks
+node --test test/jobs.test.mjs      # durable fenced job queue checks
 ```
 
 ## Pack and install locally (offline)

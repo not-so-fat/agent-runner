@@ -1,0 +1,247 @@
+// Focused checks for the durable fenced job queue (src/jobs.js).
+//
+// Three deterministic cases, doubles and virtual time only, no live service
+// calls: (1) repeat submit across a restart yields the one queued ID, claim
+// selection is serialized, and cursor wait delivers just later events,
+// (2) cancel commits one terminal record despite a late worker write,
+// (3) owner boundaries: another session of the owner can read/cancel, a
+// different owner fails, and resume targets only the recorded node or
+// returns node_unavailable.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  GOLDEN_VECTORS,
+  validateEvent,
+  validateEventSequence,
+  validateJobStatus,
+} from "../src/protocol.js";
+import { createJobDispatcher, JobError } from "../src/jobs.js";
+
+const NOW = 1_700_000_000_000;
+
+function harness(path = ":memory:") {
+  let t = NOW;
+  let n = 0;
+  const dispatcher = createJobDispatcher({
+    path,
+    now: () => t,
+    idGenerator: () => `id-${++n}`,
+  });
+  return {
+    dispatcher,
+    tick(ms = 1_000) { t += ms; return t; },
+  };
+}
+
+function makeJob(id, idempotencyKey, ownerId) {
+  const job = structuredClone(GOLDEN_VECTORS.deckEditJob);
+  job.id = id;
+  job.idempotencyKey = idempotencyKey;
+  job.owner = { kind: "deck", id: ownerId };
+  job.createdAt = NOW;
+  return job;
+}
+
+const isCode = (code) => (error) => error instanceof JobError && error.code === code;
+
+test("repeat submit across restart yields one queued ID; cursor wait delivers just later events", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-jobs-"));
+  const dbPath = join(dir, "jobs.sqlite");
+  const owner = { ownerId: "owner-a", sessionId: "s1" };
+  const job = makeJob("job-restart-1", "idem-restart-1", "owner-a");
+  try {
+    const first = harness(dbPath);
+    const submitted = await first.dispatcher.submit({
+      principal: owner, job, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant),
+    });
+    assert.equal(submitted.id, "job-restart-1");
+    assert.equal(submitted.jobId, submitted.id);
+    assert.equal(submitted.status, "queued");
+    assert.equal(submitted.deduplicated, false);
+    assert.equal(submitted.originalNodeId, null);
+    assert.deepEqual(validateJobStatus(submitted.snapshot), { ok: true, errors: [] });
+
+    const repeated = await first.dispatcher.submit({ principal: owner, job });
+    assert.equal(repeated.id, submitted.id);
+    assert.equal(repeated.deduplicated, true);
+    assert.equal((await first.dispatcher.list({ principal: owner })).length, 1);
+    await first.dispatcher.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"] });
+    first.dispatcher.close();
+
+    // Restart on the same SQLite file: the same owner/key still resolves to
+    // the one queued job — no second row, no new ID.
+    const second = harness(dbPath);
+    try {
+      const afterRestart = await second.dispatcher.submit({ principal: owner, job });
+      assert.equal(afterRestart.id, "job-restart-1");
+      assert.equal(afterRestart.deduplicated, true);
+      assert.equal(afterRestart.status, "queued");
+      assert.equal((await second.dispatcher.list({ principal: owner })).length, 1);
+
+      // Executor selection is serialized: two concurrent claims, one job.
+      const [claimA, claimB] = await Promise.all([
+        second.dispatcher.claimNext({ nodeId: "node-1" }),
+        second.dispatcher.claimNext({ nodeId: "node-1" }),
+      ]);
+      const claims = [claimA, claimB].filter(Boolean);
+      assert.equal(claims.length, 1);
+      const claimed = claims[0];
+      assert.equal(claimed.originalNodeId, "node-1");
+      assert.equal(claimed.nodeId, "node-1");
+      assert.equal(claimed.status, "running");
+      assert.equal(claimed.fencingToken, 2);
+      assert.equal(claimed.claim.lease.fencingToken, 2);
+      assert.equal(await second.dispatcher.claimNext({ nodeId: "node-1" }), null);
+
+      // Cursor reads/wait replay nothing at or before the cursor.
+      const replay = await second.dispatcher.readEvents({ principal: owner, jobId: job.id, afterSeq: 1 });
+      assert.deepEqual(replay.events.map((e) => e.seq), [2]);
+
+      second.tick();
+      const waiting = second.dispatcher.wait({ principal: owner, jobId: job.id, afterSeq: 2 });
+      await second.dispatcher.appendLog({
+        jobId: job.id, nodeId: "node-1", attemptId: claimed.attemptId,
+        fencingToken: claimed.fencingToken, stream: "stdout", text: "hello\n",
+      });
+      const waited = await waiting;
+      assert.deepEqual(waited.events.map((e) => e.seq), [3]);
+      assert.equal(waited.events[0].kind, "log");
+      assert.equal(waited.events[0].payload.text, "hello\n");
+
+      second.tick();
+      await second.dispatcher.appendArtifact({
+        jobId: job.id, nodeId: "node-1", attemptId: claimed.attemptId,
+        fencingToken: claimed.fencingToken, artifactRef: "artifact-restart-1",
+      });
+      const later = await second.dispatcher.wait({ principal: owner, jobId: job.id, cursor: waited.cursor });
+      assert.deepEqual(later.events.map((e) => e.seq), [4]);
+      assert.equal(later.events[0].kind, "artifact");
+
+      // A timed wait past the last event resolves empty (job still running).
+      const none = await second.dispatcher.wait({ principal: owner, jobId: job.id, cursor: later.cursor, timeoutMs: 25 });
+      assert.deepEqual(none.events, []);
+      assert.equal(none.status, "running");
+
+      const all = await second.dispatcher.readEvents({ principal: owner, jobId: job.id, afterSeq: 0 });
+      assert.deepEqual(all.events.map((e) => e.seq), [1, 2, 3, 4]);
+      assert.deepEqual(validateEventSequence(all.events), { ok: true, errors: [] });
+      for (const event of all.events) assert.deepEqual(validateEvent(event), { ok: true, errors: [] });
+    } finally {
+      second.dispatcher.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("cancel commits one terminal record despite a late worker write", async () => {
+  const { dispatcher: d, tick } = harness();
+  try {
+    const owner = { ownerId: "owner-a", sessionId: "s1" };
+    const job = makeJob("job-cancel-1", "idem-cancel-1", "owner-a");
+    await d.submit({ principal: owner, job });
+    await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"] });
+    tick();
+    const claimed = await d.claimNext({ nodeId: "node-1" });
+    const fence = {
+      jobId: job.id, nodeId: "node-1", attemptId: claimed.attemptId, fencingToken: claimed.fencingToken,
+    };
+
+    // A writer with the wrong fence fails before cancel too.
+    await assert.rejects(d.appendLog({ ...fence, fencingToken: 99, stream: "stdout", text: "stale\n" }), isCode("stale_fence"));
+
+    tick();
+    const canceled = await d.cancel({ principal: owner, jobId: job.id, reason: "canceled by owner" });
+    assert.equal(canceled.status, "canceled");
+    assert.equal(canceled.event.kind, "terminal");
+    assert.equal(canceled.event.payload.status, "canceled");
+
+    // Late worker writes with the pre-cancel fence cannot overwrite it.
+    await assert.rejects(d.appendLog({ ...fence, stream: "stdout", text: "late\n" }), isCode("already_terminal"));
+    await assert.rejects(d.complete({ ...fence, status: "completed", exitCode: 0 }), isCode("already_terminal"));
+
+    // Exactly one terminal record exists, and a repeat cancel adds none.
+    tick();
+    const again = await d.cancel({ principal: owner, jobId: job.id });
+    assert.equal(again.deduplicated, true);
+    assert.equal(again.status, "canceled");
+    const all = await d.readEvents({ principal: owner, jobId: job.id, afterSeq: 0 });
+    const terminals = all.events.filter((e) => e.kind === "terminal");
+    assert.equal(terminals.length, 1);
+    assert.equal(terminals[0].payload.status, "canceled");
+    assert.deepEqual(all.events.map((e) => e.seq), [1, 2, 3]);
+
+    const snapshot = (await d.status({ principal: owner, jobId: job.id })).snapshot;
+    assert.equal(snapshot.status, "canceled");
+    assert.deepEqual(validateJobStatus(snapshot), { ok: true, errors: [] });
+  } finally {
+    d.close();
+  }
+});
+
+test("another session of the owner can read/cancel, a different owner fails, resume targets only the recorded node", async () => {
+  const { dispatcher: d, tick } = harness();
+  try {
+    const session1 = { ownerId: "owner-a", sessionId: "s1" };
+    const session2 = { ownerId: "owner-a", sessionId: "s2" };
+    const stranger = { ownerId: "owner-b", sessionId: "s9" };
+    const job = makeJob("job-owner-1", "idem-owner-1", "owner-a");
+    await d.submit({ principal: session1, job });
+    await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"] });
+    await d.enrollNode({ nodeId: "node-2", capabilities: ["read", "write"] });
+
+    // Another session of the same owner reads fine; a different owner fails.
+    assert.equal((await d.status({ principal: session2, jobId: job.id })).status, "queued");
+    assert.equal((await d.list({ principal: session2 })).length, 1);
+    assert.deepEqual((await d.readEvents({ principal: session2, jobId: job.id })).events.map((e) => e.seq), [1]);
+    await assert.rejects(d.status({ principal: stranger, jobId: job.id }), isCode("forbidden"));
+    await assert.rejects(d.readEvents({ principal: stranger, jobId: job.id }), isCode("forbidden"));
+    await assert.rejects(d.cancel({ principal: stranger, jobId: job.id }), isCode("forbidden"));
+    await assert.rejects(d.resume({ principal: stranger, jobId: job.id }), isCode("forbidden"));
+    assert.deepEqual(await d.list({ principal: stranger }), []);
+    assert.deepEqual(
+      await d.handle({ method: "GET", path: `/jobs/${job.id}`, principal: stranger }),
+      { status: 403, body: { error: "forbidden", message: `owner owner-b may not access job ${job.id}` } },
+    );
+
+    // Claim records node-1 as the original node.
+    tick();
+    const claimed = await d.claimNext({ nodeId: "node-1" });
+    assert.equal(claimed.originalNodeId, "node-1");
+
+    // Recorded node down: resume returns node_unavailable (direct and via
+    // the loopback handler) even though node-2 is available, and the job
+    // stays assigned to node-1.
+    await d.setNodeAvailable("node-1", false);
+    await assert.rejects(d.resume({ principal: session2, jobId: job.id }), isCode("node_unavailable"));
+    const unavailable = await d.handle({ method: "POST", path: `/jobs/${job.id}/resume`, principal: session2 });
+    assert.equal(unavailable.status, 409);
+    assert.equal(unavailable.body.error, "node_unavailable");
+    const held = await d.status({ principal: session1, jobId: job.id });
+    assert.equal(held.nodeId, "node-1");
+    assert.equal(held.status, "running");
+
+    // Recorded node back: resume targets only node-1 under a fresh fence.
+    await d.setNodeAvailable("node-1", true);
+    tick();
+    const resumed = await d.resume({ principal: session2, jobId: job.id });
+    assert.equal(resumed.nodeId, "node-1");
+    assert.equal(resumed.originalNodeId, "node-1");
+    assert.equal(resumed.currentNodeId, "node-1");
+    assert.equal(resumed.fencingToken, claimed.fencingToken + 1);
+    assert.notEqual(resumed.attemptId, claimed.attemptId);
+
+    // The other session of the owner can cancel; the stranger still cannot.
+    tick();
+    const canceled = await d.cancel({ principal: session2, jobId: job.id });
+    assert.equal(canceled.status, "canceled");
+    await assert.rejects(d.cancel({ principal: stranger, jobId: job.id }), isCode("forbidden"));
+  } finally {
+    d.close();
+  }
+});

@@ -15,6 +15,7 @@
     "./node": "./src/node.js",
     "./adapters": "./src/adapters.js",
     "./client": "./src/client.js",
+    "./jobs": "./src/jobs.js",
     "./package.json": "./package.json"
   },
   "bin": {
@@ -28,7 +29,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test test/package.test.mjs test/protocol.test.mjs"
+    "test": "node --test test/package.test.mjs test/protocol.test.mjs test/jobs.test.mjs"
   },
   "keywords": [
     "agent",
