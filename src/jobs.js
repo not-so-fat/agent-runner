@@ -267,7 +267,8 @@ export class JobDispatcher {
     const waiters = this.#waiters.get(jobId);
     if (!waiters) return;
     this.#waiters.delete(jobId);
-    for (const wake of waiters) wake();
+    // Snapshot: each `wake` deletes itself from this set as it fires.
+    for (const wake of [...waiters]) wake();
   }
 
   // Insert the next sequenced event for a job row inside an open transaction.
@@ -463,7 +464,22 @@ export class JobDispatcher {
 
   #resolveAfterSeq(jobId, afterSeq, cursor) {
     if (cursor !== undefined && cursor !== null) {
-      const parsed = typeof cursor === "string" ? parseCursor(cursor) : cursor;
+      let parsed;
+      if (typeof cursor === "string") {
+        try {
+          parsed = parseCursor(cursor);
+        } catch (error) {
+          // A malformed client cursor is a validation failure, not a bare
+          // TypeError: `handle` maps JobError codes to status 400, and
+          // direct callers get the same `validation` code as every other
+          // cursor/afterSeq rejection here.
+          if (error instanceof TypeError) fail("validation", error.message);
+          throw error;
+        }
+      } else {
+        parsed = cursor;
+      }
+      if (!parsed || typeof parsed !== "object") fail("validation", "cursor must be a cursor object or an encoded cursor string");
       if (parsed.jobId !== jobId) fail("validation", `cursor jobId ${parsed.jobId} does not match job ${jobId}`);
       if (!Number.isInteger(parsed.afterSeq) || parsed.afterSeq < 0) fail("validation", "cursor afterSeq must be a non-negative integer");
       return parsed.afterSeq;
@@ -503,9 +519,18 @@ export class JobDispatcher {
       }
       await new Promise((resolve) => {
         let timer = null;
-        const wake = () => { if (timer !== null) clearTimeout(timer); resolve(); };
         let set = this.#waiters.get(jobId);
         if (!set) { set = new Set(); this.#waiters.set(jobId, set); }
+        // `wake` removes itself however it fires — timeout or notification —
+        // and drops the per-job entry once its last waiter is gone, so
+        // repeated timed waits on a running/abandoned job cannot retain
+        // closures in `#waiters` for the dispatcher's lifetime.
+        const wake = () => {
+          if (timer !== null) { clearTimeout(timer); timer = null; }
+          set.delete(wake);
+          if (set.size === 0 && this.#waiters.get(jobId) === set) this.#waiters.delete(jobId);
+          resolve();
+        };
         set.add(wake);
         if (timeoutMs > 0) {
           // Not unref'd: a pending timed wait must hold the loop until it

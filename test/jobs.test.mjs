@@ -128,8 +128,44 @@ test("repeat submit across restart yields one queued ID; cursor wait delivers ju
       assert.deepEqual(none.events, []);
       assert.equal(none.status, "running");
 
+      // Repeated timed waits on a still-running job each resolve empty; the
+      // timeout path removes its own waiter (the private `#waiters` set is
+      // not directly assertable), and a fresh waiter still receives the
+      // next notified event afterwards.
+      for (let i = 0; i < 5; i++) {
+        const timedOut = await second.dispatcher.wait({ principal: owner, jobId: job.id, cursor: later.cursor, timeoutMs: 10 });
+        assert.deepEqual(timedOut.events, []);
+        assert.equal(timedOut.status, "running");
+      }
+
+      // Malformed cursors are validation failures (400 via the loopback
+      // handler), never a bare TypeError escaping `handle`.
+      for (const bad of ["not-a-cursor", "v2.abc", "v1.!!!"]) {
+        await assert.rejects(second.dispatcher.readEvents({ principal: owner, jobId: job.id, cursor: bad }), isCode("validation"));
+        await assert.rejects(
+          second.dispatcher.wait({ principal: owner, jobId: job.id, cursor: bad, timeoutMs: 5 }),
+          isCode("validation"),
+        );
+        const badViaHandle = await second.dispatcher.handle({
+          method: "GET", path: `/jobs/${job.id}/events`,
+          query: { cursor: bad, wait: "1", timeoutMs: "5" }, principal: owner,
+        });
+        assert.equal(badViaHandle.status, 400);
+        assert.equal(badViaHandle.body.error, "validation");
+      }
+
+      second.tick();
+      const afterTimeouts = second.dispatcher.wait({ principal: owner, jobId: job.id, afterSeq: 4 });
+      await second.dispatcher.appendLog({
+        jobId: job.id, nodeId: "node-1", attemptId: claimed.attemptId,
+        fencingToken: claimed.fencingToken, stream: "stdout", text: "after-timeouts\n",
+      });
+      const delivered = await afterTimeouts;
+      assert.deepEqual(delivered.events.map((e) => e.seq), [5]);
+      assert.equal(delivered.events[0].payload.text, "after-timeouts\n");
+
       const all = await second.dispatcher.readEvents({ principal: owner, jobId: job.id, afterSeq: 0 });
-      assert.deepEqual(all.events.map((e) => e.seq), [1, 2, 3, 4]);
+      assert.deepEqual(all.events.map((e) => e.seq), [1, 2, 3, 4, 5]);
       assert.deepEqual(validateEventSequence(all.events), { ok: true, errors: [] });
       for (const event of all.events) assert.deepEqual(validateEvent(event), { ok: true, errors: [] });
     } finally {
