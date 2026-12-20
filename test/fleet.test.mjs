@@ -1,0 +1,464 @@
+// Focused checks for fleet snapshots and deduplicated health events
+// (NOT-1297). Three deterministic cases, doubles and virtual time only,
+// no live service calls:
+//   (1) the durable dispatcher's snapshot matches the two-node fixture
+//       exactly (healthy + drained nodes, running job, queue reasons,
+//       per-account quota counted once) and carries no secret, wake
+//       target, grant reference or owner prompt,
+//   (2) repeating a failed heartbeat / expiry sweep emits one
+//       node_lost event per incident, recovery rearms it, the same
+//       holds for login_expired and account_capped, and a cursor
+//       reconnect replays exactly the missed transitions,
+//   (3) the typed client, MCP reads and `fleet --json` over the fixture
+//       transport return the same two-node snapshot and the same
+//       deduplicated transitions.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import * as api from "../src/index.js";
+import { createJobDispatcher, JobError } from "../src/jobs.js";
+import {
+  buildFleetSnapshot,
+  encodeFleetCursor,
+  parseFleetCursor,
+  validateFleetSnapshot,
+} from "../src/fleet.js";
+import { createFleetFixtureSnapshot } from "../src/fixture.js";
+
+const NOW = 1_700_000_000_000;
+const CLIENT = "client-deck-1";
+const ACCOUNT = "acct-deck-1";
+const OWNER_A = { ownerId: "owner-a", sessionId: "s1" };
+const OWNER_B = { ownerId: "owner-b", sessionId: "s1" };
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const BIN = join(root, "bin", "agent-runner.js");
+const clone = (value) => structuredClone(value);
+
+function harness({ caps = { [`${CLIENT}:${ACCOUNT}`]: 10 } } = {}) {
+  let t = NOW;
+  let n = 0;
+  const dispatcher = createJobDispatcher({
+    now: () => t,
+    idGenerator: () => `id-${++n}`,
+    placement: { manualCaps: caps },
+  });
+  return {
+    dispatcher,
+    tick(ms = 1_000) { t += ms; return t; },
+    now: () => t,
+  };
+}
+
+function makeJob(id, { ownerId = "owner-a", prompt = "fixture prompt", weight = 2 } = {}) {
+  const job = clone(api.GOLDEN_VECTORS.deckEditJob);
+  job.id = id;
+  job.idempotencyKey = `idem-${id}`;
+  job.owner = { kind: "deck", id: ownerId };
+  job.prompt = prompt;
+  job.clientId = CLIENT;
+  job.accountId = ACCOUNT;
+  job.weight = weight;
+  job.constraints = { capabilities: ["read", "write"] };
+  job.createdAt = NOW;
+  return job;
+}
+
+const NODE_SNAPSHOT = {
+  capabilities: ["read", "write"],
+  labels: { host: "vps", pool: "local-vps" },
+  kind: "local-vps",
+  os: "linux/x64",
+  freeCpu: 4,
+  freeRamMb: 4096,
+  freeSlots: 3,
+  load: 0.2,
+  cliLogin: "runner",
+  cliAccount: ACCOUNT,
+};
+
+async function enrolBoundNode(d, nodeId) {
+  const token = await d.createEnrolmentToken({ nodeId });
+  return d.enrolNodeWithToken({
+    enrolmentToken: token.enrolmentToken,
+    nodeId,
+    capacity: { totalWeight: 10, availableWeight: 10 },
+    ...NODE_SNAPSHOT,
+  });
+}
+
+const isCode = (code) => (error) => error instanceof JobError && error.code === code;
+
+test("dispatcher fleet snapshot matches the two-node fixture, accounts counted once, no secrets or prompts", async () => {
+  const { dispatcher: d } = harness();
+  try {
+    const enrolled = await enrolBoundNode(d, "node-vps-1");
+    const credential = enrolled.credential;
+    assert.equal(typeof credential, "string");
+    await d.enrollNode({
+      nodeId: "node-vps-2",
+      capacity: { totalWeight: 10, availableWeight: 10 },
+      ...NODE_SNAPSHOT,
+      freeCpu: 2,
+      load: 0.1,
+    });
+    await d.drainNode({ nodeId: "node-vps-2" });
+
+    await d.submit({
+      principal: OWNER_A,
+      job: makeJob("job-fleet-1", { prompt: "RUNNING-PROMPT-SENTINEL", weight: 2 }),
+      wakeTarget: "wake-secret-fleet-1",
+    });
+    const claimed = await d.claimNext({ nodeId: "node-vps-1", credential });
+    assert.equal(claimed.status, "running");
+    await d.submit({
+      principal: OWNER_A,
+      job: makeJob("job-fleet-2", { prompt: "QUEUED-PROMPT-SENTINEL", weight: 3 }),
+    });
+    await d.submit({
+      principal: OWNER_B,
+      job: makeJob("job-fleet-3", { ownerId: "owner-b", prompt: "OTHER-OWNER-PROMPT-SENTINEL", weight: 1 }),
+    });
+
+    const snapshot = await d.fleetSnapshot({ principal: OWNER_A });
+    assert.deepEqual(validateFleetSnapshot(snapshot), { ok: true, errors: [] });
+    assert.deepEqual(snapshot, {
+      contractVersion: "1.0.0",
+      ts: NOW,
+      nodes: [
+        {
+          nodeId: "node-vps-1",
+          health: "healthy",
+          state: "active",
+          draining: false,
+          stale: false,
+          kind: "local-vps",
+          labels: { host: "vps", pool: "local-vps" },
+          capabilities: ["read", "write"],
+          capacity: { totalWeight: 10, availableWeight: 8 },
+          os: "linux/x64",
+          freeCpu: 4,
+          freeRamMb: 4096,
+          freeSlots: 2,
+          load: 0.2,
+          cliLogin: "runner",
+          cliAccount: ACCOUNT,
+          cliSignedIn: true,
+          enrolledAt: NOW,
+          heartbeatAt: NOW,
+          runningJobIds: ["job-fleet-1"],
+        },
+        {
+          nodeId: "node-vps-2",
+          health: "drained",
+          state: "draining",
+          draining: true,
+          stale: false,
+          kind: "local-vps",
+          labels: { host: "vps", pool: "local-vps" },
+          capabilities: ["read", "write"],
+          capacity: { totalWeight: 10, availableWeight: 10 },
+          os: "linux/x64",
+          freeCpu: 2,
+          freeRamMb: 4096,
+          freeSlots: 3,
+          load: 0.1,
+          cliLogin: "runner",
+          cliAccount: ACCOUNT,
+          cliSignedIn: true,
+          enrolledAt: NOW,
+          heartbeatAt: NOW,
+          runningJobIds: [],
+        },
+      ],
+      runningJobs: [
+        {
+          jobId: "job-fleet-1", status: "running", nodeId: "node-vps-1",
+          clientId: CLIENT, accountId: ACCOUNT, weight: 2, reason: null,
+        },
+      ],
+      queuedJobs: [
+        {
+          jobId: "job-fleet-2", status: "queued", nodeId: null,
+          clientId: CLIENT, accountId: ACCOUNT, weight: 3, reason: "awaiting-capacity",
+        },
+        {
+          jobId: "job-fleet-3", status: "queued", nodeId: null,
+          clientId: CLIENT, accountId: ACCOUNT, weight: 1, reason: "awaiting-capacity",
+        },
+      ],
+      queuedByReason: { "awaiting-capacity": 2 },
+      // One account across two nodes and three jobs: counted once, with
+      // only the running weight (2) used — never per-node or queued sums.
+      accounts: [
+        {
+          clientId: CLIENT, accountId: ACCOUNT, status: "active",
+          capWeight: 10, usedWeight: 2, remainingWeight: 8,
+          runningJobCount: 1, queuedJobCount: 2,
+        },
+      ],
+      summary: {
+        nodes: 2, healthy: 1, drained: 1, offline: 0, removed: 0,
+        runningJobs: 1, queuedJobs: 2, accounts: 1, cappedAccounts: 0,
+      },
+    });
+
+    const serialized = JSON.stringify(snapshot);
+    for (const secret of [
+      credential,
+      "RUNNING-PROMPT-SENTINEL",
+      "QUEUED-PROMPT-SENTINEL",
+      "OTHER-OWNER-PROMPT-SENTINEL",
+      "wake-secret-fleet-1",
+      api.GOLDEN_VECTORS.deckEditGrant.reference,
+      api.GOLDEN_VECTORS.deckEditJob.callback.ref,
+      '"prompt"',
+    ]) {
+      assert.ok(!serialized.includes(secret), `fleet snapshot leaked: ${secret}`);
+    }
+  } finally {
+    d.close();
+  }
+});
+
+test("repeated failed heartbeat emits one event per incident; recovery rearms; cursor reconnect loses nothing", async () => {
+  const { dispatcher: d, tick } = harness();
+  try {
+    await d.enrollNode({
+      nodeId: "node-vps-1",
+      capacity: { totalWeight: 10, availableWeight: 10 },
+      ...NODE_SNAPSHOT,
+    });
+    await d.fleetSnapshot();
+    const readAll = () => d.readFleetHealthEvents();
+    assert.deepEqual((await readAll()).events, []);
+
+    // Lost node: 60s of silence, repeated sweeps and snapshot reads.
+    tick(60_000);
+    await d.expireStaleNodes();
+    await d.expireStaleNodes();
+    await d.fleetSnapshot();
+    let all = await readAll();
+    assert.deepEqual(
+      all.events.map((e) => [e.seq, e.type, e.nodeId, e.reason]),
+      [[1, "node_lost", "node-vps-1", "node heartbeat expired"]],
+    );
+    const cursorAfter1 = all.cursor;
+    assert.equal(parseFleetCursor(cursorAfter1).afterSeq, 1);
+
+    // Recovery rearms: the next loss is a new incident (seq 2).
+    await d.heartbeatNode({ nodeId: "node-vps-1", cliLogin: "runner", cliAccount: ACCOUNT });
+    tick(60_000);
+    await d.expireStaleNodes();
+    await d.expireStaleNodes();
+    all = await readAll();
+    assert.deepEqual(all.events.map((e) => e.seq), [1, 2]);
+    // Cursor reconnect from before the second loss replays only seq 2.
+    assert.deepEqual(
+      (await d.readFleetHealthEvents({ cursor: cursorAfter1 })).events.map((e) => e.seq),
+      [2],
+    );
+
+    // Expired login: repeated heartbeats with the login cleared emit once.
+    await d.heartbeatNode({ nodeId: "node-vps-1", cliLogin: "runner", cliAccount: ACCOUNT });
+    await d.heartbeatNode({ nodeId: "node-vps-1", cliLogin: null, cliAccount: ACCOUNT });
+    await d.heartbeatNode({ nodeId: "node-vps-1", cliLogin: null, cliAccount: ACCOUNT });
+    await d.heartbeatNode({ nodeId: "node-vps-1", cliLogin: null, cliAccount: ACCOUNT });
+    all = await readAll();
+    assert.deepEqual(
+      all.events.map((e) => [e.seq, e.type, e.nodeId]),
+      [
+        [1, "node_lost", "node-vps-1"],
+        [2, "node_lost", "node-vps-1"],
+        [3, "login_expired", "node-vps-1"],
+      ],
+    );
+    const cursorAfter3 = all.cursor;
+
+    // Login recovery rearms; clearing the login again emits seq 4.
+    await d.heartbeatNode({ nodeId: "node-vps-1", cliLogin: "runner", cliAccount: ACCOUNT });
+    await d.heartbeatNode({ nodeId: "node-vps-1", cliLogin: null, cliAccount: ACCOUNT });
+    all = await readAll();
+    assert.deepEqual(all.events.map((e) => [e.seq, e.type]), [
+      [1, "node_lost"], [2, "node_lost"], [3, "login_expired"], [4, "login_expired"],
+    ]);
+
+    // Newly capped account: one event while capped, rearm on uncapping.
+    await d.heartbeatNode({ nodeId: "node-vps-1", cliLogin: "runner", cliAccount: ACCOUNT });
+    d.placement.setAccountCap(CLIENT, ACCOUNT, 0);
+    await d.fleetSnapshot();
+    await d.fleetSnapshot();
+    all = await readAll();
+    assert.deepEqual(
+      all.events.map((e) => [e.seq, e.type, e.clientId, e.accountId]),
+      [
+        [1, "node_lost", undefined, undefined],
+        [2, "node_lost", undefined, undefined],
+        [3, "login_expired", undefined, undefined],
+        [4, "login_expired", undefined, undefined],
+        [5, "account_capped", CLIENT, ACCOUNT],
+      ],
+    );
+    d.placement.setAccountCap(CLIENT, ACCOUNT, 10);
+    await d.fleetSnapshot();
+    d.placement.setAccountCap(CLIENT, ACCOUNT, 0);
+    await d.fleetSnapshot();
+    all = await readAll();
+    assert.deepEqual(all.events.map((e) => e.seq), [1, 2, 3, 4, 5, 6]);
+    assert.equal(all.events.at(-1).type, "account_capped");
+
+    // Cursor reconnect: nothing after the cursor is lost or repeated.
+    const reconnected = await d.readFleetHealthEvents({ cursor: cursorAfter3 });
+    assert.deepEqual(reconnected.events.map((e) => e.seq), [4, 5, 6]);
+    assert.equal(parseFleetCursor(reconnected.cursor).afterSeq, 6);
+    assert.deepEqual((await d.readFleetHealthEvents({ cursor: reconnected.cursor })).events, []);
+    await assert.rejects(d.readFleetHealthEvents({ cursor: "not-a-cursor" }), isCode("validation"));
+
+    // Loopback reads: /fleet needs a principal; health-events honors afterSeq.
+    const snapshotRoute = await d.handle({ method: "GET", path: "/fleet", principal: OWNER_A });
+    assert.equal(snapshotRoute.status, 200);
+    assert.equal(snapshotRoute.body.summary.cappedAccounts, 1);
+    const unauthenticated = await d.handle({ method: "GET", path: "/fleet" });
+    assert.equal(unauthenticated.status, 401);
+    const eventsRoute = await d.handle({
+      method: "GET", path: "/fleet/health-events", query: { afterSeq: "6" }, principal: OWNER_A,
+    });
+    assert.equal(eventsRoute.status, 200);
+    assert.deepEqual(eventsRoute.body.events, []);
+  } finally {
+    d.close();
+  }
+});
+
+test("client, MCP and fleet --json over the fixture return the same snapshot and deduplicated transitions", async () => {
+  const now = () => NOW;
+  assert.equal(api.createFleetFixtureSnapshot, createFleetFixtureSnapshot);
+  const expected = createFleetFixtureSnapshot({ now });
+  assert.deepEqual(validateFleetSnapshot(expected), { ok: true, errors: [] });
+  assert.deepEqual(expected.nodes.map((n) => [n.nodeId, n.health]), [
+    ["node-dealer-1", "healthy"],
+    ["node-vps-2", "drained"],
+  ]);
+  assert.deepEqual(expected.accounts, [
+    {
+      clientId: CLIENT, accountId: ACCOUNT, status: "active",
+      capWeight: 10, usedWeight: 2, remainingWeight: 8,
+      runningJobCount: 1, queuedJobCount: 1,
+    },
+  ]);
+
+  const fx = api.createFixtureTransport({ now });
+  const client = api.createSubmitClient({
+    transport: fx, now, grant: clone(api.GOLDEN_VECTORS.deckEditGrant),
+  });
+  const snapshot = await client.fleet();
+  assert.deepEqual(snapshot, expected);
+  const serialized = JSON.stringify(snapshot);
+  for (const secret of [
+    api.GOLDEN_VECTORS.deckEditJob.prompt,
+    api.GOLDEN_VECTORS.deckEditGrant.reference,
+    api.GOLDEN_VECTORS.deckEditJob.callback.ref,
+    '"prompt"',
+    '"wakeTarget"',
+  ]) {
+    assert.ok(!serialized.includes(secret), `fleet snapshot leaked: ${secret}`);
+  }
+  assert.deepEqual((await client.fleetEvents()).events, []);
+
+  // Credential-free clients fail locally and send nothing.
+  const bare = api.createSubmitClient({ transport: fx, now, ownerId: "owner-deck-1" });
+  const sentBefore = fx.sent.length;
+  await assert.rejects(bare.fleet(), api.OwnerAuthError);
+  await assert.rejects(bare.fleetEvents(), api.OwnerAuthError);
+  assert.equal(fx.sent.length, sentBefore);
+  bare.close();
+
+  // MCP reads mirror the client: same snapshot, cursor-based events.
+  const handler = api.createMcpHandler({ client });
+  const listed = await handler.handle({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+  const toolNames = listed.result.tools.map((t) => t.name);
+  assert.ok(toolNames.includes("fleet_snapshot"));
+  assert.ok(toolNames.includes("fleet_health_events"));
+  const mcpFleet = await handler.handle({
+    jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "fleet_snapshot", arguments: {} },
+  });
+  assert.equal(mcpFleet.result.isError, false);
+  assert.deepEqual(mcpFleet.result.structuredContent, expected);
+  const mcpEvents = await handler.handle({
+    jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "fleet_health_events", arguments: {} },
+  });
+  assert.deepEqual(mcpEvents.result.structuredContent.events, []);
+
+  // Repeated observations of a lost node publish once; recovery rearms.
+  const lostSnapshot = () => {
+    const variant = clone(expected);
+    variant.nodes[0].health = "offline";
+    variant.nodes[0].state = "offline";
+    variant.nodes[0].stale = true;
+    return variant;
+  };
+  fx.setFleetSnapshot(lostSnapshot());
+  await client.fleet();
+  await client.fleet();
+  await client.fleet();
+  let events = await client.fleetEvents();
+  assert.deepEqual(
+    events.events.map((e) => [e.seq, e.type, e.nodeId, e.reason]),
+    [[1, "node_lost", "node-dealer-1", "node heartbeat expired"]],
+  );
+  const cursorAfter1 = events.cursor;
+  fx.setFleetSnapshot(clone(expected));
+  await client.fleet();
+  fx.setFleetSnapshot(lostSnapshot());
+  await client.fleet();
+  events = await client.fleetEvents({ cursor: cursorAfter1 });
+  assert.deepEqual(events.events.map((e) => e.seq), [2]);
+  assert.equal(parseFleetCursor(events.cursor).afterSeq, 2);
+  assert.deepEqual((await client.fleetEvents({ cursor: events.cursor })).events, []);
+
+  // The pure builder agrees with the fixture on the same raw inputs:
+  // the duplicated account projection is still counted once.
+  const rebuilt = buildFleetSnapshot({
+    now: NOW,
+    nodes: expected.nodes.map((n) => ({
+      nodeId: n.nodeId, state: n.state, draining: n.draining, available: n.health !== "offline",
+      kind: n.kind, labels: n.labels, capabilities: n.capabilities, capacity: n.capacity,
+      os: n.os, freeCpu: n.freeCpu, freeRamMb: n.freeRamMb, freeSlots: n.freeSlots,
+      load: n.load, cliLogin: n.cliLogin, cliAccount: n.cliAccount,
+      enrolledAt: n.enrolledAt, heartbeatAt: n.heartbeatAt,
+    })),
+    jobs: [
+      { jobId: "job-fleet-running-1", status: "running", nodeId: "node-dealer-1", clientId: CLIENT, accountId: ACCOUNT, weight: 2 },
+      { jobId: "job-fleet-queued-1", status: "queued", reason: "awaiting-capacity", originalNodeId: "node-vps-2", clientId: CLIENT, accountId: ACCOUNT, weight: 3 },
+      // A duplicate projection of the running job must not double-count.
+      { jobId: "job-fleet-running-1", status: "running", nodeId: "node-dealer-1", clientId: CLIENT, accountId: ACCOUNT, weight: 2 },
+    ],
+    accounts: [
+      { clientId: CLIENT, accountId: ACCOUNT, status: "active", capWeight: 10, usedWeight: 2 },
+      { clientId: CLIENT, accountId: ACCOUNT, status: "active", capWeight: 10, usedWeight: 2 },
+    ],
+  });
+  assert.deepEqual(rebuilt.accounts, expected.accounts);
+  assert.equal(rebuilt.summary.accounts, 1);
+
+  // CLI: fleet --json prints the fixture snapshot; fleet --events reads
+  // health events after a fleet cursor.
+  const cliFleet = spawnSync(process.execPath, [BIN, "fleet", "--json", "--fixture"], {
+    cwd: root, encoding: "utf8", timeout: 10_000,
+  });
+  assert.equal(cliFleet.status, 0, cliFleet.stderr);
+  assert.deepEqual(JSON.parse(cliFleet.stdout.trim()), expected);
+  const cliEvents = spawnSync(
+    process.execPath,
+    [BIN, "fleet", "--events", "--json", "--cursor", encodeFleetCursor({ afterSeq: 1 }), "--fixture"],
+    { cwd: root, encoding: "utf8", timeout: 10_000 },
+  );
+  assert.equal(cliEvents.status, 0, cliEvents.stderr);
+  const cliEventPage = JSON.parse(cliEvents.stdout.trim());
+  assert.deepEqual(cliEventPage.events, []);
+  assert.equal(parseFleetCursor(cliEventPage.cursor).afterSeq, 1);
+  client.close();
+});
