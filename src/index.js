@@ -75,7 +75,16 @@ export {
   createAttemptCompletionMessage,
 } from "./protocol.js";
 export { Dispatcher, createDispatcher } from "./dispatcher.js";
-export { Node, createNode } from "./node.js";
+export {
+  Node,
+  createNode,
+  LocalWorker,
+  createLocalWorker,
+  WorkerError,
+  LEXICON_ACTOR_ENV,
+  actorForJob,
+  budgetWeightFor,
+} from "./node.js";
 export {
   AdapterRegistry,
   createAdapterRegistry,
@@ -186,4 +195,5 @@ export {
   createLinuxBudget,
   LinuxUnitLauncher,
   createLinuxUnitLauncher,
+  createSpawnRunner,
 } from "./linux-budget.js";

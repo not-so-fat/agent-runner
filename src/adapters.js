@@ -226,7 +226,10 @@ function deniedParentValues(runtime, parentEnv) {
   const values = [];
   for (const [key, value] of Object.entries(parentEnv ?? {})) {
     if (allowed.has(key)) continue;
-    if (DENIED_ENV_RE.test(key) && isNonEmptyString(value)) values.push(value);
+    // Values shorter than 4 chars cannot meaningfully leak and would
+    // false-positive every embedding/redaction substring check (a "1"
+    // flag value would reject any env text containing a digit).
+    if (DENIED_ENV_RE.test(key) && isNonEmptyString(value) && value.length >= 4) values.push(value);
   }
   return values;
 }
@@ -651,11 +654,12 @@ const ARGS_FOR = { claude: argsForClaude, codex: argsForCodex, cursor: argsForCu
  * Claude/Codex encode it in argv; Cursor materializes it to `.cursor/mcp.json`
  * under `workspaceRoot` (`mcpConfigPath` — never the spawn `cwd` override,
  * which Cursor does not launch) and Muse applies it with
- * `muse mcp add-json --project` from `workspaceRoot` (`mcpCommands`) when
- * the real spawner runs. That spawner snapshots the touched project files
- * before registering and restores them afterwards, so launch-scoped
- * MCP setup (run token included) never persists in the repository — not on
- * success, not on spawn failure, not on registration failure. Restoration
+ * `muse mcp add-json --project` from `workspaceRoot` (`mcpCommands`).
+ * The adapter run wraps EVERY spawner (real, contained, or double) in
+ * that setup: it snapshots the touched project files before registering
+ * and restores them afterwards, so launch-scoped MCP setup (run token
+ * included) never persists in the repository — not on success, not on
+ * spawn failure, not on registration failure. Restoration
  * is verified against the snapshot; a restoration failure (e.g. an
  * edit-capable child changed permissions or replaced a touched config
  * path) rejects with a redacted `MCP_RESTORE_FAILED` error instead of
@@ -1298,36 +1302,155 @@ async function withWorkspaceLock(key, fn) {
 }
 
 /** Real spawner: the only path that starts a child process. */
-function defaultSpawn(plan, { parser, emit }) {
-  const run = async () => {
-    // Snapshot before registering launch MCP servers and restore after
-    // the run: the merged config (run token included) is visible to the
-    // child during the run only. Restoration is verified against the
-    // snapshot; if it fails (e.g. an edit-capable child changed
-    // permissions or replaced a touched config path) the launch rejects
-    // with a redacted MCP_RESTORE_FAILED error instead of returning
-    // success with the token left in the repository. A primary launch
-    // failure is preserved as `cause` in that case.
-    const restore = snapshotLaunchMcp(plan);
-    let result;
-    let primaryError = null;
-    try {
-      await materializeMcp(plan);
-      const redactValues = [...secretEnvValues(plan.env), ...collectStringValues(plan.mcpConfig)];
-      result = await new Promise((resolvePromise, rejectPromise) => {
+function abortError() {
+  const error = new Error("launch aborted");
+  error.name = "AbortError";
+  error.code = "aborted";
+  return error;
+}
+
+function defaultSpawn(plan, { parser, emit, signal, abortGraceMs }) {
+  const redactValues = [...secretEnvValues(plan.env), ...collectStringValues(plan.mcpConfig)];
+  return new Promise((resolvePromise, rejectPromise) => {
+        // `detached` puts the child in its own process group so an abort
+        // can terminate the whole tree (negative pid), not just the child.
         const child = spawn(plan.command, plan.argv.slice(1), {
           cwd: plan.cwd,
           env: plan.env,
           stdio: ["ignore", "pipe", "pipe"],
+          detached: true,
         });
+        let flushed = false;
+        const flushParser = () => {
+          if (flushed) return;
+          flushed = true;
+          parser.flush().forEach(emit);
+        };
+        // Abort terminates the whole process group: SIGTERM first, then
+        // SIGKILL after a grace window if the tree is still up. The spawn
+        // promise settles only on `close`/`error`, so a caller awaiting
+        // this run cannot clean up while the tree is still alive.
+        const graceMs = Number.isFinite(abortGraceMs) ? abortGraceMs : 5_000;
+        let killTimer = null;
+        const signalGroup = (sig) => {
+          try {
+            if (Number.isInteger(child.pid)) process.kill(-child.pid, sig);
+            else child.kill?.(sig);
+          } catch {
+            try { child.kill?.(sig); } catch { /* close/error still settles */ }
+          }
+        };
+        const onAbort = () => {
+          signalGroup("SIGTERM");
+          if (killTimer === null) {
+            killTimer = setTimeout(() => signalGroup("SIGKILL"), graceMs);
+            killTimer.unref?.();
+          }
+        };
+        if (signal) {
+          if (signal.aborted) onAbort();
+          else signal.addEventListener?.("abort", onAbort, { once: true });
+        }
         child.stdout.on("data", (chunk) => parser.push(chunk).forEach(emit));
         child.stderr.on("data", (chunk) => parser.push(chunk, { stream: "stderr" }).forEach(emit));
-        child.on("error", (error) => rejectPromise(redactError(error, redactValues)));
-        child.on("close", (code) => {
-          parser.flush().forEach(emit);
-          resolvePromise({ exitCode: code ?? 1 });
+        child.on("error", (error) => {
+          signal?.removeEventListener?.("abort", onAbort);
+          if (killTimer !== null) clearTimeout(killTimer);
+          flushParser();
+          rejectPromise(redactError(error, redactValues));
         });
-      });
+        child.on("close", (code) => {
+          signal?.removeEventListener?.("abort", onAbort);
+          if (killTimer !== null) clearTimeout(killTimer);
+          // Flush buffered lines before settling so a caller awaiting the
+          // run observes every event the child produced.
+          flushParser();
+          resolvePromise({ exitCode: signal?.aborted ? 130 : (code ?? 1) });
+        });
+  });
+}
+
+async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv, signal, abortGraceMs }) {
+  if (!isObject(spec)) fail(["launch spec must be an object"]);
+  if (spec.runtime !== undefined && spec.runtime !== runtime) {
+    fail([`launch spec runtime ${JSON.stringify(spec.runtime)} does not match adapter runtime ${runtime}`]);
+  }
+  // Building the plan first is the fail-before-spawn gate: an unsupported
+  // combination throws here and the spawner is never invoked.
+  const plan = buildLaunchPlan({ ...spec, runtime }, { parentEnv });
+  const redactValues = [
+    ...deniedParentValues(runtime, parentEnv),
+    ...(isNonEmptyString(spec.deck?.runToken) ? [spec.deck.runToken] : []),
+  ];
+  const parser = createEventParser(runtime, { redactValues });
+  const events = [];
+  const emit = (event) => {
+    events.push(event);
+    onEvent?.(event);
+  };
+  const feed = (chunk, options) => parser.push(chunk, options).forEach(emit);
+
+  const spawnImpl = spawnFn ?? ((p, helpers) => defaultSpawn(p, helpers));
+  const helpers = { parser, emit, push: feed, flush: () => parser.flush().forEach(emit), signal, abortGraceMs };
+  // With a signal, an abort must not settle the run while the spawner is
+  // still finishing: the real spawner terminates the process group
+  // (SIGTERM, then SIGKILL after the grace window) and flushes the parser
+  // before its promise settles, and cooperative spawners receive
+  // `helpers.signal` to stop their own work. So on abort we signal and
+  // then AWAIT the spawned promise — cleanup in callers (scratch/grant
+  // removal, completion) always happens after the tree is actually down
+  // and every event has been emitted.
+  const invokeSpawner = async () => {
+    if (!signal) return spawnImpl(plan, helpers);
+    const spawned = Promise.resolve().then(() => spawnImpl(plan, helpers));
+    spawned.catch(() => {}); // settlement is awaited below on every path
+    const abortedResult = { exitCode: 130, aborted: true };
+    return new Promise((resolvePromise, rejectPromise) => {
+      let settled = false;
+      const finish = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener?.("abort", onAbort);
+        fn(value);
+      };
+      const onAbort = () => {
+        spawned.then(
+          (value) => finish(resolvePromise, value),
+          () => finish(resolvePromise, abortedResult),
+        );
+      };
+      if (signal.aborted) queueMicrotask(onAbort);
+      else signal.addEventListener?.("abort", onAbort, { once: true });
+      spawned.then(
+        (value) => finish(resolvePromise, value),
+        (error) => {
+          if (signal.aborted) finish(resolvePromise, abortedResult);
+          else finish(rejectPromise, error);
+        },
+      );
+    }).catch((error) => {
+      if (signal.aborted || error?.name === "AbortError") return abortedResult;
+      throw error;
+    });
+  };
+  // Launch MCP setup wraps EVERY spawner — the real child spawner, a
+  // contained unit launch, or a double: snapshot before registering,
+  // restore (verified) after the spawner settles, serialized per
+  // workspace. Cursor reads the materialized `.cursor/mcp.json` and
+  // Muse the registered project settings, so setup must land on disk
+  // before any contained process starts and be rolled back afterwards
+  // (run token included); a spawner that only inspects `plan.mcpConfig`
+  // would mask exactly that production failure. Restoration failure
+  // rejects with a redacted MCP_RESTORE_FAILED (primary failure kept as
+  // `cause`) instead of returning success with launch-scoped config —
+  // and its token — left in the repository.
+  const runSpawn = async () => {
+    const restore = snapshotLaunchMcp(plan);
+    let produced;
+    let primaryError = null;
+    try {
+      await materializeMcp(plan);
+      produced = await invokeSpawner();
     } catch (error) {
       primaryError = error;
     }
@@ -1353,34 +1476,9 @@ function defaultSpawn(plan, { parser, emit }) {
       throw clean;
     }
     if (primaryError) throw primaryError;
-    return result;
+    return produced;
   };
-  return withWorkspaceLock(workspaceLockKey(plan), run);
-}
-
-async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv }) {
-  if (!isObject(spec)) fail(["launch spec must be an object"]);
-  if (spec.runtime !== undefined && spec.runtime !== runtime) {
-    fail([`launch spec runtime ${JSON.stringify(spec.runtime)} does not match adapter runtime ${runtime}`]);
-  }
-  // Building the plan first is the fail-before-spawn gate: an unsupported
-  // combination throws here and the spawner is never invoked.
-  const plan = buildLaunchPlan({ ...spec, runtime }, { parentEnv });
-  const redactValues = [
-    ...deniedParentValues(runtime, parentEnv),
-    ...(isNonEmptyString(spec.deck?.runToken) ? [spec.deck.runToken] : []),
-  ];
-  const parser = createEventParser(runtime, { redactValues });
-  const events = [];
-  const emit = (event) => {
-    events.push(event);
-    onEvent?.(event);
-  };
-  const feed = (chunk, options) => parser.push(chunk, options).forEach(emit);
-
-  const spawnImpl = spawnFn ?? ((p, helpers) => defaultSpawn(p, helpers));
-  const helpers = { parser, emit, push: feed, flush: () => parser.flush().forEach(emit) };
-  const produced = await spawnImpl(plan, helpers);
+  const produced = await withWorkspaceLock(workspaceLockKey(plan), runSpawn);
 
   let exitCode = 0;
   const consume = async (value) => {
@@ -1390,7 +1488,10 @@ async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv }) {
       return;
     }
     if (typeof value[Symbol.asyncIterator] === "function") {
-      for await (const chunk of value) feed(chunk);
+      for await (const chunk of value) {
+        if (signal?.aborted) break;
+        feed(chunk);
+      }
       return;
     }
     if (Array.isArray(value)) {
@@ -1411,6 +1512,7 @@ async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv }) {
     plan,
     events,
     exitCode,
+    aborted: Boolean(signal?.aborted),
     ...(sessionEvent ? { sessionId: sessionEvent.sessionId } : {}),
   };
 }
@@ -1444,13 +1546,15 @@ function specFromMessage(message) {
  *             defaults to the real child-process spawner. Tests pass doubles.
  *   parentEnv environment to build the explicit child env from (default process.env)
  *   onEvent   called with every parsed event during run()/send()
+ *   signal    optional AbortSignal: aborting terminates the child process
+ *             tree (real spawner) and settles the run as aborted
  *
  * The adapter satisfies the AdapterRegistry contract via `send(message)`,
  * which maps a protocol-shaped payload (prompt/mode/model/workspace/…)
  * to a launch spec and runs it. `buildLaunch` and `parseLine` expose the
  * pure pieces without spawning.
  */
-export function createLaunchAdapter(runtime, { spawnFn, parentEnv = process.env, onEvent } = {}) {
+export function createLaunchAdapter(runtime, { spawnFn, parentEnv = process.env, onEvent, signal, abortGraceMs } = {}) {
   if (!RUNTIME_INFO[runtime]) {
     fail([`unsupported runtime: ${JSON.stringify(runtime ?? null)} (expected one of ${LAUNCH_RUNTIMES.join(", ")})`]);
   }
@@ -1479,10 +1583,12 @@ export function createLaunchAdapter(runtime, { spawnFn, parentEnv = process.env,
         spawnFn: options.spawnFn ?? spawnFn,
         onEvent: options.onEvent ?? onEvent,
         parentEnv: options.parentEnv ?? parentEnv,
+        signal: options.signal ?? signal,
+        abortGraceMs: options.abortGraceMs ?? abortGraceMs,
       });
     },
-    async send(message) {
-      return adapter.run(specFromMessage(message));
+    async send(message, options = {}) {
+      return adapter.run(specFromMessage(message), options);
     },
   };
   return adapter;

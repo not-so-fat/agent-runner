@@ -17,9 +17,15 @@
 // properties, or the transient unit fails to start, the reservation is
 // rolled back and no bare process is ever started as a fallback.
 //
-// This module performs no I/O of its own. All process execution goes through
-// an injected async `runner(argv)` returning `{ code, stdout, stderr }`, so
-// tests run on doubles with no live systemd.
+// The launcher performs no I/O of its own. All process execution goes
+// through an injected async `runner(argv, { onStdout, onStderr })`
+// returning `{ code, stdout, stderr }`, so tests run on doubles with no
+// live systemd. `createSpawnRunner` is the production runner: it spawns
+// the argv (never a shell string) and, when stream callbacks are
+// supplied, delivers stdout/stderr chunks incrementally as they arrive
+// instead of buffering until exit.
+
+import { spawn as defaultSpawn } from "node:child_process";
 
 export const WORKERS_SLICE = "agent-deck-workers.slice";
 export const UNIT_MEMORY_BYTES = 1024 ** 3;
@@ -307,7 +313,7 @@ export function workerUnitProperties({ budget, config, jobId, weight } = {}) {
  * command is an argv array (never a shell string) and there is no mode that
  * runs it bare.
  */
-export function systemdRunArgv({ unitName, properties, command } = {}) {
+export function systemdRunArgv({ unitName, properties, command, wait = false, pipe = false, env = null, workingDirectory = null } = {}) {
   if (!isNonEmptyString(unitName)) throw new TypeError("unitName must be a non-empty string");
   if (
     !Array.isArray(command) ||
@@ -318,6 +324,27 @@ export function systemdRunArgv({ unitName, properties, command } = {}) {
   }
   if (!isObject(properties)) throw new TypeError("properties must be an object");
   const argv = ["systemd-run", "--user", `--unit=${unitName}`];
+  // Contained-execution mode (used by the pull worker): `--wait --pipe`
+  // keeps systemd-run attached until the unit exits and pipes its
+  // stdout/stderr back to the runner, so events, result collection and
+  // cancellation all apply to the process inside the unit — the one and
+  // only launch. `env`/`workingDirectory` become the unit's environment
+  // and WorkingDirectory instead of the caller's process state.
+  if (wait) argv.push("--wait");
+  if (pipe) argv.push("--pipe");
+  if (env !== null && env !== undefined) {
+    if (!isObject(env)) throw new TypeError("env must be an object of string values");
+    for (const [key, value] of Object.entries(env)) {
+      if (!isNonEmptyString(key) || typeof value !== "string") {
+        throw new TypeError("env must map non-empty names to string values");
+      }
+      argv.push(`--setenv=${key}=${value}`);
+    }
+  }
+  if (workingDirectory !== null && workingDirectory !== undefined) {
+    if (!isNonEmptyString(workingDirectory)) throw new TypeError("workingDirectory must be a non-empty string");
+    argv.push("-p", `WorkingDirectory=${workingDirectory}`);
+  }
   if (isNonEmptyString(properties.Slice)) argv.push(`--slice=${properties.Slice}`);
   for (const key of ["MemoryMax", "MemorySwapMax", "OOMPolicy", "CPUQuota", "CPUWeight"]) {
     if (properties[key] !== undefined) argv.push("-p", `${key}=${properties[key]}`);
@@ -530,8 +557,8 @@ export function createLinuxBudget(config) {
 
 // -- transient unit launcher -------------------------------------------------
 
-async function runOnce(runner, argv) {
-  const outcome = await runner([...argv]);
+async function runOnce(runner, argv, callbacks) {
+  const outcome = await runner([...argv], callbacks);
   if (!isObject(outcome)) {
     throw new TypeError("runner must return an object like { code, stdout, stderr }");
   }
@@ -544,6 +571,71 @@ async function runOnce(runner, argv) {
     code: outcome.code,
     stdout: String(outcome.stdout ?? ""),
     stderr: String(outcome.stderr ?? ""),
+  };
+}
+
+/**
+ * Production runner for the launcher: spawn the argv (never a shell
+ * string) and resolve with `{ code, stdout, stderr }` when the child
+ * closes, like the doubles in tests. With `onStdout`/`onStderr`
+ * callbacks, each chunk is delivered incrementally as it arrives — a
+ * long contained run streams its events while it runs instead of
+ * buffering until `systemd-run --wait` exits (and there is no fixed
+ * output-buffer ceiling to overflow) — and that stream is not retained
+ * in the settled result. Without a callback for a stream, its output
+ * is accumulated into the result as before. A spawn failure (missing
+ * binary, …) resolves as a nonzero code with the error text, so
+ * preflight fails closed rather than throwing past the launcher's
+ * fail-closed handling. The `spawn` option is the injectable seam
+ * (tests can substitute a double spawner); it defaults to the real
+ * child-process spawn.
+ */
+export function createSpawnRunner({ spawn = defaultSpawn } = {}) {
+  if (typeof spawn !== "function") {
+    throw new TypeError("createSpawnRunner requires a spawn function");
+  }
+  return function spawnRunner(argv, callbacks = {}) {
+    const { onStdout = null, onStderr = null } = callbacks ?? {};
+    return new Promise((resolvePromise) => {
+      let child;
+      try {
+        child = spawn(argv[0], argv.slice(1), { stdio: ["ignore", "pipe", "pipe"] });
+      } catch (error) {
+        resolvePromise({ code: 1, stdout: "", stderr: String(error?.message ?? error) });
+        return;
+      }
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      const settle = (value) => {
+        if (settled) return;
+        settled = true;
+        resolvePromise(value);
+      };
+      child.stdout?.on("data", (chunk) => {
+        const text = String(chunk);
+        if (typeof onStdout === "function") onStdout(text);
+        else stdout += text;
+      });
+      child.stderr?.on("data", (chunk) => {
+        const text = String(chunk);
+        if (typeof onStderr === "function") onStderr(text);
+        else stderr += text;
+      });
+      child.on("error", (error) => {
+        const text = String(error?.message ?? error);
+        if (typeof onStderr === "function") onStderr(text);
+        else stderr += text;
+        settle({
+          code: Number.isInteger(error?.code) ? error.code : 1,
+          stdout,
+          stderr: typeof onStderr === "function" ? "" : stderr,
+        });
+      });
+      child.on("close", (code) => {
+        settle({ code: Number.isInteger(code) ? code : 1, stdout, stderr });
+      });
+    });
   };
 }
 
@@ -572,6 +664,9 @@ export class LinuxUnitLauncher {
   #budget;
   #runner;
   #handles = new Map();
+  // Jobs launched with `wait: true` whose unit has already exited: their
+  // `stop()` only frees the reservation, no `systemctl stop` is due.
+  #finished = new Set();
 
   constructor({ budget, runner } = {}) {
     if (!(budget instanceof LinuxBudget)) {
@@ -643,10 +738,31 @@ export class LinuxUnitLauncher {
    * Reserve, preflight and start `command` as a transient unit for `jobId`.
    * Resolves to a frozen handle carrying the captured unit properties; the
    * handle's `stop()` stops the unit and frees its reservation.
+   *
+   * With `wait: true` the launch is the contained execution itself:
+   * `systemd-run --wait --pipe` (with `env`/`workingDirectory` applied to
+   * the unit) runs `command` to completion inside the unit, and the
+   * handle's `done` promise resolves with `{ exitCode, stdout, stderr }`
+   * once the unit has exited. The runner's exit code is then the
+   * command's own exit code, not a start failure. Property capture is
+   * skipped (the transient unit is already gone by then); `stop()` on an
+   * already-finished unit just frees the reservation, while `stop()`
+   * during the run stops the unit and `done` settles as it exits.
+   * `cwd` is accepted as an alias for `workingDirectory` (the adapter
+   * plan's spawn cwd) so a contained launch can never silently drop the
+   * working directory by naming it differently; `workingDirectory`
+   * wins when both are given. Optional `onStdout`/`onStderr` callbacks
+   * are forwarded to the runner, so a streaming runner delivers the
+   * unit's output incrementally during the run instead of only in the
+   * settled `done` result.
    */
-  async launch({ jobId, weight, command } = {}) {
+  async launch({ jobId, weight, command, wait = false, env = null, workingDirectory = null, cwd = null, onStdout = null, onStderr = null } = {}) {
     const properties = workerUnitProperties({ budget: this.#budget, jobId, weight });
-    const argv = systemdRunArgv({ unitName: properties.Unit, properties, command });
+    const argv = systemdRunArgv({
+      unitName: properties.Unit, properties, command,
+      wait: Boolean(wait), pipe: Boolean(wait), env,
+      workingDirectory: workingDirectory ?? cwd,
+    });
     const reservation = this.#budget.reserve({ jobId, weight });
     // True only once `systemd-run` has succeeded and the unit is running.
     // From that point the reservation must not be released while the unit
@@ -656,6 +772,59 @@ export class LinuxUnitLauncher {
     let sliceProperties = null;
     try {
       sliceProperties = await this.preflight();
+      if (wait) {
+        // Contained execution: start `systemd-run --wait --pipe` and hand
+        // back the handle immediately, with `done` settling when the unit
+        // exits. The caller can therefore `stop()` the unit mid-run (the
+        // cancel path) while still awaiting `done` to settlement — the
+        // same stop-then-release discipline as the detached path. An
+        // indeterminate runner outcome may still have created the unit:
+        // stop it first, and only release once it is down (else retain
+        // the handle and reject `done` with it attached).
+        let handle;
+        const done = runOnce(this.#runner, argv, { onStdout, onStderr }).then(
+          (outcome) => {
+            if (this.#handles.has(jobId)) this.#finished.add(jobId);
+            return Object.freeze({
+              exitCode: outcome.code, stdout: outcome.stdout, stderr: outcome.stderr,
+            });
+          },
+          async (error) => {
+            const stopFailure = await this.#tryStopUnit(properties.Unit);
+            if (stopFailure === null) {
+              if (this.#handles.has(jobId)) {
+                this.#handles.delete(jobId);
+                this.#finished.delete(jobId);
+              }
+              this.#budget.release(jobId);
+              throw error;
+            }
+            const retained = new TypeError(
+              `${error.message}; additionally failed to stop ${properties.Unit} (${stopFailure}); reservation retained and recoverable via getHandle(${JSON.stringify(jobId)}).stop()`,
+              { cause: error },
+            );
+            retained.handle = handle;
+            throw retained;
+          },
+        );
+        done.catch(() => {}); // awaited by the caller; avoid unhandled rejection if never awaited
+        handle = Object.freeze({
+          jobId,
+          unitName: properties.Unit,
+          weight: properties.Weight,
+          units: properties.Units,
+          memoryBytes: properties.MemoryMaxBytes,
+          cpuMilliCores: properties.cpuMilliCores,
+          reservation,
+          properties,
+          sliceProperties,
+          done,
+          wait: () => done,
+          stop: () => this.#stop(jobId),
+        });
+        this.#handles.set(jobId, handle);
+        return handle;
+      }
       let outcome;
       try {
         outcome = await runOnce(this.#runner, argv);
@@ -733,7 +902,10 @@ export class LinuxUnitLauncher {
    */
   handleOom(jobId) {
     const freed = this.#budget.freeForOom(jobId);
-    if (freed) this.#handles.delete(jobId);
+    if (freed) {
+      this.#handles.delete(jobId);
+      this.#finished.delete(jobId);
+    }
     return freed;
   }
 
@@ -785,6 +957,14 @@ export class LinuxUnitLauncher {
   async #stop(jobId) {
     const handle = this.#handles.get(jobId);
     if (!handle) return false;
+    if (this.#finished.has(jobId)) {
+      // Wait-mode unit already exited: no `systemctl stop` is due (the
+      // transient unit is gone), just free the reservation. Idempotent.
+      this.#handles.delete(jobId);
+      this.#finished.delete(jobId);
+      this.#budget.release(jobId);
+      return true;
+    }
     const outcome = await runOnce(this.#runner, [
       "systemctl",
       "--user",

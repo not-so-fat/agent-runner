@@ -148,6 +148,35 @@ export class PullNode {
   /** Alias for claimNext. */
   async claim() { return this.claimNext(); }
 
+  /** Drain this node at the dispatcher: no new claims, current fence finishes. */
+  async drain() {
+    return this.#dispatcher.drainNode({ nodeId: this.#nodeId, credential: this.#credential });
+  }
+
+  /** Clear a dispatcher drain on this node. */
+  async undrain() {
+    return this.#dispatcher.undrainNode({ nodeId: this.#nodeId, credential: this.#credential });
+  }
+
+  /** Append a sequenced log event under the claimed job's fence. */
+  async appendLog({ jobId, attemptId, fencingToken, stream, text } = {}) {
+    return this.#dispatcher.appendLog({
+      jobId, nodeId: this.#nodeId, credential: this.#credential, attemptId, fencingToken, stream, text,
+    });
+  }
+
+  /** Append a sequenced artifact event under the claimed job's fence. */
+  async appendArtifact({ jobId, attemptId, fencingToken, artifactRef, mediaType, sizeBytes } = {}) {
+    return this.#dispatcher.appendArtifact({
+      jobId, nodeId: this.#nodeId, credential: this.#credential, attemptId, fencingToken, artifactRef, mediaType, sizeBytes,
+    });
+  }
+
+  /** Stop heartbeat-renewing a job locally without completing it. */
+  forgetRunning(jobId) {
+    return this.#running.delete(jobId);
+  }
+
   /** Complete a claimed job under its fence; stops heartbeat renewal. */
   async complete(completion = {}) {
     const record = await this.#dispatcher.complete({

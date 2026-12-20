@@ -14,7 +14,7 @@ requires SQLite).
 | `@not-so-fat/agent-runner` | Main entry; re-exports every subpath surface. |
 | `@not-so-fat/agent-runner/protocol` | Versioned wire protocol (`PROTOCOL_VERSION`, message types, validation). Side-effect free: loading it starts no service. |
 | `@not-so-fat/agent-runner/dispatcher` | In-memory job dispatcher with an injectable clock. |
-| `@not-so-fat/agent-runner/node` | Worker node descriptor, hello/heartbeat messages, explicit start/stop. |
+| `@not-so-fat/agent-runner/node` | Worker node descriptor, hello/heartbeat messages, explicit start/stop, and `LocalWorker`: one local pull worker from claim through cleanup. |
 | `@not-so-fat/agent-runner/adapters` | Adapter registry, an in-memory adapter double, and the unified Claude/Codex/Cursor/Muse launch adapters. |
 | `@not-so-fat/agent-runner/client` | Generic request/response client plus the typed submit client (`createSubmitClient`) over an injected transport. |
 | `@not-so-fat/agent-runner/fixture` | Deterministic in-memory v1 fixture transport built from the golden vectors. |
@@ -398,6 +398,37 @@ distinct unknown; and grant outage/denial, the half-TTL boundary, and
 durable revoke retry across a dispatcher restart freeing capacity on
 completed and lost alike.
 
+## Local pull worker
+
+`createLocalWorker` (`src/node.js`) runs one local VPS pull worker from
+claim through cleanup. It claims outbound through a `PullNode`
+(identity-bound 15s heartbeat and 60s fenced lease), resolves the job
+workspace to an authorized local root or an isolated per-run scratch
+directory, writes a per-run grant file beside the scratch dir, reserves
+containment (a `LinuxBudget` ledger, or a unit launcher that reserves and
+stops the transient unit), and launches through a launch adapter with a
+per-run `LEXICON_ACTOR` env identity and the configured Deck skill
+servers in the launch MCP config. Parsed adapter events stream to the
+dispatcher as sequenced log events under the claim fence; a dispatcher
+cancel observed by poll readback — or a local `worker.cancel(jobId)` —
+aborts the launch, terminating the child process tree, and events flush
+before cleanup. Cleanup (unit stop/release, grant-file and scratch
+removal) always lands before the single fenced completion, a committed
+dispatcher cancel is read back instead of duplicated, and the adapter
+session id is preserved on the outcome as resume data. `worker.drain()`
+rejects new claims locally and at the dispatcher while the current run
+finishes. CLI wiring: `agent-runner node run-one --fixture` runs one
+claim through cleanup against the fixture fake CLI, and
+`agent-runner dispatcher enrol|claim|heartbeat|drain|undrain|status
+--db <file>` operates a persistent dispatcher file.
+
+Focused evidence: `node --test test/node.test.mjs` (three deterministic
+cases on doubles and virtual time) — fake CLI receives the Deck skill
+binding and writes a local result with ordered replay and one completion
+after cleanup; cancel terminates the launch, releases the unit, and
+leaves no grant file; drain holds new work while the current run
+finishes in isolated scratch.
+
 ## Fleet snapshots and health events
 
 `JobDispatcher.fleetSnapshot()` projects the enrolled nodes (healthy,
@@ -452,6 +483,7 @@ node --test test/adapters.test.mjs  # launch-adapter snapshot / boundary checks
 node --test test/linux-budget.test.mjs  # Linux budget / transient-unit checks
 node --test test/callback.test.mjs      # durable callbacks / owner transfer checks
 node --test test/placement.test.mjs     # weighted placement / quota / Deck-grant checks
+node --test test/node.test.mjs          # local pull worker claim→cleanup checks
 node --test test/fleet.test.mjs         # fleet snapshot / health-event checks
 ```
 
