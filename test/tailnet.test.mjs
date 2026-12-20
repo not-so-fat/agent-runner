@@ -23,6 +23,7 @@ import {
   TailnetError,
   createTailnetDispatcher,
   createTailnetNodeClient,
+  generateTailnetServerKeys,
   resolveTailnetConfig,
   startTailnetListener,
 } from "../src/tailnet.js";
@@ -34,6 +35,11 @@ const ACCOUNT = "acct-deck-1";
 const PEER_MAC = "peer-mac-1";
 const PEER_OTHER = "peer-mac-2";
 const SERVER_ID = "dispatcher-vps-1";
+// The dispatcher's Ed25519 server proof keypair: the handler signs
+// with the private key; clients trust only the public key.
+const SERVER_KEYS = generateTailnetServerKeys();
+let nonceCounter = 0;
+const nextNonce = () => `nonce-${++nonceCounter}`;
 const BIND = "100.64.1.2:8443";
 const MCP_ENDPOINT = "https://mac-1.tailnet.example.test/mcp";
 const MAC_SNAPSHOT = {
@@ -127,6 +133,7 @@ function tailnetStack(d, { peerId = PEER_MAC } = {}) {
     dispatcher: d,
     tailnet: { bind: BIND, serverId: SERVER_ID, allowRemote: true },
     verifyPeer,
+    serverSigningKey: SERVER_KEYS.privateKey,
   });
   const sends = [];
   const send = async (request) => {
@@ -137,6 +144,7 @@ function tailnetStack(d, { peerId = PEER_MAC } = {}) {
     send,
     peer: { peerId },
     expectedServerId: SERVER_ID,
+    expectedServerPublicKey: SERVER_KEYS.publicKey,
     workerMcpEndpoint: MCP_ENDPOINT,
     remoteOptIn: true,
     nodeId: "node-mac-1",
@@ -189,6 +197,15 @@ test("replay, revoked node, wrong server and missing listener config fail closed
     assert.throws(() => createJobDispatcher({ tailnet: { bind: BIND } }), TailnetError);
     assert.throws(
       () => createTailnetDispatcher({ dispatcher: d, verifyPeer }),
+      isTailnetCode("tailnet_not_configured"),
+    );
+    // Without the server signing key the handler cannot prove its
+    // identity to clients, so construction fails closed too.
+    assert.throws(
+      () => createTailnetDispatcher({
+        dispatcher: d, verifyPeer,
+        tailnet: { bind: BIND, serverId: SERVER_ID, allowRemote: true },
+      }),
       isTailnetCode("tailnet_not_configured"),
     );
     const listenCalls = [];
@@ -244,21 +261,21 @@ test("replay, revoked node, wrong server and missing listener config fail closed
     const heartbeatAt = (await d.getNode({ nodeId: "node-mac-1" })).heartbeatAt;
     await assert.rejects(
       handler.handle({
-        rpc: "node.heartbeat", peer: { peerId: PEER_OTHER }, serverId: SERVER_ID,
+        rpc: "node.heartbeat", peer: { peerId: PEER_OTHER }, serverId: SERVER_ID, nonce: nextNonce(),
         nodeId: "node-mac-1", credential, payload: {},
       }),
       isJobCode("unauthorized"),
     );
     await assert.rejects(
       handler.handle({
-        rpc: "node.heartbeat", peer: { peerId: "peer-attacker" }, serverId: SERVER_ID,
+        rpc: "node.heartbeat", peer: { peerId: "peer-attacker" }, serverId: SERVER_ID, nonce: nextNonce(),
         nodeId: "node-mac-1", credential, payload: {},
       }),
       isTailnetCode("unauthorized"),
     );
     await assert.rejects(
       handler.handle({
-        rpc: "node.claim", peer: { peerId: PEER_MAC }, serverId: SERVER_ID,
+        rpc: "node.claim", peer: { peerId: PEER_MAC }, serverId: SERVER_ID, nonce: nextNonce(),
         nodeId: "node-mac-1", payload: {},
       }),
       isJobCode("unauthorized"),
@@ -266,7 +283,7 @@ test("replay, revoked node, wrong server and missing listener config fail closed
     // Wrong server identity is refused at the handler before dispatch.
     await assert.rejects(
       handler.handle({
-        rpc: "node.heartbeat", peer: { peerId: PEER_MAC }, serverId: "dispatcher-evil",
+        rpc: "node.heartbeat", peer: { peerId: PEER_MAC }, serverId: "dispatcher-evil", nonce: nextNonce(),
         nodeId: "node-mac-1", credential, payload: {},
       }),
       isTailnetCode("wrong_server"),
@@ -280,12 +297,19 @@ test("replay, revoked node, wrong server and missing listener config fail closed
     assert.equal(claimed.jobId, "job-tailnet-1");
     assert.equal(claimed.nodeId, "node-mac-1");
 
-    // Wrong server at the client: the response is discarded wholesale,
-    // so its credential is never adopted and nothing is enrolled.
+    // Wrong server at the client: a rogue that reads the (public)
+    // expected serverId out of the request and echoes it back still
+    // cannot forge the Ed25519 server proof, so its response is
+    // discarded wholesale — the credential is never adopted and
+    // nothing is enrolled. A client with no configured server public
+    // key likewise fails closed before sending.
     const rogueClient = createTailnetNodeClient({
-      send: async () => ({ ok: true, serverId: "dispatcher-evil", result: { credential: "leaked" } }),
+      send: async (request) => ({
+        ok: true, serverId: request.serverId, result: { credential: "leaked" },
+      }),
       peer: { peerId: PEER_MAC },
       expectedServerId: SERVER_ID,
+      expectedServerPublicKey: SERVER_KEYS.publicKey,
       workerMcpEndpoint: MCP_ENDPOINT,
       remoteOptIn: true,
       nodeId: "node-mac-9",
@@ -299,12 +323,57 @@ test("replay, revoked node, wrong server and missing listener config fail closed
       isTailnetCode("wrong_server"),
     );
     await assert.rejects(d.getNode({ nodeId: "node-mac-9" }), isJobCode("not_found"));
+    let unkeyedSends = 0;
+    const unkeyedClient = createTailnetNodeClient({
+      send: async () => { unkeyedSends += 1; return { ok: true, serverId: SERVER_ID, result: {} }; },
+      peer: { peerId: PEER_MAC },
+      expectedServerId: SERVER_ID,
+      workerMcpEndpoint: MCP_ENDPOINT,
+      remoteOptIn: true,
+      nodeId: "node-mac-9",
+    });
+    await assert.rejects(
+      unkeyedClient.enrolNodeWithToken({
+        enrolmentToken: token9.enrolmentToken, nodeId: "node-mac-9", kind: "tailnet-mac",
+        capabilities: ["read"], capacity: { totalWeight: 1, availableWeight: 1 },
+      }),
+      isTailnetCode("tailnet_not_configured"),
+    );
+    assert.equal(unkeyedSends, 0);
+    // A genuine signed response replayed against a different request
+    // (fresh nonce) is likewise discarded.
+    let capturedResponse;
+    const capturingClient = createTailnetNodeClient({
+      send: async (request) => { capturedResponse = await handler.handle(request); return capturedResponse; },
+      peer: { peerId: PEER_MAC },
+      expectedServerId: SERVER_ID,
+      expectedServerPublicKey: SERVER_KEYS.publicKey,
+      workerMcpEndpoint: MCP_ENDPOINT,
+      remoteOptIn: true,
+      nodeId: "node-mac-1",
+    });
+    await capturingClient.heartbeatNode({ nodeId: "node-mac-1", credential });
+    assert.equal(typeof capturedResponse.proof, "string");
+    const replayClient = createTailnetNodeClient({
+      send: async () => capturedResponse,
+      peer: { peerId: PEER_MAC },
+      expectedServerId: SERVER_ID,
+      expectedServerPublicKey: SERVER_KEYS.publicKey,
+      workerMcpEndpoint: MCP_ENDPOINT,
+      remoteOptIn: true,
+      nodeId: "node-mac-1",
+    });
+    await assert.rejects(
+      replayClient.heartbeatNode({ nodeId: "node-mac-1", credential }),
+      isTailnetCode("wrong_server"),
+    );
 
     // Client-side opt-in/MCP gates fire before anything is sent.
     let gateSends = 0;
     const countingSend = async () => { gateSends += 1; return { ok: true, serverId: SERVER_ID, result: null }; };
     const noMcpClient = createTailnetNodeClient({
       send: countingSend, peer: { peerId: PEER_MAC }, expectedServerId: SERVER_ID,
+      expectedServerPublicKey: SERVER_KEYS.publicKey,
       remoteOptIn: true, nodeId: "node-mac-1",
     });
     await assert.rejects(
@@ -313,6 +382,7 @@ test("replay, revoked node, wrong server and missing listener config fail closed
     );
     const noOptInClient = createTailnetNodeClient({
       send: countingSend, peer: { peerId: PEER_MAC }, expectedServerId: SERVER_ID,
+      expectedServerPublicKey: SERVER_KEYS.publicKey,
       workerMcpEndpoint: MCP_ENDPOINT, remoteOptIn: false, nodeId: "node-mac-1",
     });
     await assert.rejects(
@@ -324,12 +394,68 @@ test("replay, revoked node, wrong server and missing listener config fail closed
     // Node RPCs are fenced from submit/admin traffic on this transport.
     for (const rpc of ["job.submit", "enrolment.issue", "node.remove", "fleet.snapshot"]) {
       await assert.rejects(
-        handler.handle({ rpc, peer: { peerId: PEER_MAC }, serverId: SERVER_ID, payload: {} }),
+        handler.handle({ rpc, peer: { peerId: PEER_MAC }, serverId: SERVER_ID, nonce: nextNonce(), payload: {} }),
         isTailnetCode("forbidden"),
       );
     }
     assert.equal((await d.list({ principal: OWNER })).length, 1);
     assert.ok(sends.length > 0);
+
+    // The generic submit/admin surface never trusts a body-claimed
+    // peerId: tailnet enrolment there requires trusted transport
+    // context (`verifiedPeerId`, supplied by the hosting server from
+    // the verified connection peer), so a stolen token or credential
+    // plus a stated peerId cannot bypass the tailnet handler.
+    const genericToken = await d.createEnrolmentToken({ nodeId: "node-mac-generic", peerId: PEER_MAC });
+    const genericEnrol = await d.handle({
+      method: "POST", path: "/nodes/enrol",
+      body: {
+        enrolmentToken: genericToken.enrolmentToken, nodeId: "node-mac-generic",
+        kind: "tailnet-mac", peerId: PEER_MAC, mcpEndpoint: MCP_ENDPOINT,
+        capabilities: ["read"], capacity: { totalWeight: 1, availableWeight: 1 },
+        labels: { host: "mac" }, os: "darwin/arm64",
+      },
+    });
+    assert.equal(genericEnrol.status, 401);
+    await assert.rejects(d.getNode({ nodeId: "node-mac-generic" }), isJobCode("not_found"));
+    // The refused generic enrol did not consume the token: enrolment
+    // through the attested tailnet transport still succeeds.
+    const trustedEnrol = await handler.handle({
+      rpc: "node.enrol", peer: { peerId: PEER_MAC }, serverId: SERVER_ID, nonce: nextNonce(),
+      payload: {
+        enrolmentToken: genericToken.enrolmentToken, nodeId: "node-mac-generic",
+        kind: "tailnet-mac", mcpEndpoint: MCP_ENDPOINT,
+        capabilities: ["read"], capacity: { totalWeight: 1, availableWeight: 1 },
+        labels: { host: "mac" }, os: "darwin/arm64",
+      },
+    });
+    assert.equal(typeof trustedEnrol.result.credential, "string");
+    assert.equal(trustedEnrol.result.peerId, PEER_MAC);
+    // Token issuance on the generic surface likewise binds only the
+    // trusted context peer, never a body-claimed one.
+    const genericIssued = await d.handle({
+      method: "POST", path: "/enrolments", principal: OWNER,
+      body: { nodeId: "node-mac-issued", peerId: PEER_MAC },
+    });
+    assert.equal(genericIssued.status, 201);
+    assert.equal(genericIssued.body.peerId, null);
+    // Claimed-peer heartbeat/claim on the generic surface fail closed;
+    // the same calls with trusted transport context succeed.
+    const claimedHeartbeat = await d.handle({
+      method: "POST", path: "/nodes/node-mac-1/heartbeat",
+      body: { credential, peerId: PEER_MAC },
+    });
+    assert.equal(claimedHeartbeat.status, 401);
+    const claimedClaim = await d.handle({
+      method: "POST", path: "/nodes/node-mac-1/claim",
+      body: { credential, peerId: PEER_MAC },
+    });
+    assert.equal(claimedClaim.status, 401);
+    const trustedHeartbeat = await d.handle({
+      method: "POST", path: "/nodes/node-mac-1/heartbeat", verifiedPeerId: PEER_MAC,
+      body: { credential },
+    });
+    assert.equal(trustedHeartbeat.status, 200);
 
     // Revocation: removal revokes credential + peer binding together;
     // later RPCs fail even with the formerly bound identity.
@@ -338,7 +464,7 @@ test("replay, revoked node, wrong server and missing listener config fail closed
     assert.deepEqual(removed.lostJobIds, ["job-tailnet-1"]);
     await assert.rejects(
       handler.handle({
-        rpc: "node.heartbeat", peer: { peerId: PEER_MAC }, serverId: SERVER_ID,
+        rpc: "node.heartbeat", peer: { peerId: PEER_MAC }, serverId: SERVER_ID, nonce: nextNonce(),
         nodeId: "node-mac-1", credential, payload: {},
       }),
       isJobCode("unauthorized"),
@@ -438,6 +564,7 @@ test("lease renewal survives reconnect without a second claim", async () => {
     tick(15_000);
     const reconnectClient = createTailnetNodeClient({
       send, peer: { peerId: PEER_MAC }, expectedServerId: SERVER_ID,
+      expectedServerPublicKey: SERVER_KEYS.publicKey,
       workerMcpEndpoint: MCP_ENDPOINT, remoteOptIn: true, nodeId: "node-mac-1",
     });
     const pull2 = macPullNode(reconnectClient, undefined, {
@@ -467,6 +594,7 @@ test("lease renewal survives reconnect without a second claim", async () => {
     tick(15_000);
     const wrongClient = createTailnetNodeClient({
       send, peer: { peerId: PEER_OTHER }, expectedServerId: SERVER_ID,
+      expectedServerPublicKey: SERVER_KEYS.publicKey,
       workerMcpEndpoint: MCP_ENDPOINT, remoteOptIn: true, nodeId: "node-mac-1",
     });
     const wrongPull = macPullNode(wrongClient, undefined, {

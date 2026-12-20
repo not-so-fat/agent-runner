@@ -182,6 +182,7 @@ export {
   createTailnetDispatcher,
   startTailnetListener,
   createTailnetNodeClient,
+  generateTailnetServerKeys,
 } from "./tailnet.js";
 export {
   WORKERS_SLICE,

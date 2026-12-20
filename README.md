@@ -451,11 +451,22 @@ revokes credential and peer binding together. The worker client
 (`createTailnetNodeClient`, usable directly as the `PullNode`
 dispatcher) is outbound-only: it opens no inbound socket, requires
 explicit `remoteOptIn` plus a worker MCP endpoint before it will enrol
-or claim, authenticates the dispatcher `serverId` in every response
-(a wrong server's enrolment credential is discarded, never adopted),
-and talks only to the fenced node-RPC allowlist — submit, enrolment
-issuance, node removal and fleet traffic are refused on this transport
-before dispatch. Placement completes the boundary: a `tailnet-mac`
+or claim, and authenticates the dispatcher cryptographically in every
+response — the handler signs each result with its Ed25519
+`serverSigningKey` over a transcript binding the `serverId`, the RPC,
+a fresh per-request client nonce and the result, and the client
+verifies it against its configured `expectedServerPublicKey` before
+adopting anything, so a wrong server merely echoing the public
+`serverId` cannot get its enrolment credential adopted (keypairs via
+`generateTailnetServerKeys()`). Peer identity on the generic
+submit/admin surface (`JobDispatcher.handle`) likewise comes only
+from trusted transport context (`verifiedPeerId`, supplied by the
+hosting server from the verified connection peer): a body-claimed
+`peerId` is stripped there, and tailnet enrolment or peer-bound node
+RPCs without that context fail closed — they belong on the fenced
+tailnet transport, which talks only to the node-RPC allowlist
+(submit, enrolment issuance, node removal and fleet traffic are
+refused there before dispatch). Placement completes the boundary: a `tailnet-mac`
 node fits only work with `constraints.remote`/`allowRemote` whose
 labels match (e.g. `host:mac`), so default and `host:vps` work stays
 on the VPS and lease renewal after a reconnect (same peer, same

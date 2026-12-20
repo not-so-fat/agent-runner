@@ -27,16 +27,31 @@
 //   - the dispatcher binds that verified peer to the single-use
 //     enrolment and to the issued credential (see src/jobs.js), so a
 //     replayed token or credential from another peer is refused;
-//   - the client authenticates the server in every response
-//     (`serverId` must equal `expectedServerId`) and discards the
-//     result otherwise, so an enrolment credential is never adopted
-//     from a wrong server.
+//   - the client authenticates the server cryptographically in every
+//     response: the handler signs each result with the dispatcher's
+//     Ed25519 `serverSigningKey` over a transcript binding the
+//     `serverId`, the RPC, a fresh client nonce (challenge) and the
+//     result itself, and the client verifies the signature against
+//     its configured `expectedServerPublicKey` before adopting
+//     anything. A wrong or malicious server that merely echoes the
+//     public `expectedServerId` back cannot forge that proof, and a
+//     replayed signed response fails the fresh nonce; the echoed
+//     `serverId` string alone is never trusted.
 // Node RPCs are fenced from submit/admin traffic by an allowlist: the
 // handler serves only node enrol/heartbeat/claim, fenced worker writes
 // and node drain/undrain. Job submit, enrolment issuance, node removal
 // and fleet reads over this transport are refused before dispatch.
 // Revocation is dispatcher-side (`removeNode` revokes the credential
 // and unbinds the peer); a revoked node's later RPCs fail there.
+
+import {
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+  randomBytes,
+  sign as cryptoSign,
+  verify as cryptoVerify,
+} from "node:crypto";
 
 import { TAILNET_NODE_KIND } from "./protocol.js";
 
@@ -159,6 +174,70 @@ export function normalizePeerIdentity(peer) {
   return peerId === null ? null : Object.freeze({ peerId });
 }
 
+// -- server proof (cryptographic server authentication) ------------------------
+
+/**
+ * Generate an Ed25519 keypair for tailnet server proofs: the private
+ * key is the dispatcher's `serverSigningKey`; the public key is the
+ * `expectedServerPublicKey` a node client is configured with (its
+ * trust anchor for the dispatcher identity), distributed out of band
+ * exactly like the expected `serverId` it binds.
+ */
+export function generateTailnetServerKeys() {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  return Object.freeze({ publicKey, privateKey });
+}
+
+function stableStringify(value) {
+  if (value === undefined) return "undefined";
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "undefined";
+  if (Array.isArray(value)) return `[${value.map((entry) => stableStringify(entry)).join(",")}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(",")}}`;
+}
+
+/**
+ * The exact transcript the server proof signs: versioned, and binding
+ * the server identity, the RPC, the client's per-request nonce
+ * challenge and the result. Signer and verifier both rebuild it via
+ * `stableStringify`, so key order in transit cannot drift it.
+ */
+function serverProofTranscript({ serverId, rpc, nonce, ok, result }) {
+  return `tailnet-server-proof/v1:${stableStringify({ serverId, rpc, nonce, ok, result: result ?? null })}`;
+}
+
+function normalizeServerSigningKey(key) {
+  if (key === undefined || key === null) {
+    fail("tailnet_not_configured", "tailnet dispatcher requires serverSigningKey (the Ed25519 private key proving dispatcher identity to node clients)");
+  }
+  let privateKey;
+  try {
+    privateKey = isObject(key) && key.type === "private" ? key : createPrivateKey(key);
+  } catch {
+    fail("tailnet_not_configured", "serverSigningKey must be an Ed25519 private key (KeyObject or PEM)");
+  }
+  if (privateKey.asymmetricKeyType !== "ed25519") {
+    fail("tailnet_not_configured", "serverSigningKey must be an Ed25519 private key");
+  }
+  return privateKey;
+}
+
+function normalizeExpectedServerPublicKey(key) {
+  if (key === undefined || key === null) {
+    fail("tailnet_not_configured", "tailnet node client requires expectedServerPublicKey (the dispatcher's Ed25519 public key) before any RPC is sent; a self-asserted serverId is never trusted");
+  }
+  let publicKey;
+  try {
+    publicKey = isObject(key) && key.type === "public" ? key : createPublicKey(key);
+  } catch {
+    fail("tailnet_not_configured", "expectedServerPublicKey must be an Ed25519 public key (KeyObject or PEM)");
+  }
+  if (publicKey.asymmetricKeyType !== "ed25519") {
+    fail("tailnet_not_configured", "expectedServerPublicKey must be an Ed25519 public key");
+  }
+  return publicKey;
+}
+
 // -- dispatcher side -----------------------------------------------------------
 
 const DISPATCHER_METHODS = [
@@ -169,15 +248,20 @@ const DISPATCHER_METHODS = [
 /**
  * Create the tailnet dispatcher handler over a JobDispatcher-shaped
  * `dispatcher`. The bind config is resolved eagerly (missing listener
- * config throws here, before any listener exists) and `verifyPeer` —
- * `(peer) => verifiedPeer | null`, sync or async — is required: only
+ * config throws here, before any listener exists), `verifyPeer` —
+ * `(peer) => verifiedPeer | null`, sync or async — is required (only
  * peer identities it attests reach the dispatcher, bound-peer checks
- * included. `handle({ rpc, peer, serverId, nodeId, credential,
- * payload })` resolves to `{ ok: true, serverId, result }`; wrong
- * server, unverified peer and non-node RPCs throw TailnetError before
- * dispatch, and dispatcher JobErrors propagate unchanged.
+ * included), and `serverSigningKey` (Ed25519 private key) is required
+ * to sign server proofs. `handle({ rpc, peer, serverId, nonce,
+ * nodeId, credential, payload })` requires the client's per-request
+ * `nonce` challenge and resolves to `{ ok: true, serverId, result,
+ * proof }`, where `proof` is the base64 Ed25519 signature over the
+ * server-proof transcript binding serverId, RPC, nonce and result;
+ * wrong server, missing nonce, unverified peer and non-node RPCs
+ * throw TailnetError before dispatch, and dispatcher JobErrors
+ * propagate unchanged.
  */
-export function createTailnetDispatcher({ dispatcher, tailnet, bind, serverId, allowRemote, verifyPeer } = {}) {
+export function createTailnetDispatcher({ dispatcher, tailnet, bind, serverId, allowRemote, verifyPeer, serverSigningKey } = {}) {
   const config = resolveTailnetConfig(tailnet ?? { bind, serverId, allowRemote });
   if (!dispatcher || DISPATCHER_METHODS.some((m) => typeof dispatcher[m] !== "function")) {
     fail("tailnet_not_configured", `tailnet dispatcher requires a dispatcher with ${DISPATCHER_METHODS.join(", ")}`);
@@ -185,6 +269,7 @@ export function createTailnetDispatcher({ dispatcher, tailnet, bind, serverId, a
   if (typeof verifyPeer !== "function") {
     fail("tailnet_not_configured", "tailnet dispatcher requires a verifyPeer attesting the verified Tailscale peer of each connection");
   }
+  const signingKey = normalizeServerSigningKey(serverSigningKey);
 
   async function handle(request = {}) {
     if (!isObject(request)) fail("validation", "tailnet request must be an object");
@@ -198,6 +283,9 @@ export function createTailnetDispatcher({ dispatcher, tailnet, bind, serverId, a
     }
     if (request.serverId !== config.serverId) {
       fail("wrong_server", `tailnet server identity mismatch: expected dispatcher ${config.serverId}`);
+    }
+    if (!isNonEmptyString(request.nonce) || request.nonce.length > 256) {
+      fail("validation", "tailnet request requires a nonce (server-proof challenge) of 1..256 characters");
     }
     let verifiedPeerId = null;
     try {
@@ -241,13 +329,20 @@ export function createTailnetDispatcher({ dispatcher, tailnet, bind, serverId, a
       default:
         fail("forbidden", `tailnet node RPC fence: ${rpc} is refused`);
     }
-    return { ok: true, serverId: config.serverId, result };
+    const transcript = serverProofTranscript({
+      serverId: config.serverId, rpc, nonce: request.nonce, ok: true, result,
+    });
+    const proof = cryptoSign(null, Buffer.from(transcript, "utf8"), signingKey).toString("base64");
+    return { ok: true, serverId: config.serverId, result, proof };
   }
 
   return Object.freeze({
     config,
     allowlist: NODE_RPC_ALLOWLIST,
     handle,
+    // The public half of `serverSigningKey`, for wiring clients'
+    // `expectedServerPublicKey` trust anchor.
+    serverPublicKey: createPublicKey(signingKey),
   });
 }
 
@@ -280,16 +375,21 @@ export function startTailnetListener(options = {}) {
  * `undrainNode`) over an injected `send(request)` duplex. The client
  * holds no listener and opens no inbound socket; it only sends.
  *
- * Fail-closed configuration: every RPC requires a peer identity and an
- * `expectedServerId`; enrol and claim additionally require
+ * Fail-closed configuration: every RPC requires a peer identity, an
+ * `expectedServerId` and an `expectedServerPublicKey` (the dispatcher
+ * Ed25519 public key); enrol and claim additionally require
  * `remoteOptIn: true` and a non-empty `workerMcpEndpoint`. Violations
- * throw before `send` is called. Every response must carry
- * `serverId === expectedServerId`; a mismatch (or a malformed
- * response) throws `wrong_server` and the result is discarded, so a
+ * throw before `send` is called. Each request carries a fresh random
+ * `nonce` challenge, and every response must carry a valid server
+ * proof — an Ed25519 signature by the expected server key over the
+ * transcript binding serverId, RPC, that nonce and the result. A
+ * missing/invalid proof (including a wrong server merely echoing the
+ * public `expectedServerId`, or a replayed proof bound to another
+ * nonce) throws `wrong_server` and the result is discarded, so a
  * credential from a wrong server is never adopted.
  */
 export function createTailnetNodeClient({
-  send, peer, expectedServerId, workerMcpEndpoint, remoteOptIn = false, nodeId,
+  send, peer, expectedServerId, expectedServerPublicKey, workerMcpEndpoint, remoteOptIn = false, nodeId,
 } = {}) {
   const peerId = peerIdOf(peer);
 
@@ -308,6 +408,7 @@ export function createTailnetNodeClient({
         fail("mcp_not_configured", "remote tailnet work requires a configured worker MCP endpoint (workerMcpEndpoint)");
       }
     }
+    const serverPublicKey = normalizeExpectedServerPublicKey(expectedServerPublicKey);
     if (typeof send !== "function") {
       fail("tailnet_not_configured", "tailnet node client requires an injected send(request) transport");
     }
@@ -318,18 +419,38 @@ export function createTailnetNodeClient({
       payload.mcpEndpoint = workerMcpEndpoint;
     }
     const requestNodeId = (isObject(args) ? args.nodeId : undefined) ?? nodeId;
+    const nonce = randomBytes(16).toString("hex");
     const response = await send({
       rpc,
       peer: { peerId },
       serverId: expectedServerId,
+      nonce,
       nodeId: requestNodeId,
       credential: isObject(args) ? args.credential : undefined,
       payload,
     });
-    if (!isObject(response) || response.serverId !== expectedServerId) {
+    // The echoed `serverId` string is public and proves nothing on its
+    // own; trust comes only from the Ed25519 proof over the transcript
+    // binding this request's nonce. Anything else discards the result.
+    let proofValid = false;
+    if (isObject(response) && response.serverId === expectedServerId && isNonEmptyString(response.proof)) {
+      try {
+        proofValid = cryptoVerify(
+          null,
+          Buffer.from(serverProofTranscript({
+            serverId: response.serverId, rpc, nonce, ok: response.ok === true, result: response.result,
+          }), "utf8"),
+          serverPublicKey,
+          Buffer.from(response.proof, "base64"),
+        );
+      } catch {
+        proofValid = false;
+      }
+    }
+    if (!proofValid) {
       fail(
         "wrong_server",
-        `tailnet server identity mismatch: expected dispatcher ${expectedServerId}, got ${JSON.stringify(response?.serverId ?? null)}; response discarded`,
+        `tailnet server proof invalid for expected dispatcher ${expectedServerId} (got serverId ${JSON.stringify(response?.serverId ?? null)}); response discarded`,
       );
     }
     if (response.ok === false) {
@@ -341,6 +462,7 @@ export function createTailnetNodeClient({
   return {
     get peerId() { return peerId; },
     get expectedServerId() { return expectedServerId; },
+    get expectedServerPublicKey() { return expectedServerPublicKey; },
     get workerMcpEndpoint() { return workerMcpEndpoint; },
     get remoteOptIn() { return remoteOptIn; },
     enrolNodeWithToken: (args) => call("node.enrol", args, { requireRemote: true }),
