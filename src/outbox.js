@@ -21,13 +21,24 @@
 // the bundle, so a destination directory is either complete or absent.
 // Publishing is driven by the dispatcher's pre-terminal hook
 // (`createOutboxPreTerminalHook`, wired as `preTerminalHook` in
-// jobs.js): it runs inside `complete()` after the fence check and
-// before the terminal commit inserts the callback outbox row, so a
-// success callback can never be enqueued ahead of the published files,
-// and a hook rejection (missing required result, integrity failure,
-// wrong fence/leader) withholds the terminal record entirely — the job
-// stays running (and is eventually `lost` on lease expiry) while the
-// staged partial artifacts remain inspectable in the outbox.
+// jobs.js), but the hook only *prepares* the bundle (temp dir beside
+// the destination, nothing visible at the destination yet): the
+// dispatcher defers the rename until its terminal transaction has
+// committed under the same owner and fence the bundle was prepared
+// for, and aborts (deletes the temp bundle) when that transaction
+// fails. A transfer, cancel, lease loss or lease expiry landing while
+// the hook runs therefore fails the terminal compare-and-swap and
+// leaves no published bundle behind — never a stale bundle under a
+// former owner, never a success bundle with no terminal record. The
+// rename still lands before the terminal commit's callback row can be
+// dispatched, so a success callback can never fire ahead of the
+// published files, and a hook rejection (missing required result,
+// integrity failure, wrong fence/leader) withholds the terminal
+// record entirely — the job stays running (and is eventually `lost`
+// on lease expiry) while the staged partial artifacts remain
+// inspectable in the outbox. Direct callers use `publish()` =
+// prepare + commit in one step; `preparePublish()` exposes the
+// deferred handle the hook registers with the dispatcher.
 //
 // A duplicate upload of the same bytes for a kind is a no-op returning
 // the first sequenced entry; publishing an already-published identical
@@ -494,16 +505,27 @@ export class FencedOutbox {
     }
   }
 
-  /**
-   * Atomically publish the staged bundle for a job to
-   * `<briefsRoot>/<leaderId>/<jobId>/`. All staged files are
-   * re-validated (regular file, length, hash) before anything is
-   * written to the destination; the bundle is written beside its
-   * final name and renamed into place with the manifest last inside
-   * it. Re-publishing an identical bundle deduplicates without
-   * rewriting; different published bytes conflict.
-   */
-  publish({ jobId, leaderId, fence, requiredKinds = [RESULT_KIND] } = {}) {
+  // The authorized destination for a bundle must stay inside the
+  // briefs root: never under a forbidden root, never through a
+  // symlinked component, never escaping by canonicalization.
+  #checkDestination(leaderDir, destDir) {
+    for (const root of this.#forbiddenRoots) {
+      if (isUnder(root, destDir) || isUnder(root, leaderDir)) {
+        fail("forbidden_destination", `destination under forbidden root ${root} is never published into`);
+      }
+    }
+    this.#checkDirComponents(this.#briefsRoot, leaderDir);
+    this.#checkDirComponents(this.#briefsRoot, destDir);
+    const destCanonical = canonicalPath(destDir);
+    if (destCanonical === null || !isUnder(this.#briefsRoot, destCanonical)) {
+      fail("forbidden_destination", `destination escapes the authorized briefs root: ${destDir}`);
+    }
+  }
+
+  // Validate a publish request end to end (segments, fence, leader and
+  // fence bindings, required/integrity state, destination) without
+  // writing anything. Shared by publish() and preparePublish().
+  #publishContext({ jobId, leaderId, fence, requiredKinds = [RESULT_KIND] } = {}) {
     assertSafeSegment(jobId, "jobId");
     assertSafeSegment(leaderId, "leaderId");
     if (!Array.isArray(requiredKinds) || requiredKinds.some((k) => !KIND_NAMES.has(k))) {
@@ -536,17 +558,18 @@ export class FencedOutbox {
 
     const leaderDir = join(this.#briefsRoot, leaderId);
     const destDir = join(leaderDir, jobId);
-    for (const root of this.#forbiddenRoots) {
-      if (isUnder(root, destDir) || isUnder(root, leaderDir)) {
-        fail("forbidden_destination", `destination under forbidden root ${root} is never published into`);
-      }
-    }
-    this.#checkDirComponents(this.#briefsRoot, leaderDir);
-    this.#checkDirComponents(this.#briefsRoot, destDir);
-    const destCanonical = canonicalPath(destDir);
-    if (destCanonical === null || !isUnder(this.#briefsRoot, destCanonical)) {
-      fail("forbidden_destination", `destination escapes the authorized briefs root: ${destDir}`);
-    }
+    this.#checkDestination(leaderDir, destDir);
+    return { jobId, leaderId, fence, requiredKinds, manifest, leaderDir, destDir };
+  }
+
+  // Write the validated bundle to a hidden temp directory beside its
+  // destination (manifest last inside it) WITHOUT renaming it into
+  // place: nothing is visible at the destination until #finalizeBundle
+  // runs. An already-published identical bundle short-circuits to a
+  // deduplicated prepare; different published bytes conflict here,
+  // before anything is written.
+  #prepareBundle(ctx) {
+    const { jobId, leaderId, manifest, leaderDir, destDir } = ctx;
 
     // Already published? Identical hashes deduplicate; different bytes conflict.
     const published = this.#destManifest(destDir);
@@ -558,12 +581,7 @@ export class FencedOutbox {
       if (!same) {
         fail("outbox_conflict", `job ${jobId} already published under leader ${leaderId} with different bytes; refusing to overwrite`);
       }
-      manifest.status = "published";
-      manifest.destination = destDir;
-      manifest.publishedAt = published.publishedAt ?? manifest.publishedAt ?? this.#now();
-      manifest.updatedAt = this.#now();
-      this.#writeManifest(manifest);
-      return this.#publicManifest(manifest, { deduplicated: true });
+      return { ...ctx, deduplicated: true, published };
     }
 
     // Re-validate every staged file before writing anything anywhere.
@@ -615,30 +633,132 @@ export class FencedOutbox {
       }
       // Manifest last: a destination without it is not a published bundle.
       writeFileSync(join(bundleDir, "manifest.json"), `${JSON.stringify(bundleManifest, null, 2)}\n`, { flag: "wx" });
-      renameSync(bundleDir, destDir);
     } catch (error) {
       try { rmSync(bundleDir, { recursive: true, force: true }); } catch { /* retained for inspection */ }
+      throw error;
+    }
+    return { ...ctx, deduplicated: false, bundleDir, entries, at };
+  }
+
+  // Rename a prepared bundle into its authorized destination (or adopt
+  // an identical concurrent winner) and mark the staging manifest
+  // published. The destination is re-validated first: a symlink
+  // swapped in while the bundle was prepared must not redirect the
+  // rename outside the authorized tree.
+  #finalizeBundle(prepared) {
+    const { manifest, leaderDir, destDir, jobId, leaderId } = prepared;
+    if (prepared.deduplicated) {
+      const published = prepared.published;
+      manifest.status = "published";
+      manifest.destination = destDir;
+      manifest.publishedAt = published.publishedAt ?? manifest.publishedAt ?? this.#now();
+      manifest.updatedAt = this.#now();
+      this.#writeManifest(manifest);
+      return this.#publicManifest(manifest, { deduplicated: true });
+    }
+    const adoptWinner = (winner) => {
+      this.#abortBundle(prepared);
+      manifest.status = "published";
+      manifest.destination = destDir;
+      manifest.publishedAt = winner.publishedAt ?? prepared.at;
+      manifest.updatedAt = this.#now();
+      this.#writeManifest(manifest);
+      return this.#publicManifest(manifest, { deduplicated: true });
+    };
+    try {
+      this.#checkDestination(leaderDir, destDir);
+      const existing = this.#destManifest(destDir);
+      if (existing) {
+        const same = prepared.entries.every((entry) =>
+          existing.artifacts?.[entry.kind]?.sha256 === entry.sha256 &&
+          existing.artifacts?.[entry.kind]?.sizeBytes === entry.sizeBytes);
+        if (!same) {
+          fail("outbox_conflict", `job ${jobId} already published under leader ${leaderId} with different bytes; refusing to overwrite`);
+        }
+        return adoptWinner(existing);
+      }
+      renameSync(prepared.bundleDir, destDir);
+    } catch (error) {
       // A concurrent duplicate publish may have won the rename race:
       // an identical destination deduplicates instead of failing.
       const winner = this.#destManifest(destDir);
-      if (winner && entries.every((entry) =>
+      if (winner && prepared.entries.every((entry) =>
         winner.artifacts?.[entry.kind]?.sha256 === entry.sha256)) {
-        manifest.status = "published";
-        manifest.destination = destDir;
-        manifest.publishedAt = winner.publishedAt ?? at;
-        manifest.updatedAt = this.#now();
-        this.#writeManifest(manifest);
-        return this.#publicManifest(manifest, { deduplicated: true });
+        return adoptWinner(winner);
       }
+      this.#abortBundle(prepared);
       throw error;
     }
-
     manifest.status = "published";
     manifest.destination = destDir;
-    manifest.publishedAt = at;
-    manifest.updatedAt = at;
+    manifest.publishedAt = prepared.at;
+    manifest.updatedAt = prepared.at;
     this.#writeManifest(manifest);
     return this.#publicManifest(manifest);
+  }
+
+  // Drop a prepared bundle without publishing: the staged copies stay
+  // inspectable, only the hidden temp bundle beside the destination
+  // goes. Best-effort and idempotent.
+  #abortBundle(prepared) {
+    if (!prepared || prepared.deduplicated || !prepared.bundleDir) return;
+    try { rmSync(prepared.bundleDir, { recursive: true, force: true }); } catch { /* best effort */ }
+  }
+
+  /**
+   * Atomically publish the staged bundle for a job to
+   * `<briefsRoot>/<leaderId>/<jobId>/`: prepare the validated temp
+   * bundle and immediately commit (rename) it into place.
+   * Re-publishing an identical bundle deduplicates without rewriting;
+   * different published bytes conflict.
+   */
+  publish(args = {}) {
+    const prepared = this.preparePublish(args);
+    try {
+      return prepared.commit();
+    } catch (error) {
+      prepared.abort();
+      throw error;
+    }
+  }
+
+  /**
+   * Prepare a bundle for deferred publication: validate and write the
+   * temp bundle beside the destination, but rename nothing yet. The
+   * returned handle's `commit()` atomically renames it into place
+   * (or deduplicates against an identical published bundle) and
+   * marks the staging manifest published; `abort()` deletes the temp
+   * bundle and leaves only the inspectable staged copies. Both are
+   * idempotent, and committing an aborted handle fails. The
+   * dispatcher's pre-terminal hook registers commit/abort so the
+   * rename happens only after the terminal transaction commits.
+   */
+  preparePublish(args = {}) {
+    const prepared = this.#prepareBundle(this.#publishContext(args));
+    let settled = null;
+    let aborted = false;
+    return {
+      jobId: prepared.jobId,
+      leaderId: prepared.leaderId,
+      destination: prepared.destDir,
+      deduplicated: prepared.deduplicated,
+      artifacts: Object.values(prepared.manifest.artifacts)
+        .sort((a, b) => a.seq - b.seq)
+        .map((entry) => ({ ...entry })),
+      commit: () => {
+        if (settled) return settled;
+        if (aborted) {
+          fail("validation", `prepared bundle for job ${prepared.jobId} was already aborted; prepare a new publish`);
+        }
+        settled = this.#finalizeBundle(prepared);
+        return settled;
+      },
+      abort: () => {
+        if (settled || aborted) return;
+        aborted = true;
+        this.#abortBundle(prepared);
+      },
+    };
   }
 }
 
@@ -654,6 +774,16 @@ export function createFencedOutbox(options) {
  * partials stay inspectable. A publish rejection throws out of the
  * hook, which withholds the dispatcher's terminal commit (and its
  * callback outbox row) entirely.
+ *
+ * The bundle is only *prepared* here (temp dir beside the destination)
+ * and its rename into place is deferred: the prepared handle is
+ * registered via `ctx.deferPublication` (and returned, for hooks that
+ * wrap this one) so the dispatcher renames it only after the terminal
+ * transaction commits under the same owner/fence, and aborts it —
+ * deleting the temp bundle, publishing nothing — when that transaction
+ * fails for any reason (owner transfer, cancel, lease loss/expiry
+ * landing while the hook ran). An outbox double without
+ * `preparePublish` falls back to publishing directly in the hook.
  */
 export function createOutboxPreTerminalHook(outbox, { requiredKinds = [RESULT_KIND] } = {}) {
   if (!outbox || typeof outbox.publish !== "function") {
@@ -661,7 +791,7 @@ export function createOutboxPreTerminalHook(outbox, { requiredKinds = [RESULT_KI
   }
   return async (ctx) => {
     if (!ctx || ctx.status !== "completed") return null;
-    return outbox.publish({
+    const request = {
       jobId: ctx.jobId,
       leaderId: ctx.ownerId ?? ctx.leaderId,
       fence: {
@@ -672,6 +802,18 @@ export function createOutboxPreTerminalHook(outbox, { requiredKinds = [RESULT_KI
         leaseExpiresAt: ctx.leaseExpiresAt,
       },
       requiredKinds,
-    });
+    };
+    if (typeof outbox.preparePublish !== "function") {
+      return outbox.publish(request);
+    }
+    const prepared = outbox.preparePublish(request);
+    if (typeof ctx.deferPublication === "function") {
+      ctx.deferPublication({
+        commit: () => prepared.commit(),
+        abort: () => prepared.abort(),
+        handle: prepared,
+      });
+    }
+    return prepared;
   };
 }

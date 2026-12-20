@@ -12,7 +12,10 @@
 // (2) a completed run with no result file surfaces as failed with the
 // transcript still inspectable, and a transcript-only completion
 // rejected by the hook leaves the job running until lease expiry marks
-// it lost — partials remain inspectable, nothing published; (3) direct
+// it lost — partials remain inspectable, nothing published; the same
+// case races owner transfer, owner cancel and lease expiry into the
+// window between bundle preparation and the terminal commit and
+// asserts no stale bundle survives; (3) direct
 // boundary assertions: traversal, symlink (source, intermediate, and
 // destination components), other-leader, wrong/expired fence, ledger
 // and leader-tree destinations, and length/hash integrity failures are
@@ -51,6 +54,18 @@ const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 function tempRoot(label) {
   return mkdtempSync(join(tmpdir(), `agent-runner-outbox-${label}-`));
+}
+
+// One-shot deterministic gate for the pre-terminal hook race case:
+// the wrapped hook pauses until released, then runs the prepared
+// bundle's afterInner callback (the racing transition) before
+// returning to the dispatcher's terminal transaction.
+function makeGate() {
+  let release;
+  let markEntered;
+  const promise = new Promise((resolve) => { release = resolve; });
+  const enteredPromise = new Promise((resolve) => { markEntered = resolve; });
+  return { promise, release, enteredPromise, markEntered, afterInner: null };
 }
 
 function intervalCapture() {
@@ -304,10 +319,21 @@ test("required missing result surfaces failure; hook rejection withholds termina
     allowedSourceRoots: [workspace, join(root, "scratch")],
     now,
   });
+  const innerHook = createOutboxPreTerminalHook(outbox);
+  let activeGate = null;
   const d = createJobDispatcher({
     now,
     idGenerator: () => `id-${++n}`,
-    preTerminalHook: createOutboxPreTerminalHook(outbox),
+    preTerminalHook: async (ctx) => {
+      const gate = activeGate;
+      if (gate) {
+        gate.markEntered();
+        await gate.promise;
+      }
+      const result = await innerHook(ctx);
+      if (gate?.afterInner) await gate.afterInner();
+      return result;
+    },
   });
   try {
     mkdirSync(join(root, "ledger"), { recursive: true });
@@ -383,6 +409,136 @@ test("required missing result surfaces failure; hook rejection withholds termina
     assert.equal(partialB.status, "staged");
     assert.equal(readFileSync(partialB.artifacts[0].stagedPath, "utf8"), `{"type":"result","session_id":"session-outbox-1"}\n`);
     assert.equal(existsSync(join(briefsRoot, LEADER, "job-outbox-lost")), false);
+
+    // Part C: publication/CAS race. The gated hook prepares the bundle
+    // (temp dir beside the destination, nothing visible at it), then
+    // an owner transfer lands before the terminal transaction runs.
+    // The completion must fail owner_conflict, publish nothing under
+    // either leader, and leave no temp bundle behind; a retry under
+    // the new owner fails the staging leader binding, and only after
+    // transferring back does the same fence publish and complete.
+    const raceResultSrc = join(workspace, "race-result.json");
+    const RACE_RESULT_BYTES = '{"race":true}\n';
+    writeFileSync(raceResultSrc, RACE_RESULT_BYTES);
+    const raceTranscriptSrc = join(workspace, "race-transcript.log");
+    writeFileSync(raceTranscriptSrc, `{"type":"result","session_id":"session-outbox-1"}\n`);
+    const noTempBundles = (leader) => {
+      const dir = join(briefsRoot, leader);
+      return !existsSync(dir) || readdirSync(dir).every((name) => !name.startsWith(".publish-"));
+    };
+    const stageClaim = async (jobId, key) => {
+      await d.submit({ principal: OWNER, job: makeJob(jobId, key, workspace) });
+      const claim = await pull.claimNext();
+      assert.equal(claim.jobId, jobId);
+      const fence = {
+        jobId, nodeId: "node-vps-1", attemptId: claim.attemptId,
+        fencingToken: claim.fencingToken, leaseExpiresAt: claim.leaseExpiresAt,
+      };
+      outbox.stage({ jobId, leaderId: LEADER, fence, kind: RESULT_KIND, sourcePath: raceResultSrc });
+      outbox.stage({ jobId, leaderId: LEADER, fence, kind: TRANSCRIPT_KIND, sourcePath: raceTranscriptSrc });
+      return claim;
+    };
+    const completeClaim = (jobId, claim) => pull.complete({
+      jobId, attemptId: claim.attemptId, fencingToken: claim.fencingToken,
+      status: "completed", exitCode: 0, artifactRefs: [],
+    });
+    const codeIs = (code) => (error) => error?.code === code;
+
+    t += 5_000;
+    const claimC = await stageClaim("job-outbox-race-transfer", "idem-race-transfer");
+    const destC = join(briefsRoot, LEADER, "job-outbox-race-transfer");
+    const gateC = makeGate();
+    gateC.afterInner = async () => {
+      // Bundle prepared but not yet visible at its destination.
+      assert.equal(existsSync(destC), false, "prepared bundle is not visible before the terminal commit");
+      assert.equal(noTempBundles(LEADER), false, "prepared temp bundle exists beside the destination");
+      await d.transferOwnership({
+        principal: OWNER, jobId: "job-outbox-race-transfer",
+        newOwnerId: "owner-deck-2", expectedOwnerId: LEADER,
+      });
+    };
+    activeGate = gateC;
+    const completingC = completeClaim("job-outbox-race-transfer", claimC);
+    const rejectedC = assert.rejects(completingC, codeIs("owner_conflict"));
+    await gateC.enteredPromise;
+    gateC.release();
+    await rejectedC;
+    activeGate = null;
+    assert.equal((await d.status({ principal: { ownerId: "owner-deck-2" }, jobId: "job-outbox-race-transfer" })).status, "running", "owner-changed CAS withholds the terminal record");
+    assert.equal(existsSync(destC), false, "no stale bundle under the former owner");
+    assert.equal(existsSync(join(briefsRoot, "owner-deck-2", "job-outbox-race-transfer")), false, "no bundle under the new owner either");
+    assert.equal(noTempBundles(LEADER), true, "aborted temp bundle is gone");
+    const partialC = outbox.inspect({ jobId: "job-outbox-race-transfer" });
+    assert.equal(partialC.status, "staged");
+    assert.equal(partialC.artifacts.length, 2, "staged partials remain inspectable after the aborted publish");
+    assert.ok(partialC.artifacts.every((a) => a.stagedExists));
+    assert.equal((await d.listCallbacks({ principal: { ownerId: "owner-deck-2" }, jobId: "job-outbox-race-transfer" })).length, 0, "no callback enqueued by the failed completion");
+    await assert.rejects(completeClaim("job-outbox-race-transfer", claimC), isOutboxCode("other_leader"));
+    await d.transferOwnership({
+      principal: { ownerId: "owner-deck-2" }, jobId: "job-outbox-race-transfer",
+      newOwnerId: LEADER, expectedOwnerId: "owner-deck-2",
+    });
+    const retriedC = await completeClaim("job-outbox-race-transfer", claimC);
+    assert.equal(retriedC.status, "completed", "retry under the restored owner completes under the same fence");
+    assert.equal(readFileSync(join(destC, "result.json"), "utf8"), RACE_RESULT_BYTES);
+    assert.equal(outbox.inspect({ jobId: "job-outbox-race-transfer" }).status, "published");
+
+    // Part D: an owner cancel landing after preparation wins the
+    // terminal decision; the completion fails already_terminal and
+    // the prepared bundle is aborted, never published.
+    t += 5_000;
+    const claimD = await stageClaim("job-outbox-race-cancel", "idem-race-cancel");
+    const destD = join(briefsRoot, LEADER, "job-outbox-race-cancel");
+    const gateD = makeGate();
+    gateD.afterInner = async () => {
+      assert.equal(existsSync(destD), false, "prepared bundle is not visible before the terminal commit");
+      await d.cancel({ principal: OWNER, jobId: "job-outbox-race-cancel" });
+    };
+    activeGate = gateD;
+    const completingD = completeClaim("job-outbox-race-cancel", claimD);
+    const rejectedD = assert.rejects(completingD, codeIs("already_terminal"));
+    await gateD.enteredPromise;
+    gateD.release();
+    await rejectedD;
+    activeGate = null;
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-outbox-race-cancel" })).status, "canceled");
+    assert.equal(existsSync(destD), false, "no success bundle survives a cancel that won the race");
+    assert.equal(noTempBundles(LEADER), true, "aborted temp bundle is gone");
+    assert.equal(outbox.inspect({ jobId: "job-outbox-race-cancel" }).status, "staged");
+    assert.ok(outbox.inspect({ jobId: "job-outbox-race-cancel" }).artifacts.every((a) => a.stagedExists));
+    const callbacksD = await d.listCallbacks({ principal: OWNER, jobId: "job-outbox-race-cancel" });
+    assert.equal(callbacksD.length, 1);
+    assert.equal(callbacksD[0].terminalStatus, "canceled", "only the cancel's callback exists");
+
+    // Part E: lease expiry after preparation (virtual time reaches
+    // the boundary before the terminal transaction) fails the fence
+    // check; nothing publishes, and the sweep then marks the job lost
+    // with its staged partials still inspectable.
+    t += 5_000;
+    const claimE = await stageClaim("job-outbox-race-expiry", "idem-race-expiry");
+    const destE = join(briefsRoot, LEADER, "job-outbox-race-expiry");
+    const gateE = makeGate();
+    gateE.afterInner = () => {
+      assert.equal(existsSync(destE), false, "prepared bundle is not visible before the terminal commit");
+      t = claimE.leaseExpiresAt; // boundary: now >= lease_expires_at is expired
+    };
+    activeGate = gateE;
+    const completingE = completeClaim("job-outbox-race-expiry", claimE);
+    const rejectedE = assert.rejects(completingE, codeIs("stale_fence"));
+    await gateE.enteredPromise;
+    gateE.release();
+    await rejectedE;
+    activeGate = null;
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-outbox-race-expiry" })).status, "running", "expired-fence CAS withholds the terminal record");
+    assert.equal(existsSync(destE), false, "no success bundle survives lease expiry");
+    assert.equal(noTempBundles(LEADER), true, "aborted temp bundle is gone");
+    const sweptE = await d.sweepExpiredLeases();
+    assert.deepEqual(sweptE.map((r) => r.jobId), ["job-outbox-race-expiry"]);
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-outbox-race-expiry" })).status, "lost");
+    assert.equal(existsSync(destE), false);
+    const partialE = outbox.inspect({ jobId: "job-outbox-race-expiry" });
+    assert.equal(partialE.status, "staged");
+    assert.ok(partialE.artifacts.every((a) => a.stagedExists), "partials remain inspectable after loss");
   } finally {
     d.close();
     rmSync(root, { recursive: true, force: true });

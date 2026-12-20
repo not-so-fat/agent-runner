@@ -943,7 +943,8 @@ export class LocalWorker {
       outcome.status = record?.status ?? status;
       if (this.#outbox && outcome.status === "completed") {
         // The dispatcher's pre-terminal hook published the staged
-        // bundle during complete(), before the callback was enqueued.
+        // bundle during complete() (deferred commit runs before
+        // complete returns), so before any callback can dispatch.
         // Surface the published destination refs on the outcome; the
         // staged refs stay recorded separately.
         try {

@@ -453,12 +453,19 @@ Publication is the dispatcher's pre-terminal hook:
 runs inside worker `complete()` after the fence check and before the
 terminal transaction inserts the terminal event and its callback
 outbox row. On a `completed` completion it re-validates every staged
-file (regular file, length, hash — a swapped-in symlink is refused),
-writes the bundle beside its final name under
-`<briefsRoot>/<leaderId>/<jobId>/` (leader = job owner; symlinked
-destination components refused), and renames it into place atomically
-with `manifest.json` last. Only then can the success callback be
-enqueued or dispatched. A rejection — missing required result,
+file (regular file, length, hash — a swapped-in symlink is refused)
+and writes the bundle to a hidden temp directory beside its final
+name under `<briefsRoot>/<leaderId>/<jobId>/` (leader = job owner;
+symlinked destination components refused), with `manifest.json` last
+inside the temp bundle. The rename into place is deferred: the
+dispatcher commits it only after the terminal transaction succeeds
+under the same owner and fence snapshotted before the hook ran (the
+transaction re-checks both), and aborts — deleting the temp bundle —
+when that transaction fails. An owner transfer, cancel, lease loss
+or lease expiry landing while the hook runs therefore publishes
+nothing: no stale bundle under a former owner and no success bundle
+without a terminal record. Only after the rename can the success
+callback be dispatched. A rejection — missing required result,
 integrity failure, wrong fence/leader — withholds the terminal record
 entirely: the job stays running under its lease (later `lost` on
 expiry, never published as a success) and staged partials remain
@@ -474,7 +481,9 @@ Focused evidence: `node --test test/outbox.test.mjs` (three
 deterministic cases on doubles and virtual time) — staged result +
 transcript publish through the hook before the callback with duplicate
 deduplication; required-missing-result failure and hook-withheld
-terminal until lease loss with inspectable partials; and boundary
+terminal until lease loss with inspectable partials, plus transfer /
+cancel / lease-expiry races landing between bundle preparation and
+the terminal commit publishing nothing stale; and boundary
 rejections for traversal, symlink, other leader, wrong fence, ledger
 destinations and integrity.
 

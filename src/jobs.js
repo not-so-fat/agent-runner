@@ -71,11 +71,20 @@
 // the job's staged result bundle makes the published files visible
 // strictly before any success callback can be dispatched, and a hook
 // rejection withholds the terminal record entirely (no terminal
-// event, no callback row; the job stays running under its lease). The
-// fence is re-checked inside the commit transaction, so a cancel
-// landing while an async hook runs still wins. Owner cancel and the
-// lease-expiry `lost` sweep do not run the hook — they are not worker
-// successes, and their staged partials stay inspectable in the outbox.
+// event, no callback row; the job stays running under its lease).
+// Publication is deferred, not direct: the hook prepares its bundle
+// and registers a commit/abort pair (`ctx.deferPublication`, or a
+// returned `{ commit, abort }` handle), and the dispatcher runs the
+// commit only after the terminal transaction has committed under the
+// same owner and fence snapshotted before the hook ran — the
+// transaction re-checks both, so an owner transfer, cancel, lease
+// loss or lease expiry landing while an async hook runs fails the
+// compare-and-swap (`owner_conflict`/`stale_fence`), the registered
+// abort deletes the prepared bundle, and nothing externally visible
+// survives a failed or owner-changed commit. Owner
+// cancel and the lease-expiry `lost` sweep do not run the hook —
+// they are not worker successes, and their staged partials stay
+// inspectable in the outbox.
 //
 // Weighted placement (src/placement.js) is opt-in — pass a `Placement`
 // instance or placement config as `placement`, manual account caps as
@@ -2341,6 +2350,16 @@ export class JobDispatcher {
     return record;
   }
 
+  // Run deferred-publication aborts registered by the pre-terminal
+  // hook, newest first. Best-effort: an abort failure never masks the
+  // error that made the terminal transaction (or the hook) fail.
+  async #abortDeferred(deferred) {
+    for (const entry of [...deferred].reverse()) {
+      if (!entry.abort) continue;
+      try { await entry.abort(); } catch { /* the original failure stands */ }
+    }
+  }
+
   /**
    * Atomic terminal hook for workers: commits the single terminal record
    * only when the presenter still holds the current fence. After a cancel
@@ -2354,40 +2373,110 @@ export class JobDispatcher {
     // Pre-terminal hook (opt-in): runs after the fence/credential check
     // and before the terminal transaction inserts the terminal event
     // and its callback outbox row, so a publishing hook's files are
-    // visible strictly before any callback can be enqueued or
-    // dispatched, and a hook rejection withholds the terminal record
-    // entirely. The fence is re-checked inside the transaction below,
-    // so a cancel landing while an async hook runs still wins; for a
-    // synchronous hook this pre-check is the same read the transaction
-    // repeats. Hook errors propagate unwrapped (outbox codes stay
-    // visible to the worker).
+    // visible strictly before any callback can be dispatched, and a
+    // hook rejection withholds the terminal record entirely. Hook
+    // errors propagate unwrapped (outbox codes stay visible to the
+    // worker).
+    //
+    // Publication is deferred. The owner (and fence) are snapshotted
+    // before the possibly-async hook runs; the hook prepares its
+    // externally visible bundle without publishing it and registers
+    // `{ commit, abort }` via `ctx.deferPublication` (or returns such
+    // a handle). The terminal transaction below re-checks fence,
+    // credential AND owner, so a transfer (which does not bump the
+    // fence), cancel, lease loss or lease expiry landing while the
+    // hook runs fails the compare-and-swap; the registered abort then
+    // deletes the prepared bundle, so no publication survives a
+    // failed or owner-changed commit. Only when the transaction
+    // commits are the deferred commits run — before waiters are woken
+    // or any callback can be dispatched — making the bundle visible
+    // atomically with the terminal decision it belongs to. For a
+    // synchronous hook this pre-check is the same read the
+    // transaction repeats.
+    const deferred = [];
+    let hookOwnerId = null;
     if (this.#preTerminalHook) {
       const preRow = this.#requireJob(jobId);
       this.#checkFence(preRow, { nodeId, attemptId, fencingToken });
       this.#checkWorkerCredential(preRow, credential);
-      await this.#preTerminalHook({
-        jobId, nodeId, attemptId, fencingToken, status,
-        reason: reason ?? null, exitCode, artifactRefs: [...artifactRefs],
-        ownerId: preRow.owner_id,
-        leaseId: preRow.lease_id,
-        leaseAcquiredAt: preRow.lease_acquired_at,
-        leaseExpiresAt: preRow.lease_expires_at,
-        job: JSON.parse(preRow.job_json),
-      });
+      hookOwnerId = preRow.owner_id;
+      const deferPublication = (entry) => {
+        if (!entry || typeof entry.commit !== "function") {
+          fail("validation", "deferPublication requires an entry with a commit() function ({ commit, abort? })");
+        }
+        deferred.push({
+          commit: entry.commit,
+          abort: typeof entry.abort === "function" ? entry.abort : null,
+          handle: entry.handle ?? null,
+        });
+      };
+      let hookResult;
+      try {
+        hookResult = await this.#preTerminalHook({
+          jobId, nodeId, attemptId, fencingToken, status,
+          reason: reason ?? null, exitCode, artifactRefs: [...artifactRefs],
+          ownerId: preRow.owner_id,
+          leaseId: preRow.lease_id,
+          leaseAcquiredAt: preRow.lease_acquired_at,
+          leaseExpiresAt: preRow.lease_expires_at,
+          job: JSON.parse(preRow.job_json),
+          deferPublication,
+        });
+      } catch (error) {
+        await this.#abortDeferred(deferred);
+        throw error;
+      }
+      // Returned-handle channel: a hook that returns its deferred
+      // `{ commit, abort }` handle (e.g. a wrapper around the outbox
+      // hook) defers the same way, without double-registering a
+      // handle already registered through the context.
+      if (
+        hookResult && typeof hookResult.commit === "function"
+        && !deferred.some((entry) => entry.handle === hookResult)
+      ) {
+        deferred.push({
+          commit: () => hookResult.commit(),
+          abort: typeof hookResult.abort === "function" ? () => hookResult.abort() : null,
+          handle: hookResult,
+        });
+      }
     }
     let event = null;
-    const record = this.#tx(() => {
-      const row = { ...this.#requireJob(jobId) };
-      this.#checkFence(row, { nodeId, attemptId, fencingToken });
-      this.#checkWorkerCredential(row, credential);
-      event = this.#commitTerminal(row, { status, reason: reason ?? null, exitCode });
-      this.#restoreCapacity(row);
-      return this.#record(row, { event, artifactRefs });
-    });
+    let record;
+    try {
+      record = this.#tx(() => {
+        const row = { ...this.#requireJob(jobId) };
+        this.#checkFence(row, { nodeId, attemptId, fencingToken });
+        this.#checkWorkerCredential(row, credential);
+        if (hookOwnerId !== null && row.owner_id !== hookOwnerId) {
+          fail("owner_conflict",
+            `job ${row.job_id} owner changed from ${hookOwnerId} to ${row.owner_id} while completion was in flight; ` +
+            `refusing to commit under the new owner with a bundle prepared for the stale owner — retry under the current owner`);
+        }
+        event = this.#commitTerminal(row, { status, reason: reason ?? null, exitCode });
+        this.#restoreCapacity(row);
+        return this.#record(row, { event, artifactRefs });
+      });
+    } catch (error) {
+      await this.#abortDeferred(deferred);
+      throw error;
+    }
+    // The terminal compare-and-swap won: publish the deferred bundles
+    // now, before waiters wake or any callback dispatch can observe
+    // the terminal row. A commit failure cannot un-commit the
+    // terminal record, so it is surfaced only after the usual
+    // post-commit notifications have run.
+    let deferredError = null;
+    try {
+      for (const entry of deferred) await entry.commit();
+    } catch (error) {
+      deferredError = error;
+    }
     // Terminal commits free quota: observe so a capped account rearms.
     this.#publishFleetHealth();
     this.#notify(jobId);
     await this.#revokeGrantTerminal(jobId, status);
+    if (deferredError) throw deferredError;
     record.snapshot = this.#statusSnapshot(this.#requireJob(jobId));
     return record;
   }
