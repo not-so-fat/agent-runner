@@ -1008,6 +1008,92 @@ test("boundary rejections: traversal, symlink, other leader, wrong fence, ledger
     throwsCode(() => outbox.stage({
       jobId: "job-conf", leaderId: "leader-a", fence: fence("job-conf"), kind: RESULT_KIND, sourcePath: confSrc,
     }), "outbox_conflict");
+
+    // Published-destination verification: a destination manifest alone
+    // is never trusted (manifests are untrusted input). A legitimate
+    // identical bundle still deduplicates and recovers; a missing,
+    // tampered, or symlinked artifact behind a correct-looking
+    // manifest — or a precreated fake manifest with no artifacts, or
+    // a manifest naming another leader — never deduplicates and never
+    // reports recovery success, so a held success callback stays held.
+    outbox.stage({
+      jobId: "job-dest-verify", leaderId: "leader-a", fence: fence("job-dest-verify"), kind: RESULT_KIND, sourcePath: goodSrc,
+    });
+    outbox.stage({
+      jobId: "job-dest-verify", leaderId: "leader-a", fence: fence("job-dest-verify"), kind: TRANSCRIPT_KIND, sourcePath: transcriptSrc,
+    });
+    const destVerifyDir = join(briefsRoot, "leader-a", "job-dest-verify");
+    const destVerifyResult = join(destVerifyDir, "result.json");
+    const destVerifyPublish = () => outbox.publish({
+      jobId: "job-dest-verify", leaderId: "leader-a", fence: fence("job-dest-verify"),
+    });
+    outbox.publish({ jobId: "job-dest-verify", leaderId: "leader-a", fence: fence("job-dest-verify") });
+    assert.equal(readFileSync(destVerifyResult, "utf8"), '{"ok":true}\n');
+    assert.equal(destVerifyPublish().deduplicated, true, "valid published bundle still deduplicates");
+    const destDescriptor = outbox.preparePublish({
+      jobId: "job-dest-verify", leaderId: "leader-a", fence: fence("job-dest-verify"),
+    }).descriptor;
+    assert.equal(outbox.recoverPublication(destDescriptor), true, "valid published bundle recovers true");
+    // Missing artifact behind a correct manifest.
+    rmSync(destVerifyResult);
+    throwsCode(destVerifyPublish, "integrity_mismatch");
+    assert.equal(outbox.recoverPublication(destDescriptor), false, "missing published result must not release recovery");
+    assert.equal(existsSync(destVerifyResult), false, "failed verification healed nothing");
+    // Tampered artifact (same length, different bytes) behind a
+    // correct manifest: the recorded hash, not just length, is checked.
+    writeFileSync(destVerifyResult, '{"ok":truX}\n');
+    throwsCode(destVerifyPublish, "integrity_mismatch");
+    assert.equal(outbox.recoverPublication(destDescriptor), false, "tampered published result must not release recovery");
+    assert.equal(readFileSync(destVerifyResult, "utf8"), '{"ok":truX}\n', "tampered bytes were not silently overwritten");
+    // Symlinked published artifact: refused via no-follow reads.
+    rmSync(destVerifyResult);
+    symlinkSync(join(ledgerRoot, "ledger.txt"), destVerifyResult);
+    throwsCode(destVerifyPublish, "symlink_rejected");
+    assert.equal(outbox.recoverPublication(destDescriptor), false, "symlinked published result must not release recovery");
+    rmSync(destVerifyResult);
+    // Precreated fake manifest: correct identity and hashes, no
+    // artifact files at all. Publish and recovery fail closed; the
+    // staged copy stays inspectable and nothing is overwritten.
+    outbox.stage({
+      jobId: "job-dest-fake", leaderId: "leader-a", fence: fence("job-dest-fake"), kind: RESULT_KIND, sourcePath: goodSrc,
+    });
+    const fakeDir = join(briefsRoot, "leader-a", "job-dest-fake");
+    mkdirSync(fakeDir, { recursive: true });
+    const goodSha = sha256(Buffer.from('{"ok":true}\n', "utf8"));
+    const goodSize = Buffer.byteLength('{"ok":true}\n', "utf8");
+    writeFileSync(join(fakeDir, "manifest.json"), `${JSON.stringify({
+      version: 1, jobId: "job-dest-fake", leaderId: "leader-a",
+      fence: { nodeId: "node-vps-1", attemptId: "attempt-1", fencingToken: 3 },
+      status: "published",
+      artifacts: {
+        [RESULT_KIND]: {
+          kind: RESULT_KIND, seq: 1, filename: "result.json",
+          mediaType: "application/json", sha256: goodSha, sizeBytes: goodSize,
+        },
+      },
+      publishedAt: NOW, destination: fakeDir,
+    }, null, 2)}\n`);
+    throwsCode(() => outbox.publish({
+      jobId: "job-dest-fake", leaderId: "leader-a", fence: fence("job-dest-fake"),
+    }), "integrity_mismatch");
+    assert.equal(outbox.recoverPublication({
+      kind: "outbox_bundle", version: 1, jobId: "job-dest-fake", leaderId: "leader-a",
+      destDir: fakeDir, fencingToken: 3,
+      entries: [{ kind: RESULT_KIND, filename: "result.json", sha256: goodSha, sizeBytes: goodSize }],
+    }), false, "precreated manifest without artifacts must not release recovery");
+    assert.equal(existsSync(join(fakeDir, "result.json")), false, "fake destination gained no result file");
+    assert.equal(outbox.inspect({ jobId: "job-dest-fake" }).artifacts[0].stagedExists, true);
+    // Wrong-identity manifest: valid artifacts on disk do not rescue a
+    // manifest naming another leader. Removing the bad destination
+    // entirely and republishing from staged copies still succeeds.
+    rmSync(destVerifyDir, { recursive: true, force: true });
+    destVerifyPublish();
+    assert.equal(readFileSync(destVerifyResult, "utf8"), '{"ok":true}\n', "republish from staged succeeds once the bad destination is removed");
+    const legitManifest = JSON.parse(readFileSync(join(destVerifyDir, "manifest.json"), "utf8"));
+    writeFileSync(join(destVerifyDir, "manifest.json"),
+      `${JSON.stringify({ ...legitManifest, leaderId: "leader-b" }, null, 2)}\n`);
+    throwsCode(destVerifyPublish, "outbox_conflict");
+    assert.equal(outbox.recoverPublication(destDescriptor), false, "wrong-leader manifest must not release recovery");
     assert.equal(readFileSync(join(ledgerRoot, "ledger.txt"), "utf8"), LEDGER_BYTES);
     assert.equal(lstatSync(join(briefsRoot, "leader-b", "existing.txt")).isFile(), true);
   } finally {

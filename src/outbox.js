@@ -238,7 +238,8 @@ export class FencedOutbox {
    * @param {number} [options.maxBytes] Per-artifact size cap (untrusted input).
    * @param {(path: string, purpose: string) => void} [options.beforeFileOpen]
    *   Test seam invoked immediately before each no-follow open (purpose is
-   *   "source", "staged", or "manifest"); production wiring omits it. It
+   *   "source", "staged", "manifest", or "published"); production wiring
+   *   omits it. It
    *   exists so tests can swap a pathname deterministically inside the
    *   check-then-open window and prove the descriptor pins the read.
    * @param {(fd: number, path: string, purpose: string) => void} [options.afterFileOpen]
@@ -692,6 +693,130 @@ export class FencedOutbox {
     }
   }
 
+  // Verify an already-read destination manifest (`published`, from
+  // #destManifest) against the expected bundle identity and every
+  // actual artifact file beside it. Destination manifests are
+  // untrusted input: matching length/hash claims in the manifest JSON
+  // prove nothing about the files next to it — a precreated manifest,
+  // or a result removed or tampered with after the rename but before
+  // restart recovery, must never deduplicate, be adopted as a
+  // concurrent winner, or report recovery success (which would
+  // release the held success callback with no valid required result).
+  // Identity mismatches (job, leader, fence, status, destination, the
+  // exact artifact set, or any claimed length/hash) fail
+  // `outbox_conflict`; a missing, tampered, or oversized actual
+  // artifact fails `integrity_mismatch` (a symlinked artifact fails
+  // `symlink_rejected`). Every artifact is read through a no-follow
+  // descriptor bound to its canonical location inside the destination
+  // and to the expected length/hash, exactly like staged revalidation
+  // at publish.
+  #verifyPublishedBundle(destDir, { jobId, leaderId, fence, expectedEntries }, published) {
+    const conflict = (detail) => fail(
+      "outbox_conflict",
+      `job ${jobId} already published under leader ${leaderId} ${detail}; refusing to trust the destination manifest`,
+    );
+    if (!published || typeof published !== "object") conflict("has no readable manifest");
+    if (published.version !== 1) conflict("has an unsupported manifest version");
+    if (published.jobId !== jobId) conflict(`names job ${JSON.stringify(published.jobId ?? null)}`);
+    if (published.leaderId !== leaderId) conflict(`names leader ${JSON.stringify(published.leaderId ?? null)}`);
+    if (published.status !== "published") {
+      conflict(`is not marked published (status ${JSON.stringify(published.status ?? null)})`);
+    }
+    if (published.destination !== destDir) {
+      conflict(`names destination ${JSON.stringify(published.destination ?? null)}`);
+    }
+    if (fence) {
+      const publishedFence = published.fence;
+      if (
+        !publishedFence || typeof publishedFence !== "object"
+        || publishedFence.nodeId !== fence.nodeId
+        || publishedFence.attemptId !== fence.attemptId
+        || publishedFence.fencingToken !== fence.fencingToken
+      ) {
+        conflict("names a different fence");
+      }
+    }
+    const publishedArtifacts = published.artifacts;
+    if (
+      !publishedArtifacts || typeof publishedArtifacts !== "object"
+      || Array.isArray(publishedArtifacts)
+    ) {
+      conflict("has no artifact table");
+    }
+    const expectedKinds = expectedEntries.map((entry) => entry.kind);
+    if (
+      Object.keys(publishedArtifacts).length !== expectedKinds.length
+      || !expectedKinds.every((kind) => Object.hasOwn(publishedArtifacts, kind))
+    ) {
+      conflict("covers a different artifact set");
+    }
+    for (const entry of expectedEntries) {
+      const claimed = publishedArtifacts[entry.kind];
+      if (
+        !claimed || typeof claimed !== "object"
+        || claimed.kind !== entry.kind
+        || claimed.filename !== entry.filename
+        || claimed.sha256 !== entry.sha256
+        || claimed.sizeBytes !== entry.sizeBytes
+      ) {
+        conflict(`claims different ${entry.kind} bytes`);
+      }
+    }
+    // Identity claims check out; now prove every artifact file beside
+    // the manifest is really there and really those bytes.
+    let destStat;
+    try {
+      destStat = lstatSync(destDir);
+    } catch {
+      fail("integrity_mismatch", `published bundle for job ${jobId} is missing from the destination`);
+    }
+    if (destStat.isSymbolicLink()) {
+      fail("symlink_rejected", `published destination for job ${jobId} is a symlink: ${destDir}`);
+    }
+    if (!destStat.isDirectory()) {
+      fail("validation", `published destination for job ${jobId} is not a directory: ${destDir}`);
+    }
+    const destCanonical = canonicalPath(destDir);
+    if (destCanonical === null || !isUnder(this.#briefsRoot, destCanonical)) {
+      fail("forbidden_destination", `published destination for job ${jobId} escapes the authorized briefs root: ${destDir}`);
+    }
+    for (const entry of expectedEntries) {
+      const publishedPath = join(destDir, entry.filename);
+      let stat;
+      try {
+        stat = lstatSync(publishedPath);
+      } catch {
+        fail("integrity_mismatch", `published ${entry.kind} for job ${jobId} is missing from the destination`);
+      }
+      if (stat.isSymbolicLink()) {
+        fail("symlink_rejected", `published ${entry.kind} for job ${jobId} is a symlink: ${publishedPath}`);
+      }
+      if (!stat.isFile()) {
+        fail("validation", `published ${entry.kind} for job ${jobId} is not a regular file: ${publishedPath}`);
+      }
+      const expectedCanonical = canonicalPath(publishedPath);
+      if (expectedCanonical === null || !isUnder(destCanonical, expectedCanonical)) {
+        fail("symlink_rejected", `published ${entry.kind} for job ${jobId} resolves outside its destination directory`);
+      }
+      let bytes;
+      try {
+        bytes = this.#readNoFollow(publishedPath, {
+          cap: entry.sizeBytes, capCode: "integrity_mismatch",
+          expectedCanonical, expectedStat: stat, purpose: "published",
+        });
+      } catch (error) {
+        if (error?.code === "ENOENT") {
+          fail("integrity_mismatch", `published ${entry.kind} for job ${jobId} is missing from the destination`);
+        }
+        throw error;
+      }
+      if (bytes.length !== entry.sizeBytes || sha256Hex(bytes) !== entry.sha256) {
+        fail("integrity_mismatch", `published ${entry.kind} for job ${jobId} no longer matches its recorded length/hash`);
+      }
+    }
+    return published;
+  }
+
   // The authorized destination for a bundle must stay inside the
   // briefs root: never under a forbidden root, never through a
   // symlinked component, never escaping by canonicalization.
@@ -758,16 +883,17 @@ export class FencedOutbox {
   #prepareBundle(ctx) {
     const { jobId, leaderId, manifest, leaderDir, destDir } = ctx;
 
-    // Already published? Identical hashes deduplicate; different bytes conflict.
+    // Already published? Only a destination whose manifest identity
+    // AND every actual artifact verify against the staged entries
+    // deduplicates; different claimed bytes conflict, and missing or
+    // tampered artifacts fail integrity — either way nothing is
+    // rewritten and no success is reported for unverified files.
     const published = this.#destManifest(destDir);
     if (published) {
-      const stagedByKind = manifest.artifacts;
-      const same = Object.entries(stagedByKind).every(([kind, entry]) =>
-        published.artifacts?.[kind]?.sha256 === entry.sha256 &&
-        published.artifacts?.[kind]?.sizeBytes === entry.sizeBytes);
-      if (!same) {
-        fail("outbox_conflict", `job ${jobId} already published under leader ${leaderId} with different bytes; refusing to overwrite`);
-      }
+      this.#verifyPublishedBundle(destDir, {
+        jobId, leaderId, fence: manifest.fence,
+        expectedEntries: Object.values(manifest.artifacts).sort((a, b) => a.seq - b.seq),
+      }, published);
       return { ...ctx, deduplicated: true, published };
     }
 
@@ -858,7 +984,17 @@ export class FencedOutbox {
   #finalizeBundle(prepared) {
     const { manifest, leaderDir, destDir, jobId, leaderId } = prepared;
     if (prepared.deduplicated) {
-      const published = prepared.published;
+      // Re-verify at finalize time against a fresh manifest read:
+      // artifacts removed, tampered, or swapped between prepare and
+      // commit must not finalize as published.
+      const published = this.#destManifest(destDir);
+      if (!published) {
+        fail("integrity_mismatch", `published bundle for job ${jobId} disappeared before it could be verified`);
+      }
+      this.#verifyPublishedBundle(destDir, {
+        jobId, leaderId, fence: manifest.fence,
+        expectedEntries: Object.values(manifest.artifacts).sort((a, b) => a.seq - b.seq),
+      }, published);
       manifest.status = "published";
       manifest.destination = destDir;
       manifest.publishedAt = published.publishedAt ?? manifest.publishedAt ?? this.#now();
@@ -879,22 +1015,26 @@ export class FencedOutbox {
       this.#checkDestination(leaderDir, destDir);
       const existing = this.#destManifest(destDir);
       if (existing) {
-        const same = prepared.entries.every((entry) =>
-          existing.artifacts?.[entry.kind]?.sha256 === entry.sha256 &&
-          existing.artifacts?.[entry.kind]?.sizeBytes === entry.sizeBytes);
-        if (!same) {
-          fail("outbox_conflict", `job ${jobId} already published under leader ${leaderId} with different bytes; refusing to overwrite`);
-        }
+        this.#verifyPublishedBundle(destDir, {
+          jobId, leaderId, fence: manifest.fence, expectedEntries: prepared.entries,
+        }, existing);
         return adoptWinner(existing);
       }
       renameSync(prepared.bundleDir, destDir);
     } catch (error) {
       // A concurrent duplicate publish may have won the rename race:
-      // an identical destination deduplicates instead of failing.
-      const winner = this.#destManifest(destDir);
-      if (winner && prepared.entries.every((entry) =>
-        winner.artifacts?.[entry.kind]?.sha256 === entry.sha256)) {
-        return adoptWinner(winner);
+      // a verified identical destination deduplicates instead of
+      // failing; an unverifiable one (different claimed bytes, or
+      // missing/tampered artifacts) is never adopted.
+      let winner = null;
+      try { winner = this.#destManifest(destDir); } catch { winner = null; }
+      if (winner) {
+        try {
+          this.#verifyPublishedBundle(destDir, {
+            jobId, leaderId, fence: manifest.fence, expectedEntries: prepared.entries,
+          }, winner);
+          return adoptWinner(winner);
+        } catch { /* fall through: abort and surface the original error */ }
       }
       this.#abortBundle(prepared);
       throw error;
