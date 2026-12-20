@@ -21,6 +21,7 @@ import {
   TERMINAL_JOB_STATUSES,
 } from "./protocol.js";
 import { WEIGHT_UNITS, unitNameForJobId, unitsForWeight } from "./linux-budget.js";
+import { RESULT_KIND, TRANSCRIPT_KIND } from "./outbox.js";
 import { WorkspaceError } from "./workspace.js";
 
 /** Default heartbeat cadence for worker nodes (15s). */
@@ -186,6 +187,23 @@ export function createNode(options) {
 // adapter session id is
 // preserved as resume data on the outcome. `drain()` rejects new claims
 // locally and at the dispatcher while the current run finishes normally.
+//
+// With an opt-in fenced outbox (`outbox`, src/outbox.js) the submitted
+// result path — `join(workspaceRoot, resultFileName)`, exactly as
+// resolved without an outbox and byte-for-byte, brief wording untouched —
+// plus a separate sequenced transcript of the streamed adapter events
+// are staged into the isolated outbox under the claim fence (and
+// announced as sequenced artifact events) before cleanup removes the
+// scratch dir. The dispatcher then publishes the staged bundle through
+// its pre-terminal hook: the bundle is prepared before the terminal
+// commit, its callback row starts held beside the recovery descriptor,
+// and publication + activation complete before the callback can ever
+// dispatch (`createOutboxPreTerminalHook`). A
+// completed run whose required result is missing, unreadable, a
+// symlink, or otherwise unstagenable surfaces as a failed completion
+// instead of a silent success; staged partials remain inspectable in
+// the outbox. Without an outbox the legacy artifact behaviour below is
+// byte-for-byte unchanged.
 
 export const LEXICON_ACTOR_ENV = "LEXICON_ACTOR";
 
@@ -305,6 +323,7 @@ export class LocalWorker {
   #clearIntervalFn;
   #cancelPollMs;
   #resultFileName;
+  #outbox = null;
   #active = new Map();
   lastHeartbeatError = null;
 
@@ -313,7 +332,7 @@ export class LocalWorker {
     workspaces = [], workspacePreparer = null, scratchRoot = tmpdir(), deck, skillServers = [],
     grantReferences = {}, grantRef, actorForJob: actorFn,
     setIntervalFn = setInterval, clearIntervalFn = clearInterval,
-    cancelPollMs = 1_000, resultFileName = "result.json",
+    cancelPollMs = 1_000, resultFileName = "result.json", outbox = null,
   } = {}) {
     for (const method of ["claimNext", "heartbeatNow", "complete", "appendLog", "appendArtifact"]) {
       if (typeof pullNode?.[method] !== "function") {
@@ -328,6 +347,14 @@ export class LocalWorker {
     }
     if (launcher !== null && typeof launcher.launch !== "function") {
       throw new TypeError("launcher must provide launch({ jobId, weight, command })");
+    }
+    if (
+      outbox !== null &&
+      (typeof outbox?.stage !== "function" ||
+        typeof outbox?.inspect !== "function" ||
+        typeof outbox?.publish !== "function")
+    ) {
+      throw new TypeError("outbox must be a FencedOutbox (stage/inspect/publish)");
     }
     if (workspacePreparer !== null && typeof workspacePreparer?.prepare !== "function") {
       throw new TypeError("workspacePreparer must provide prepare(job, options) (see createWorkspacePreparer)");
@@ -355,6 +382,7 @@ export class LocalWorker {
     this.#clearIntervalFn = clearIntervalFn;
     this.#cancelPollMs = cancelPollMs;
     this.#resultFileName = resultFileName;
+    this.#outbox = outbox;
     this.draining = false;
   }
 
@@ -492,6 +520,9 @@ export class LocalWorker {
       resumeId: null,
       eventsAppended: 0,
       artifactRefs: [],
+      stagedArtifactRefs: [],
+      publishedDestination: null,
+      outboxManifest: null,
       unitReleased: false,
       completedAfterCleanup: false,
       completionWithheld: false,
@@ -661,16 +692,21 @@ export class LocalWorker {
     if (reason === null) {
       let eventChain = Promise.resolve();
       let seen = 0;
+      // Sequenced transcript lines, in append order, for the outbox
+      // transcript artifact (the same texts appended as log events).
+      const transcriptLines = [];
       const queueEvent = (event) => {
         seen += 1;
         if (!sessionId && event?.sessionId) sessionId = event.sessionId;
+        const text = JSON.stringify(event);
+        transcriptLines.push(text);
         try { onEvent?.(event); } catch { /* observer errors never fail the run */ }
         eventChain = eventChain.then(async () => {
           try {
             await this.#pull.appendLog({
               ...fence,
               stream: event?.kind === "error" ? "stderr" : "stdout",
-              text: JSON.stringify(event),
+              text,
             });
             outcome.eventsAppended += 1;
           } catch (error) {
@@ -808,7 +844,82 @@ export class LocalWorker {
         reason = `adapter exited ${exitCode}`;
       }
 
-      if (status === "completed") {
+      if (this.#outbox) {
+        // Fenced outbox return path: stage the transcript (always, so a
+        // failed/lost run's partials stay inspectable) and the result
+        // (the exact submitted path, bytes verbatim) under the claim
+        // fence, announcing each staged artifact as a sequenced
+        // artifact event. Publication itself happens in the
+        // dispatcher's pre-terminal hook during complete() below,
+        // before the terminal commit enqueues the success callback;
+        // cleanup still runs between staging and completion. A
+        // completed run whose required result cannot be staged
+        // surfaces as failed here rather than completing silently
+        // without its result.
+        const leaderId = job?.owner?.id ?? claim?.ownerId ?? null;
+        const outFence = {
+          ...fence,
+          nodeId: claim?.nodeId ?? this.nodeId,
+          leaseId: claim?.leaseId ?? claim?.lease?.leaseId ?? null,
+          leaseExpiresAt: claim?.leaseExpiresAt ?? claim?.lease?.expiresAt ?? null,
+        };
+        const stageOne = async (kind, sourcePath, mediaType) => {
+          const staged = this.#outbox.stage({
+            jobId, leaderId, fence: outFence, kind, sourcePath, mediaType,
+          });
+          outcome.stagedArtifactRefs.push(staged.stagedRef);
+          try {
+            await this.#pull.appendArtifact({
+              ...fence,
+              artifactRef: staged.stagedRef,
+              mediaType: staged.mediaType,
+              sizeBytes: staged.sizeBytes,
+            });
+          } catch (error) {
+            outcome.appendErrors.push({ code: error?.code ?? "error", message: error?.message ?? String(error) });
+          }
+          return staged;
+        };
+        const intendedCompleted = status === "completed";
+        let transcriptStaged = false;
+        let stagingError = null;
+        try {
+          const transcriptPath = join(runDir, "transcript.log");
+          writeFileSync(transcriptPath, transcriptLines.length ? `${transcriptLines.join("\n")}\n` : "");
+          await stageOne(TRANSCRIPT_KIND, transcriptPath, "text/plain");
+          transcriptStaged = true;
+        } catch (error) {
+          stagingError = error;
+          outcome.appendErrors.push({ code: error?.code ?? "error", message: error?.message ?? String(error) });
+        }
+        const resultPath = join(workspaceRoot, this.#resultFileName);
+        let stagedResult = false;
+        if (intendedCompleted) {
+          try {
+            await stageOne(RESULT_KIND, resultPath, "application/json");
+            stagedResult = true;
+          } catch (error) {
+            stagingError = error;
+            outcome.appendErrors.push({ code: error?.code ?? "error", message: error?.message ?? String(error) });
+          }
+          if (!stagedResult || !transcriptStaged) {
+            status = "failed";
+            reason = !stagedResult
+              ? `required result unavailable at ${this.#resultFileName}: ${stagingError?.message ?? "missing"}`.slice(0, 500)
+              : `required transcript unavailable: ${stagingError?.message ?? "missing"}`.slice(0, 500);
+            exitCode = 1;
+          }
+        } else if (existsSync(resultPath)) {
+          // Partial result of a failed/canceled run: stage it for
+          // inspection, never publish it as a success.
+          try {
+            await stageOne(RESULT_KIND, resultPath, "application/json");
+          } catch (error) {
+            outcome.appendErrors.push({ code: error?.code ?? "error", message: error?.message ?? String(error) });
+          }
+        }
+        outcome.artifactRefs = [...outcome.stagedArtifactRefs];
+      } else if (status === "completed") {
         const resultPath = join(workspaceRoot, this.#resultFileName);
         if (existsSync(resultPath)) {
           try {
@@ -952,6 +1063,24 @@ export class LocalWorker {
     try {
       const record = await this.#pull.complete({ ...fence, status, reason, exitCode, artifactRefs: outcome.artifactRefs });
       outcome.status = record?.status ?? status;
+      if (this.#outbox && outcome.status === "completed") {
+        // The dispatcher's pre-terminal hook published the staged
+        // bundle during complete() (deferred commit runs before
+        // complete returns; on a deferred-commit failure complete()
+        // throws instead and the callback stays held until descriptor
+        // recovery publishes and activates it).
+        // Surface the published destination refs on the outcome; the
+        // staged refs stay recorded separately.
+        try {
+          const published = this.#outbox.inspect({ jobId });
+          if (published?.status === "published") {
+            outcome.outboxManifest = published;
+            outcome.publishedDestination = published.destination;
+            outcome.artifactRefs = published.artifacts.map((entry) =>
+              join(published.destination, entry.filename));
+          }
+        } catch { /* outcome inspection never fails the completed run */ }
+      }
       outcome.seq = record?.seq ?? record?.lastSeq ?? null;
       outcome.cursor = record?.snapshot?.cursor ?? null;
     } catch (error) {
