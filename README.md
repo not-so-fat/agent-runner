@@ -72,7 +72,8 @@ the request envelope and never appears in results or errors. `wakeTarget`
 is an opaque caller-owned handle passed through untouched.
 
 - `submit(job, { wakeTarget })` — queued acknowledgement with run ID,
-  queued reason and cursor; idempotent by `idempotencyKey`.
+  queued reason and cursor; idempotent by `idempotencyKey`, scoped per
+  owner and grant.
 - `status(jobId)`, `list()` — status snapshots (queued carries its reason).
 - `wait(jobId, { cursor, onEvent, signal })` — blocks on streamed events
   until the terminal event; it subscribes and issues one replay request,

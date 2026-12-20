@@ -28,6 +28,20 @@ const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v)
 const isNonEmptyString = (v) => typeof v === "string" && v.length > 0;
 const clone = (v) => structuredClone(v);
 
+// Idempotency keys are scoped by the authorizing identity (owner plus
+// the grant the job is bound to): the same key string presented by
+// another owner or grant is a different job, never a dedupe hit.
+function idempotencyScope(job) {
+  if (
+    !isNonEmptyString(job?.idempotencyKey) ||
+    !isNonEmptyString(job?.owner?.id) ||
+    !isNonEmptyString(job?.grantId)
+  ) {
+    return null;
+  }
+  return JSON.stringify([job.owner.id, job.grantId, job.idempotencyKey]);
+}
+
 const FIXTURE_NODE_ID = "node-dealer-1";
 const FIXTURE_CAPACITY = Object.freeze({ totalWeight: 10, availableWeight: 7 });
 
@@ -133,7 +147,8 @@ export class FixtureTransport {
   #addRecord(record) {
     record.snapshot = snapshotFromEvent(record.events.at(-1), null);
     this.#records.set(record.job.id, record);
-    if (record.job.idempotencyKey) this.#byIdempotencyKey.set(record.job.idempotencyKey, record);
+    const scope = idempotencyScope(record.job);
+    if (scope) this.#byIdempotencyKey.set(scope, record);
     return record;
   }
 
@@ -278,31 +293,65 @@ export class FixtureTransport {
         if (!check.ok) return this.#fail(request, "invalid_job", check.errors.join("; "));
         const authError = this.#authError(auth, job);
         if (authError) return this.#fail(request, authError.code, authError.message, { jobId: job.id });
-        let record = this.#byIdempotencyKey.get(job.idempotencyKey);
-        if (!record) {
-          record = {
-            job: clone(job),
-            wakeTarget: clone(wakeTarget ?? job.callback?.ref),
-            events: [],
-            pending: [],
-            held: [],
-          };
-          // Synthetic queued event first; #addRecord derives the snapshot.
-          const queued = {
-            contractVersion: CONTRACT_VERSION,
-            eventId: `evt-${job.id}-1`,
+        // The job must be bound to the authenticated grant (the v1
+        // validateJobForGrant rule the typed client also enforces), so
+        // the scoped lookup below cannot be aimed at a record held
+        // under a different grant.
+        if (job.grantId !== auth.grantId) {
+          return this.#fail(request, "owner_unauthorized", "authenticated grant does not match job grantId", {
             jobId: job.id,
-            attemptId: `attempt-${job.id}`,
-            nodeId: FIXTURE_NODE_ID,
-            seq: 1,
-            ts: this.#now(),
-            fencingToken: 1,
-            kind: "status",
-            payload: { status: "queued", reason: "awaiting-capacity" },
-          };
-          record.events = [queued];
-          this.#addRecord(record);
-        } else if (wakeTarget !== undefined) {
+          });
+        }
+        let record = this.#byIdempotencyKey.get(idempotencyScope(job));
+        // Only a record owned by (and bound to a grant of) the
+        // submitting identity may be returned or mutated here; any
+        // other collision is treated as a miss, never a hit.
+        if (
+          record &&
+          (record.job.owner?.id !== auth.ownerId ||
+            record.job.grantId !== auth.grantId ||
+            record.job.idempotencyKey !== job.idempotencyKey)
+        ) {
+          record = undefined;
+        }
+        let existed = Boolean(record);
+        if (!record) {
+          const byId = this.#records.get(job.id);
+          if (byId) {
+            // Job ids are primary keys: never overwrite a record the
+            // submitter is not authorized for. An authorized re-submit
+            // of the same id dedupes onto the existing record instead.
+            if (byId.job.owner?.id !== auth.ownerId || byId.job.grantId !== auth.grantId) {
+              return this.#fail(request, "owner_unauthorized", "owner authentication failed", { jobId: job.id });
+            }
+            record = byId;
+            existed = true;
+          } else {
+            record = {
+              job: clone(job),
+              wakeTarget: clone(wakeTarget ?? job.callback?.ref),
+              events: [],
+              pending: [],
+              held: [],
+            };
+            // Synthetic queued event first; #addRecord derives the snapshot.
+            const queued = {
+              contractVersion: CONTRACT_VERSION,
+              eventId: `evt-${job.id}-1`,
+              jobId: job.id,
+              attemptId: `attempt-${job.id}`,
+              nodeId: FIXTURE_NODE_ID,
+              seq: 1,
+              ts: this.#now(),
+              fencingToken: 1,
+              kind: "status",
+              payload: { status: "queued", reason: "awaiting-capacity" },
+            };
+            record.events = [queued];
+            this.#addRecord(record);
+          }
+        }
+        if (existed && wakeTarget !== undefined) {
           record.wakeTarget = clone(wakeTarget);
         }
         return ok({

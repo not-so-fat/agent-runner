@@ -400,6 +400,39 @@ test("status/list/capacity/drain and Dealer stream/completion share one transpor
     "other owner list contains only its own job",
   );
   await assert.rejects(client.status("job-other"), OwnerAuthError);
+
+  // Idempotency scope: a second owner reusing the golden key gets its
+  // own job — the golden record is neither disclosed nor mutated.
+  const collideJob = {
+    ...customJob({ id: "job-other-collide", idempotencyKey: v.deckEditJob.idempotencyKey }),
+    owner: { kind: "deck", id: "owner-other" },
+    grantId: otherGrant.id,
+  };
+  const collide = await otherClient.submit(collideJob, { wakeTarget: "other-wake" });
+  assert.equal(collide.jobId, "job-other-collide");
+  assert.equal(collide.runId, "job-other-collide");
+  assert.equal(collide.wakeTarget, "other-wake");
+  const goldenStatus = await client.status(v.deckEditJob.id);
+  assert.equal(goldenStatus.wakeTarget, v.deckEditJob.callback.ref);
+  assert.equal(goldenStatus.status, "queued");
+
+  // Same owner through a different grant is a different boundary too:
+  // the readonly grant must not dedupe onto (or mutate) the edit job.
+  const readonlyAgain = readonlyClient(fx);
+  const crossGrantJob = customJob({
+    id: "job-deck-cross-grant",
+    idempotencyKey: v.deckEditJob.idempotencyKey,
+  });
+  const crossGrant = await readonlyAgain.submit(crossGrantJob, { wakeTarget: "cross-grant-wake" });
+  assert.equal(crossGrant.jobId, "job-deck-cross-grant");
+  assert.equal((await client.status(v.deckEditJob.id)).wakeTarget, v.deckEditJob.callback.ref);
+  readonlyAgain.close();
+
+  // A legitimate re-submit by the same owner+grant still dedupes to the
+  // one job and may update its own wakeTarget.
+  const deduped = await client.submit(clone(v.deckEditJob), { wakeTarget: "wake-leader-1" });
+  assert.equal(deduped.runId, v.deckEditJob.id);
+  assert.equal(deduped.wakeTarget, "wake-leader-1");
   otherClient.close();
 
   // Opaque wakeTarget passes through submit and status untouched.

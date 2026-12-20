@@ -24,7 +24,7 @@ export const MCP_TOOLS = Object.freeze([
   {
     name: "submit_job",
     description:
-      "Submit a v1 job fixture and return its queued acknowledgement (runId, queued reason, cursor). Idempotent: the same idempotencyKey returns the same run.",
+      "Submit a v1 job fixture and return its queued acknowledgement (runId, queued reason, cursor). Idempotent per owner and grant: the same idempotencyKey returns the same run.",
     inputSchema: {
       type: "object",
       properties: {

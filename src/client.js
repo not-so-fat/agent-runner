@@ -587,7 +587,8 @@ export class SubmitClient {
   /**
    * Submit a v1 job. Resolves with the queued acknowledgement:
    * `{ jobId, runId, status: "queued", reason, seq, cursor, wakeTarget? }`.
-   * Re-submitting the same idempotency key returns the same run. Throws
+   * Re-submitting the same idempotency key for the same owner and grant
+   * returns the same run. Throws
    * TypeError for a malformed job and OwnerAuthError when the authenticated
    * owner/grant does not authorize the job.
    */
