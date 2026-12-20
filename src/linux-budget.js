@@ -1,0 +1,807 @@
+// Per-job and aggregate Linux worker budgets via transient systemd --user
+// units under a low-CPU-weight slice.
+//
+// Model: one budget unit is one GiB of memory by default. Named weights map
+// to units as light=1, standard=2, heavy=4, and the default VPS budget is
+// 4 units (a 4 GiB aggregate ceiling). A ledger tracks reservations so the
+// sum of live reservations never exceeds the configured budget: a claim
+// that does not fit — by units/memory, or by the host-configured CPU budget
+// — is refused before anything starts.
+//
+// Every worker runs as a transient unit (`systemd-run --user`) in
+// `agent-deck-workers.slice` with per-weight `MemoryMax`, `MemorySwapMax=0`
+// and `OOMPolicy=kill`. The slice itself carries the aggregate `MemoryMax`
+// ceiling and a low `CPUWeight` (10, vs the systemd default 100) so workers
+// yield CPU to control services outside the slice. Isolation is fail-closed:
+// if preflight cannot prove the slice is loaded with the configured
+// properties, or the transient unit fails to start, the reservation is
+// rolled back and no bare process is ever started as a fallback.
+//
+// This module performs no I/O of its own. All process execution goes through
+// an injected async `runner(argv)` returning `{ code, stdout, stderr }`, so
+// tests run on doubles with no live systemd.
+
+export const WORKERS_SLICE = "agent-deck-workers.slice";
+export const UNIT_MEMORY_BYTES = 1024 ** 3;
+export const DEFAULT_TOTAL_UNITS = 4;
+export const DEFAULT_AGGREGATE_MEMORY_BYTES = DEFAULT_TOTAL_UNITS * UNIT_MEMORY_BYTES;
+export const WEIGHT_UNITS = Object.freeze({ light: 1, standard: 2, heavy: 4 });
+export const DEFAULT_SLICE_CPU_WEIGHT = 10;
+export const DEFAULT_CPU_WEIGHT = 100;
+export const DEFAULT_CPU_MILLICORES_PER_UNIT = 1000;
+export const OOM_POLICY = "kill";
+export const MEMORY_SWAP_MAX = 0;
+
+const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+const isNonEmptyString = (v) => typeof v === "string" && v.length > 0;
+const isFiniteNumber = (v) => typeof v === "number" && Number.isFinite(v);
+const isPositiveInt = (v) => Number.isInteger(v) && v >= 1;
+const result = (errors) => (errors.length > 0 ? { ok: false, errors } : { ok: true, errors: [] });
+const fail = (errors) => new TypeError(errors.join("; "));
+
+/**
+ * Map a weight to budget units: "light" -> 1, "standard" -> 2, "heavy" -> 4.
+ * The unit counts 1, 2 and 4 are accepted as aliases. Throws TypeError for
+ * anything else.
+ */
+export function unitsForWeight(weight) {
+  if (typeof weight === "string" && Object.hasOwn(WEIGHT_UNITS, weight)) return WEIGHT_UNITS[weight];
+  if (Number.isInteger(weight)) {
+    for (const units of Object.values(WEIGHT_UNITS)) {
+      if (units === weight) return weight;
+    }
+  }
+  throw new TypeError(
+    `unknown worker weight ${JSON.stringify(weight)}; expected light, standard, heavy or units 1, 2, 4`,
+  );
+}
+
+/** Canonical { weight, units } for a weight input (numeric aliases normalize). */
+function normalizeWeight(weight) {
+  const units = unitsForWeight(weight);
+  const name = Object.keys(WEIGHT_UNITS).find((key) => WEIGHT_UNITS[key] === units);
+  return { weight: name, units };
+}
+
+/** Format a byte count the way systemd accepts it ("2G", or plain bytes). */
+export function formatMemoryBytes(bytes) {
+  if (!Number.isInteger(bytes) || bytes < 0) {
+    throw new TypeError("bytes must be a non-negative integer");
+  }
+  return bytes % UNIT_MEMORY_BYTES === 0 ? `${bytes / UNIT_MEMORY_BYTES}G` : `${bytes}`;
+}
+
+/** Parse a systemd memory value ("4G", "512M", "1024", "infinity") to bytes. */
+export function parseSystemdMemoryBytes(value) {
+  if (typeof value !== "string") return NaN;
+  const trimmed = value.trim();
+  if (trimmed === "infinity") return Infinity;
+  const match = /^(\d+(?:\.\d+)?)\s*([KMGT])?B?$/i.exec(trimmed);
+  if (!match) return NaN;
+  const power = { K: 1, M: 2, G: 3, T: 4 }[(match[2] ?? "").toUpperCase()] ?? 0;
+  return Number(match[1]) * 1024 ** power;
+}
+
+/** Parse a `CPUQuotaPerSecUSec` value ("1000000", "1s", "infinity") to µs. */
+function parseCpuQuotaUsec(value) {
+  if (typeof value !== "string") return NaN;
+  const trimmed = value.trim();
+  if (trimmed === "infinity") return Infinity;
+  const match = /^(\d+(?:\.\d+)?)(us|ms|s)?$/.exec(trimmed);
+  if (!match) return NaN;
+  const amount = Number(match[1]);
+  return match[2] === "s" ? amount * 1_000_000 : match[2] === "ms" ? amount * 1_000 : amount;
+}
+
+/** Parse a `CPUQuota` percent value ("100%") to a number. */
+function parseCpuQuotaPercent(value) {
+  if (typeof value !== "string") return NaN;
+  const match = /^(\d+(?:\.\d+)?)%$/.exec(value.trim());
+  return match ? Number(match[1]) : NaN;
+}
+
+/**
+ * Errors where captured unit properties do not prove the requested worker
+ * isolation: bounded memory, no swap, OOM kill, the workers slice at its low
+ * CPU weight, and the per-weight CPU quota. Missing or unparsable values are
+ * mismatches — unproven isolation is failed isolation.
+ */
+function capturedPropertyErrors(captured, expected) {
+  const errors = [];
+  if (parseSystemdMemoryBytes(captured.MemoryMax) !== expected.MemoryMaxBytes) {
+    errors.push(
+      `MemoryMax is ${JSON.stringify(captured.MemoryMax ?? null)}, expected ${formatMemoryBytes(expected.MemoryMaxBytes)}`,
+    );
+  }
+  if (parseSystemdMemoryBytes(captured.MemorySwapMax) !== MEMORY_SWAP_MAX) {
+    errors.push(
+      `MemorySwapMax is ${JSON.stringify(captured.MemorySwapMax ?? null)}, expected ${MEMORY_SWAP_MAX}`,
+    );
+  }
+  if (captured.OOMPolicy !== OOM_POLICY) {
+    errors.push(`OOMPolicy is ${JSON.stringify(captured.OOMPolicy ?? null)}, expected ${JSON.stringify(OOM_POLICY)}`);
+  }
+  if (captured.Slice !== expected.Slice) {
+    errors.push(`Slice is ${JSON.stringify(captured.Slice ?? null)}, expected ${JSON.stringify(expected.Slice)}`);
+  }
+  if (Number(captured.CPUWeight) !== expected.CPUWeight) {
+    errors.push(
+      `CPUWeight is ${JSON.stringify(captured.CPUWeight ?? null)}, expected ${expected.CPUWeight}`,
+    );
+  }
+  if (captured.CPUQuotaPerSecUSec !== undefined) {
+    if (parseCpuQuotaUsec(captured.CPUQuotaPerSecUSec) !== expected.cpuMilliCores * 1000) {
+      errors.push(
+        `CPUQuotaPerSecUSec is ${JSON.stringify(captured.CPUQuotaPerSecUSec)}, expected ${expected.cpuMilliCores * 1000} for ${expected.cpuMilliCores}m CPU`,
+      );
+    }
+  } else if (captured.CPUQuota !== undefined) {
+    if (parseCpuQuotaPercent(captured.CPUQuota) !== expected.CPUQuotaPercent) {
+      errors.push(
+        `CPUQuota is ${JSON.stringify(captured.CPUQuota)}, expected ${JSON.stringify(expected.CPUQuota)}`,
+      );
+    }
+  } else {
+    errors.push("CPU quota is missing, expected a captured CPUQuotaPerSecUSec or CPUQuota");
+  }
+  return errors;
+}
+
+/** Parse `systemctl show` output ("Key=value" lines) into a plain object. */
+export function parseSystemdProperties(stdout) {
+  const properties = {};
+  for (const line of String(stdout ?? "").split(/\r?\n/)) {
+    const eq = line.indexOf("=");
+    if (eq > 0) properties[line.slice(0, eq)] = line.slice(eq + 1);
+  }
+  return properties;
+}
+
+/** Transient unit name for a job: `agent-deck-worker-<jobId>.service`. */
+export function unitNameForJobId(jobId) {
+  if (!isNonEmptyString(jobId)) {
+    throw new TypeError("jobId must be a non-empty string");
+  }
+  const sanitized = jobId
+    .replace(/[^A-Za-z0-9_.-]+/g, "-")
+    .replace(/^[-.]+|[-.]+$/g, "");
+  if (sanitized.length === 0) {
+    throw new TypeError(`jobId ${JSON.stringify(jobId)} cannot form a unit name`);
+  }
+  return `agent-deck-worker-${sanitized}.service`;
+}
+
+// -- config ------------------------------------------------------------------
+
+/**
+ * Resolve a host budget config into a frozen, fully-defaulted config.
+ *
+ * `cpuBudgetMilliCores` is taken from host config: an explicit value wins,
+ * otherwise it is `hostCpus * 1000 - controlReserveMilliCores` (the reserve
+ * is CPU kept free for control services, which the slice also yields to via
+ * its low CPUWeight). With neither, the CPU budget is unconstrained (`null`)
+ * and only units/memory gate claims. The aggregate memory ceiling is
+ * `totalUnits * unitMemoryBytes` (4 GiB by default).
+ */
+export function resolveLinuxBudgetConfig(config = {}) {
+  if (!isObject(config)) throw new TypeError("linux budget config must be an object");
+  const resolved = {
+    totalUnits: config.totalUnits ?? DEFAULT_TOTAL_UNITS,
+    unitMemoryBytes: config.unitMemoryBytes ?? UNIT_MEMORY_BYTES,
+    slice: config.slice ?? WORKERS_SLICE,
+    sliceCpuWeight: config.sliceCpuWeight ?? DEFAULT_SLICE_CPU_WEIGHT,
+    cpuMilliCoresPerUnit:
+      config.cpuMilliCoresPerUnit ?? DEFAULT_CPU_MILLICORES_PER_UNIT,
+    hostCpus: config.hostCpus ?? null,
+    controlReserveMilliCores: config.controlReserveMilliCores ?? 0,
+    cpuBudgetMilliCores: config.cpuBudgetMilliCores ?? null,
+  };
+  if (resolved.cpuBudgetMilliCores === null && resolved.hostCpus !== null) {
+    resolved.cpuBudgetMilliCores =
+      resolved.hostCpus * 1000 - resolved.controlReserveMilliCores;
+  }
+  resolved.aggregateMemoryBytes = resolved.totalUnits * resolved.unitMemoryBytes;
+  const check = validateResolvedLinuxBudgetConfig(resolved);
+  if (!check.ok) throw fail(check.errors.map((e) => `invalid linux budget config: ${e}`));
+  return Object.freeze(resolved);
+}
+
+function validateResolvedLinuxBudgetConfig(c) {
+  const errors = [];
+  if (!isPositiveInt(c.totalUnits)) errors.push("totalUnits must be a positive integer");
+  if (!isPositiveInt(c.unitMemoryBytes)) {
+    errors.push("unitMemoryBytes must be a positive integer");
+  }
+  if (!isNonEmptyString(c.slice) || !c.slice.endsWith(".slice")) {
+    errors.push("slice must be a non-empty .slice unit name");
+  }
+  if (!Number.isInteger(c.sliceCpuWeight) || c.sliceCpuWeight < 1) {
+    errors.push("sliceCpuWeight must be a positive integer");
+  } else if (c.sliceCpuWeight >= DEFAULT_CPU_WEIGHT) {
+    errors.push(
+      `sliceCpuWeight must be below the default ${DEFAULT_CPU_WEIGHT} so workers yield CPU to control services`,
+    );
+  }
+  if (!isFiniteNumber(c.cpuMilliCoresPerUnit) || c.cpuMilliCoresPerUnit <= 0) {
+    errors.push("cpuMilliCoresPerUnit must be a positive finite number");
+  }
+  if (c.hostCpus !== null && (!isFiniteNumber(c.hostCpus) || c.hostCpus <= 0)) {
+    errors.push("hostCpus must be a positive finite number when present");
+  }
+  if (!isFiniteNumber(c.controlReserveMilliCores) || c.controlReserveMilliCores < 0) {
+    errors.push("controlReserveMilliCores must be a non-negative finite number");
+  }
+  if (c.cpuBudgetMilliCores !== null && (!isFiniteNumber(c.cpuBudgetMilliCores) || c.cpuBudgetMilliCores <= 0)) {
+    errors.push(
+      "cpuBudgetMilliCores must be a positive finite number when present (hostCpus minus controlReserveMilliCores must leave a positive budget)",
+    );
+  }
+  return result(errors);
+}
+
+/** Validate a raw host budget config without constructing a budget. */
+export function validateLinuxBudgetConfig(config = {}) {
+  if (!isObject(config)) return result(["linux budget config must be an object"]);
+  try {
+    resolveLinuxBudgetConfig(config);
+    return result([]);
+  } catch (error) {
+    return result([error.message]);
+  }
+}
+
+function configOf(budgetOrConfig) {
+  const candidate = budgetOrConfig?.config ?? budgetOrConfig ?? {};
+  return candidate.aggregateMemoryBytes !== undefined && candidate.totalUnits !== undefined
+    ? candidate
+    : resolveLinuxBudgetConfig(candidate);
+}
+
+/**
+ * Properties of the workers slice: aggregate `MemoryMax` ceiling (4 GiB by
+ * default), no swap, OOM kills the affected unit, and a low `CPUWeight` so
+ * the slice yields CPU to control services at the default weight.
+ */
+export function sliceUnitProperties(budgetOrConfig = {}) {
+  const c = configOf(budgetOrConfig);
+  return Object.freeze({
+    Name: c.slice,
+    Slice: c.slice,
+    MemoryMax: formatMemoryBytes(c.aggregateMemoryBytes),
+    MemoryMaxBytes: c.aggregateMemoryBytes,
+    MemorySwapMax: MEMORY_SWAP_MAX,
+    OOMPolicy: OOM_POLICY,
+    CPUWeight: c.sliceCpuWeight,
+  });
+}
+
+/**
+ * Per-weight properties for one transient worker unit: `MemoryMax` scales
+ * with weight (1/2/4 GiB by default), swap is disabled, OOM kills only this
+ * unit, and `CPUQuota` caps the unit at its reserved CPU share.
+ */
+export function workerUnitProperties({ budget, config, jobId, weight } = {}) {
+  const c = configOf(budget ?? config ?? {});
+  const { weight: name, units } = normalizeWeight(weight);
+  const memoryBytes = units * c.unitMemoryBytes;
+  const cpuMilliCores = units * c.cpuMilliCoresPerUnit;
+  const cpuQuotaPercent = cpuMilliCores / 10;
+  return Object.freeze({
+    Unit: unitNameForJobId(jobId),
+    Slice: c.slice,
+    Weight: name,
+    Units: units,
+    MemoryMax: formatMemoryBytes(memoryBytes),
+    MemoryMaxBytes: memoryBytes,
+    MemorySwapMax: MEMORY_SWAP_MAX,
+    OOMPolicy: OOM_POLICY,
+    CPUQuota: `${cpuQuotaPercent}%`,
+    CPUQuotaPercent: cpuQuotaPercent,
+    cpuMilliCores,
+    CPUWeight: c.sliceCpuWeight,
+  });
+}
+
+/**
+ * Build the `systemd-run --user` argv for a transient worker unit. The
+ * command is an argv array (never a shell string) and there is no mode that
+ * runs it bare.
+ */
+export function systemdRunArgv({ unitName, properties, command } = {}) {
+  if (!isNonEmptyString(unitName)) throw new TypeError("unitName must be a non-empty string");
+  if (
+    !Array.isArray(command) ||
+    command.length === 0 ||
+    command.some((part) => !isNonEmptyString(part))
+  ) {
+    throw new TypeError("command must be a non-empty array of non-empty strings");
+  }
+  if (!isObject(properties)) throw new TypeError("properties must be an object");
+  const argv = ["systemd-run", "--user", `--unit=${unitName}`];
+  if (isNonEmptyString(properties.Slice)) argv.push(`--slice=${properties.Slice}`);
+  for (const key of ["MemoryMax", "MemorySwapMax", "OOMPolicy", "CPUQuota", "CPUWeight"]) {
+    if (properties[key] !== undefined) argv.push("-p", `${key}=${properties[key]}`);
+  }
+  argv.push("--", ...command);
+  return argv;
+}
+
+// -- budget ledger -----------------------------------------------------------
+
+/**
+ * Reservation ledger for one host. The sum of live reservations is kept
+ * within the configured unit/memory budget and CPU budget; claims that do
+ * not fit are refused without mutating state. `residual()` and
+ * `capacitySnapshot()` advertise the remaining fit (the latter in the
+ * protocol capacity shape, so enrol/heartbeat can carry it directly).
+ */
+export class LinuxBudget {
+  #reservations = new Map();
+  #seq = 0;
+
+  constructor(config = {}) {
+    this.config = resolveLinuxBudgetConfig(config);
+  }
+
+  /** Check a weight against the residual fit without reserving. */
+  check(weight) {
+    const empty = {
+      units: null,
+      memoryBytes: null,
+      cpuMilliCores: null,
+      availableUnits: this.residual().availableUnits,
+      availableMemoryBytes: this.residual().availableMemoryBytes,
+      availableCpuMilliCores: this.residual().availableCpuMilliCores,
+    };
+    let normalized;
+    try {
+      normalized = normalizeWeight(weight);
+    } catch (error) {
+      return Object.freeze({ ok: false, errors: [error.message], weight: null, ...empty });
+    }
+    const { weight: name, units } = normalized;
+    const memoryBytes = units * this.config.unitMemoryBytes;
+    const cpuMilliCores = units * this.config.cpuMilliCoresPerUnit;
+    const residual = this.residual();
+    const errors = [];
+    if (units > residual.availableUnits) {
+      errors.push(
+        `insufficient units: ${name} claim needs ${units} unit(s), only ${residual.availableUnits} remain (reserved ${residual.reservedUnits} of ${residual.totalUnits})`,
+      );
+    }
+    if (memoryBytes > residual.availableMemoryBytes) {
+      errors.push(
+        `insufficient memory: ${name} claim needs ${memoryBytes} bytes, only ${residual.availableMemoryBytes} remain under the ${residual.totalMemoryBytes}-byte aggregate ceiling`,
+      );
+    }
+    if (
+      residual.availableCpuMilliCores !== null &&
+      cpuMilliCores > residual.availableCpuMilliCores
+    ) {
+      errors.push(
+        `insufficient CPU budget: ${name} claim needs ${cpuMilliCores}m CPU, only ${residual.availableCpuMilliCores}m remains of the ${residual.cpuBudgetMilliCores}m host-configured budget`,
+      );
+    }
+    return Object.freeze({
+      ok: errors.length === 0,
+      errors: Object.freeze(errors),
+      weight: name,
+      units,
+      memoryBytes,
+      cpuMilliCores,
+      availableUnits: residual.availableUnits,
+      availableMemoryBytes: residual.availableMemoryBytes,
+      availableCpuMilliCores: residual.availableCpuMilliCores,
+    });
+  }
+
+  /** Whether `weight` fits the residual unit, memory and CPU budgets. */
+  canFit(weight) {
+    return this.check(weight).ok;
+  }
+
+  /**
+   * Reserve `weight` for `jobId`. Throws TypeError — refusing the claim —
+   * when the job already holds a reservation or the claim does not fit.
+   * A refused claim never mutates the ledger.
+   */
+  reserve({ jobId, weight } = {}) {
+    if (!isNonEmptyString(jobId)) throw new TypeError("jobId must be a non-empty string");
+    if (this.#reservations.has(jobId)) {
+      throw new TypeError(`refused claim: job ${jobId} already holds a reservation`);
+    }
+    const fitting = this.check(weight);
+    if (!fitting.ok) {
+      throw new TypeError(
+        `refused claim for job ${jobId} (${fitting.weight ?? JSON.stringify(weight)}): ${fitting.errors.join("; ")}`,
+      );
+    }
+    this.#seq += 1;
+    const reservation = Object.freeze({
+      jobId,
+      weight: fitting.weight,
+      units: fitting.units,
+      memoryBytes: fitting.memoryBytes,
+      cpuMilliCores: fitting.cpuMilliCores,
+      unitName: unitNameForJobId(jobId),
+      seq: this.#seq,
+    });
+    this.#reservations.set(jobId, reservation);
+    return reservation;
+  }
+
+  /** Free a reservation (normal completion/stop). Returns it, or null. */
+  release(jobId) {
+    return this.#remove(jobId, "released");
+  }
+
+  /**
+   * Free only the OOM-affected job's reservation. Sibling reservations are
+   * untouched, so the freed units can be re-claimed immediately. Returns the
+   * freed reservation (with `reason: "oom"`), or null for an unknown job.
+   */
+  freeForOom(jobId) {
+    return this.#remove(jobId, "oom");
+  }
+
+  #remove(jobId, reason) {
+    const reservation = this.#reservations.get(jobId);
+    if (!reservation) return null;
+    this.#reservations.delete(jobId);
+    return Object.freeze({ ...reservation, reason });
+  }
+
+  has(jobId) {
+    return this.#reservations.has(jobId);
+  }
+
+  get(jobId) {
+    return this.#reservations.get(jobId) ?? null;
+  }
+
+  runningJobIds() {
+    return [...this.#reservations.keys()];
+  }
+
+  /** Residual fit snapshot: totals, reserved and available, per dimension. */
+  residual() {
+    let reservedUnits = 0;
+    let reservedCpuMilliCores = 0;
+    for (const r of this.#reservations.values()) {
+      reservedUnits += r.units;
+      reservedCpuMilliCores += r.cpuMilliCores;
+    }
+    const reservedMemoryBytes = reservedUnits * this.config.unitMemoryBytes;
+    return Object.freeze({
+      totalUnits: this.config.totalUnits,
+      reservedUnits,
+      availableUnits: this.config.totalUnits - reservedUnits,
+      totalMemoryBytes: this.config.aggregateMemoryBytes,
+      reservedMemoryBytes,
+      availableMemoryBytes: this.config.aggregateMemoryBytes - reservedMemoryBytes,
+      cpuBudgetMilliCores: this.config.cpuBudgetMilliCores,
+      reservedCpuMilliCores,
+      availableCpuMilliCores:
+        this.config.cpuBudgetMilliCores === null
+          ? null
+          : this.config.cpuBudgetMilliCores - reservedCpuMilliCores,
+      reservations: Object.freeze([...this.#reservations.values()]),
+    });
+  }
+
+  /**
+   * Protocol capacity plus residual fit: `totalWeight`/`availableWeight`
+   * satisfy validateCapacity, and `fits` says which named weights could be
+   * claimed right now (CPU-aware, not just unit-aware). `availableWeight`
+   * is the effective residual weight — bounded by both remaining units and
+   * remaining CPU capacity — so a frozen v1 consumer validating claims
+   * against `availableWeight` alone never accepts a claim this worker
+   * would refuse on CPU.
+   */
+  capacitySnapshot() {
+    const residual = this.residual();
+    const byCpu =
+      residual.availableCpuMilliCores === null
+        ? Infinity
+        : Math.floor(residual.availableCpuMilliCores / this.config.cpuMilliCoresPerUnit);
+    const effectiveAvailableWeight = Math.max(
+      0,
+      Math.min(residual.availableUnits, byCpu),
+    );
+    return Object.freeze({
+      totalWeight: residual.totalUnits,
+      availableWeight: effectiveAvailableWeight,
+      totalMemoryBytes: residual.totalMemoryBytes,
+      availableMemoryBytes: residual.availableMemoryBytes,
+      cpuBudgetMilliCores: residual.cpuBudgetMilliCores,
+      availableCpuMilliCores: residual.availableCpuMilliCores,
+      fits: Object.freeze({
+        light: this.canFit("light"),
+        standard: this.canFit("standard"),
+        heavy: this.canFit("heavy"),
+      }),
+    });
+  }
+}
+
+export function createLinuxBudget(config) {
+  return new LinuxBudget(config);
+}
+
+// -- transient unit launcher -------------------------------------------------
+
+async function runOnce(runner, argv) {
+  const outcome = await runner([...argv]);
+  if (!isObject(outcome)) {
+    throw new TypeError("runner must return an object like { code, stdout, stderr }");
+  }
+  if (!Number.isFinite(outcome.code)) {
+    throw new TypeError(
+      `invalid runner result for ${JSON.stringify(argv)}: exit code must be a finite number, got ${JSON.stringify(outcome.code ?? null)}`,
+    );
+  }
+  return {
+    code: outcome.code,
+    stdout: String(outcome.stdout ?? ""),
+    stderr: String(outcome.stderr ?? ""),
+  };
+}
+
+/**
+ * Launches worker jobs as transient systemd --user units through an injected
+ * runner. Launch order is fail-closed:
+ *
+ *   1. reserve against the budget (a refused claim starts nothing),
+ *   2. preflight `systemctl --user show <slice>` and require the slice to be
+ *      loaded with the configured low CPUWeight and aggregate MemoryMax,
+ *   3. `systemd-run` the command in the slice, then capture the unit's
+ *      properties with `systemctl show`.
+ *
+ * A pre-start failure (refused claim, failed preflight, failed
+ * `systemd-run`) releases the reservation and throws. A post-start failure
+ * (the unit started — or an indeterminate `systemd-run` outcome means it
+ * may have — but capturing its properties failed, or the captured
+ * properties do not match the requested isolation) first stops the
+ * unit and only then releases the reservation; if the stop also fails, the
+ * reservation is retained together with a recoverable handle (see
+ * `getHandle`) so the unit keeps accounting against the budget until a
+ * later `stop()` succeeds. There is deliberately no bare-process fallback:
+ * the command is only ever invoked as the payload of `systemd-run`.
+ */
+export class LinuxUnitLauncher {
+  #budget;
+  #runner;
+  #handles = new Map();
+
+  constructor({ budget, runner } = {}) {
+    if (!(budget instanceof LinuxBudget)) {
+      throw new TypeError("launcher requires a LinuxBudget from createLinuxBudget");
+    }
+    if (typeof runner !== "function") {
+      throw new TypeError("launcher requires an async runner(argv) function");
+    }
+    this.#budget = budget;
+    this.#runner = runner;
+  }
+
+  get budget() {
+    return this.#budget;
+  }
+
+  hasHandle(jobId) {
+    return this.#handles.has(jobId);
+  }
+
+  /**
+   * The live handle for `jobId`, or null. After a post-start launch failure
+   * whose cleanup stop also failed, this returns the retained recoverable
+   * handle: its `stop()` retries stopping the unit and frees the
+   * reservation only once the stop succeeds.
+   */
+  getHandle(jobId) {
+    return this.#handles.get(jobId) ?? null;
+  }
+
+  /** Prove the slice is loaded with the configured ceiling and CPU weight. */
+  async preflight() {
+    const { slice, sliceCpuWeight, aggregateMemoryBytes } = this.#budget.config;
+    const argv = [
+      "systemctl",
+      "--user",
+      "show",
+      slice,
+      "--property=LoadState,CPUWeight,MemoryMax",
+    ];
+    const outcome = await runOnce(this.#runner, argv);
+    const properties = parseSystemdProperties(outcome.stdout);
+    const errors = [];
+    if (outcome.code !== 0) {
+      errors.push(
+        `systemctl show ${slice} exited ${outcome.code}${outcome.stderr ? `: ${outcome.stderr.trim()}` : ""}`,
+      );
+    }
+    if (properties.LoadState !== "loaded") {
+      errors.push(`slice ${slice} LoadState is ${JSON.stringify(properties.LoadState ?? null)}, expected "loaded"`);
+    }
+    if (Number(properties.CPUWeight) !== sliceCpuWeight) {
+      errors.push(
+        `slice CPUWeight is ${JSON.stringify(properties.CPUWeight ?? null)}, expected ${sliceCpuWeight} (workers must yield CPU to control services)`,
+      );
+    }
+    if (parseSystemdMemoryBytes(properties.MemoryMax) !== aggregateMemoryBytes) {
+      errors.push(
+        `slice MemoryMax is ${JSON.stringify(properties.MemoryMax ?? null)}, expected ${formatMemoryBytes(aggregateMemoryBytes)} aggregate ceiling`,
+      );
+    }
+    if (errors.length > 0) {
+      throw new TypeError(`isolation preflight failed: ${errors.join("; ")}`);
+    }
+    return Object.freeze(properties);
+  }
+
+  /**
+   * Reserve, preflight and start `command` as a transient unit for `jobId`.
+   * Resolves to a frozen handle carrying the captured unit properties; the
+   * handle's `stop()` stops the unit and frees its reservation.
+   */
+  async launch({ jobId, weight, command } = {}) {
+    const properties = workerUnitProperties({ budget: this.#budget, jobId, weight });
+    const argv = systemdRunArgv({ unitName: properties.Unit, properties, command });
+    const reservation = this.#budget.reserve({ jobId, weight });
+    // True only once `systemd-run` has succeeded and the unit is running.
+    // From that point the reservation must not be released while the unit
+    // is still up: a replacement claim could then spend the same units and
+    // CPU a second time.
+    let started = false;
+    let sliceProperties = null;
+    try {
+      sliceProperties = await this.preflight();
+      let outcome;
+      try {
+        outcome = await runOnce(this.#runner, argv);
+      } catch (error) {
+        // An indeterminate systemd-run outcome (no finite exit code, or a
+        // throwing runner) may still have created the unit. Treat it as
+        // potentially started so the cleanup below stops it — or retains
+        // the reservation — instead of releasing under a live unit.
+        started = true;
+        throw error;
+      }
+      if (outcome.code !== 0) {
+        throw new TypeError(
+          `failed to start transient unit ${properties.Unit}: systemd-run exited ${outcome.code}${outcome.stderr ? `: ${outcome.stderr.trim()}` : ""}`,
+        );
+      }
+      started = true;
+      const captured = await this.#captureUnit(properties);
+      const handle = Object.freeze({
+        jobId,
+        unitName: properties.Unit,
+        weight: properties.Weight,
+        units: properties.Units,
+        memoryBytes: properties.MemoryMaxBytes,
+        cpuMilliCores: properties.cpuMilliCores,
+        reservation,
+        properties: captured,
+        sliceProperties,
+        stop: () => this.#stop(jobId),
+      });
+      this.#handles.set(jobId, handle);
+      return handle;
+    } catch (error) {
+      if (!started) {
+        // Nothing is running: roll back only this claim. Never retry bare.
+        this.#budget.release(jobId);
+        throw error;
+      }
+      // Post-start failure: the unit is running but the launch did not
+      // complete. Stop the unit first; release only once it is down.
+      const stopFailure = await this.#tryStopUnit(properties.Unit);
+      if (stopFailure === null) {
+        this.#budget.release(jobId);
+        throw error;
+      }
+      // The unit is still up, so its reservation stays on the books. Retain
+      // a recoverable handle whose stop() retries the stop and frees the
+      // reservation only on success. The thrown error carries the handle.
+      const handle = Object.freeze({
+        jobId,
+        unitName: properties.Unit,
+        weight: properties.Weight,
+        units: properties.Units,
+        memoryBytes: properties.MemoryMaxBytes,
+        cpuMilliCores: properties.cpuMilliCores,
+        reservation,
+        properties: Object.freeze({ ...properties }),
+        sliceProperties,
+        stop: () => this.#stop(jobId),
+      });
+      this.#handles.set(jobId, handle);
+      const retained = new TypeError(
+        `${error.message}; additionally failed to stop ${properties.Unit} (${stopFailure}); reservation retained and recoverable via getHandle(${JSON.stringify(jobId)}).stop()`,
+        { cause: error },
+      );
+      retained.handle = handle;
+      throw retained;
+    }
+  }
+
+  /**
+   * Free only the OOM-affected job's reservation and drop its handle.
+   * Sibling units and reservations are untouched. Returns the freed
+   * reservation, or null when the job holds none.
+   */
+  handleOom(jobId) {
+    const freed = this.#budget.freeForOom(jobId);
+    if (freed) this.#handles.delete(jobId);
+    return freed;
+  }
+
+  /**
+   * Best-effort stop used to clean up a started unit whose launch then
+   * failed. Returns null when the unit stopped, otherwise a failure
+   * description (nonzero exit or a throwing runner).
+   */
+  async #tryStopUnit(unitName) {
+    try {
+      const outcome = await runOnce(this.#runner, [
+        "systemctl",
+        "--user",
+        "stop",
+        unitName,
+      ]);
+      if (outcome.code === 0) return null;
+      return `systemctl stop exited ${outcome.code}${outcome.stderr ? `: ${outcome.stderr.trim()}` : ""}`;
+    } catch (stopError) {
+      return `systemctl stop threw: ${stopError?.message ?? String(stopError)}`;
+    }
+  }
+
+  async #captureUnit(expected) {
+    const unitName = expected.Unit;
+    const argv = [
+      "systemctl",
+      "--user",
+      "show",
+      unitName,
+      "--property=MemoryMax,MemorySwapMax,OOMPolicy,CPUWeight,CPUQuotaPerSecUSec,Slice",
+    ];
+    const outcome = await runOnce(this.#runner, argv);
+    if (outcome.code !== 0) {
+      throw new TypeError(
+        `failed to capture properties of ${unitName}: systemctl exited ${outcome.code}${outcome.stderr ? `: ${outcome.stderr.trim()}` : ""}`,
+      );
+    }
+    const captured = parseSystemdProperties(outcome.stdout);
+    const errors = capturedPropertyErrors(captured, expected);
+    if (errors.length > 0) {
+      throw new TypeError(
+        `captured properties of ${unitName} do not match the requested worker properties: ${errors.join("; ")}`,
+      );
+    }
+    return Object.freeze(captured);
+  }
+
+  async #stop(jobId) {
+    const handle = this.#handles.get(jobId);
+    if (!handle) return false;
+    const outcome = await runOnce(this.#runner, [
+      "systemctl",
+      "--user",
+      "stop",
+      handle.unitName,
+    ]);
+    if (outcome.code !== 0) {
+      throw new TypeError(
+        `failed to stop ${handle.unitName}: systemctl exited ${outcome.code}${outcome.stderr ? `: ${outcome.stderr.trim()}` : ""} (reservation kept)`,
+      );
+    }
+    this.#handles.delete(jobId);
+    this.#budget.release(jobId);
+    return true;
+  }
+}
+
+export function createLinuxUnitLauncher(options) {
+  return new LinuxUnitLauncher(options);
+}
