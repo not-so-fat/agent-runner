@@ -1,0 +1,253 @@
+// Focused Linux worker-budget checks for @not-so-fat/agent-runner/linux-budget.
+//
+// Three deterministic cases, doubles and virtual time only, no live service
+// calls: (1) captured transient-unit properties show per-weight MemoryMax,
+// MemorySwapMax=0, OOMPolicy=kill, low slice CPUWeight and the 4 GiB
+// aggregate ceiling, (2) a fifth unit or insufficient CPU refuses a claim
+// while residual fit is advertised, (3) a failed isolation preflight never
+// starts a bare process and OOM frees only the affected reservation.
+//
+// The fake runner simulates `systemctl --user show` / `systemd-run --user`:
+// it records every argv, stores the properties from `-p` flags, and reports
+// them back on `show`, which is what the launcher captures.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+import * as api from "../src/index.js";
+import * as budgetModule from "../src/linux-budget.js";
+
+const GiB = 1024 ** 3;
+const NOW = 1_700_000_000_000;
+const now = () => NOW;
+
+const {
+  WORKERS_SLICE,
+  WEIGHT_UNITS,
+  createLinuxBudget,
+  createLinuxUnitLauncher,
+  sliceUnitProperties,
+  workerUnitProperties,
+  systemdRunArgv,
+  unitsForWeight,
+  createNode,
+  validateCapacity,
+} = api;
+
+const lines = (props) => Object.entries(props).map(([k, v]) => `${k}=${v}`).join("\n") + "\n";
+
+function fakeSystemd({ sliceProps, failRun = false } = {}) {
+  const calls = [];
+  const units = new Map();
+  const slice = sliceProps ?? {
+    LoadState: "loaded",
+    CPUWeight: "10",
+    MemoryMax: "4G",
+    MemorySwapMax: "0",
+    OOMPolicy: "kill",
+  };
+  const runner = async (argv) => {
+    calls.push([...argv]);
+    if (argv[0] === "systemctl" && argv[2] === "show" && argv[3] === WORKERS_SLICE) {
+      return { code: 0, stdout: lines(slice), stderr: "" };
+    }
+    if (argv[0] === "systemd-run") {
+      if (failRun) return { code: 1, stdout: "", stderr: "unit failed" };
+      const unit = argv.find((a) => a.startsWith("--unit=")).slice("--unit=".length);
+      const props = { Slice: argv.find((a) => a.startsWith("--slice=")).slice("--slice=".length) };
+      argv.forEach((arg, i) => {
+        if (arg === "-p") {
+          const [key, value] = argv[i + 1].split("=");
+          props[key] = value;
+        }
+      });
+      units.set(unit, props);
+      return { code: 0, stdout: `Running as unit: ${unit}\n`, stderr: "" };
+    }
+    if (argv[0] === "systemctl" && argv[2] === "show" && units.has(argv[3])) {
+      return { code: 0, stdout: lines(units.get(argv[3])), stderr: "" };
+    }
+    if (argv[0] === "systemctl" && argv[2] === "stop") {
+      units.delete(argv[3]);
+      return { code: 0, stdout: "", stderr: "" };
+    }
+    return { code: 1, stdout: "", stderr: `unexpected argv: ${argv.join(" ")}` };
+  };
+  return { runner, calls, units };
+}
+
+test("captured unit properties show per-weight ceilings, no swap, OOM kill, low slice CPUWeight, 4 GiB aggregate", async () => {
+  assert.equal(api.createLinuxBudget, budgetModule.createLinuxBudget);
+  assert.deepEqual({ ...WEIGHT_UNITS }, { light: 1, standard: 2, heavy: 4 });
+  assert.equal(unitsForWeight("light"), 1);
+  assert.equal(unitsForWeight(2), 2);
+  assert.throws(() => unitsForWeight(3), /unknown worker weight/);
+
+  // Pure properties: slice carries the aggregate ceiling and yields CPU.
+  const budget = createLinuxBudget();
+  assert.equal(budget.config.totalUnits, 4);
+  assert.equal(budget.config.unitMemoryBytes, GiB);
+  assert.equal(budget.config.aggregateMemoryBytes, 4 * GiB);
+  const sliceProps = sliceUnitProperties(budget);
+  assert.equal(sliceProps.Slice, "agent-deck-workers.slice");
+  assert.equal(sliceProps.MemoryMax, "4G");
+  assert.equal(sliceProps.MemoryMaxBytes, 4 * GiB);
+  assert.equal(sliceProps.MemorySwapMax, 0);
+  assert.equal(sliceProps.OOMPolicy, "kill");
+  assert.equal(sliceProps.CPUWeight, 10);
+  assert.ok(sliceProps.CPUWeight < 100, "slice CPUWeight is below the systemd default");
+
+  for (const [weight, units] of [["light", 1], ["standard", 2], ["heavy", 4]]) {
+    const { runner, calls } = fakeSystemd();
+    const isolated = createLinuxBudget();
+    const launcher = createLinuxUnitLauncher({ budget: isolated, runner });
+    const command = ["worker-binary", "--job", `job-${weight}`];
+    const handle = await launcher.launch({ jobId: `job-${weight}`, weight, command });
+
+    // Captured (systemctl show) unit properties, per weight.
+    assert.equal(handle.properties.MemoryMax, `${units}G`, weight);
+    assert.equal(handle.properties.MemorySwapMax, "0", weight);
+    assert.equal(handle.properties.OOMPolicy, "kill", weight);
+    assert.equal(handle.properties.Slice, "agent-deck-workers.slice", weight);
+    assert.equal(handle.properties.CPUQuota, `${units * 100}%`, weight);
+    assert.equal(handle.unitName, `agent-deck-worker-job-${weight}.service`);
+    // Captured slice properties from preflight: low weight, 4 GiB ceiling.
+    assert.equal(handle.sliceProperties.CPUWeight, "10", weight);
+    assert.equal(handle.sliceProperties.MemoryMax, "4G", weight);
+
+    // The launch itself went through systemd-run --user in the slice.
+    const runArgv = calls.find((argv) => argv[0] === "systemd-run");
+    assert.deepEqual(runArgv.slice(0, 3), ["systemd-run", "--user", `--unit=${handle.unitName}`]);
+    assert.ok(runArgv.includes("--slice=agent-deck-workers.slice"));
+    assert.ok(runArgv.includes(`MemoryMax=${units}G`));
+    assert.ok(runArgv.includes("MemorySwapMax=0"));
+    assert.ok(runArgv.includes("OOMPolicy=kill"));
+    assert.deepEqual(runArgv.slice(runArgv.indexOf("--") + 1), command);
+
+    // Pure-property surface agrees with the captured fixture.
+    const pure = workerUnitProperties({ budget: isolated, jobId: `job-${weight}`, weight });
+    assert.equal(pure.MemoryMaxBytes, units * GiB);
+    assert.deepEqual(
+      systemdRunArgv({ unitName: pure.Unit, properties: pure, command }).slice(0, 3),
+      runArgv.slice(0, 3),
+    );
+
+    // Stopping frees the whole reservation again.
+    assert.equal(await handle.stop(), true);
+    assert.equal(isolated.residual().reservedUnits, 0);
+  }
+});
+
+test("a fifth unit or insufficient CPU refuses a claim; residual fit is advertised", () => {
+  // Memory/units boundary on the default 4-unit VPS budget.
+  const budget = createLinuxBudget();
+  budget.reserve({ jobId: "job-a", weight: "standard" }); // 2 units
+  budget.reserve({ jobId: "job-b", weight: "light" }); // 1 unit
+  budget.reserve({ jobId: "job-c", weight: 1 }); // 1 unit (numeric alias)
+  assert.equal(budget.residual().reservedUnits, 4);
+  assert.equal(budget.residual().availableMemoryBytes, 0);
+
+  // The fifth unit refuses, by check and by reserve, without mutating state.
+  const fifth = budget.check("light");
+  assert.equal(fifth.ok, false);
+  assert.match(fifth.errors.join("; "), /insufficient units/);
+  assert.throws(() => budget.reserve({ jobId: "job-d", weight: "light" }), /refused claim.*insufficient units/);
+  assert.throws(() => budget.reserve({ jobId: "job-a", weight: "light" }), /already holds a reservation/);
+  assert.equal(budget.residual().reservedUnits, 4);
+  assert.deepEqual(budget.runningJobIds(), ["job-a", "job-b", "job-c"]);
+  assert.deepEqual(budget.capacitySnapshot().fits, { light: false, standard: false, heavy: false });
+
+  // Releasing frees exactly that reservation for a new claim.
+  assert.equal(budget.release("job-b").units, 1);
+  assert.equal(budget.release("job-unknown"), null);
+  assert.equal(budget.check("light").ok, true);
+  budget.reserve({ jobId: "job-d", weight: "light" });
+  assert.equal(budget.residual().availableUnits, 0);
+
+  // CPU boundary: host config reserves 1 core for control services, leaving
+  // a 2000m worker CPU budget on a 3-core host. Units remain (2 of 4 used)
+  // but CPU is exhausted, so even a light claim refuses on CPU alone.
+  const cpuBudget = createLinuxBudget({ hostCpus: 3, controlReserveMilliCores: 1000 });
+  assert.equal(cpuBudget.config.cpuBudgetMilliCores, 2000);
+  assert.equal(cpuBudget.check("heavy").ok, false);
+  assert.match(cpuBudget.check("heavy").errors.join("; "), /insufficient CPU budget/);
+  cpuBudget.reserve({ jobId: "cpu-a", weight: "light" });
+  cpuBudget.reserve({ jobId: "cpu-b", weight: "light" });
+  const snapshot = cpuBudget.capacitySnapshot();
+  assert.equal(snapshot.availableWeight, 2, "units remain");
+  assert.equal(snapshot.availableCpuMilliCores, 0, "CPU does not");
+  assert.deepEqual(snapshot.fits, { light: false, standard: false, heavy: false });
+  const refused = cpuBudget.check("light");
+  assert.equal(refused.ok, false);
+  assert.match(refused.errors.join("; "), /insufficient CPU budget: light claim needs 1000m/);
+  assert.throws(() => cpuBudget.reserve({ jobId: "cpu-c", weight: "light" }), /refused claim.*insufficient CPU/);
+  assert.equal(cpuBudget.residual().reservedUnits, 2, "refusal mutated nothing");
+
+  // Residual fit rides the protocol capacity shape and the node heartbeat.
+  assert.deepEqual(validateCapacity(snapshot), { ok: true, errors: [] });
+  const node = createNode({ id: "node-1", now, budget: cpuBudget });
+  const heartbeat = node.heartbeat();
+  assert.equal(heartbeat.type, "node.heartbeat");
+  assert.deepEqual(validateCapacity(heartbeat.payload.capacity), { ok: true, errors: [] });
+  assert.equal(heartbeat.payload.capacity.availableWeight, 2);
+  assert.equal(heartbeat.payload.capacity.availableCpuMilliCores, 0);
+  assert.deepEqual(heartbeat.payload.capacity.fits, { light: false, standard: false, heavy: false });
+  assert.deepEqual(heartbeat.payload.runningJobIds, ["cpu-a", "cpu-b"]);
+  assert.equal(node.heartbeat().ts, NOW);
+});
+
+test("failed preflight never starts a bare process; OOM frees only the affected reservation", async () => {
+  const command = ["worker-binary", "--job", "job-x"];
+
+  // Slice not loaded with the configured properties: preflight fails closed.
+  const bad = fakeSystemd({
+    sliceProps: { LoadState: "not-found", CPUWeight: "100", MemoryMax: "infinity" },
+  });
+  const badBudget = createLinuxBudget();
+  const badLauncher = createLinuxUnitLauncher({ budget: badBudget, runner: bad.runner });
+  await assert.rejects(
+    badLauncher.launch({ jobId: "job-x", weight: "light", command }),
+    /isolation preflight failed.*LoadState/,
+  );
+  assert.ok(bad.calls.length > 0);
+  assert.ok(bad.calls.every((argv) => argv[0] === "systemctl"), "only preflight ran");
+  assert.ok(!bad.calls.some((argv) => argv[0] === "systemd-run"), "no unit started");
+  assert.ok(!bad.calls.some((argv) => argv[0] === command[0]), "command never ran bare");
+  assert.equal(badBudget.residual().reservedUnits, 0, "reservation rolled back");
+
+  // systemd-run itself failing also rolls back, still with no bare fallback.
+  const failing = fakeSystemd({ failRun: true });
+  const failingBudget = createLinuxBudget();
+  const failingLauncher = createLinuxUnitLauncher({ budget: failingBudget, runner: failing.runner });
+  await assert.rejects(
+    failingLauncher.launch({ jobId: "job-x", weight: "standard", command }),
+    /failed to start transient unit.*systemd-run exited 1/,
+  );
+  assert.ok(!failing.calls.some((argv) => argv[0] === command[0]), "command never ran bare");
+  assert.equal(failingBudget.residual().reservedUnits, 0);
+
+  // OOM frees only the affected reservation; siblings keep theirs.
+  const good = fakeSystemd();
+  const budget = createLinuxBudget();
+  const launcher = createLinuxUnitLauncher({ budget, runner: good.runner });
+  await launcher.launch({ jobId: "job-oom", weight: "standard", command });
+  await launcher.launch({ jobId: "job-keep", weight: "light", command });
+  assert.equal(budget.residual().reservedUnits, 3);
+
+  const freed = launcher.handleOom("job-oom");
+  assert.equal(freed.jobId, "job-oom");
+  assert.equal(freed.units, 2);
+  assert.equal(freed.reason, "oom");
+  assert.equal(budget.residual().reservedUnits, 1, "only the OOM job was freed");
+  assert.equal(budget.get("job-keep").units, 1, "sibling reservation intact");
+  assert.equal(launcher.hasHandle("job-keep"), true);
+  assert.equal(launcher.hasHandle("job-oom"), false);
+  assert.equal(launcher.handleOom("job-unknown"), null, "unknown OOM is a no-op");
+  assert.equal(budget.residual().reservedUnits, 1);
+
+  // The freed units fit a replacement immediately; the sum stays in budget.
+  await launcher.launch({ jobId: "job-replacement", weight: "standard", command });
+  assert.equal(budget.residual().reservedUnits, 3);
+  assert.equal(budget.residual().reservedMemoryBytes, 3 * GiB);
+  assert.ok(budget.residual().reservedMemoryBytes <= 4 * GiB);
+});
