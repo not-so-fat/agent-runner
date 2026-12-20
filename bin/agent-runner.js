@@ -10,6 +10,7 @@
 // authentication comes from AGENT_RUNNER_GRANT_REFERENCE /
 // AGENT_RUNNER_OWNER_ID (or --owner) and is never printed.
 
+import { execFile } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { GOLDEN_VECTORS, PROTOCOL_ID, PROTOCOL_VERSION } from "../src/protocol.js";
@@ -20,7 +21,7 @@ import { createJobDispatcher } from "../src/jobs.js";
 import { createPullNode } from "../src/leases.js";
 import { createLocalWorker } from "../src/node.js";
 import { createLaunchAdapter } from "../src/adapters.js";
-import { createLinuxBudget } from "../src/linux-budget.js";
+import { createLinuxBudget, createLinuxUnitLauncher } from "../src/linux-budget.js";
 
 const FIXTURE_NOW = 1_700_000_000_000;
 
@@ -58,6 +59,9 @@ Commands:
   drain             Drain a node (default node unless --node)
   mcp               Serve leader MCP tools as JSON-RPC lines on stdio
   node run-one      Run one local pull worker from claim through cleanup
+                    Production: --db <file> + already-enrolled --node/--credential
+                    claims queued work with the real adapter + unit launcher.
+                    --fixture: in-memory smoke fixture (golden job + fake CLI).
   dispatcher <verb> Operate a --db dispatcher file: enrol|claim|heartbeat|drain|undrain|status
 
 Submit options:
@@ -67,7 +71,7 @@ Submit options:
   --cursor <cursor>             Resume event reading from this cursor
   --wake-target <ref>           Opaque wake handle, passed through untouched
   --owner <id>                  Authenticated owner id (env AGENT_RUNNER_OWNER_ID)
-  --node <id>                   Node to drain
+  --node <id>                   Node to drain / run (default node-vps-1 for node run-one)
   --to <ownerId>                New owner for transfer
   --expected-owner <ownerId>    Expected current owner for transfer CAS
   --db <path>                   Dispatcher SQLite file (node/dispatcher commands)
@@ -179,13 +183,87 @@ function fixtureFakeCli(plan) {
   };
 }
 
+// Production runner for the unit launcher: execFile argv (never a shell
+// string), resolving the child's exit code/stdout/stderr like the injected
+// runners in tests. A missing/failing binary resolves as a nonzero code
+// with its error text, so preflight fails closed.
+function systemdRunner(argv) {
+  return new Promise((resolvePromise) => {
+    execFile(argv[0], argv.slice(1), { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+      const code = error ? (Number.isInteger(error.code) ? error.code : 1) : 0;
+      resolvePromise({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+    });
+  });
+}
+
 async function runNodeCommand(rest, flags) {
   const [sub] = rest;
   if (sub !== "run-one") throw new CliError("node command requires the run-one subcommand");
   const runtime = flags.runtime ?? "claude";
   const workspace = resolve(flags.workspace ?? process.cwd());
+
+  if (!flags.fixture) {
+    // Production VPS mode: consume one queued claim for an already-enrolled
+    // node from the --db dispatcher file, with the real launch adapter, a
+    // LinuxBudget + transient-unit launcher, and the heartbeat loop. No
+    // enrolment, no fixture job insertion — the claim must already exist.
+    if (!flags.db) {
+      throw new CliError(
+        "node run-one requires --db <dispatcher file> (or --fixture for the in-memory smoke fixture)",
+      );
+    }
+    const nodeId = flags.node ?? "node-vps-1";
+    const credential = flags.credential ?? process.env.AGENT_RUNNER_NODE_CREDENTIAL;
+    if (!credential) {
+      throw new CliError(
+        "node run-one requires --credential or AGENT_RUNNER_NODE_CREDENTIAL for the already-enrolled node",
+      );
+    }
+    const dispatcher = createJobDispatcher({ path: flags.db });
+    try {
+      const budget = createLinuxBudget();
+      const launcher = createLinuxUnitLauncher({ budget, runner: systemdRunner });
+      const pull = createPullNode({
+        dispatcher,
+        nodeId,
+        credential,
+        snapshot: () => ({
+          capacity: budget.capacitySnapshot(),
+          runningJobIds: budget.runningJobIds(),
+        }),
+      });
+      const adapter = createLaunchAdapter(runtime, { parentEnv: process.env });
+      const deckUrl = process.env.AGENT_DECK_URL;
+      const worker = createLocalWorker({
+        pullNode: pull,
+        adapter,
+        dispatcher,
+        budget,
+        launcher,
+        workspaces: [workspace],
+        deck: deckUrl ? { url: deckUrl } : undefined,
+        skillServers: deckUrl
+          ? [{ name: "agent-deck", command: process.env.AGENT_DECK_MCP_COMMAND ?? "agent-deck" }]
+          : [],
+        grantRef: (job) => job.grantRef ?? process.env.AGENT_RUNNER_GRANT_REFERENCE ?? undefined,
+      });
+      worker.start();
+      try {
+        const outcome = await worker.runNext();
+        print(outcome ?? { status: null, reason: "no claimable work" });
+        return outcome?.status === "completed" ? 0 : 1;
+      } finally {
+        worker.stop();
+      }
+    } finally {
+      dispatcher.close();
+    }
+  }
+
+  // --fixture smoke mode: in-memory dispatcher, golden job, fake CLI. This
+  // exercises the same worker wiring without any production claim.
   const nodeId = "node-vps-1";
-  const dispatcher = createJobDispatcher({ path: flags.db ?? ":memory:", now: () => FIXTURE_NOW });
+  const dispatcher = createJobDispatcher({ path: ":memory:", now: () => FIXTURE_NOW });
   try {
     const token = await dispatcher.createEnrolmentToken({ nodeId });
     const pull = createPullNode({

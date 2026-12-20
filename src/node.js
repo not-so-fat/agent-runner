@@ -8,9 +8,9 @@
 // CPU/RAM/slots, load, CLI login/account, capacity, running jobs) for
 // whichever fields were configured; unset fields are omitted.
 
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 
 import {
   createHeartbeatMessage,
@@ -163,11 +163,14 @@ export function createNode(options) {
 // LocalWorker: one local pull worker from claim through cleanup.
 //
 // A run claims outbound work through a PullNode (identity-bound heartbeat
-// and claim), resolves the job workspace (an authorized local root, else an
-// isolated per-run scratch directory), writes a per-run grant file beside
-// the scratch dir, reserves containment (LinuxBudget ledger, or a unit
-// launcher that reserves), and launches through a launch adapter with a
-// per-run LEXICON_ACTOR env identity. Parsed adapter events stream to the
+// and claim), resolves the job workspace (an authorized local root —
+// canonicalized so symlinks cannot escape it — else an isolated per-run
+// scratch directory), writes a per-run grant file beside the scratch dir,
+// reserves containment, and launches through a launch adapter with a
+// per-run LEXICON_ACTOR env identity. With a unit launcher the adapter's
+// single spawn runs inside the transient unit (the launcher's `done`
+// settles with the unit's exit); without one, a budget reservation stands
+// in for containment. Parsed adapter events stream to the
 // dispatcher as sequenced log events under the claim fence; a dispatcher
 // cancel (polled readback) or a local `cancel()` aborts the adapter run,
 // which terminates the child process tree. Events flush before cleanup,
@@ -208,9 +211,40 @@ export function budgetWeightFor(weight) {
 const TERMINAL_STATUSES = new Set(TERMINAL_JOB_STATUSES);
 const STALE_CODES = new Set(["already_terminal", "stale_fence"]);
 
+/**
+ * Canonical form of a path for containment checks: the longest existing
+ * prefix is resolved with `realpath` (so symlinks in it are followed to
+ * their real location) and the not-yet-existing suffix is re-appended.
+ * A dangling symlink in the existing prefix is followed via its link
+ * target instead of being treated as a plain missing name, so
+ * `<root>/link -> <outside>` can never pass as `<root>/link`. Purely
+ * lexical comparison would authorize exactly that escape.
+ */
+function canonicalPath(path) {
+  let current = resolve(path);
+  const suffix = [];
+  for (;;) {
+    try {
+      const real = realpathSync(current);
+      return suffix.length ? join(real, ...suffix.reverse()) : real;
+    } catch {
+      let linkStat = null;
+      try { linkStat = lstatSync(current); } catch { linkStat = null; }
+      if (linkStat?.isSymbolicLink()) {
+        const target = resolve(dirname(current), readlinkSync(current));
+        return canonicalPath(suffix.length ? join(target, ...[...suffix].reverse()) : target);
+      }
+      const parent = dirname(current);
+      if (parent === current) return resolve(path);
+      suffix.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
 function isAuthorizedWorkspace(candidate, roots) {
   if (typeof candidate !== "string" || candidate.length === 0) return false;
-  const target = resolve(candidate);
+  const target = canonicalPath(candidate);
   return roots.some((root) => target === root || target.startsWith(root + sep));
 }
 
@@ -260,7 +294,7 @@ export class LocalWorker {
     this.#dispatcher = dispatcher;
     this.#budget = budget;
     this.#launcher = launcher;
-    this.#workspaces = workspaces.map((root) => resolve(root));
+    this.#workspaces = workspaces.map((root) => canonicalPath(root));
     this.#scratchRoot = scratchRoot;
     this.#deck = deck;
     this.#skillServers = [...skillServers];
@@ -384,7 +418,9 @@ export class LocalWorker {
     const runDir = mkdtempSync(join(this.#scratchRoot, "agent-runner-run-"));
     const grantFile = join(runDir, "grant.json");
     const authorized = isAuthorizedWorkspace(job.workspace?.path, this.#workspaces);
-    const workspaceRoot = authorized ? resolve(job.workspace.path) : runDir;
+    // Run in the canonical path so spawn/mkdir cannot follow a symlink
+    // out of the authorized root after the check.
+    const workspaceRoot = authorized ? canonicalPath(job.workspace.path) : runDir;
     const actor = this.#actorForJob(job, claim);
     const grantRef = this.#grantRefFor(job);
     const weight = budgetWeightFor(job.weight);
@@ -460,19 +496,23 @@ export class LocalWorker {
           extraMcpServers: this.#skillServers.length ? [...this.#skillServers] : undefined,
           env: { [LEXICON_ACTOR_ENV]: actor },
         };
-        const plan = typeof this.#adapter.buildLaunch === "function"
-          ? this.#adapter.buildLaunch(spec)
-          : null;
-        if (this.#launcher) {
-          handle = await this.#launcher.launch({
-            jobId, weight, command: plan?.argv ?? [this.#adapter.binary ?? this.#adapter.runtime],
-          });
-          reservation = handle?.reservation ?? null;
-        } else if (this.#budget) {
+        // Validate the launch plan before any spawn/reservation. With a
+        // unit launcher, reservation + execution happen together inside
+        // the adapter run (see spawnViaLauncher below): the contained
+        // process IS the adapter process, launched exactly once.
+        if (typeof this.#adapter.buildLaunch === "function") this.#adapter.buildLaunch(spec);
+        if (!this.#launcher && this.#budget) {
           reservation = this.#budget.reserve({ jobId, weight });
         }
       } catch (error) {
         reason = `run setup failed: ${error?.message ?? String(error)}`;
+        // A failed unit launch may have started the unit and retained a
+        // recoverable handle (error.handle / launcher.getHandle): keep it
+        // so cleanup below retries the stop and frees the reservation
+        // instead of leaking a live unit behind a completed job.
+        try { handle = error?.handle ?? this.#launcher?.getHandle?.(jobId) ?? null; } catch { handle = null; }
+        if (handle?.reservation) reservation = handle.reservation;
+        if (handle?.unitName) outcome.unitName = handle.unitName;
       }
     }
     outcome.reservation = reservation;
@@ -510,11 +550,69 @@ export class LocalWorker {
         pollTimer?.unref?.();
       }
 
+      // Contained execution: when a unit launcher is configured, the
+      // adapter's single spawn goes through it. The launcher starts the
+      // plan (argv/cwd/env from the adapter-built plan) inside the
+      // transient unit and exposes `done` settling with the unit's exit;
+      // events/result/cancel therefore apply to the contained process —
+      // never to a second, bare launch. Abort stops the unit but still
+      // awaits `done`, so cleanup only starts after the tree is down.
+      const spawnViaLauncher = async (plan, helpers) => {
+        handle = await this.#launcher.launch({
+          jobId, weight,
+          command: plan.argv, plan, cwd: plan.cwd, env: plan.env,
+          wait: true, signal: controller.signal, helpers,
+        });
+        reservation = handle?.reservation ?? reservation;
+        outcome.reservation = reservation;
+        if (handle?.unitName) outcome.unitName = handle.unitName;
+        const donePromise = handle?.done
+          ?? (typeof handle?.wait === "function" ? handle.wait() : null);
+        if (!donePromise || typeof donePromise.then !== "function") {
+          throw new WorkerError(
+            "launcher_no_done",
+            `launcher for job ${jobId} returned no done/wait handle; contained execution cannot be awaited`,
+          );
+        }
+        const onAbortStop = () => {
+          Promise.resolve(handle.stop?.()).catch(() => {});
+        };
+        if (controller.signal.aborted) onAbortStop();
+        else controller.signal.addEventListener?.("abort", onAbortStop, { once: true });
+        try {
+          const res = await donePromise;
+          if (typeof res?.stderr === "string" && res.stderr) {
+            helpers.push?.(res.stderr, { stream: "stderr" });
+          }
+          const lines = res?.lines
+            ?? (typeof res?.stdout === "string" && res.stdout ? [res.stdout] : undefined);
+          return {
+            exitCode: Number.isInteger(res?.exitCode) ? res.exitCode : 1,
+            ...(lines !== undefined ? { lines } : {}),
+            ...(controller.signal.aborted ? { aborted: true } : {}),
+          };
+        } finally {
+          controller.signal.removeEventListener?.("abort", onAbortStop);
+        }
+      };
+
       let runError = null;
       try {
-        runResult = await this.#adapter.run(spec, { signal: controller.signal, onEvent: queueEvent });
+        runResult = await this.#adapter.run(spec, {
+          signal: controller.signal,
+          onEvent: queueEvent,
+          ...(this.#launcher ? { spawnFn: spawnViaLauncher } : {}),
+        });
       } catch (error) {
         runError = error;
+        // Same recoverable-handle discipline as setup: a contained launch
+        // that failed after starting its unit retains a handle cleanup
+        // must stop (and thereby free the reservation) before completion.
+        if (!handle) {
+          try { handle = error?.handle ?? this.#launcher?.getHandle?.(jobId) ?? null; } catch { handle = null; }
+          if (handle?.reservation) reservation = handle.reservation;
+          if (handle?.unitName) outcome.unitName = handle.unitName;
+        }
       } finally {
         if (pollTimer !== null) this.#clearIntervalFn(pollTimer);
       }
@@ -571,6 +669,11 @@ export class LocalWorker {
 
     // Cleanup, always before completion: stop/release the containment
     // unit, then remove the grant file and the per-run scratch directory.
+    if (!handle && this.#launcher) {
+      // Last resort: a retained recoverable handle for this job (failed
+      // launch whose stop is still due) must not be left live.
+      try { handle = this.#launcher.getHandle?.(jobId) ?? null; } catch { handle = null; }
+    }
     try {
       if (handle && typeof handle.stop === "function") await handle.stop();
       else if (this.#budget && reservation) this.#budget.release(jobId);
