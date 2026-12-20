@@ -5,13 +5,30 @@
 // correlated to requests by `payload.replyTo`. The client starts no timers
 // unless a request passes `timeoutMs`, and never opens sockets itself.
 
-import { createMessage } from "./protocol.js";
+import {
+  CONTRACT_VERSION,
+  MESSAGE_TYPES,
+  TERMINAL_JOB_STATUSES,
+  createAttemptCompletion,
+  createCursor,
+  encodeCursor,
+  parseCursor,
+  validateAttemptCompletion,
+  validateCapacity,
+  validateEvent,
+  validateGrant,
+  validateJob,
+  validateJobForGrant,
+  validateJobStatus,
+  createMessage,
+} from "./protocol.js";
 
 export class Client {
   #send;
   #now;
   #idGenerator;
   #pending = new Map();
+  #subscribers = new Set();
   #unsubscribe = null;
 
   constructor({ transport, send, onMessage, now = Date.now, idGenerator } = {}) {
@@ -88,7 +105,27 @@ export class Client {
     this.#receive(message);
   }
 
+  /**
+   * Subscribe to every inbound message (responses and streamed events).
+   * Returns an unsubscribe function. Subscriber errors are isolated so one
+   * bad handler cannot break response routing for the others.
+   */
+  subscribe(handler) {
+    if (typeof handler !== "function") {
+      throw new TypeError("subscriber must be a function");
+    }
+    this.#subscribers.add(handler);
+    return () => this.#subscribers.delete(handler);
+  }
+
   #receive(message) {
+    for (const handler of [...this.#subscribers]) {
+      try {
+        handler(message);
+      } catch {
+        // Isolated: a subscriber failure must not break reply routing.
+      }
+    }
     const replyTo = message?.payload?.replyTo;
     if (typeof replyTo !== "string") return;
     this.#pending.get(replyTo)?.resolve(message);
@@ -105,9 +142,474 @@ export class Client {
       entry.reject(new Error("client closed"));
     }
     this.#pending.clear();
+    this.#subscribers.clear();
   }
 }
 
 export function createClient(options) {
   return new Client(options);
+}
+
+// ---------------------------------------------------------------------------
+// Typed submit client: submit/status/list/wait/cancel/resume/capacity/drain
+// plus the Dealer stream and completion primitives, all over one injected
+// transport and one authenticated owner.
+//
+// Owner authentication: the client is constructed with an authenticated
+// `ownerId` and either a v1 `grant` object or an opaque `authReference`
+// bound to a `grantId`. The credential is sent only inside the request
+// envelope (`payload.auth`) and is never included in results or error
+// messages. `wakeTarget` is an opaque caller-owned handle (string or
+// object) passed through to the service untouched; this library never
+// parses, dereferences or prints it beyond echoing the caller's own value
+// back in submit/status results.
+// ---------------------------------------------------------------------------
+
+/** Wire types used by the typed submit client. */
+export const SUBMIT_TYPES = Object.freeze({
+  SUBMIT: MESSAGE_TYPES.JOB_REQUEST,
+  STATUS: "job.status",
+  LIST: "job.list",
+  CANCEL: "job.cancel",
+  RESUME: "job.resume",
+  EVENTS_READ: "events.read",
+  CAPACITY: "job.capacity",
+  DRAIN: "node.drain",
+  COMPLETE_ATTEMPT: MESSAGE_TYPES.ATTEMPT_COMPLETE,
+});
+
+/** Base error for typed submit operations. Carries a stable `code`. */
+export class SubmitError extends Error {
+  constructor(message, { code = "submit_error", jobId } = {}) {
+    super(message);
+    this.name = new.target.name;
+    this.code = code;
+    if (jobId !== undefined) this.jobId = jobId;
+  }
+}
+
+/** Owner authentication failed locally or was rejected by the service. */
+export class OwnerAuthError extends SubmitError {
+  constructor(message = "owner authentication failed", options = {}) {
+    super(message, { code: "owner_unauthorized", ...options });
+  }
+}
+
+/** The node/session a job would resume on is unavailable. */
+export class ResumeUnavailableError extends SubmitError {
+  constructor(message, { jobId, resumeAffinity } = {}) {
+    super(message, { code: "resume_node_unavailable", jobId });
+    if (resumeAffinity !== undefined) this.resumeAffinity = resumeAffinity;
+  }
+}
+
+/** The referenced job does not exist on the service. */
+export class JobNotFoundError extends SubmitError {
+  constructor(message, { jobId } = {}) {
+    super(message, { code: "job_not_found", jobId });
+  }
+}
+
+const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+const isNonEmptyString = (v) => typeof v === "string" && v.length > 0;
+
+function normalizeCursor(cursor, { jobId } = {}) {
+  if (cursor === undefined || cursor === null) {
+    return createCursor({ jobId, afterSeq: 0 });
+  }
+  const parsed = typeof cursor === "string" ? parseCursor(cursor) : cursor;
+  const errors = [];
+  if (!isNonEmptyString(parsed?.jobId)) errors.push("cursor jobId must be a non-empty string");
+  if (!Number.isInteger(parsed?.afterSeq) || parsed.afterSeq < 0) {
+    errors.push("cursor afterSeq must be a non-negative integer");
+  }
+  if (jobId !== undefined && parsed?.jobId !== jobId) {
+    errors.push("cursor jobId must match the requested jobId");
+  }
+  if (errors.length > 0) {
+    throw new TypeError(`invalid cursor: ${errors.join("; ")}`);
+  }
+  return createCursor({ jobId: parsed.jobId, afterSeq: parsed.afterSeq });
+}
+
+function cursorFor(jobId, seq) {
+  return encodeCursor(createCursor({ jobId, afterSeq: Number.isInteger(seq) && seq > 0 ? seq : 0 }));
+}
+
+function checkedEvent(event) {
+  const check = validateEvent(event);
+  if (!check.ok) {
+    throw new SubmitError(`invalid event in stream: ${check.errors.join("; ")}`, {
+      code: "invalid_event",
+      jobId: event?.jobId,
+    });
+  }
+  return event;
+}
+
+function terminalResultOf(event) {
+  return {
+    jobId: event.jobId,
+    runId: event.jobId,
+    status: event.payload.status,
+    reason: event.payload.reason ?? null,
+    seq: event.seq,
+    cursor: cursorFor(event.jobId, event.seq),
+    event,
+  };
+}
+
+/**
+ * Typed submit client over a common injected transport.
+ *
+ * Construct with `{ transport, ownerId, grant }` for a full v1 grant, or
+ * `{ transport, ownerId, grantId, authReference }` for an opaque credential
+ * bound to a grant id. A `Client` instance may be supplied instead of a
+ * transport (`{ client, ... }`). The underlying generic client is exposed
+ * as `.client` for callers that also need raw request/response access.
+ */
+export class SubmitClient {
+  #client;
+  #now;
+  #ownerId;
+  #grantId;
+  #authReference;
+  #grant;
+
+  constructor({ client, transport, send, onMessage, ownerId, grant, grantId, authReference, now = Date.now, idGenerator } = {}) {
+    this.#client = client ?? new Client({ transport, send, onMessage, now, idGenerator });
+    this.#now = now;
+    this.#grant = grant ?? null;
+    if (grant) {
+      this.#ownerId = ownerId ?? grant.subject?.id;
+      this.#grantId = grantId ?? grant.id;
+      this.#authReference = authReference ?? grant.reference;
+    } else {
+      this.#ownerId = ownerId;
+      this.#grantId = grantId;
+      this.#authReference = authReference;
+    }
+    Object.defineProperty(this, "client", { value: this.#client, enumerable: true });
+  }
+
+  #auth() {
+    if (!isNonEmptyString(this.#ownerId)) {
+      throw new OwnerAuthError("owner authentication required: no authenticated ownerId");
+    }
+    const auth = { ownerId: this.#ownerId };
+    if (this.#grantId !== undefined) auth.grantId = this.#grantId;
+    if (this.#authReference !== undefined) auth.reference = this.#authReference;
+    return auth;
+  }
+
+  #assertGrantCurrent() {
+    if (!isObject(this.#grant)) return;
+    const check = validateGrant(this.#grant, { now: this.#now });
+    if (!check.ok) {
+      throw new OwnerAuthError(`owner grant rejected: ${check.errors.join("; ")}`);
+    }
+    if (this.#grant.subject?.id !== this.#ownerId) {
+      throw new OwnerAuthError("owner grant subject does not match the authenticated owner");
+    }
+  }
+
+  async #request(type, payload, { timeoutMs = 0 } = {}) {
+    const response = await this.#client.request(type, payload, { timeoutMs });
+    const p = response.payload ?? {};
+    const error = isObject(p.error) ? p.error : null;
+    const code = error?.code ?? p.code;
+    if (error || code || typeof p.error === "string") {
+      const message = error?.message ?? (typeof p.error === "string" ? p.error : `service error (${code})`);
+      const jobId = p.jobId ?? payload.jobId;
+      if (code === "owner_unauthorized") throw new OwnerAuthError(message, { jobId });
+      if (code === "resume_node_unavailable") {
+        throw new ResumeUnavailableError(message, { jobId, resumeAffinity: p.resumeAffinity ?? error?.resumeAffinity });
+      }
+      if (code === "job_not_found") throw new JobNotFoundError(message, { jobId });
+      throw new SubmitError(message, { code: code ?? "service_error", jobId });
+    }
+    return p;
+  }
+
+  #snapshotResult(snapshot) {
+    const check = validateJobStatus(snapshot);
+    if (!check.ok) {
+      throw new SubmitError(`invalid job status snapshot: ${check.errors.join("; ")}`, {
+        code: "invalid_status",
+        jobId: snapshot?.jobId,
+      });
+    }
+    const result = {
+      jobId: snapshot.jobId,
+      runId: snapshot.jobId,
+      status: snapshot.status,
+      reason: snapshot.reason ?? null,
+      seq: snapshot.seq,
+      cursor: cursorFor(snapshot.jobId, snapshot.seq),
+    };
+    if (snapshot.wakeTarget !== undefined) result.wakeTarget = snapshot.wakeTarget;
+    return result;
+  }
+
+  /** Current status snapshot for one job. */
+  async status(jobId, { timeoutMs = 0 } = {}) {
+    if (!isNonEmptyString(jobId)) throw new TypeError("jobId must be a non-empty string");
+    const auth = this.#auth();
+    this.#assertGrantCurrent();
+    const p = await this.#request(SUBMIT_TYPES.STATUS, { jobId, auth }, { timeoutMs });
+    return this.#snapshotResult(p.status ?? p);
+  }
+
+  /** Status snapshots for every job visible to the authenticated owner. */
+  async list({ timeoutMs = 0 } = {}) {
+    const auth = this.#auth();
+    this.#assertGrantCurrent();
+    const p = await this.#request(SUBMIT_TYPES.LIST, { auth }, { timeoutMs });
+    if (!Array.isArray(p.jobs)) {
+      throw new SubmitError("invalid job list: jobs must be an array", { code: "invalid_status" });
+    }
+    return p.jobs.map((snapshot) => this.#snapshotResult(snapshot));
+  }
+
+  /**
+   * Cancel a job. Resolves with the terminal result actually reached
+   * (`{ jobId, runId, status: "canceled", reason, seq, cursor, event }`),
+   * or with the pre-existing terminal result when the job already finished.
+   */
+  async cancel(jobId, { timeoutMs = 0 } = {}) {
+    if (!isNonEmptyString(jobId)) throw new TypeError("jobId must be a non-empty string");
+    const auth = this.#auth();
+    this.#assertGrantCurrent();
+    const p = await this.#request(SUBMIT_TYPES.CANCEL, { jobId, auth }, { timeoutMs });
+    if (p.event) return terminalResultOf(checkedEvent(p.event));
+    return this.#snapshotResult(p.status ?? p);
+  }
+
+  /**
+   * Resume event reading from a cursor: resolves with the events after the
+   * cursor, the next cursor and the current status snapshot. Rejects with
+   * ResumeUnavailableError when the job's resume node/session is unavailable.
+   */
+  async resume(jobId, { cursor, wakeTarget, timeoutMs = 0 } = {}) {
+    if (!isNonEmptyString(jobId)) throw new TypeError("jobId must be a non-empty string");
+    const auth = this.#auth();
+    this.#assertGrantCurrent();
+    const from = normalizeCursor(cursor, { jobId });
+    const payload = { jobId, cursor: from, auth };
+    if (wakeTarget !== undefined) payload.wakeTarget = structuredClone(wakeTarget);
+    const p = await this.#request(SUBMIT_TYPES.RESUME, payload, { timeoutMs });
+    const events = (p.events ?? []).map((event) => checkedEvent(event));
+    const lastSeq = events.at(-1)?.seq ?? from.afterSeq;
+    return {
+      jobId,
+      runId: jobId,
+      events,
+      cursor: cursorFor(jobId, p.afterSeq ?? lastSeq),
+      status: p.status ? this.#snapshotResult(p.status) : undefined,
+    };
+  }
+
+  /** Aggregate capacity snapshot across enrolled nodes. */
+  async capacity({ timeoutMs = 0 } = {}) {
+    const auth = this.#auth();
+    this.#assertGrantCurrent();
+    const p = await this.#request(SUBMIT_TYPES.CAPACITY, { auth }, { timeoutMs });
+    const check = validateCapacity(p.capacity);
+    if (!check.ok) {
+      throw new SubmitError(`invalid capacity snapshot: ${check.errors.join("; ")}`, { code: "invalid_capacity" });
+    }
+    return { capacity: p.capacity, nodes: p.nodes ?? [] };
+  }
+
+  /** Drain a node (or the default node): stop admission, report capacity. */
+  async drain({ nodeId, timeoutMs = 0 } = {}) {
+    const auth = this.#auth();
+    this.#assertGrantCurrent();
+    const payload = { auth };
+    if (nodeId !== undefined) payload.nodeId = nodeId;
+    const p = await this.#request(SUBMIT_TYPES.DRAIN, payload, { timeoutMs });
+    const check = validateCapacity(p.capacity);
+    if (!check.ok) {
+      throw new SubmitError(`invalid capacity snapshot: ${check.errors.join("; ")}`, { code: "invalid_capacity" });
+    }
+    return {
+      drained: p.drained ?? true,
+      nodeId: p.nodeId ?? nodeId ?? null,
+      runningJobIds: p.runningJobIds ?? [],
+      capacity: p.capacity,
+    };
+  }
+
+  /**
+   * Collect events for one job until its terminal event arrives.
+   *
+   * Subscribes to streamed events first, then issues exactly one
+   * `events.read` replay request from the cursor — it never polls status.
+   * Live events and replayed events are deduplicated by seq and delivered
+   * to `onEvent` in ascending seq order as they are first seen.
+   */
+  async #collect(jobId, { cursor, onEvent, signal, timeoutMs = 0 } = {}) {
+    const auth = this.#auth();
+    this.#assertGrantCurrent();
+    const from = normalizeCursor(cursor, { jobId });
+    if (signal?.aborted) throw signal.reason ?? new Error("operation aborted");
+    const seen = new Map();
+    let nextSeq = from.afterSeq + 1;
+    let terminal = null;
+    let failure = null;
+    let wake = () => {};
+    let changed = new Promise((resolve) => { wake = resolve; });
+    const rearm = () => { changed = new Promise((resolve) => { wake = resolve; }); };
+    const deliver = (event) => {
+      let checked;
+      try {
+        checked = checkedEvent(event);
+      } catch (error) {
+        failure = failure ?? error;
+        wake();
+        return;
+      }
+      if (checked.jobId !== jobId || seen.has(checked.seq) || checked.seq <= from.afterSeq) return;
+      seen.set(checked.seq, checked);
+      if (checked.kind === "terminal" && TERMINAL_JOB_STATUSES.includes(checked.payload?.status)) {
+        terminal = checked;
+      }
+      // Deliver in ascending seq order: live events can arrive ahead of
+      // the replay response, so buffer until the next expected seq lands.
+      while (seen.has(nextSeq)) {
+        const ordered = seen.get(nextSeq);
+        nextSeq += 1;
+        try {
+          onEvent?.(ordered);
+        } catch (error) {
+          failure = failure ?? error;
+          break;
+        }
+      }
+      wake();
+    };
+    const unsubscribe = this.#client.subscribe((message) => {
+      const event = message?.payload;
+      if (event && event.jobId === jobId && typeof event.kind === "string" && Number.isInteger(event.seq)) {
+        deliver(event);
+      }
+    });
+    const onAbort = () => wake();
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+    try {
+      const p = await this.#request(
+        SUBMIT_TYPES.EVENTS_READ,
+        { jobId, cursor: from, auth },
+        { timeoutMs },
+      );
+      for (const event of p.events ?? []) deliver(event);
+      // Block on streamed events until the terminal one arrives. Each
+      // delivery re-arms `changed` before waking waiters, so no polling
+      // timer or busy loop is involved.
+      while (!terminal && !failure && !signal?.aborted) {
+        rearm();
+        // eslint-disable-next-line no-await-in-loop
+        await changed;
+      }
+    } finally {
+      signal?.removeEventListener?.("abort", onAbort);
+      unsubscribe();
+    }
+    if (failure) throw failure;
+    if (signal?.aborted) throw signal.reason ?? new Error("operation aborted");
+    const events = [...seen.values()].sort((a, b) => a.seq - b.seq);
+    return { events, terminal, cursor: cursorFor(jobId, terminal?.seq ?? from.afterSeq) };
+  }
+
+  /**
+   * Block until the job reaches a terminal status, without polling.
+   * Resolves with the terminal result `{ jobId, runId, status, reason,
+   * seq, cursor, event }`. `onEvent` observes each event as it streams.
+   */
+  async wait(jobId, options = {}) {
+    if (!isNonEmptyString(jobId)) throw new TypeError("jobId must be a non-empty string");
+    const { terminal } = await this.#collect(jobId, options);
+    return terminalResultOf(terminal);
+  }
+
+  /**
+   * Dealer stream primitive: stream a job's sequenced events from a cursor
+   * (replay first, then live) until the terminal event. Resolves with
+   * `{ jobId, runId, events, terminal, cursor }` where `terminal` is the
+   * terminal event.
+   */
+  async stream(jobId, options = {}) {
+    if (!isNonEmptyString(jobId)) throw new TypeError("jobId must be a non-empty string");
+    const { events, terminal, cursor } = await this.#collect(jobId, options);
+    return { jobId, runId: jobId, events, terminal, cursor };
+  }
+
+  /**
+   * Dealer completion primitive: publish an attempt completion. The
+   * completion is validated against its submit and, when `lease` is given,
+   * the current lease fence before sending. Resolves with the terminal
+   * result the completion produced.
+   */
+  async completeAttempt(fields, { submit, lease, timeoutMs = 0 } = {}) {
+    const auth = this.#auth();
+    this.#assertGrantCurrent();
+    const completion = createAttemptCompletion(fields, submit, { now: this.#now, lease });
+    const check = validateAttemptCompletion(completion, submit, { lease, now: this.#now });
+    if (!check.ok) throw new TypeError(`invalid attempt completion: ${check.errors.join("; ")}`);
+    const p = await this.#request(
+      SUBMIT_TYPES.COMPLETE_ATTEMPT,
+      { completion: structuredClone(completion), auth },
+      { timeoutMs },
+    );
+    if (p.event) return terminalResultOf(checkedEvent(p.event));
+    return this.#snapshotResult(p.status ?? p);
+  }
+
+  /**
+   * Submit a v1 job. Resolves with the queued acknowledgement:
+   * `{ jobId, runId, status: "queued", reason, seq, cursor, wakeTarget? }`.
+   * Re-submitting the same idempotency key returns the same run. Throws
+   * TypeError for a malformed job and OwnerAuthError when the authenticated
+   * owner/grant does not authorize the job.
+   */
+  async submit(job, { wakeTarget, timeoutMs = 0 } = {}) {
+    const auth = this.#auth();
+    const check = validateJob(job);
+    if (!check.ok) throw new TypeError(`invalid job: ${check.errors.join("; ")}`);
+    if (job.owner?.id !== this.#ownerId) {
+      throw new OwnerAuthError("authenticated owner does not match job owner");
+    }
+    if (isObject(this.#grant)) {
+      const forGrant = validateJobForGrant(job, this.#grant, { now: this.#now });
+      if (!forGrant.ok) {
+        throw new OwnerAuthError(`owner grant does not authorize job: ${forGrant.errors.join("; ")}`);
+      }
+    } else if (this.#grantId !== undefined && job.grantId !== this.#grantId) {
+      throw new OwnerAuthError("authenticated grant does not match job grantId");
+    }
+    if (wakeTarget !== undefined && !(isNonEmptyString(wakeTarget) || isObject(wakeTarget) || Array.isArray(wakeTarget))) {
+      throw new TypeError("wakeTarget must be a non-empty string or an opaque object when present");
+    }
+    const payload = { job: structuredClone(job), auth };
+    if (wakeTarget !== undefined) payload.wakeTarget = structuredClone(wakeTarget);
+    const p = await this.#request(SUBMIT_TYPES.SUBMIT, payload, { timeoutMs });
+    const result = this.#snapshotResult({
+      contractVersion: CONTRACT_VERSION,
+      jobId: p.jobId ?? job.id,
+      status: p.status ?? "queued",
+      reason: p.reason ?? null,
+      seq: p.seq ?? 1,
+      ts: p.ts ?? this.#now(),
+      wakeTarget: p.wakeTarget ?? wakeTarget ?? job.callback?.ref,
+    });
+    return result;
+  }
+
+  close() {
+    this.#client.close();
+  }
+}
+
+export function createSubmitClient(options) {
+  return new SubmitClient(options);
 }
