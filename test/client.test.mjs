@@ -15,6 +15,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -39,6 +41,7 @@ const {
   encodeCursor,
   parseCursor,
   validateCapacity,
+  createLeaderGrant,
 } = api;
 
 const clone = (value) => structuredClone(value);
@@ -600,4 +603,102 @@ test("status/list/capacity/drain and Dealer stream/completion share one transpor
 
   client.close();
   roClient.close();
+});
+
+test("leader grant: configured leader submits as itself; unknown leader cannot reuse its grant", async () => {
+  // Provisioning contract: one distinct grant per configured leader,
+  // subject leader:<name>, limited to the existing edit capability.
+  const leaderGrant = createLeaderGrant("alice", {
+    reference: "grant-ref-leader-alice-edit-1",
+    issuedAt: NOW,
+    expiresAt: NOW + 3_600_000,
+    now,
+  });
+  assert.equal(leaderGrant.id, "grant-leader-alice-edit-1");
+  assert.deepEqual(leaderGrant.subject, { kind: "leader", id: "leader:alice" });
+  assert.deepEqual(leaderGrant.scopes, ["job.edit"]);
+  assert.equal(api.leaderOwnerId("alice"), "leader:alice");
+  assert.equal(api.leaderGrantId("alice"), "grant-leader-alice-edit-1");
+  assert.throws(() => createLeaderGrant("alice"), /invalid leader grant/);
+  assert.throws(() => createLeaderGrant("bad/name", { reference: "ref-1", now }), /invalid leader/);
+
+  // Runner recognition: the provisioned grant is seeded into the fixture
+  // transport, which authenticates submits through the same
+  // subject/reference/scope check as the golden deck grants.
+  const fx = createFixtureTransport({ now, additionalGrants: [leaderGrant] });
+  const leaderJob = {
+    ...clone(v.deckEditJob),
+    id: "job-leader-alice-1",
+    idempotencyKey: "idem-leader-alice-1",
+    owner: { kind: "leader", id: "leader:alice" },
+    grantId: leaderGrant.id,
+  };
+
+  // Positive: with its matching grant, the configured leader submits
+  // successfully and the accepted job retains the leader identity.
+  const leaderClient = createSubmitClient({ transport: fx, now, grant: clone(leaderGrant) });
+  const ack = await leaderClient.submit(leaderJob);
+  assert.equal(ack.status, "queued");
+  assert.equal(ack.runId, leaderJob.id);
+  const stored = fx.jobs().find((job) => job.id === leaderJob.id);
+  assert.deepEqual(stored.owner, { kind: "leader", id: "leader:alice" });
+  assert.equal(stored.grantId, leaderGrant.id);
+  assert.equal(stored.deckId, v.deckEditJob.deckId, "leader job targets the existing deck");
+  leaderClient.close();
+
+  // Negative: the same valid grant credentials presented by an unknown
+  // leader fail owner_unauthorized at the Runner and queue no job.
+  const jobsBefore = fx.jobCount;
+  const impostor = createSubmitClient({
+    transport: fx,
+    now,
+    ownerId: "leader:mallory",
+    grantId: leaderGrant.id,
+    authReference: leaderGrant.reference,
+  });
+  const malloryJob = {
+    ...leaderJob,
+    id: "job-leader-mallory-1",
+    idempotencyKey: "idem-leader-mallory-1",
+    owner: { kind: "leader", id: "leader:mallory" },
+  };
+  await assert.rejects(impostor.submit(malloryJob), (error) => {
+    assert.ok(error instanceof OwnerAuthError);
+    assert.equal(error.code, "owner_unauthorized");
+    assert.ok(!error.message.includes(leaderGrant.reference));
+    return true;
+  });
+  assert.equal(fx.jobCount, jobsBefore, "unknown leader queued no job");
+  assert.equal(fx.jobs().some((job) => job.id === malloryJob.id), false);
+  impostor.close();
+  await fx.close();
+
+  // CLI selection: --owner leader:<name> selects the configured leader's
+  // grant (AGENT_RUNNER_LEADERS), and an unconfigured leader name fails
+  // owner_unauthorized without minting a grant from the supplied name.
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-leader-"));
+  try {
+    const jobPath = join(dir, "leader-job.json");
+    writeFileSync(jobPath, JSON.stringify(leaderJob));
+    const cliReference = "leader-cli-provisioned-reference";
+    const cliOk = runCli(
+      ["submit", "--fixture", "--owner", "leader:alice", "--job", jobPath],
+      { env: { AGENT_RUNNER_LEADERS: "alice", AGENT_RUNNER_GRANT_REFERENCE: cliReference } },
+    );
+    assert.equal(cliOk.status, 0, cliOk.stderr);
+    const cliAck = JSON.parse(cliOk.stdout.trim().split("\n")[0]);
+    assert.equal(cliAck.runId, leaderJob.id);
+    assert.equal(cliAck.status, "queued");
+    assert.ok(!`${cliOk.stdout}\n${cliOk.stderr}`.includes(cliReference));
+
+    const cliBad = runCli(
+      ["submit", "--fixture", "--owner", "leader:mallory", "--job", jobPath],
+      { env: { AGENT_RUNNER_LEADERS: "alice", AGENT_RUNNER_GRANT_REFERENCE: cliReference } },
+    );
+    assert.equal(cliBad.status, 1);
+    assert.equal(JSON.parse(cliBad.stderr.trim()).error.code, "owner_unauthorized");
+    assert.ok(!`${cliBad.stdout}\n${cliBad.stderr}`.includes(cliReference));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
