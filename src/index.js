@@ -103,7 +103,23 @@ export {
   OwnerConflictError,
   SUBMIT_TYPES,
 } from "./client.js";
-export { FixtureTransport, createFixtureTransport } from "./fixture.js";
+export { FixtureTransport, createFixtureTransport, createFleetFixtureSnapshot } from "./fixture.js";
+export {
+  FLEET_STALE_AFTER_MS,
+  FLEET_HEALTH_TYPES,
+  FLEET_NODE_HEALTH,
+  buildFleetSnapshot,
+  validateFleetSnapshot,
+  validateFleetHealthEvent,
+  fleetNodeHealth,
+  fleetIncidentKey,
+  fleetIncidentConditions,
+  createFleetCursor,
+  encodeFleetCursor,
+  parseFleetCursor,
+  FleetHealthLog,
+  createFleetHealthLog,
+} from "./fleet.js";
 export {
   MCP_PROTOCOL_VERSION,
   MCP_TOOLS,

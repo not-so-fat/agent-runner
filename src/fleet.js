@@ -1,0 +1,746 @@
+// Fleet snapshots and deduplicated health events.
+//
+// `buildFleetSnapshot` projects enrolled nodes, running/queued jobs and
+// per-account quota into one operator-readable snapshot. The projection is
+// deliberately narrow: job prompts, wake targets, grant references,
+// fencing tokens and node credentials are never copied into it — only ids,
+// statuses, reasons, weights and quota numbers cross this boundary, so a
+// snapshot can be shown for a whole fleet without leaking another owner's
+// prompt or any service secret. Accounts are keyed by (client, account)
+// and counted once globally: the same account projected per node, or the
+// same job projected twice, never double-counts usage.
+//
+// Health transitions are published from a deduplicated incident log.
+// `FleetHealthLog` (and the durable dispatcher log built on the same
+// condition helper) emits one event per incident for a lost node, an
+// expired CLI login and a newly capped account: repeating the observation
+// while the condition holds — a repeated expiry sweep, a repeated failed
+// heartbeat, another snapshot read — emits nothing further. Recovery
+// (a heartbeat, a fresh login, quota freed or a cap raised) rearms the
+// incident, so the next occurrence publishes a new event. Events carry a
+// global sequence and an opaque cursor; reading from a cursor after a
+// reconnect replays exactly the transitions after it, losing none.
+//
+// This module is pure: no sockets, no timers, no I/O. Clocks and id
+// generators are injected, so tests run on doubles and virtual time.
+
+import { CONTRACT_VERSION, CONTRACT_MAJOR, isSupportedContractVersion } from "./protocol.js";
+
+/** Silence after which a node snapshot counts as lost for fleet health. */
+export const FLEET_STALE_AFTER_MS = 60_000;
+
+export const FLEET_HEALTH_TYPES = Object.freeze(["node_lost", "login_expired", "account_capped"]);
+export const FLEET_NODE_HEALTH = Object.freeze(["healthy", "drained", "offline", "removed"]);
+
+const KNOWN_HEALTH_TYPES = new Set(FLEET_HEALTH_TYPES);
+const KNOWN_NODE_HEALTH = new Set(FLEET_NODE_HEALTH);
+
+// Secret/prompt-bearing key aliases, matched on a normalized form (lowercase,
+// punctuation stripped) so `wake_target`, `WakeTarget`, `ownerPrompt` and
+// `grantReference` are caught alike. This denylist is defense in depth for
+// the extensible maps (node labels, queue-reason counts) that have no fixed
+// key set; every projected object itself is allowlist-validated below, so an
+// unrecognized field of any name is rejected there regardless of spelling.
+const FORBIDDEN_NORMALIZED = new Set([
+  "prompt", "waketarget", "reference", "authreference", "grantreference",
+  "token", "secret", "password", "credential", "credentials",
+  "credentialhash", "fencingtoken", "authorization", "apikey",
+]);
+const FORBIDDEN_STEMS = [
+  "prompt", "secret", "password", "credential", "apikey", "authorization",
+  "token", "waketarget", "grantreference", "authreference", "fencingtoken",
+];
+
+const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+const isNonEmptyString = (v) => typeof v === "string" && v.length > 0;
+const isFiniteNumber = (v) => typeof v === "number" && Number.isFinite(v);
+
+function isForbiddenKey(key) {
+  const normalized = String(key).toLowerCase().replace(/[^a-z0-9]/g, "");
+  return FORBIDDEN_NORMALIZED.has(normalized)
+    || FORBIDDEN_STEMS.some((stem) => normalized.includes(stem));
+}
+
+function collectForbiddenKeys(value, path, errors) {
+  if (Array.isArray(value)) {
+    value.forEach((child, i) => collectForbiddenKeys(child, `${path}[${i}]`, errors));
+  } else if (isObject(value)) {
+    for (const [key, child] of Object.entries(value)) {
+      if (isForbiddenKey(key)) errors.push(`${path}.${key} must not appear in a fleet snapshot`);
+      collectForbiddenKeys(child, `${path}.${key}`, errors);
+    }
+  }
+}
+
+function nodeIdOf(node) {
+  return node?.nodeId ?? node?.id ?? null;
+}
+
+function lastSeenOf(node) {
+  const ts = node?.heartbeatAt ?? node?.lastHeartbeatAt ?? node?.ts ?? node?.enrolledAt ?? null;
+  return isFiniteNumber(ts) ? ts : null;
+}
+
+/**
+ * Classify one node record. Priority: removed, then draining (a drain is
+ * deliberate, not a loss), then offline/stale, else healthy. `stale` is
+ * reported separately so a drained node can also be shown stale.
+ */
+export function fleetNodeHealth(node, { now = Date.now, staleAfterMs = FLEET_STALE_AFTER_MS } = {}) {
+  const at = typeof now === "function" ? now() : now;
+  const lastSeen = lastSeenOf(node);
+  const stale = isFiniteNumber(at) && lastSeen !== null && staleAfterMs !== null && at - lastSeen >= staleAfterMs;
+  const rawState = typeof node?.state === "string" ? node.state.toLowerCase()
+    : typeof node?.status === "string" ? node.status.toLowerCase()
+    : null;
+  const draining = node?.draining === true || rawState === "draining";
+  let health;
+  if (rawState === "removed") health = "removed";
+  else if (draining) health = "drained";
+  else if (rawState === "offline" || node?.available === false || stale) health = "offline";
+  else health = "healthy";
+  const state = rawState ?? (node?.available === false ? "offline" : "active");
+  return { health, state, draining, stale };
+}
+
+function projectNode(node, now, staleAfterMs, runningJobIds) {
+  const { health, state, draining, stale } = fleetNodeHealth(node, { now, staleAfterMs });
+  const capacity = isObject(node?.capacity) && isFiniteNumber(node.capacity.totalWeight)
+    ? {
+      totalWeight: node.capacity.totalWeight,
+      availableWeight: isFiniteNumber(node.capacity.availableWeight) ? node.capacity.availableWeight : null,
+    }
+    : (isFiniteNumber(node?.totalWeight)
+      ? { totalWeight: node.totalWeight, availableWeight: node.availableWeight ?? null }
+      : null);
+  const cliLogin = typeof node?.cliLogin === "string" ? node.cliLogin : null;
+  return {
+    nodeId: nodeIdOf(node),
+    health,
+    state,
+    draining,
+    stale,
+    kind: node?.kind ?? "local-vps",
+    labels: isObject(node?.labels) ? { ...node.labels } : {},
+    capabilities: Array.isArray(node?.capabilities) ? [...node.capabilities] : [],
+    capacity,
+    os: node?.os ?? null,
+    freeCpu: isFiniteNumber(node?.freeCpu) ? node.freeCpu : null,
+    freeRamMb: isFiniteNumber(node?.freeRamMb) ? node.freeRamMb : null,
+    freeSlots: Number.isInteger(node?.freeSlots) ? node.freeSlots : null,
+    load: isFiniteNumber(node?.load) ? node.load : null,
+    cliLogin,
+    cliAccount: node?.cliAccount ?? null,
+    cliSignedIn: cliLogin !== null && cliLogin.length > 0,
+    enrolledAt: isFiniteNumber(node?.enrolledAt) ? node.enrolledAt : null,
+    heartbeatAt: lastSeenOf(node),
+    runningJobIds: [...runningJobIds],
+  };
+}
+
+function projectJob(job) {
+  const jobId = job?.jobId ?? job?.id ?? null;
+  return {
+    jobId,
+    status: job?.status ?? "queued",
+    // Only the recorded/affinity node is projected for queued work; a
+    // running job's holding node is its current node.
+    nodeId: job?.nodeId ?? job?.currentNodeId ?? job?.originalNodeId ?? null,
+    clientId: job?.clientId ?? null,
+    accountId: job?.accountId ?? null,
+    weight: isFiniteNumber(job?.weight) && job.weight > 0 ? job.weight : 1,
+    reason: job?.reason ?? job?.status_reason ?? null,
+  };
+}
+
+function accountKey(clientId, accountId) {
+  return JSON.stringify([clientId ?? null, accountId ?? null]);
+}
+
+const ACCOUNT_STATUS_RANK = { unknown: 1, active: 2, capped: 3 };
+
+function mergeAccountEntry(existing, entry) {
+  if (!existing) {
+    return {
+      clientId: entry.clientId ?? null,
+      accountId: entry.accountId ?? null,
+      status: ["active", "capped", "unknown"].includes(entry.status) ? entry.status : "unknown",
+      capWeight: isFiniteNumber(entry.capWeight) && entry.capWeight >= 0 ? entry.capWeight : null,
+      suppliedUsedWeight: isFiniteNumber(entry.usedWeight) && entry.usedWeight >= 0 ? entry.usedWeight : null,
+    };
+  }
+  // The same account projected more than once (e.g. per node) is one
+  // account: usage is the same underlying running weight, counted once
+  // (max, never the sum of duplicates), and the strongest status wins.
+  if (existing.capWeight === null && isFiniteNumber(entry.capWeight) && entry.capWeight >= 0) {
+    existing.capWeight = entry.capWeight;
+  }
+  if (isFiniteNumber(entry.usedWeight) && entry.usedWeight >= 0) {
+    existing.suppliedUsedWeight = existing.suppliedUsedWeight === null
+      ? entry.usedWeight
+      : Math.max(existing.suppliedUsedWeight, entry.usedWeight);
+  }
+  const status = ["active", "capped", "unknown"].includes(entry.status) ? entry.status : "unknown";
+  if ((ACCOUNT_STATUS_RANK[status] ?? 0) > (ACCOUNT_STATUS_RANK[existing.status] ?? 0)) {
+    existing.status = status;
+  }
+  return existing;
+}
+
+/**
+ * Build a fleet snapshot from node records, job projections and account
+ * quota entries. Jobs are deduplicated by id and accounts by
+ * (clientId, accountId), so every account and job is counted once no
+ * matter how many times the inputs project them. Unknown quota stays
+ * `unknown` with a null remainder — never a silent zero; a known cap
+ * fully consumed (or a zero cap) is `capped` with remainder 0.
+ */
+export function buildFleetSnapshot({
+  nodes = [],
+  jobs = [],
+  accounts = [],
+  now = Date.now,
+  ts,
+  staleAfterMs = FLEET_STALE_AFTER_MS,
+} = {}) {
+  if (!Array.isArray(nodes)) throw new TypeError("fleet nodes must be an array");
+  if (!Array.isArray(jobs)) throw new TypeError("fleet jobs must be an array");
+  if (!Array.isArray(accounts)) throw new TypeError("fleet accounts must be an array");
+  const at = ts ?? (typeof now === "function" ? now() : now);
+  if (!isFiniteNumber(at)) throw new TypeError("fleet snapshot time must be a finite number");
+
+  const seenJobs = new Set();
+  const projectedJobs = [];
+  for (const job of jobs) {
+    const projected = projectJob(job);
+    if (!isNonEmptyString(projected.jobId) || seenJobs.has(projected.jobId)) continue;
+    seenJobs.add(projected.jobId);
+    projectedJobs.push(projected);
+  }
+  const runningJobs = projectedJobs.filter((j) => j.status === "running");
+  const queuedJobs = projectedJobs
+    .filter((j) => j.status === "queued")
+    .map((j) => ({ ...j, reason: j.reason ?? "awaiting-capacity" }));
+
+  const runningByNode = new Map();
+  for (const job of runningJobs) {
+    if (!job.nodeId) continue;
+    const list = runningByNode.get(job.nodeId) ?? [];
+    list.push(job.jobId);
+    runningByNode.set(job.nodeId, list);
+  }
+
+  const projectedNodes = [];
+  const seenNodes = new Set();
+  for (const node of nodes) {
+    const nodeId = nodeIdOf(node);
+    if (!isNonEmptyString(nodeId) || seenNodes.has(nodeId)) continue;
+    seenNodes.add(nodeId);
+    // Authoritative running ids come from the job list; ids a node
+    // heartbeat reported but no job row backs are kept alongside.
+    const reported = Array.isArray(node?.runningJobIds) ? node.runningJobIds.filter(isNonEmptyString) : [];
+    const ids = [...new Set([...(runningByNode.get(nodeId) ?? []), ...reported])].sort();
+    projectedNodes.push(projectNode(node, at, staleAfterMs, ids));
+  }
+  projectedNodes.sort((a, b) => a.nodeId.localeCompare(b.nodeId));
+
+  const accountMap = new Map();
+  const addAccount = (entry) => {
+    if (!entry || (!isNonEmptyString(entry.clientId) && !isNonEmptyString(entry.accountId))) return;
+    const key = accountKey(entry.clientId, entry.accountId);
+    accountMap.set(key, mergeAccountEntry(accountMap.get(key), entry));
+  };
+  for (const entry of accounts) addAccount(entry);
+  for (const job of projectedJobs) addAccount({ clientId: job.clientId, accountId: job.accountId });
+
+  const projectedAccounts = [...accountMap.values()].map((entry) => {
+    let usedFromJobs = 0;
+    let runningJobCount = 0;
+    let queuedJobCount = 0;
+    for (const job of projectedJobs) {
+      if (job.clientId !== entry.clientId || job.accountId !== entry.accountId) continue;
+      if (job.status === "running") { usedFromJobs += job.weight; runningJobCount += 1; }
+      else if (job.status === "queued") queuedJobCount += 1;
+    }
+    // Supplied usage and job-derived usage describe the same running
+    // weight; take the larger single reading, never their sum.
+    const usedWeight = Math.max(entry.suppliedUsedWeight ?? 0, usedFromJobs);
+    let { status } = entry;
+    const capWeight = entry.capWeight;
+    let remainingWeight = null;
+    if (capWeight !== null) {
+      remainingWeight = Math.max(0, capWeight - usedWeight);
+      if (status !== "unknown" || remainingWeight === 0) {
+        // A fully consumed known cap is capped even when the supplier
+        // still calls the account active; an unknown supplier status
+        // with a known exhausted cap is capped here too.
+        if (remainingWeight === 0) status = "capped";
+      }
+      if (capWeight === 0) status = "capped";
+    } else if (status === "capped") {
+      remainingWeight = 0;
+    }
+    return {
+      clientId: entry.clientId,
+      accountId: entry.accountId,
+      status,
+      capWeight,
+      usedWeight,
+      remainingWeight,
+      runningJobCount,
+      queuedJobCount,
+    };
+  });
+  projectedAccounts.sort((a, b) =>
+    accountKey(a.clientId, a.accountId).localeCompare(accountKey(b.clientId, b.accountId)));
+
+  const queuedByReason = {};
+  for (const job of queuedJobs) queuedByReason[job.reason] = (queuedByReason[job.reason] ?? 0) + 1;
+
+  const countHealth = (health) => projectedNodes.filter((n) => n.health === health).length;
+  return {
+    contractVersion: CONTRACT_VERSION,
+    ts: at,
+    nodes: projectedNodes,
+    runningJobs: runningJobs.map((j) => ({ ...j, reason: j.reason ?? null })),
+    queuedJobs,
+    queuedByReason,
+    accounts: projectedAccounts,
+    summary: {
+      nodes: projectedNodes.length,
+      healthy: countHealth("healthy"),
+      drained: countHealth("drained"),
+      offline: countHealth("offline"),
+      removed: countHealth("removed"),
+      runningJobs: runningJobs.length,
+      queuedJobs: queuedJobs.length,
+      accounts: projectedAccounts.length,
+      cappedAccounts: projectedAccounts.filter((a) => a.status === "capped").length,
+    },
+  };
+}
+
+// The exact projected shape `buildFleetSnapshot` emits. Validation is an
+// allowlist, not a denylist: any field outside these sets — under any
+// spelling, e.g. `grantReference`, `ownerPrompt` or `wake_target` — rejects
+// the snapshot, so a secret/prompt alias cannot cross the client/MCP
+// boundary merely because nobody enumerated it. The two extensible maps
+// (`nodes[].labels`, `queuedByReason`) have no fixed key set and are
+// validated separately: scalar label values, integer reason counts, and no
+// secret/prompt-alias keys (see `collectForbiddenKeys`).
+const SNAPSHOT_KEYS = new Set([
+  "contractVersion", "ts", "nodes", "runningJobs", "queuedJobs",
+  "queuedByReason", "accounts", "summary",
+]);
+const NODE_KEYS = new Set([
+  "nodeId", "health", "state", "draining", "stale", "kind", "labels",
+  "capabilities", "capacity", "os", "freeCpu", "freeRamMb", "freeSlots",
+  "load", "cliLogin", "cliAccount", "cliSignedIn", "enrolledAt",
+  "heartbeatAt", "runningJobIds",
+]);
+const CAPACITY_KEYS = new Set(["totalWeight", "availableWeight"]);
+const JOB_KEYS = new Set([
+  "jobId", "status", "nodeId", "clientId", "accountId", "weight", "reason",
+]);
+const ACCOUNT_KEYS = new Set([
+  "clientId", "accountId", "status", "capWeight", "usedWeight",
+  "remainingWeight", "runningJobCount", "queuedJobCount",
+]);
+const SUMMARY_KEYS = new Set([
+  "nodes", "healthy", "drained", "offline", "removed", "runningJobs",
+  "queuedJobs", "accounts", "cappedAccounts",
+]);
+
+const isStringOrNull = (v) => v === null || typeof v === "string";
+const isFiniteOrNull = (v) => v === null || isFiniteNumber(v);
+const isNonNegativeInteger = (v) => Number.isInteger(v) && v >= 0;
+const isScalar = (v) => v === null || typeof v === "string" || typeof v === "boolean" || isFiniteNumber(v);
+
+function rejectUnknownKeys(obj, allowed, path, errors) {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) errors.push(`${path}.${key} is not an allowed fleet snapshot field`);
+  }
+}
+
+function validateFleetNode(node, i, errors) {
+  const path = `nodes[${i}]`;
+  if (!isObject(node)) { errors.push(`${path} must be an object`); return; }
+  rejectUnknownKeys(node, NODE_KEYS, path, errors);
+  if (!isNonEmptyString(node.nodeId)) errors.push(`${path}.nodeId must be a non-empty string`);
+  if (!KNOWN_NODE_HEALTH.has(node.health)) errors.push(`${path}.health must be one of ${FLEET_NODE_HEALTH.join(", ")}`);
+  if ("state" in node && !isNonEmptyString(node.state)) errors.push(`${path}.state must be a non-empty string`);
+  for (const field of ["draining", "stale", "cliSignedIn"]) {
+    if (field in node && typeof node[field] !== "boolean") errors.push(`${path}.${field} must be a boolean`);
+  }
+  for (const field of ["kind", "os", "cliLogin", "cliAccount"]) {
+    if (field in node && !isStringOrNull(node[field])) errors.push(`${path}.${field} must be a string or null`);
+  }
+  for (const field of ["freeCpu", "freeRamMb", "load", "enrolledAt", "heartbeatAt"]) {
+    if (field in node && !isFiniteOrNull(node[field])) errors.push(`${path}.${field} must be a finite number or null`);
+  }
+  if ("freeSlots" in node && !(node.freeSlots === null || Number.isInteger(node.freeSlots))) {
+    errors.push(`${path}.freeSlots must be an integer or null`);
+  }
+  if ("labels" in node) {
+    if (!isObject(node.labels)) {
+      errors.push(`${path}.labels must be an object`);
+    } else if (Object.values(node.labels).some((v) => !isScalar(v))) {
+      errors.push(`${path}.labels values must be scalars`);
+    }
+  }
+  if ("capabilities" in node
+    && (!Array.isArray(node.capabilities) || node.capabilities.some((c) => typeof c !== "string"))) {
+    errors.push(`${path}.capabilities must be an array of strings`);
+  }
+  if ("capacity" in node && node.capacity !== null) {
+    if (!isObject(node.capacity)) {
+      errors.push(`${path}.capacity must be an object or null`);
+    } else {
+      rejectUnknownKeys(node.capacity, CAPACITY_KEYS, `${path}.capacity`, errors);
+      if ("totalWeight" in node.capacity && !isFiniteNumber(node.capacity.totalWeight)) {
+        errors.push(`${path}.capacity.totalWeight must be a finite number`);
+      }
+      if ("availableWeight" in node.capacity && !isFiniteOrNull(node.capacity.availableWeight)) {
+        errors.push(`${path}.capacity.availableWeight must be a finite number or null`);
+      }
+    }
+  }
+  if ("runningJobIds" in node
+    && (!Array.isArray(node.runningJobIds) || node.runningJobIds.some((id) => !isNonEmptyString(id)))) {
+    errors.push(`${path}.runningJobIds must be an array of non-empty strings`);
+  }
+}
+
+function validateFleetJob(job, path, errors) {
+  if (!isObject(job)) { errors.push(`${path} must be an object`); return; }
+  rejectUnknownKeys(job, JOB_KEYS, path, errors);
+  if (!isNonEmptyString(job.jobId)) errors.push(`${path}.jobId must be a non-empty string`);
+  if ("status" in job && !isNonEmptyString(job.status)) errors.push(`${path}.status must be a non-empty string`);
+  for (const field of ["nodeId", "clientId", "accountId", "reason"]) {
+    if (field in job && !isStringOrNull(job[field])) errors.push(`${path}.${field} must be a string or null`);
+  }
+  if ("weight" in job && !(isFiniteNumber(job.weight) && job.weight > 0)) {
+    errors.push(`${path}.weight must be a positive finite number`);
+  }
+}
+
+/**
+ * Validate a fleet snapshot projection against the allowed projected shape
+ * above. Unknown fields — including every secret/prompt alias spelling —
+ * are rejected, as are wrongly typed known fields.
+ */
+export function validateFleetSnapshot(snapshot) {
+  const errors = [];
+  if (!isObject(snapshot)) return { ok: false, errors: ["fleet snapshot must be an object"] };
+  rejectUnknownKeys(snapshot, SNAPSHOT_KEYS, "snapshot", errors);
+  if (!isSupportedContractVersion(snapshot.contractVersion)) {
+    errors.push("contractVersion must be a supported major 1 version");
+  }
+  if (!isFiniteNumber(snapshot.ts)) errors.push("ts must be a finite number");
+  for (const field of ["nodes", "runningJobs", "queuedJobs", "accounts"]) {
+    if (!Array.isArray(snapshot[field])) errors.push(`${field} must be an array`);
+  }
+  if (Array.isArray(snapshot.nodes)) {
+    snapshot.nodes.forEach((node, i) => validateFleetNode(node, i, errors));
+  }
+  if (Array.isArray(snapshot.runningJobs)) {
+    snapshot.runningJobs.forEach((job, i) => validateFleetJob(job, `runningJobs[${i}]`, errors));
+  }
+  if (Array.isArray(snapshot.queuedJobs)) {
+    snapshot.queuedJobs.forEach((job, i) => validateFleetJob(job, `queuedJobs[${i}]`, errors));
+  }
+  if ("queuedByReason" in snapshot) {
+    if (!isObject(snapshot.queuedByReason)) {
+      errors.push("queuedByReason must be an object");
+    } else if (Object.entries(snapshot.queuedByReason)
+      .some(([reason, count]) => reason.length === 0 || !isNonNegativeInteger(count))) {
+      errors.push("queuedByReason values must be non-negative integers");
+    }
+  }
+  if (Array.isArray(snapshot.accounts)) {
+    snapshot.accounts.forEach((account, i) => {
+      const path = `accounts[${i}]`;
+      if (!isObject(account)) { errors.push(`${path} must be an object`); return; }
+      rejectUnknownKeys(account, ACCOUNT_KEYS, path, errors);
+      if (!isNonEmptyString(account.clientId) && !isNonEmptyString(account.accountId)) {
+        errors.push(`${path} must carry a clientId and/or accountId`);
+      }
+      if (!["active", "capped", "unknown"].includes(account.status)) {
+        errors.push(`${path}.status must be active, capped or unknown`);
+      }
+      for (const field of ["clientId", "accountId"]) {
+        if (field in account && !isStringOrNull(account[field])) {
+          errors.push(`${path}.${field} must be a string or null`);
+        }
+      }
+      for (const field of ["capWeight", "remainingWeight"]) {
+        if (field in account && !(account[field] === null || (isFiniteNumber(account[field]) && account[field] >= 0))) {
+          errors.push(`${path}.${field} must be a non-negative finite number or null`);
+        }
+      }
+      if ("usedWeight" in account && !(isFiniteNumber(account.usedWeight) && account.usedWeight >= 0)) {
+        errors.push(`${path}.usedWeight must be a non-negative finite number`);
+      }
+      for (const field of ["runningJobCount", "queuedJobCount"]) {
+        if (field in account && !isNonNegativeInteger(account[field])) {
+          errors.push(`${path}.${field} must be a non-negative integer`);
+        }
+      }
+    });
+  }
+  if ("summary" in snapshot) {
+    if (!isObject(snapshot.summary)) {
+      errors.push("summary must be an object");
+    } else {
+      rejectUnknownKeys(snapshot.summary, SUMMARY_KEYS, "summary", errors);
+      for (const field of SUMMARY_KEYS) {
+        if (field in snapshot.summary && !isNonNegativeInteger(snapshot.summary[field])) {
+          errors.push(`summary.${field} must be a non-negative integer`);
+        }
+      }
+    }
+  }
+  collectForbiddenKeys(snapshot, "snapshot", errors);
+  return errors.length > 0 ? { ok: false, errors } : { ok: true, errors: [] };
+}
+
+// -- health-event cursor -------------------------------------------------------
+
+const FLEET_CURSOR_STREAM = "fleet-health";
+
+/** Create a fleet-health cursor positioned after `afterSeq`. */
+export function createFleetCursor({ afterSeq } = {}) {
+  if (!Number.isInteger(afterSeq) || afterSeq < 0) {
+    throw new TypeError("invalid fleet cursor: afterSeq must be a non-negative integer");
+  }
+  return Object.freeze({ contractVersion: CONTRACT_VERSION, stream: FLEET_CURSOR_STREAM, afterSeq });
+}
+
+/** Encode a fleet-health cursor as an opaque `v1.<base64url-json>` string. */
+export function encodeFleetCursor(cursor) {
+  const afterSeq = cursor?.afterSeq;
+  if (!Number.isInteger(afterSeq) || afterSeq < 0) {
+    throw new TypeError("invalid fleet cursor: afterSeq must be a non-negative integer");
+  }
+  const body = Buffer.from(JSON.stringify({ stream: FLEET_CURSOR_STREAM, afterSeq }), "utf8").toString("base64url");
+  return `v${CONTRACT_MAJOR}.${body}`;
+}
+
+/** Decode a fleet-health cursor string. Throws TypeError when malformed. */
+export function parseFleetCursor(encoded) {
+  if (typeof encoded !== "string" || !/^v\d+\./.test(encoded)) {
+    throw new TypeError("invalid fleet cursor: expected a v<major>.<body> string");
+  }
+  const [prefix, body] = encoded.split(".", 2);
+  if (Number(prefix.slice(1)) !== CONTRACT_MAJOR) {
+    throw new TypeError(`invalid fleet cursor: unknown major ${prefix} in cursor`);
+  }
+  let decoded;
+  try {
+    decoded = JSON.parse(Buffer.from(body ?? "", "base64url").toString("utf8"));
+  } catch {
+    throw new TypeError("invalid fleet cursor: malformed body");
+  }
+  if (decoded?.stream !== FLEET_CURSOR_STREAM) {
+    throw new TypeError("invalid fleet cursor: cursor is not a fleet-health cursor");
+  }
+  return createFleetCursor(decoded);
+}
+
+function resolveFleetAfterSeq(cursor, afterSeq) {
+  if (cursor !== undefined && cursor !== null) {
+    const parsed = typeof cursor === "string" ? parseFleetCursor(cursor) : cursor;
+    if (!Number.isInteger(parsed?.afterSeq) || parsed.afterSeq < 0) {
+      throw new TypeError("invalid fleet cursor: afterSeq must be a non-negative integer");
+    }
+    if (parsed.stream !== undefined && parsed.stream !== FLEET_CURSOR_STREAM) {
+      throw new TypeError("invalid fleet cursor: cursor is not a fleet-health cursor");
+    }
+    return parsed.afterSeq;
+  }
+  if (afterSeq !== undefined && afterSeq !== null) {
+    if (!Number.isInteger(afterSeq) || afterSeq < 0) {
+      throw new TypeError("invalid fleet cursor: afterSeq must be a non-negative integer");
+    }
+    return afterSeq;
+  }
+  return 0;
+}
+
+// -- health incidents ----------------------------------------------------------
+
+/** Stable incident identity: one incident per (type, subject). */
+export function fleetIncidentKey(condition) {
+  return JSON.stringify([
+    condition.type,
+    condition.nodeId ?? null,
+    condition.clientId ?? null,
+    condition.accountId ?? null,
+  ]);
+}
+
+/**
+ * Conditions holding in one snapshot: lost nodes, expired logins and
+ * capped accounts. A login counts as expired when it is explicitly empty,
+ * or when it was present at the previous observation and is now gone.
+ * `previouslySignedIn` maps nodeId -> boolean from the last observation.
+ * Returns the conditions plus the current signed-in map to persist.
+ */
+export function fleetIncidentConditions(snapshot, previouslySignedIn = {}) {
+  const conditions = [];
+  const signedInByNode = {};
+  const nodes = Array.isArray(snapshot?.nodes) ? [...snapshot.nodes] : [];
+  nodes.sort((a, b) => String(a.nodeId).localeCompare(String(b.nodeId)));
+  for (const node of nodes) {
+    const signedIn = typeof node?.cliLogin === "string" && node.cliLogin.length > 0;
+    if (isNonEmptyString(node?.nodeId)) signedInByNode[node.nodeId] = signedIn;
+    if (node?.health === "offline" || node?.health === "removed") {
+      conditions.push({
+        type: "node_lost",
+        nodeId: node.nodeId,
+        reason: node.health === "removed"
+          ? "node removed"
+          : node.stale ? "node heartbeat expired" : "node offline",
+      });
+    }
+    const loginGone = node?.cliLogin === ""
+      || (node?.cliLogin == null && previouslySignedIn?.[node?.nodeId] === true);
+    if (loginGone && !signedIn) {
+      conditions.push({ type: "login_expired", nodeId: node.nodeId, reason: "cli login expired" });
+    }
+  }
+  const accounts = Array.isArray(snapshot?.accounts) ? [...snapshot.accounts] : [];
+  accounts.sort((a, b) => accountKey(a.clientId, a.accountId).localeCompare(accountKey(b.clientId, b.accountId)));
+  for (const account of accounts) {
+    if (account?.status === "capped") {
+      conditions.push({
+        type: "account_capped",
+        clientId: account.clientId ?? null,
+        accountId: account.accountId ?? null,
+        reason: "account quota capped",
+      });
+    }
+  }
+  return { conditions, signedInByNode };
+}
+
+const HEALTH_EVENT_KEYS = new Set([
+  "contractVersion", "eventId", "seq", "ts", "type", "reason",
+  "nodeId", "clientId", "accountId",
+]);
+
+/** Validate one fleet health event against its allowed projected shape. */
+export function validateFleetHealthEvent(event) {
+  const errors = [];
+  if (!isObject(event)) return { ok: false, errors: ["fleet health event must be an object"] };
+  rejectUnknownKeys(event, HEALTH_EVENT_KEYS, "event", errors);
+  if (!isSupportedContractVersion(event.contractVersion)) {
+    errors.push("contractVersion must be a supported major 1 version");
+  }
+  if (!isNonEmptyString(event.eventId)) errors.push("eventId must be a non-empty string");
+  if (!Number.isInteger(event.seq) || event.seq < 1) errors.push("seq must be a positive integer");
+  if (!isFiniteNumber(event.ts)) errors.push("ts must be a finite number");
+  if (!KNOWN_HEALTH_TYPES.has(event.type)) {
+    errors.push(`type must be one of ${FLEET_HEALTH_TYPES.join(", ")}`);
+  }
+  if (!isNonEmptyString(event.reason)) errors.push("reason must be a non-empty string");
+  if (event.type === "node_lost" || event.type === "login_expired") {
+    if (!isNonEmptyString(event.nodeId)) errors.push(`${event.type} nodeId must be a non-empty string`);
+  }
+  if (event.type === "account_capped") {
+    if (!isNonEmptyString(event.clientId) && !isNonEmptyString(event.accountId)) {
+      errors.push("account_capped must carry a clientId and/or accountId");
+    }
+  }
+  for (const field of ["nodeId", "clientId", "accountId"]) {
+    if (field in event && !isNonEmptyString(event[field])) {
+      errors.push(`${field} must be a non-empty string when present`);
+    }
+  }
+  collectForbiddenKeys(event, "event", errors);
+  return errors.length > 0 ? { ok: false, errors } : { ok: true, errors: [] };
+}
+
+function healthEvent({ seq, eventId, ts, condition }) {
+  const event = {
+    contractVersion: CONTRACT_VERSION,
+    eventId,
+    seq,
+    ts,
+    type: condition.type,
+    reason: condition.reason,
+  };
+  if (condition.nodeId != null) event.nodeId = condition.nodeId;
+  if (condition.clientId != null) event.clientId = condition.clientId;
+  if (condition.accountId != null) event.accountId = condition.accountId;
+  return event;
+}
+
+/**
+ * In-memory deduplicated fleet health log. `observe(snapshot)` publishes
+ * one event per newly active incident and rearms incidents whose
+ * condition cleared; `read({ cursor })` replays by sequence, so a
+ * reconnecting reader loses no transition. The durable dispatcher keeps
+ * the same semantics in SQLite (see jobs.js).
+ */
+export class FleetHealthLog {
+  #now;
+  #idGenerator;
+  #events = [];
+  #active = new Set();
+  #previouslySignedIn = {};
+
+  constructor({ now = Date.now, idGenerator } = {}) {
+    if (typeof now !== "function") throw new TypeError("now must be a function");
+    this.#now = now;
+    this.#idGenerator = idGenerator;
+  }
+
+  #eventId(seq) {
+    if (typeof this.#idGenerator === "function") return String(this.#idGenerator(seq));
+    return `fleet-evt-${seq}`;
+  }
+
+  /** Observe one snapshot; returns only the newly published events. */
+  observe(snapshot) {
+    const { conditions, signedInByNode } = fleetIncidentConditions(snapshot, this.#previouslySignedIn);
+    const currentKeys = new Set(conditions.map((c) => fleetIncidentKey(c)));
+    // Recovery rearms: incidents no longer holding leave the active set.
+    for (const key of [...this.#active]) {
+      if (!currentKeys.has(key)) this.#active.delete(key);
+    }
+    const ts = isFiniteNumber(snapshot?.ts) ? snapshot.ts : this.#now();
+    const published = [];
+    for (const condition of conditions) {
+      const key = fleetIncidentKey(condition);
+      if (this.#active.has(key)) continue;
+      this.#active.add(key);
+      const seq = this.#events.length + 1;
+      const event = healthEvent({ seq, eventId: this.#eventId(seq), ts, condition });
+      this.#events.push(event);
+      published.push(event);
+    }
+    this.#previouslySignedIn = { ...this.#previouslySignedIn, ...signedInByNode };
+    return published.map((e) => structuredClone(e));
+  }
+
+  /** Events with seq > cursor/afterSeq, ascending, with the next cursor. */
+  read({ cursor, afterSeq } = {}) {
+    const from = resolveFleetAfterSeq(cursor, afterSeq);
+    const events = this.#events.filter((e) => e.seq > from).map((e) => structuredClone(e));
+    const last = events.at(-1)?.seq ?? from;
+    return { events, afterSeq: last, cursor: encodeFleetCursor(createFleetCursor({ afterSeq: last })) };
+  }
+
+  events() {
+    return this.#events.map((e) => structuredClone(e));
+  }
+
+  activeIncidents() {
+    return [...this.#active].sort();
+  }
+}
+
+export function createFleetHealthLog(options) {
+  return new FleetHealthLog(options);
+}

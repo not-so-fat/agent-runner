@@ -122,6 +122,21 @@ export const MCP_TOOLS = Object.freeze([
     },
   },
   {
+    name: "fleet_snapshot",
+    description:
+      "Fleet snapshot: healthy/drained/offline nodes with running jobs, queued jobs with reasons, and per-account quota counted once per account. Carries no prompts or secrets.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "fleet_health_events",
+    description:
+      "Deduplicated fleet health events after a cursor (node_lost, login_expired, account_capped; one event per incident). Reading from a cursor after reconnect loses no transition.",
+    inputSchema: {
+      type: "object",
+      properties: { cursor: cursorSchema },
+    },
+  },
+  {
     name: "dealer_stream",
     description: "Dealer stream primitive: replay then stream a job's sequenced events from a cursor until its terminal event.",
     inputSchema: {
@@ -178,6 +193,10 @@ async function callTool(client, name, args = {}) {
       return client.capacity();
     case "drain_jobs":
       return client.drain({ nodeId: args.nodeId });
+    case "fleet_snapshot":
+      return client.fleet();
+    case "fleet_health_events":
+      return client.fleetEvents({ cursor: args.cursor });
     case "dealer_stream":
       return client.stream(args.jobId, { cursor: args.cursor });
     case "dealer_complete":
