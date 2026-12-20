@@ -63,6 +63,20 @@
 // validates a supplied principal when one is given). Only local VPS
 // pull nodes are supported initially.
 //
+// Fenced-outbox publication (src/outbox.js) is opt-in — pass
+// `preTerminalHook`, e.g. `createOutboxPreTerminalHook(outbox)`. The
+// hook runs inside worker `complete()` after the fence/credential
+// check and before the terminal transaction commits (and therefore
+// before the callback outbox row is enqueued): a hook that publishes
+// the job's staged result bundle makes the published files visible
+// strictly before any success callback can be dispatched, and a hook
+// rejection withholds the terminal record entirely (no terminal
+// event, no callback row; the job stays running under its lease). The
+// fence is re-checked inside the commit transaction, so a cancel
+// landing while an async hook runs still wins. Owner cancel and the
+// lease-expiry `lost` sweep do not run the hook — they are not worker
+// successes, and their staged partials stay inspectable in the outbox.
+//
 // Weighted placement (src/placement.js) is opt-in — pass a `Placement`
 // instance or placement config as `placement`, manual account caps as
 // `accountCaps`/`manualCaps`, and/or a Deck grant client as `deckGrants`.
@@ -322,6 +336,7 @@ export class JobDispatcher {
   #closed = false;
   #placement = null;
   #grantManager = null;
+  #preTerminalHook = null;
 
   constructor({
     path = ":memory:",
@@ -333,6 +348,7 @@ export class JobDispatcher {
     callbackBaseMs = 1_000,
     callbackMaxMs = 30_000,
     callbackTimeoutMs = 0,
+    preTerminalHook = null,
     placement = null,
     deckGrants = null,
     grantClient = null,
@@ -363,6 +379,9 @@ export class JobDispatcher {
     if (!Number.isFinite(callbackTimeoutMs) || callbackTimeoutMs < 0) {
       throw new TypeError("callbackTimeoutMs must be a finite number >= 0");
     }
+    if (preTerminalHook !== null && typeof preTerminalHook !== "function") {
+      throw new TypeError("preTerminalHook must be a function or null (disabled)");
+    }
     this.#now = now;
     this.#idGenerator = idGenerator;
     this.#leaseMs = leaseMs;
@@ -371,6 +390,7 @@ export class JobDispatcher {
     this.#callbackBaseMs = callbackBaseMs;
     this.#callbackMaxMs = callbackMaxMs;
     this.#callbackTimeoutMs = callbackTimeoutMs;
+    this.#preTerminalHook = preTerminalHook;
     this.#db = new (loadDatabaseSync())(path);
     this.#db.exec("PRAGMA journal_mode = WAL");
     this.#db.exec("PRAGMA foreign_keys = ON");
@@ -452,6 +472,9 @@ export class JobDispatcher {
 
   /** The Deck grant manager, or null when no grant client is configured. */
   get grantManager() { return this.#grantManager ?? this.#placement?.grantManager ?? null; }
+
+  /** The configured pre-terminal hook, or null when none is configured. */
+  get preTerminalHook() { return this.#preTerminalHook; }
 
   // SQLite-backed pending-revoke store for the DeckGrantManager: a revoke
   // that met a Deck outage is retried after a restart on the same file.
@@ -2327,6 +2350,30 @@ export class JobDispatcher {
     if (!TERMINAL.has(status)) fail("validation", `completion status must be terminal, got ${status}`);
     if (status === "failed" && !(typeof reason === "string" && reason.length > 0)) {
       fail("validation", "reason is required for a failed completion");
+    }
+    // Pre-terminal hook (opt-in): runs after the fence/credential check
+    // and before the terminal transaction inserts the terminal event
+    // and its callback outbox row, so a publishing hook's files are
+    // visible strictly before any callback can be enqueued or
+    // dispatched, and a hook rejection withholds the terminal record
+    // entirely. The fence is re-checked inside the transaction below,
+    // so a cancel landing while an async hook runs still wins; for a
+    // synchronous hook this pre-check is the same read the transaction
+    // repeats. Hook errors propagate unwrapped (outbox codes stay
+    // visible to the worker).
+    if (this.#preTerminalHook) {
+      const preRow = this.#requireJob(jobId);
+      this.#checkFence(preRow, { nodeId, attemptId, fencingToken });
+      this.#checkWorkerCredential(preRow, credential);
+      await this.#preTerminalHook({
+        jobId, nodeId, attemptId, fencingToken, status,
+        reason: reason ?? null, exitCode, artifactRefs: [...artifactRefs],
+        ownerId: preRow.owner_id,
+        leaseId: preRow.lease_id,
+        leaseAcquiredAt: preRow.lease_acquired_at,
+        leaseExpiresAt: preRow.lease_expires_at,
+        job: JSON.parse(preRow.job_json),
+      });
     }
     let event = null;
     const record = this.#tx(() => {

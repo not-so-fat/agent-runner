@@ -1,0 +1,677 @@
+// Fenced node outbox: untrusted run artifacts in, published briefs out.
+//
+// A worker finishes a claimed job on a remote node and wants to return
+// its result file and transcript to the leader's VPS briefs tree. The
+// submitted result path is mapped exactly as the worker resolved it
+// (`join(workspaceRoot, resultFileName)` — bytes are copied verbatim,
+// never re-serialized, and the brief/prompt wording is never touched),
+// but the file itself is untrusted: it may be a symlink, a traversal, a
+// stale-fence upload, or a payload for another leader or a ledger path.
+// So the worker first *stages* each artifact into this isolated per-job
+// outbox under its claim fence, recording length and SHA-256 per
+// sequenced artifact kind (`result`, `transcript`). Staging never
+// follows a final-component symlink, never reads a source under a
+// forbidden root (ledger trees, leader trees) or inside the briefs
+// destination, and binds the upload to one leader and one fence.
+//
+// *Publish* re-validates every staged file (symlink, length, hash)
+// before writing the bundle to a temporary directory inside the
+// authorized destination `<briefsRoot>/<leaderId>/<jobId>/` and
+// atomically renaming it into place — the manifest lands last inside
+// the bundle, so a destination directory is either complete or absent.
+// Publishing is driven by the dispatcher's pre-terminal hook
+// (`createOutboxPreTerminalHook`, wired as `preTerminalHook` in
+// jobs.js): it runs inside `complete()` after the fence check and
+// before the terminal commit inserts the callback outbox row, so a
+// success callback can never be enqueued ahead of the published files,
+// and a hook rejection (missing required result, integrity failure,
+// wrong fence/leader) withholds the terminal record entirely — the job
+// stays running (and is eventually `lost` on lease expiry) while the
+// staged partial artifacts remain inspectable in the outbox.
+//
+// A duplicate upload of the same bytes for a kind is a no-op returning
+// the first sequenced entry; publishing an already-published identical
+// bundle returns the existing manifest without rewriting anything, so a
+// retry yields the byte-identical result exactly once. Different bytes
+// for an already-staged kind (or an already-published bundle) conflict
+// and are rejected without touching what is staged or published.
+
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, join, resolve, sep } from "node:path";
+
+/** Artifact kind for the job's submitted result file. */
+export const RESULT_KIND = "result";
+/** Artifact kind for the sequenced event transcript. */
+export const TRANSCRIPT_KIND = "transcript";
+
+/** Fixed published filename and media type per artifact kind. */
+export const OUTBOX_ARTIFACT_KINDS = Object.freeze({
+  [RESULT_KIND]: Object.freeze({ filename: "result.json", mediaType: "application/json" }),
+  [TRANSCRIPT_KIND]: Object.freeze({ filename: "transcript.log", mediaType: "text/plain" }),
+});
+
+const KIND_NAMES = new Set(Object.keys(OUTBOX_ARTIFACT_KINDS));
+const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const MAX_SYMLINK_HOPS = 40;
+let tmpCounter = 0;
+
+export class OutboxError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = "OutboxError";
+    this.code = code;
+  }
+}
+
+function fail(code, message) {
+  throw new OutboxError(code, message);
+}
+
+export function sha256Hex(bytes) {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+/** Opaque staged reference for an artifact kind, used in artifact events. */
+export function stagedArtifactRef(jobId, kind) {
+  if (typeof jobId !== "string" || jobId.length === 0) {
+    throw new TypeError("jobId must be a non-empty string");
+  }
+  if (!KIND_NAMES.has(kind)) throw new TypeError(`unknown outbox artifact kind: ${kind}`);
+  return `outbox:${jobId}:${kind}`;
+}
+
+function assertSafeSegment(value, field) {
+  if (
+    typeof value !== "string" ||
+    !SAFE_SEGMENT.test(value) ||
+    value === "." ||
+    value === ".." ||
+    value.includes("..")
+  ) {
+    fail("unsafe_path", `${field} must be a single safe path segment, got ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
+// Canonical form of a path: longest existing prefix resolved with
+// realpath (symlinks followed to their real location), missing suffix
+// re-appended. Dangling links are followed via their target; cycles or
+// over-long chains canonicalize to null (never authorized). Mirrors the
+// containment helper in node.js.
+function canonicalPath(path) {
+  let current = resolve(path);
+  const suffix = [];
+  const visited = new Set();
+  for (let hops = 0; hops <= MAX_SYMLINK_HOPS; hops += 1) {
+    try {
+      const real = realpathSync(current);
+      return suffix.length ? join(real, ...suffix.reverse()) : real;
+    } catch {
+      let linkStat = null;
+      try { linkStat = lstatSync(current); } catch { linkStat = null; }
+      if (linkStat?.isSymbolicLink()) {
+        if (visited.has(current)) return null;
+        visited.add(current);
+        let target;
+        try {
+          target = resolve(dirname(current), readlinkSync(current));
+        } catch {
+          return null;
+        }
+        current = suffix.length ? join(target, ...[...suffix].reverse()) : target;
+        suffix.length = 0;
+        continue;
+      }
+      const parent = dirname(current);
+      if (parent === current) return resolve(path);
+      suffix.push(basename(current));
+      current = parent;
+    }
+  }
+  return null;
+}
+
+function isUnder(root, path) {
+  return path === root || path.startsWith(root + sep);
+}
+
+function canonicalRoot(path, field) {
+  if (typeof path !== "string" || path.length === 0) {
+    throw new TypeError(`${field} must be a non-empty string`);
+  }
+  mkdirSync(path, { recursive: true });
+  const canonical = canonicalPath(path);
+  if (canonical === null) fail("unsafe_path", `${field} ${path} does not resolve (symlink cycle?)`);
+  return canonical;
+}
+
+export class FencedOutbox {
+  #root;
+  #briefsRoot;
+  #forbiddenRoots;
+  #allowedSourceRoots;
+  #now;
+  #maxBytes;
+
+  /**
+   * @param {object} options
+   * @param {string} options.root Isolated node outbox root (staging lives here).
+   * @param {string} options.briefsRoot Authorized VPS briefs destination root.
+   * @param {string[]} [options.forbiddenRoots] Roots never read or published
+   *   into (ledger trees, leader trees). Sources or destinations
+   *   canonicalizing under one are rejected before any file is read.
+   * @param {string[]} [options.allowedSourceRoots] When non-empty, staged
+   *   sources must canonicalize under one of these roots.
+   * @param {() => number} [options.now] Clock (virtual in tests).
+   * @param {number} [options.maxBytes] Per-artifact size cap (untrusted input).
+   */
+  constructor({
+    root, briefsRoot, forbiddenRoots = [], allowedSourceRoots = [],
+    now = Date.now, maxBytes = 32 * 1024 * 1024,
+  } = {}) {
+    if (typeof now !== "function") throw new TypeError("now must be a function");
+    if (!Number.isInteger(maxBytes) || maxBytes < 1) {
+      throw new TypeError("maxBytes must be a positive integer");
+    }
+    if (!Array.isArray(forbiddenRoots) || !Array.isArray(allowedSourceRoots)) {
+      throw new TypeError("forbiddenRoots and allowedSourceRoots must be arrays of paths");
+    }
+    this.#root = canonicalRoot(root, "outbox root");
+    this.#briefsRoot = canonicalRoot(briefsRoot, "briefsRoot");
+    if (isUnder(this.#root, this.#briefsRoot) || isUnder(this.#briefsRoot, this.#root)) {
+      fail("forbidden_destination", "outbox root and briefsRoot must be disjoint; staging must never alias the published tree");
+    }
+    this.#forbiddenRoots = forbiddenRoots
+      .map((p) => canonicalPath(p))
+      .filter((p) => p !== null);
+    this.#allowedSourceRoots = allowedSourceRoots
+      .map((p) => canonicalPath(p))
+      .filter((p) => p !== null);
+    this.#now = now;
+    this.#maxBytes = maxBytes;
+  }
+
+  get root() { return this.#root; }
+  get briefsRoot() { return this.#briefsRoot; }
+
+  #stagingDir(jobId) {
+    return join(this.#root, "staging", jobId);
+  }
+
+  #manifestPath(jobId) {
+    return join(this.#stagingDir(jobId), "manifest.json");
+  }
+
+  // Validate a presented fence shape and lease currency. Binding to the
+  // fence recorded at first staging is checked separately; the
+  // dispatcher's own fence check remains authoritative for terminal
+  // writes (see jobs.js) — this is the outbox-side fail-closed mirror.
+  #checkFence(fence, jobId) {
+    if (!fence || typeof fence !== "object") {
+      fail("stale_fence", "a fence { jobId, nodeId, attemptId, fencingToken, leaseExpiresAt } is required");
+    }
+    if (fence.jobId !== jobId) {
+      fail("stale_fence", `fence jobId ${JSON.stringify(fence.jobId ?? null)} does not match job ${jobId}`);
+    }
+    if (typeof fence.nodeId !== "string" || fence.nodeId.length === 0) {
+      fail("stale_fence", "fence nodeId must be a non-empty string");
+    }
+    if (typeof fence.attemptId !== "string" || fence.attemptId.length === 0) {
+      fail("stale_fence", "fence attemptId must be a non-empty string");
+    }
+    if (!Number.isInteger(fence.fencingToken) || fence.fencingToken < 1) {
+      fail("stale_fence", "fence fencingToken must be a positive integer");
+    }
+    if (!Number.isFinite(fence.leaseExpiresAt)) {
+      fail("stale_fence", "fence leaseExpiresAt is required; an unleased upload is never current");
+    }
+    if (this.#now() >= fence.leaseExpiresAt) {
+      fail("stale_fence", `lease for job ${jobId} expired at ${fence.leaseExpiresAt} (now ${this.#now()}); the fence is no longer current`);
+    }
+  }
+
+  #checkFenceBinding(manifest, fence) {
+    const bound = manifest.fence;
+    if (
+      bound.nodeId !== fence.nodeId ||
+      bound.attemptId !== fence.attemptId ||
+      bound.fencingToken !== fence.fencingToken
+    ) {
+      fail(
+        "stale_fence",
+        `fence for job ${manifest.jobId} does not match the fence bound at staging ` +
+        `(node ${bound.nodeId}, attempt ${bound.attemptId}, token ${bound.fencingToken})`,
+      );
+    }
+  }
+
+  #checkLeaderBinding(manifest, leaderId) {
+    if (manifest.leaderId !== leaderId) {
+      fail(
+        "other_leader",
+        `job ${manifest.jobId} was staged for leader ${manifest.leaderId}; leader ${leaderId} may not publish it`,
+      );
+    }
+  }
+
+  #loadManifest(jobId) {
+    const path = this.#manifestPath(jobId);
+    let stat = null;
+    try { stat = lstatSync(path); } catch { return null; }
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      fail("symlink_rejected", `staging manifest for job ${jobId} is not a regular file`);
+    }
+    try {
+      return JSON.parse(readFileSync(path, "utf8"));
+    } catch {
+      fail("validation", `staging manifest for job ${jobId} is unreadable`);
+    }
+  }
+
+  #writeManifest(manifest) {
+    const dir = this.#stagingDir(manifest.jobId);
+    mkdirSync(dir, { recursive: true });
+    const tmp = join(dir, `.manifest.tmp-${process.pid}-${++tmpCounter}`);
+    writeFileSync(tmp, `${JSON.stringify(manifest, null, 2)}\n`, { flag: "wx" });
+    renameSync(tmp, this.#manifestPath(manifest.jobId));
+  }
+
+  #newManifest(jobId, leaderId, fence) {
+    const at = this.#now();
+    return {
+      version: 1,
+      jobId,
+      leaderId,
+      fence: {
+        nodeId: fence.nodeId,
+        attemptId: fence.attemptId,
+        fencingToken: fence.fencingToken,
+      },
+      status: "staged",
+      artifacts: {},
+      nextSeq: 1,
+      createdAt: at,
+      updatedAt: at,
+      publishedAt: null,
+      destination: null,
+    };
+  }
+
+  #publicManifest(manifest, { deduplicated = false } = {}) {
+    const jobDir = this.#stagingDir(manifest.jobId);
+    return {
+      jobId: manifest.jobId,
+      leaderId: manifest.leaderId,
+      fence: { ...manifest.fence },
+      status: manifest.status,
+      destination: manifest.destination,
+      publishedAt: manifest.publishedAt,
+      deduplicated,
+      artifacts: Object.values(manifest.artifacts)
+        .sort((a, b) => a.seq - b.seq)
+        .map((entry) => ({
+          ...entry,
+          stagedRef: stagedArtifactRef(manifest.jobId, entry.kind),
+          stagedPath: join(jobDir, entry.filename),
+        })),
+    };
+  }
+
+  /**
+   * Inspect the staged (or published) manifest for a job, or null when
+   * nothing was ever staged. Staged partials stay inspectable after a
+   * failed publish or a lost lease; this reads only the outbox's own
+   * staging tree.
+   */
+  inspect({ jobId } = {}) {
+    assertSafeSegment(jobId, "jobId");
+    const manifest = this.#loadManifest(jobId);
+    if (!manifest) return null;
+    const view = this.#publicManifest(manifest);
+    view.artifacts = view.artifacts.map((entry) => ({
+      ...entry,
+      stagedExists: existsSync(entry.stagedPath),
+    }));
+    return view;
+  }
+
+  // Validate an untrusted source path without reading it: regular file,
+  // no final symlink, size under cap, canonical location inside every
+  // boundary (never a forbidden root, never the briefs tree, inside an
+  // allowed source root when configured). Returns the raw bytes.
+  #readSource(sourcePath) {
+    if (typeof sourcePath !== "string" || sourcePath.length === 0) {
+      fail("validation", "sourcePath must be a non-empty string");
+    }
+    let stat;
+    try {
+      stat = lstatSync(sourcePath);
+    } catch (error) {
+      if (error?.code === "ENOENT") fail("source_missing", `source not found: ${sourcePath}`);
+      throw error;
+    }
+    if (stat.isSymbolicLink()) {
+      fail("symlink_rejected", `source is a symlink and is never followed: ${sourcePath}`);
+    }
+    if (!stat.isFile()) fail("validation", `source is not a regular file: ${sourcePath}`);
+    if (stat.size > this.#maxBytes) {
+      fail("artifact_too_large", `source is ${stat.size} bytes, over the ${this.#maxBytes}-byte outbox cap: ${sourcePath}`);
+    }
+    const canonical = canonicalPath(sourcePath);
+    if (canonical === null) fail("unsafe_path", `source does not resolve (symlink cycle?): ${sourcePath}`);
+    for (const root of this.#forbiddenRoots) {
+      if (isUnder(root, canonical)) {
+        fail("forbidden_destination", `source under forbidden root ${root} is never read: ${sourcePath}`);
+      }
+    }
+    if (isUnder(this.#briefsRoot, canonical)) {
+      fail("forbidden_destination", `source inside the briefs destination is never read back as an upload: ${sourcePath}`);
+    }
+    if (this.#allowedSourceRoots.length > 0 && !this.#allowedSourceRoots.some((root) => isUnder(root, canonical))) {
+      fail("forbidden_destination", `source outside every allowed source root: ${sourcePath}`);
+    }
+    return readFileSync(canonical);
+  }
+
+  /**
+   * Stage one artifact under the claim fence: copy its bytes verbatim
+   * into the isolated outbox, sequence it per job, and record length
+   * and SHA-256 (validated against any caller-declared values).
+   * Re-staging identical bytes for a kind returns the first entry
+   * (`deduplicated: true`); different bytes conflict. A declared
+   * length/hash mismatch keeps the staged copy inspectable with
+   * `integrityOk: false` and throws `integrity_mismatch` — publish
+   * will refuse it.
+   */
+  stage({ jobId, leaderId, fence, kind, sourcePath, mediaType, sizeBytes, sha256 } = {}) {
+    assertSafeSegment(jobId, "jobId");
+    assertSafeSegment(leaderId, "leaderId");
+    if (!KIND_NAMES.has(kind)) {
+      fail("validation", `kind must be one of ${[...KIND_NAMES].join(", ")}, got ${JSON.stringify(kind)}`);
+    }
+    this.#checkFence(fence, jobId);
+    let manifest = this.#loadManifest(jobId);
+    if (manifest) {
+      this.#checkLeaderBinding(manifest, leaderId);
+      this.#checkFenceBinding(manifest, fence);
+    }
+    const bytes = this.#readSource(sourcePath);
+    const actual = { sha256: sha256Hex(bytes), sizeBytes: bytes.length };
+    const declaredBad =
+      (sizeBytes !== undefined && sizeBytes !== actual.sizeBytes) ||
+      (sha256 !== undefined && sha256 !== actual.sha256);
+
+    const existing = manifest?.artifacts?.[kind];
+    if (existing) {
+      if (existing.sha256 !== actual.sha256 || existing.sizeBytes !== actual.sizeBytes) {
+        fail(
+          "outbox_conflict",
+          `job ${jobId} kind ${kind} already staged with different bytes ` +
+          `(sha256 ${existing.sha256}); refusing to replace a sequenced artifact`,
+        );
+      }
+      if (declaredBad) {
+        fail("integrity_mismatch", `declared length/hash does not match source bytes for job ${jobId} kind ${kind}`);
+      }
+      return { ...existing, stagedRef: stagedArtifactRef(jobId, kind), deduplicated: true };
+    }
+
+    if (!manifest) manifest = this.#newManifest(jobId, leaderId, fence);
+    const { filename } = OUTBOX_ARTIFACT_KINDS[kind];
+    const dir = this.#stagingDir(jobId);
+    mkdirSync(dir, { recursive: true });
+    const tmp = join(dir, `.${filename}.tmp-${process.pid}-${++tmpCounter}`);
+    writeFileSync(tmp, bytes, { flag: "wx" });
+    renameSync(tmp, join(dir, filename));
+
+    const entry = {
+      kind,
+      seq: manifest.nextSeq,
+      filename,
+      mediaType: mediaType ?? OUTBOX_ARTIFACT_KINDS[kind].mediaType,
+      sha256: actual.sha256,
+      sizeBytes: actual.sizeBytes,
+      integrityOk: !declaredBad,
+      stagedAt: this.#now(),
+    };
+    manifest.artifacts[kind] = entry;
+    manifest.nextSeq += 1;
+    manifest.updatedAt = this.#now();
+    this.#writeManifest(manifest);
+
+    if (declaredBad) {
+      fail(
+        "integrity_mismatch",
+        `declared ${sizeBytes !== undefined ? `sizeBytes=${sizeBytes}` : ""}` +
+        `${sizeBytes !== undefined && sha256 !== undefined ? " " : ""}` +
+        `${sha256 !== undefined ? `sha256=${sha256}` : ""} does not match actual ` +
+        `sizeBytes=${actual.sizeBytes} sha256=${actual.sha256} for job ${jobId} kind ${kind}; ` +
+        `the staged copy is retained inspectable but will not publish`,
+      );
+    }
+    return { ...entry, stagedRef: stagedArtifactRef(jobId, kind), deduplicated: false };
+  }
+
+  // Every existing component of `path` at-or-below `base` must be a real
+  // directory, never a symlink (an untrusted swap must not redirect the
+  // atomic publish outside the authorized tree).
+  #checkDirComponents(base, path) {
+    let current = base;
+    const parts = path.slice(base.length).split(sep).filter(Boolean);
+    for (const part of parts) {
+      current = join(current, part);
+      let stat = null;
+      try { stat = lstatSync(current); } catch { stat = null; }
+      if (stat?.isSymbolicLink()) fail("symlink_rejected", `destination component is a symlink: ${current}`);
+      if (stat && !stat.isDirectory()) fail("forbidden_destination", `destination component is not a directory: ${current}`);
+    }
+  }
+
+  #destManifest(destDir) {
+    const path = join(destDir, "manifest.json");
+    let stat = null;
+    try { stat = lstatSync(destDir); } catch { return null; }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return null;
+    try { stat = lstatSync(path); } catch { return null; }
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      fail("symlink_rejected", `published manifest is not a regular file: ${path}`);
+    }
+    try {
+      return JSON.parse(readFileSync(path, "utf8"));
+    } catch {
+      fail("validation", `published manifest is unreadable: ${path}`);
+    }
+  }
+
+  /**
+   * Atomically publish the staged bundle for a job to
+   * `<briefsRoot>/<leaderId>/<jobId>/`. All staged files are
+   * re-validated (regular file, length, hash) before anything is
+   * written to the destination; the bundle is written beside its
+   * final name and renamed into place with the manifest last inside
+   * it. Re-publishing an identical bundle deduplicates without
+   * rewriting; different published bytes conflict.
+   */
+  publish({ jobId, leaderId, fence, requiredKinds = [RESULT_KIND] } = {}) {
+    assertSafeSegment(jobId, "jobId");
+    assertSafeSegment(leaderId, "leaderId");
+    if (!Array.isArray(requiredKinds) || requiredKinds.some((k) => !KIND_NAMES.has(k))) {
+      fail("validation", `requiredKinds must be a subset of ${[...KIND_NAMES].join(", ")}`);
+    }
+    this.#checkFence(fence, jobId);
+    const manifest = this.#loadManifest(jobId);
+    if (!manifest) {
+      fail(requiredKinds.includes(RESULT_KIND) ? "result_missing" : "artifact_missing",
+        `no staged artifacts for job ${jobId}; required result is missing`);
+    }
+    this.#checkLeaderBinding(manifest, leaderId);
+    this.#checkFenceBinding(manifest, fence);
+
+    for (const kind of requiredKinds) {
+      const entry = manifest.artifacts[kind];
+      if (!entry) {
+        fail(kind === RESULT_KIND ? "result_missing" : "artifact_missing",
+          `required ${kind} artifact missing for job ${jobId}; staged partials remain inspectable`);
+      }
+      if (!entry.integrityOk) {
+        fail("integrity_mismatch", `staged ${kind} for job ${jobId} failed its declared length/hash check and will not publish`);
+      }
+    }
+    for (const entry of Object.values(manifest.artifacts)) {
+      if (!entry.integrityOk) {
+        fail("integrity_mismatch", `staged ${entry.kind} for job ${jobId} failed its declared length/hash check and will not publish`);
+      }
+    }
+
+    const leaderDir = join(this.#briefsRoot, leaderId);
+    const destDir = join(leaderDir, jobId);
+    for (const root of this.#forbiddenRoots) {
+      if (isUnder(root, destDir) || isUnder(root, leaderDir)) {
+        fail("forbidden_destination", `destination under forbidden root ${root} is never published into`);
+      }
+    }
+    this.#checkDirComponents(this.#briefsRoot, leaderDir);
+    this.#checkDirComponents(this.#briefsRoot, destDir);
+    const destCanonical = canonicalPath(destDir);
+    if (destCanonical === null || !isUnder(this.#briefsRoot, destCanonical)) {
+      fail("forbidden_destination", `destination escapes the authorized briefs root: ${destDir}`);
+    }
+
+    // Already published? Identical hashes deduplicate; different bytes conflict.
+    const published = this.#destManifest(destDir);
+    if (published) {
+      const stagedByKind = manifest.artifacts;
+      const same = Object.entries(stagedByKind).every(([kind, entry]) =>
+        published.artifacts?.[kind]?.sha256 === entry.sha256 &&
+        published.artifacts?.[kind]?.sizeBytes === entry.sizeBytes);
+      if (!same) {
+        fail("outbox_conflict", `job ${jobId} already published under leader ${leaderId} with different bytes; refusing to overwrite`);
+      }
+      manifest.status = "published";
+      manifest.destination = destDir;
+      manifest.publishedAt = published.publishedAt ?? manifest.publishedAt ?? this.#now();
+      manifest.updatedAt = this.#now();
+      this.#writeManifest(manifest);
+      return this.#publicManifest(manifest, { deduplicated: true });
+    }
+
+    // Re-validate every staged file before writing anything anywhere.
+    const stagedDir = this.#stagingDir(jobId);
+    const entries = Object.values(manifest.artifacts).sort((a, b) => a.seq - b.seq);
+    const buffers = new Map();
+    for (const entry of entries) {
+      const stagedPath = join(stagedDir, entry.filename);
+      let stat;
+      try {
+        stat = lstatSync(stagedPath);
+      } catch {
+        fail("artifact_missing", `staged ${entry.kind} for job ${jobId} is missing from the outbox`);
+      }
+      if (stat.isSymbolicLink()) fail("symlink_rejected", `staged ${entry.kind} for job ${jobId} was replaced by a symlink`);
+      if (!stat.isFile()) fail("validation", `staged ${entry.kind} for job ${jobId} is not a regular file`);
+      const bytes = readFileSync(stagedPath);
+      if (bytes.length !== entry.sizeBytes || sha256Hex(bytes) !== entry.sha256) {
+        fail("integrity_mismatch", `staged ${entry.kind} for job ${jobId} no longer matches its recorded length/hash`);
+      }
+      buffers.set(entry.kind, bytes);
+    }
+
+    const at = this.#now();
+    const bundleManifest = {
+      version: 1,
+      jobId,
+      leaderId,
+      fence: { ...manifest.fence },
+      status: "published",
+      artifacts: Object.fromEntries(entries.map((entry) => [entry.kind, {
+        kind: entry.kind,
+        seq: entry.seq,
+        filename: entry.filename,
+        mediaType: entry.mediaType,
+        sha256: entry.sha256,
+        sizeBytes: entry.sizeBytes,
+      }])),
+      publishedAt: at,
+      destination: destDir,
+    };
+    mkdirSync(leaderDir, { recursive: true });
+    this.#checkDirComponents(this.#briefsRoot, destDir);
+    const bundleDir = join(leaderDir, `.publish-${jobId}-${process.pid}-${++tmpCounter}`);
+    try {
+      mkdirSync(bundleDir);
+      for (const entry of entries) {
+        writeFileSync(join(bundleDir, entry.filename), buffers.get(entry.kind), { flag: "wx" });
+      }
+      // Manifest last: a destination without it is not a published bundle.
+      writeFileSync(join(bundleDir, "manifest.json"), `${JSON.stringify(bundleManifest, null, 2)}\n`, { flag: "wx" });
+      renameSync(bundleDir, destDir);
+    } catch (error) {
+      try { rmSync(bundleDir, { recursive: true, force: true }); } catch { /* retained for inspection */ }
+      // A concurrent duplicate publish may have won the rename race:
+      // an identical destination deduplicates instead of failing.
+      const winner = this.#destManifest(destDir);
+      if (winner && entries.every((entry) =>
+        winner.artifacts?.[entry.kind]?.sha256 === entry.sha256)) {
+        manifest.status = "published";
+        manifest.destination = destDir;
+        manifest.publishedAt = winner.publishedAt ?? at;
+        manifest.updatedAt = this.#now();
+        this.#writeManifest(manifest);
+        return this.#publicManifest(manifest, { deduplicated: true });
+      }
+      throw error;
+    }
+
+    manifest.status = "published";
+    manifest.destination = destDir;
+    manifest.publishedAt = at;
+    manifest.updatedAt = at;
+    this.#writeManifest(manifest);
+    return this.#publicManifest(manifest);
+  }
+}
+
+export function createFencedOutbox(options) {
+  return new FencedOutbox(options);
+}
+
+/**
+ * Adapt an outbox to the dispatcher's `preTerminalHook`: on a worker
+ * completion in a terminal status, publish the staged bundle (required
+ * result by default) under the completion's fence and the job owner's
+ * leader id. Non-completed completions publish nothing — their staged
+ * partials stay inspectable. A publish rejection throws out of the
+ * hook, which withholds the dispatcher's terminal commit (and its
+ * callback outbox row) entirely.
+ */
+export function createOutboxPreTerminalHook(outbox, { requiredKinds = [RESULT_KIND] } = {}) {
+  if (!outbox || typeof outbox.publish !== "function") {
+    throw new TypeError("createOutboxPreTerminalHook requires an outbox with publish()");
+  }
+  return async (ctx) => {
+    if (!ctx || ctx.status !== "completed") return null;
+    return outbox.publish({
+      jobId: ctx.jobId,
+      leaderId: ctx.ownerId ?? ctx.leaderId,
+      fence: {
+        jobId: ctx.jobId,
+        nodeId: ctx.nodeId,
+        attemptId: ctx.attemptId,
+        fencingToken: ctx.fencingToken,
+        leaseExpiresAt: ctx.leaseExpiresAt,
+      },
+      requiredKinds,
+    });
+  };
+}

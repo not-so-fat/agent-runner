@@ -171,6 +171,17 @@ export {
   createDeckGrantManager,
 } from "./placement.js";
 export {
+  RESULT_KIND,
+  TRANSCRIPT_KIND,
+  OUTBOX_ARTIFACT_KINDS,
+  OutboxError,
+  FencedOutbox,
+  createFencedOutbox,
+  createOutboxPreTerminalHook,
+  sha256Hex,
+  stagedArtifactRef,
+} from "./outbox.js";
+export {
   WORKERS_SLICE,
   UNIT_MEMORY_BYTES,
   DEFAULT_TOTAL_UNITS,
