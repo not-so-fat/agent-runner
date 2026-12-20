@@ -23,6 +23,7 @@
     "./linux-budget": "./src/linux-budget.js",
     "./placement": "./src/placement.js",
     "./fleet": "./src/fleet.js",
+    "./outbox": "./src/outbox.js",
     "./package.json": "./package.json"
   },
   "bin": {
@@ -36,7 +37,7 @@
     "node": ">=22.5.0"
   },
   "scripts": {
-    "test": "node --test test/package.test.mjs test/protocol.test.mjs test/jobs.test.mjs test/leases.test.mjs test/adapters.test.mjs test/client.test.mjs test/linux-budget.test.mjs test/callback.test.mjs test/placement.test.mjs test/fleet.test.mjs test/node.test.mjs"
+    "test": "node --test test/package.test.mjs test/protocol.test.mjs test/jobs.test.mjs test/leases.test.mjs test/adapters.test.mjs test/client.test.mjs test/linux-budget.test.mjs test/callback.test.mjs test/placement.test.mjs test/fleet.test.mjs test/node.test.mjs test/outbox.test.mjs"
   },
   "keywords": [
     "agent",

@@ -1,0 +1,601 @@
+// Focused checks for the fenced outbox (NOT-1290): remote results and
+// transcripts return through an isolated node outbox, published under
+// lease to the authorized VPS briefs destination through the
+// dispatcher's pre-terminal hook — before any success callback.
+//
+// Three deterministic cases, doubles and virtual time only, no live
+// service calls: (1) a fake CLI writes its exact result bytes into the
+// authorized workspace; the worker stages result + separate sequenced
+// transcript under the claim fence, the dispatcher hook publishes the
+// bundle atomically, the callback fires only after the files exist,
+// and a duplicate stage/publish yields the byte-identical result once;
+// (2) a completed run with no result file surfaces as failed with the
+// transcript still inspectable, and a transcript-only completion
+// rejected by the hook leaves the job running until lease expiry marks
+// it lost — partials remain inspectable, nothing published; (3) direct
+// boundary assertions: traversal, symlink (source, intermediate, and
+// destination components), other-leader, wrong/expired fence, ledger
+// and leader-tree destinations, and length/hash integrity failures are
+// all rejected without reading forbidden trees or publishing anything.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { createHash } from "node:crypto";
+import {
+  existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
+  readFileSync, rmSync, symlinkSync, writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { GOLDEN_VECTORS, validateEventSequence } from "../src/protocol.js";
+import { createJobDispatcher } from "../src/jobs.js";
+import { createPullNode } from "../src/leases.js";
+import { createLocalWorker } from "../src/node.js";
+import { createLaunchAdapter } from "../src/adapters.js";
+import { createLinuxBudget, unitNameForJobId } from "../src/linux-budget.js";
+import {
+  OutboxError, RESULT_KIND, TRANSCRIPT_KIND,
+  createFencedOutbox, createOutboxPreTerminalHook,
+} from "../src/outbox.js";
+
+const NOW = 1_700_000_000_000;
+const LEADER = "owner-deck-1";
+const OWNER = { ownerId: LEADER };
+const PARENT_ENV = { PATH: "/usr/bin:/bin", HOME: "/home/fixture" };
+const RESULT_BYTES = '{  "ok" : true,\n  "note" : "déjà vu — verbatim" }\n';
+const isOutboxCode = (code) => (error) => error instanceof OutboxError && error.code === code;
+
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+function tempRoot(label) {
+  return mkdtempSync(join(tmpdir(), `agent-runner-outbox-${label}-`));
+}
+
+function intervalCapture() {
+  const timers = new Map();
+  return {
+    timers,
+    setIntervalFn(cb, ms) {
+      const handle = { cb, ms, unref() {} };
+      timers.set(ms, handle);
+      return handle;
+    },
+    clearIntervalFn(handle) {
+      for (const [ms, current] of timers) if (current === handle) timers.delete(ms);
+    },
+  };
+}
+
+function makeJob(id, key, workspacePath) {
+  const job = structuredClone(GOLDEN_VECTORS.deckEditJob);
+  job.id = id;
+  job.idempotencyKey = key;
+  job.weight = 2;
+  job.workspace = { ...job.workspace, path: workspacePath };
+  job.createdAt = NOW;
+  return job;
+}
+
+// Callback hook double: records argv, and at invocation time whether
+// the published briefs files already exist (ordering evidence that
+// publish-through-the-hook precedes the success callback).
+function callbackDouble(onInvoke) {
+  const calls = [];
+  const spawn = (cmd, argv, opts) => {
+    calls.push({ cmd, argv: [...argv], shell: opts?.shell, ...(onInvoke ? onInvoke() : {}) });
+    const child = new EventEmitter();
+    child.kill = () => queueMicrotask(() => child.emit("close", null, "SIGKILL"));
+    queueMicrotask(() => child.emit("close", 0, null));
+    return child;
+  };
+  return { calls, spawn };
+}
+
+// Contained fake launcher mirroring test/node.test.mjs: reserves the
+// budget and executes the adapter plan exactly once through the fake
+// CLI spawnFn, exposing `done`.
+function fakeLauncher(budget, spawnFn) {
+  return {
+    async launch({ jobId, weight, plan, helpers }) {
+      const reservation = budget.reserve({ jobId, weight });
+      const handle = {
+        jobId, weight, reservation, unitName: unitNameForJobId(jobId),
+        stopped: false,
+        async stop() {
+          if (this.stopped) return true;
+          this.stopped = true;
+          budget.release(jobId);
+          return true;
+        },
+      };
+      handle.done = (async () => spawnFn(plan, helpers))();
+      handle.done.catch(() => {});
+      return handle;
+    },
+  };
+}
+
+function fakeCli({ resultBytes = RESULT_BYTES, sessionId = "session-outbox-1" } = {}) {
+  return async (plan) => {
+    if (resultBytes !== null) writeFileSync(join(plan.cwd, "result.json"), resultBytes);
+    return {
+      exitCode: 0,
+      lines: [
+        `{"type":"system","subtype":"init","session_id":"${sessionId}"}\n`
+        + `{"type":"assistant","message":{"content":[{"type":"text","text":"Working."}]},"session_id":"${sessionId}"}\n`
+        + `{"type":"result","subtype":"success","result":"Done.","session_id":"${sessionId}"}\n`,
+      ],
+    };
+  };
+}
+
+async function setupWorker({ dispatcher, intervals, cli, budget, outbox, root }) {
+  const token = await dispatcher.createEnrolmentToken({ nodeId: "node-vps-1" });
+  const pull = createPullNode({
+    dispatcher,
+    nodeId: "node-vps-1",
+    enrolmentToken: token.enrolmentToken,
+    enrol: {
+      capabilities: ["read", "write"],
+      capacity: { totalWeight: 10, availableWeight: 10 },
+      labels: { host: "vps" },
+      os: "linux/x64",
+    },
+    snapshot: () => ({ capacity: { totalWeight: 10, availableWeight: 10 } }),
+    setIntervalFn: intervals.setIntervalFn,
+    clearIntervalFn: intervals.clearIntervalFn,
+  });
+  await pull.enrol();
+  const worker = createLocalWorker({
+    pullNode: pull,
+    adapter: createLaunchAdapter("claude", { parentEnv: PARENT_ENV, spawnFn: cli }),
+    dispatcher,
+    budget,
+    launcher: fakeLauncher(budget, cli),
+    workspaces: [root],
+    scratchRoot: join(root, "scratch"),
+    deck: { url: "https://deck.example.test" },
+    outbox,
+    setIntervalFn: intervals.setIntervalFn,
+    clearIntervalFn: intervals.clearIntervalFn,
+    cancelPollMs: 1_000,
+  });
+  return { pull, worker };
+}
+
+test("staged result + transcript publish through the pre-terminal hook before the callback; duplicate upload deduplicates byte-identically", async () => {
+  const root = tempRoot("happy");
+  const workspace = join(root, "ws");
+  const briefsRoot = join(root, "briefs");
+  const destDir = join(briefsRoot, LEADER, "job-outbox-1");
+  const destResult = join(destDir, "result.json");
+  const order = [];
+  let t = NOW;
+  let n = 0;
+  const now = () => t;
+  const outbox = createFencedOutbox({
+    root: join(root, "outbox-node"),
+    briefsRoot,
+    forbiddenRoots: [join(root, "ledger")],
+    allowedSourceRoots: [workspace, join(root, "scratch")],
+    now,
+  });
+  const innerHook = createOutboxPreTerminalHook(outbox);
+  const hook = callbackDouble(() => ({
+    resultExists: existsSync(destResult),
+    transcriptExists: existsSync(join(destDir, "transcript.log")),
+    manifestExists: existsSync(join(destDir, "manifest.json")),
+  }));
+  const d = createJobDispatcher({
+    now,
+    idGenerator: () => `id-${++n}`,
+    callbackHook: "/hooks/wake",
+    callbackSpawn: hook.spawn,
+    preTerminalHook: async (ctx) => {
+      order.push(`hook:${ctx.status}`);
+      const published = await innerHook(ctx);
+      if (published) order.push("published");
+      return published;
+    },
+  });
+  try {
+    mkdirSync(join(root, "ledger"), { recursive: true });
+    const intervals = intervalCapture();
+    const budget = createLinuxBudget();
+    const { worker } = await setupWorker({
+      dispatcher: d, intervals, cli: fakeCli({}), budget, outbox, root,
+    });
+    await d.submit({ principal: OWNER, job: makeJob("job-outbox-1", "idem-outbox-1", workspace) });
+    t += 5_000;
+    const outcome = await worker.runNext();
+
+    assert.equal(outcome.status, "completed");
+    assert.equal(outcome.intendedStatus, "completed");
+    assert.equal(outcome.completionError, null);
+    assert.deepEqual(outcome.appendErrors, []);
+    assert.deepEqual(order, ["hook:completed", "published"]);
+    assert.equal(outcome.publishedDestination, destDir);
+    assert.deepEqual(
+      [...outcome.artifactRefs].sort(),
+      [destResult, join(destDir, "transcript.log")].sort(),
+      "outcome carries the published destination refs",
+    );
+
+    // Byte-identical result (verbatim bytes, never re-serialized) and a
+    // separate transcript artifact, sequenced in the manifest.
+    assert.equal(readFileSync(destResult, "utf8"), RESULT_BYTES);
+    const manifest = JSON.parse(readFileSync(join(destDir, "manifest.json"), "utf8"));
+    assert.equal(manifest.status, "published");
+    assert.equal(manifest.leaderId, LEADER);
+    assert.equal(manifest.artifacts[RESULT_KIND].sha256, sha256(Buffer.from(RESULT_BYTES, "utf8")));
+    assert.equal(manifest.artifacts[RESULT_KIND].sizeBytes, Buffer.byteLength(RESULT_BYTES, "utf8"));
+    assert.equal(manifest.artifacts[TRANSCRIPT_KIND].filename, "transcript.log");
+    assert.ok(manifest.artifacts[TRANSCRIPT_KIND].seq >= 1);
+    assert.notEqual(manifest.artifacts[RESULT_KIND].sha256, manifest.artifacts[TRANSCRIPT_KIND].sha256);
+    const transcriptLines = readFileSync(join(destDir, "transcript.log"), "utf8").trim().split("\n");
+    assert.ok(transcriptLines.length >= 2, "transcript carries the sequenced streamed events");
+    for (const line of transcriptLines) {
+      const parsed = JSON.parse(line);
+      assert.equal(parsed.sessionId ?? parsed.session_id, "session-outbox-1");
+    }
+
+    // Sequenced dispatcher events: staged artifact refs under the fence,
+    // exactly one terminal, valid sequence.
+    const replay = await d.readEvents({ principal: OWNER, jobId: "job-outbox-1", afterSeq: 0 });
+    assert.deepEqual(validateEventSequence(replay.events), { ok: true, errors: [] });
+    const artifactEvents = replay.events.filter((e) => e.kind === "artifact");
+    assert.deepEqual(artifactEvents.map((e) => e.payload.artifactRef), [
+      `outbox:job-outbox-1:${TRANSCRIPT_KIND}`,
+      `outbox:job-outbox-1:${RESULT_KIND}`,
+    ]);
+    assert.equal(replay.events.filter((e) => e.kind === "terminal").length, 1);
+
+    // The success callback was enqueued by the terminal commit and can
+    // only be dispatched now — the files already exist at invocation.
+    const deliveries = await d.listCallbacks({ principal: OWNER, jobId: "job-outbox-1" });
+    assert.equal(deliveries.length, 1);
+    assert.equal(deliveries[0].status, "pending");
+    const dispatched = await d.dispatchCallbacks();
+    assert.equal(dispatched.length, 1);
+    assert.equal(dispatched[0].acked, true);
+    assert.equal(hook.calls.length, 1);
+    assert.equal(hook.calls[0].resultExists, true, "result published before the success callback ran");
+    assert.equal(hook.calls[0].transcriptExists, true);
+    assert.equal(hook.calls[0].manifestExists, true);
+
+    // Duplicate upload: re-staging the same bytes and re-publishing
+    // deduplicate — same seq, same single destination bundle, same bytes.
+    const snapshot = await d.status({ principal: OWNER, jobId: "job-outbox-1" });
+    assert.ok(Number.isFinite(snapshot.leaseExpiresAt) && t < snapshot.leaseExpiresAt);
+    const fence = {
+      jobId: "job-outbox-1", nodeId: "node-vps-1",
+      attemptId: snapshot.attemptId, fencingToken: snapshot.fencingToken,
+      leaseExpiresAt: snapshot.leaseExpiresAt,
+    };
+    const destBefore = readdirSync(destDir).sort();
+    const restaged = outbox.stage({
+      jobId: "job-outbox-1", leaderId: LEADER, fence, kind: RESULT_KIND,
+      sourcePath: join(workspace, "result.json"),
+    });
+    assert.equal(restaged.deduplicated, true);
+    const republished = outbox.publish({ jobId: "job-outbox-1", leaderId: LEADER, fence });
+    assert.equal(republished.deduplicated, true);
+    assert.deepEqual(readdirSync(destDir).sort(), destBefore, "duplicate publish wrote no second bundle");
+    assert.equal(readFileSync(destResult, "utf8"), RESULT_BYTES);
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("required missing result surfaces failure; hook rejection withholds terminal until lease loss, partials inspectable", async () => {
+  const root = tempRoot("missing");
+  const workspace = join(root, "ws");
+  const briefsRoot = join(root, "briefs");
+  let t = NOW;
+  let n = 0;
+  const now = () => t;
+  const outbox = createFencedOutbox({
+    root: join(root, "outbox-node"),
+    briefsRoot,
+    forbiddenRoots: [join(root, "ledger")],
+    allowedSourceRoots: [workspace, join(root, "scratch")],
+    now,
+  });
+  const d = createJobDispatcher({
+    now,
+    idGenerator: () => `id-${++n}`,
+    preTerminalHook: createOutboxPreTerminalHook(outbox),
+  });
+  try {
+    mkdirSync(join(root, "ledger"), { recursive: true });
+    const intervals = intervalCapture();
+    const budget = createLinuxBudget();
+    // Part A: CLI exits 0 but writes no result file at all.
+    const { pull, worker } = await setupWorker({
+      dispatcher: d, intervals, cli: fakeCli({ resultBytes: null }), budget, outbox, root,
+    });
+    await d.submit({ principal: OWNER, job: makeJob("job-outbox-missing", "idem-outbox-missing", workspace) });
+    t += 5_000;
+    const outcome = await worker.runNext();
+    assert.equal(outcome.status, "failed", "missing required result surfaces failure, never silent success");
+    assert.equal(outcome.intendedStatus, "failed");
+    assert.match(outcome.reason, /required result unavailable at result\.json/);
+    assert.equal(outcome.exitCode, 1);
+    assert.equal(outcome.completionError, null, "the failure itself completed fenced");
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-outbox-missing" })).status, "failed");
+    const replayA = await d.readEvents({ principal: OWNER, jobId: "job-outbox-missing", afterSeq: 0 });
+    assert.deepEqual(validateEventSequence(replayA.events), { ok: true, errors: [] });
+    assert.equal(replayA.events.filter((e) => e.kind === "terminal").length, 1);
+    assert.equal(replayA.events.filter((e) => e.kind === "artifact").length, 1, "only the transcript was staged");
+    // Nothing published; the staged transcript partial remains inspectable.
+    assert.equal(existsSync(join(briefsRoot, LEADER, "job-outbox-missing")), false);
+    const partialA = outbox.inspect({ jobId: "job-outbox-missing" });
+    assert.equal(partialA.status, "staged");
+    const transcriptA = partialA.artifacts.find((a) => a.kind === TRANSCRIPT_KIND);
+    assert.ok(transcriptA.stagedExists, "transcript partial inspectable on failure");
+    assert.match(readFileSync(transcriptA.stagedPath, "utf8"), /session-outbox-1/);
+    assert.equal(partialA.artifacts.some((a) => a.kind === RESULT_KIND), false);
+    assert.equal((await d.listCallbacks({ principal: OWNER, jobId: "job-outbox-missing" })).length, 1);
+
+    // Part B: transcript-only staging at the dispatcher boundary. The
+    // pre-terminal hook rejects the completed completion (required
+    // result missing): no terminal record, no callback row — then the
+    // lease lapses and the sweep marks the job lost.
+    await d.submit({ principal: OWNER, job: makeJob("job-outbox-lost", "idem-outbox-lost", workspace) });
+    const claim = await pull.claimNext();
+    assert.equal(claim.jobId, "job-outbox-lost");
+    const fenceB = {
+      jobId: "job-outbox-lost", nodeId: "node-vps-1",
+      attemptId: claim.attemptId, fencingToken: claim.fencingToken,
+      leaseExpiresAt: claim.leaseExpiresAt,
+    };
+    const transcriptSrc = join(workspace, "partial-transcript.log");
+    writeFileSync(transcriptSrc, `{"type":"result","session_id":"session-outbox-1"}\n`);
+    const stagedB = outbox.stage({
+      jobId: "job-outbox-lost", leaderId: LEADER, fence: fenceB,
+      kind: TRANSCRIPT_KIND, sourcePath: transcriptSrc,
+    });
+    await assert.rejects(
+      pull.complete({
+        jobId: "job-outbox-lost", attemptId: claim.attemptId,
+        fencingToken: claim.fencingToken, status: "completed", exitCode: 0,
+        artifactRefs: [stagedB.stagedRef],
+      }),
+      isOutboxCode("result_missing"),
+    );
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-outbox-lost" })).status, "running", "hook rejection withholds the terminal record");
+    assert.equal((await d.listCallbacks({ principal: OWNER, jobId: "job-outbox-lost" })).length, 0, "no callback enqueued before publish");
+    assert.equal(existsSync(join(briefsRoot, LEADER, "job-outbox-lost")), false);
+    assert.equal(outbox.inspect({ jobId: "job-outbox-lost" }).artifacts[0].stagedExists, true);
+
+    t = claim.leaseExpiresAt; // boundary: now >= lease_expires_at is expired
+    const swept = await d.sweepExpiredLeases();
+    assert.deepEqual(swept.map((r) => r.jobId), ["job-outbox-lost"]);
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-outbox-lost" })).status, "lost");
+    const lostCallbacks = await d.listCallbacks({ principal: OWNER, jobId: "job-outbox-lost" });
+    assert.equal(lostCallbacks.length, 1);
+    assert.equal(lostCallbacks[0].terminalStatus, "lost");
+    // Partials remain inspectable after loss; still nothing published.
+    const partialB = outbox.inspect({ jobId: "job-outbox-lost" });
+    assert.equal(partialB.status, "staged");
+    assert.equal(readFileSync(partialB.artifacts[0].stagedPath, "utf8"), `{"type":"result","session_id":"session-outbox-1"}\n`);
+    assert.equal(existsSync(join(briefsRoot, LEADER, "job-outbox-lost")), false);
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("boundary rejections: traversal, symlink, other leader, wrong fence, ledger destinations, integrity", async () => {
+  const root = tempRoot("boundary");
+  const workspace = join(root, "ws");
+  const briefsRoot = join(root, "briefs");
+  const ledgerRoot = join(root, "ledger");
+  const leaderTreeRoot = join(root, "other-leader-tree");
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(ledgerRoot, { recursive: true });
+  mkdirSync(leaderTreeRoot, { recursive: true });
+  mkdirSync(join(briefsRoot, "leader-b"), { recursive: true });
+  const LEDGER_BYTES = "ledger sentinel — never read, never overwritten\n";
+  const LEADER_BYTES = "other leader tree sentinel\n";
+  writeFileSync(join(ledgerRoot, "ledger.txt"), LEDGER_BYTES);
+  writeFileSync(join(leaderTreeRoot, "secret.txt"), LEADER_BYTES);
+  writeFileSync(join(briefsRoot, "leader-b", "existing.txt"), "other leader brief\n");
+  writeFileSync(join(root, "outside.json"), "outside the workspace\n");
+  const goodSrc = join(workspace, "good.json");
+  writeFileSync(goodSrc, '{"ok":true}\n');
+  const transcriptSrc = join(workspace, "events.log");
+  writeFileSync(transcriptSrc, '{"type":"result"}\n');
+  let t = NOW;
+  const outbox = createFencedOutbox({
+    root: join(root, "outbox-node"),
+    briefsRoot,
+    forbiddenRoots: [ledgerRoot, leaderTreeRoot],
+    allowedSourceRoots: [workspace],
+    now: () => t,
+  });
+  const fence = (jobId, over = {}) => ({
+    jobId, nodeId: "node-vps-1", attemptId: "attempt-1",
+    fencingToken: 3, leaseExpiresAt: NOW + 60_000, ...over,
+  });
+  const throwsCode = (fn, code) => assert.throws(fn, isOutboxCode(code));
+  try {
+    // Traversal: job/leader segments and escaping source paths.
+    throwsCode(() => outbox.stage({
+      jobId: "../evil", leaderId: "leader-a", fence: fence("../evil"), kind: RESULT_KIND, sourcePath: goodSrc,
+    }), "unsafe_path");
+    throwsCode(() => outbox.stage({
+      jobId: "job-trav-1", leaderId: "leader-a/../../evil", fence: fence("job-trav-1"), kind: RESULT_KIND, sourcePath: goodSrc,
+    }), "unsafe_path");
+    throwsCode(() => outbox.stage({
+      jobId: "job..x", leaderId: "leader-a", fence: fence("job..x"), kind: RESULT_KIND, sourcePath: goodSrc,
+    }), "unsafe_path");
+    throwsCode(() => outbox.stage({
+      jobId: "job-trav-2", leaderId: "leader-a", fence: fence("job-trav-2"),
+      kind: RESULT_KIND, sourcePath: join(workspace, "..", "outside.json"),
+    }), "forbidden_destination");
+    throwsCode(() => outbox.stage({
+      jobId: "job-trav-3", leaderId: "leader-a", fence: fence("job-trav-3"),
+      kind: "../result", sourcePath: goodSrc,
+    }), "validation");
+    assert.equal(outbox.inspect({ jobId: "job-trav-2" }), null, "rejected traversal staged nothing");
+
+    // Symlink source (final component), intermediate symlink escape,
+    // and a symlinked destination component are never followed.
+    symlinkSync(join(ledgerRoot, "ledger.txt"), join(workspace, "link.json"));
+    throwsCode(() => outbox.stage({
+      jobId: "job-sym-1", leaderId: "leader-a", fence: fence("job-sym-1"), kind: RESULT_KIND,
+      sourcePath: join(workspace, "link.json"),
+    }), "symlink_rejected");
+    symlinkSync(ledgerRoot, join(workspace, "linkdir"), "dir");
+    throwsCode(() => outbox.stage({
+      jobId: "job-sym-2", leaderId: "leader-a", fence: fence("job-sym-2"), kind: RESULT_KIND,
+      sourcePath: join(workspace, "linkdir", "ledger.txt"),
+    }), "forbidden_destination");
+    symlinkSync(ledgerRoot, join(briefsRoot, "leader-link"), "dir");
+    outbox.stage({
+      jobId: "job-sym-3", leaderId: "leader-link", fence: fence("job-sym-3"), kind: RESULT_KIND, sourcePath: goodSrc,
+    });
+    throwsCode(() => outbox.publish({
+      jobId: "job-sym-3", leaderId: "leader-link", fence: fence("job-sym-3"),
+    }), "symlink_rejected");
+    assert.equal(existsSync(join(ledgerRoot, "job-sym-3")), false, "symlinked destination wrote nothing into the ledger");
+
+    // Other leader: staging binds the leader; neither publish nor the
+    // dispatcher hook may publish under a different leader.
+    outbox.stage({
+      jobId: "job-other", leaderId: "leader-b", fence: fence("job-other"), kind: RESULT_KIND, sourcePath: goodSrc,
+    });
+    throwsCode(() => outbox.publish({
+      jobId: "job-other", leaderId: "leader-a", fence: fence("job-other"),
+    }), "other_leader");
+    throwsCode(() => outbox.stage({
+      jobId: "job-other", leaderId: "leader-a", fence: fence("job-other"), kind: TRANSCRIPT_KIND, sourcePath: transcriptSrc,
+    }), "other_leader");
+    const publishedOther = outbox.publish({
+      jobId: "job-other", leaderId: "leader-b", fence: fence("job-other"),
+    });
+    assert.equal(publishedOther.destination, join(briefsRoot, "leader-b", "job-other"));
+    outbox.stage({
+      jobId: "job-other-2", leaderId: "leader-b", fence: fence("job-other-2"), kind: RESULT_KIND, sourcePath: goodSrc,
+    });
+    const hook = createOutboxPreTerminalHook(outbox);
+    await assert.rejects(
+      hook({
+        jobId: "job-other-2", nodeId: "node-vps-1", attemptId: "attempt-1", fencingToken: 3,
+        status: "completed", ownerId: "leader-a", leaseExpiresAt: NOW + 60_000,
+      }),
+      isOutboxCode("other_leader"),
+    );
+    assert.equal(existsSync(join(briefsRoot, "leader-a", "job-other-2")), false);
+
+    // Wrong fence: token, node, expired lease, and a second kind
+    // presented under a different fence than the staging binding.
+    outbox.stage({
+      jobId: "job-fence", leaderId: "leader-a", fence: fence("job-fence"), kind: RESULT_KIND, sourcePath: goodSrc,
+    });
+    throwsCode(() => outbox.publish({
+      jobId: "job-fence", leaderId: "leader-a", fence: fence("job-fence", { fencingToken: 99 }),
+    }), "stale_fence");
+    throwsCode(() => outbox.publish({
+      jobId: "job-fence", leaderId: "leader-a", fence: fence("job-fence", { nodeId: "node-other" }),
+    }), "stale_fence");
+    throwsCode(() => outbox.publish({
+      jobId: "job-fence", leaderId: "leader-a", fence: fence("job-fence", { leaseExpiresAt: t }),
+    }), "stale_fence");
+    throwsCode(() => outbox.stage({
+      jobId: "job-fence", leaderId: "leader-a", fence: fence("job-fence", { fencingToken: 99 }),
+      kind: TRANSCRIPT_KIND, sourcePath: transcriptSrc,
+    }), "stale_fence");
+    throwsCode(() => outbox.stage({
+      jobId: "job-fence-2", leaderId: "leader-a", fence: fence("job-fence-2", { leaseExpiresAt: undefined }),
+      kind: RESULT_KIND, sourcePath: goodSrc,
+    }), "stale_fence");
+    outbox.publish({ jobId: "job-fence", leaderId: "leader-a", fence: fence("job-fence") });
+
+    // Ledger / leader-tree destinations and sources: rejected before
+    // any read; sentinels stay byte-identical (no leader tree read,
+    // mounted, or written).
+    throwsCode(() => outbox.stage({
+      jobId: "job-ledger-src", leaderId: "leader-a", fence: fence("job-ledger-src"), kind: RESULT_KIND,
+      sourcePath: join(ledgerRoot, "ledger.txt"),
+    }), "forbidden_destination");
+    throwsCode(() => outbox.stage({
+      jobId: "job-leader-src", leaderId: "leader-a", fence: fence("job-leader-src"), kind: RESULT_KIND,
+      sourcePath: join(leaderTreeRoot, "secret.txt"),
+    }), "forbidden_destination");
+    throwsCode(() => outbox.stage({
+      jobId: "job-briefs-src", leaderId: "leader-a", fence: fence("job-briefs-src"), kind: RESULT_KIND,
+      sourcePath: join(briefsRoot, "leader-b", "existing.txt"),
+    }), "forbidden_destination");
+    const ledgerOutbox = createFencedOutbox({
+      root: join(root, "outbox-ledger-node"),
+      briefsRoot: join(ledgerRoot, "briefs"),
+      forbiddenRoots: [ledgerRoot],
+      allowedSourceRoots: [workspace],
+      now: () => t,
+    });
+    ledgerOutbox.stage({
+      jobId: "job-ledger-dest", leaderId: "leader-a", fence: fence("job-ledger-dest"), kind: RESULT_KIND, sourcePath: goodSrc,
+    });
+    throwsCode(() => ledgerOutbox.publish({
+      jobId: "job-ledger-dest", leaderId: "leader-a", fence: fence("job-ledger-dest"),
+    }), "forbidden_destination");
+    assert.equal(existsSync(join(ledgerRoot, "briefs", "leader-a", "job-ledger-dest")), false);
+    throwsCode(() => createFencedOutbox({
+      root: join(root, "same-root"), briefsRoot: join(root, "same-root"), now: () => t,
+    }), "forbidden_destination");
+    assert.equal(readFileSync(join(ledgerRoot, "ledger.txt"), "utf8"), LEDGER_BYTES);
+    assert.equal(readFileSync(join(leaderTreeRoot, "secret.txt"), "utf8"), LEADER_BYTES);
+    assert.equal(readFileSync(join(briefsRoot, "leader-b", "existing.txt"), "utf8"), "other leader brief\n");
+
+    // Integrity: declared length/hash mismatch stages inspectably but
+    // never publishes; a staged file swapped for a symlink is refused;
+    // different bytes for a staged kind conflict.
+    throwsCode(() => outbox.stage({
+      jobId: "job-int", leaderId: "leader-a", fence: fence("job-int"), kind: RESULT_KIND,
+      sourcePath: goodSrc, sha256: "0".repeat(64),
+    }), "integrity_mismatch");
+    const badEntry = outbox.inspect({ jobId: "job-int" }).artifacts.find((a) => a.kind === RESULT_KIND);
+    assert.equal(badEntry.integrityOk, false);
+    assert.equal(badEntry.stagedExists, true, "failed-integrity copy remains inspectable");
+    throwsCode(() => outbox.publish({
+      jobId: "job-int", leaderId: "leader-a", fence: fence("job-int"),
+    }), "integrity_mismatch");
+    assert.equal(existsSync(join(briefsRoot, "leader-a", "job-int")), false);
+    throwsCode(() => outbox.stage({
+      jobId: "job-int-2", leaderId: "leader-a", fence: fence("job-int-2"), kind: RESULT_KIND,
+      sourcePath: goodSrc, sizeBytes: 999,
+    }), "integrity_mismatch");
+
+    outbox.stage({
+      jobId: "job-swap", leaderId: "leader-a", fence: fence("job-swap"), kind: RESULT_KIND, sourcePath: goodSrc,
+    });
+    const swapEntry = outbox.inspect({ jobId: "job-swap" }).artifacts[0];
+    rmSync(swapEntry.stagedPath);
+    symlinkSync(join(ledgerRoot, "ledger.txt"), swapEntry.stagedPath);
+    throwsCode(() => outbox.publish({
+      jobId: "job-swap", leaderId: "leader-a", fence: fence("job-swap"),
+    }), "symlink_rejected");
+    assert.equal(existsSync(join(briefsRoot, "leader-a", "job-swap")), false);
+    assert.equal(readFileSync(join(ledgerRoot, "ledger.txt"), "utf8"), LEDGER_BYTES);
+
+    const confSrc = join(workspace, "conf.json");
+    writeFileSync(confSrc, '{"v":1}\n');
+    outbox.stage({
+      jobId: "job-conf", leaderId: "leader-a", fence: fence("job-conf"), kind: RESULT_KIND, sourcePath: confSrc,
+    });
+    writeFileSync(confSrc, '{"v":2}\n');
+    throwsCode(() => outbox.stage({
+      jobId: "job-conf", leaderId: "leader-a", fence: fence("job-conf"), kind: RESULT_KIND, sourcePath: confSrc,
+    }), "outbox_conflict");
+    assert.equal(readFileSync(join(ledgerRoot, "ledger.txt"), "utf8"), LEDGER_BYTES);
+    assert.equal(lstatSync(join(briefsRoot, "leader-b", "existing.txt")).isFile(), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+

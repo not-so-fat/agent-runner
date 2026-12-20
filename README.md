@@ -25,6 +25,7 @@ requires SQLite).
 | `@not-so-fat/agent-runner/linux-budget` | Per-job and aggregate Linux worker budgets: reservation ledger, systemd slice/unit properties, fail-closed transient-unit launcher over an injected runner. |
 | `@not-so-fat/agent-runner/placement` | Weighted placement: `capacity(client, account, weight, labels)`, account quota (manual caps until probes land), atomic reservation, leader/Dealer-slot preference, and Deck grant admission/renewal/revoke over an injected grant client. |
 | `@not-so-fat/agent-runner/fleet` | Fleet snapshot projection (healthy/drained nodes, running jobs, queue reasons, per-account quota counted once) and the deduplicated health-event log (`node_lost` / `login_expired` / `account_capped`) with cursor replay. |
+| `@not-so-fat/agent-runner/outbox` | Fenced node outbox: stage a run's result + transcript under the claim lease with recorded length/SHA-256, then atomically publish to the authorized VPS briefs destination through the dispatcher's pre-terminal hook before any success callback. |
 
 The package also installs an `agent-runner` binary:
 
@@ -429,6 +430,54 @@ after cleanup; cancel terminates the launch, releases the unit, and
 leaves no grant file; drain holds new work while the current run
 finishes in isolated scratch.
 
+## Fenced outbox for remote results and transcripts
+
+`createFencedOutbox` (`src/outbox.js`) returns a finished run's result
+and transcript to the leader through an isolated node outbox. With an
+`outbox` passed to `createLocalWorker`, the exact submitted result path
+— `join(workspaceRoot, resultFileName)`, bytes copied verbatim, brief
+wording untouched — and a separate sequenced transcript of the streamed
+adapter events are staged under the claim fence (length and SHA-256
+recorded per sequenced artifact kind; each is also announced as a
+sequenced artifact event) before cleanup removes the scratch dir.
+Uploads are untrusted: staging never follows a final-component symlink,
+rejects sources canonicalizing under forbidden roots (ledger trees,
+leader trees — never read or mounted) or inside the briefs destination,
+outside configured `allowedSourceRoots`, over a size cap, or bound to
+another leader or a wrong/expired fence, and a declared length/hash
+mismatch stages inspectably with `integrityOk: false` instead of
+publishing.
+
+Publication is the dispatcher's pre-terminal hook:
+`createJobDispatcher({ preTerminalHook: createOutboxPreTerminalHook(outbox) })`
+runs inside worker `complete()` after the fence check and before the
+terminal transaction inserts the terminal event and its callback
+outbox row. On a `completed` completion it re-validates every staged
+file (regular file, length, hash — a swapped-in symlink is refused),
+writes the bundle beside its final name under
+`<briefsRoot>/<leaderId>/<jobId>/` (leader = job owner; symlinked
+destination components refused), and renames it into place atomically
+with `manifest.json` last. Only then can the success callback be
+enqueued or dispatched. A rejection — missing required result,
+integrity failure, wrong fence/leader — withholds the terminal record
+entirely: the job stays running under its lease (later `lost` on
+expiry, never published as a success) and staged partials remain
+inspectable via `outbox.inspect({ jobId })`. A duplicate stage/publish
+of identical bytes deduplicates to the one sequenced entry and the
+byte-identical published bundle; different bytes conflict. A completed
+worker run whose required result cannot be staged surfaces as a failed
+completion (`required result unavailable …`) rather than a silent
+success. Without an outbox, the worker's legacy artifact behaviour is
+unchanged.
+
+Focused evidence: `node --test test/outbox.test.mjs` (three
+deterministic cases on doubles and virtual time) — staged result +
+transcript publish through the hook before the callback with duplicate
+deduplication; required-missing-result failure and hook-withheld
+terminal until lease loss with inspectable partials; and boundary
+rejections for traversal, symlink, other leader, wrong fence, ledger
+destinations and integrity.
+
 ## Fleet snapshots and health events
 
 `JobDispatcher.fleetSnapshot()` projects the enrolled nodes (healthy,
@@ -485,6 +534,7 @@ node --test test/callback.test.mjs      # durable callbacks / owner transfer che
 node --test test/placement.test.mjs     # weighted placement / quota / Deck-grant checks
 node --test test/node.test.mjs          # local pull worker claim→cleanup checks
 node --test test/fleet.test.mjs         # fleet snapshot / health-event checks
+node --test test/outbox.test.mjs        # fenced outbox result/transcript return checks
 ```
 
 ## Pack and install locally (offline)
