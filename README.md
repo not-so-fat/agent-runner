@@ -26,6 +26,7 @@ requires SQLite).
 | `@not-so-fat/agent-runner/placement` | Weighted placement: `capacity(client, account, weight, labels)`, account quota (manual caps until probes land), atomic reservation, leader/Dealer-slot preference, and Deck grant admission/renewal/revoke over an injected grant client. |
 | `@not-so-fat/agent-runner/fleet` | Fleet snapshot projection (healthy/drained nodes, running jobs, queue reasons, per-account quota counted once) and the deduplicated health-event log (`node_lost` / `login_expired` / `account_capped`) with cursor replay. |
 | `@not-so-fat/agent-runner/outbox` | Fenced node outbox: stage a run's result + transcript under the claim lease with recorded length/SHA-256, then atomically publish to the authorized VPS briefs destination through the dispatcher's pre-terminal hook before any success callback. |
+| `@not-so-fat/agent-runner/workspace` | Disposable GitHub checkouts with per-run credentials: exact repository/ref grant validation, job-scoped git transport, checkout-SHA verification, authorized-branch push, and cleanup on failure/cancel/dispose. |
 
 The package also installs an `agent-runner` binary:
 
@@ -501,6 +502,59 @@ boundary rejections for traversal, symlink (including deterministic
 check-then-open swap races), other leader, wrong fence, ledger
 destinations and integrity.
 
+## Disposable GitHub workspaces
+
+`createWorkspacePreparer` (`src/workspace.js`) prepares one disposable
+GitHub checkout per code job on the node itself — no shared home
+mounts. A job names the work in `workspace.repository` (`owner/repo`
+or the equivalent `https://github.com/owner/repo[.git]` URL),
+`workspace.ref` (the exact branch), and optionally `workspace.sha`
+(the pinned 40-hex commit). The preparer asks the injected credential
+provider — a function or `requestCredential(request)` returning one
+short-lived credential per job grant (NOT-1289) — for exactly that
+repository and ref, and validates the returned scope
+(`{ token, repository, ref, sha?, canPush?, expiresAt? }`) before any
+git runs: a cross-repository credential fails
+`workspace_cross_repo_credential`, a ref/sha mismatch fails
+`workspace_ref_mismatch`, and a missing/expired token fails
+`workspace_auth_failed`, all with zero git calls.
+
+The clone runs in an isolated per-run scratch directory with an
+isolated `HOME`/gitconfig, system git config disabled, and credential
+helpers cleared. The token reaches git only through the
+`AGENT_RUNNER_JOB_GIT_TOKEN` environment variable of the git child
+processes (an askpass helper inside the scratch dir reads it from
+there); it never appears in argv, the remote URL, emitted events, or
+retained config, and the child environment is built from scratch so
+no owner credential (e.g. `GH_TOKEN`) can leak in or fall back when
+the per-run grant fails. After cloning, `rev-parse HEAD` must equal
+the requested (or credential) SHA or preparation fails
+`workspace_ref_drift`. `prepared.push()` publishes `HEAD` only to the
+credential's authorized branch and only when the credential permits
+pushing (`workspace_push_denied` otherwise). Failure, cancel (via
+`AbortSignal`), and `dispose()` all remove the scratch tree; every
+error is a `WorkspaceError` with a stable `code` and a
+token-redacted message. Non-code work (no `workspace.repository`)
+requests no Git credential and runs no git.
+
+`LocalWorker` accepts an optional `workspacePreparer`: repository
+jobs launch in the prepared checkout (successful edit runs on a
+push-scoped credential push the authorized branch before completion),
+the checkout is disposed before the single fenced completion, and a
+preparation failure completes the job with the named workspace error
+— no launch, and no fallback to a local workspace or owner
+credential. `createFakeGit` is the deterministic git double behind
+the focused evidence.
+
+Focused evidence: `node --test test/workspace.test.mjs` (three
+deterministic cases on doubles and virtual time) — fake git checks
+out the requested SHA and permits an authorized branch push with no
+token in argv, remote URL/config, events, or retained files; ref
+drift and cross-repository/mismatched/expired credentials are
+rejected by name with scratch cleaned; non-code work requests no
+credential and an auth failure through `LocalWorker` cleans scratch,
+launches nothing, and never presents the owner credential.
+
 ## Fleet snapshots and health events
 
 `JobDispatcher.fleetSnapshot()` projects the enrolled nodes (healthy,
@@ -558,6 +612,7 @@ node --test test/placement.test.mjs     # weighted placement / quota / Deck-gran
 node --test test/node.test.mjs          # local pull worker claim→cleanup checks
 node --test test/fleet.test.mjs         # fleet snapshot / health-event checks
 node --test test/outbox.test.mjs        # fenced outbox result/transcript return checks
+node --test test/workspace.test.mjs     # disposable GitHub workspace / per-run credential checks
 ```
 
 ## Pack and install locally (offline)
