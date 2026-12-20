@@ -583,6 +583,23 @@ export class LocalWorker {
       }
     }
 
+    // Fail closed before launch: an edit job whose per-run credential
+    // cannot push would silently lose every edit when the checkout is
+    // disposed below, so require push authorization up front. The
+    // prepared handle is retained so cleanup still disposes its
+    // scratch tree and credential.
+    if (
+      reason === null &&
+      prepared &&
+      (prepared.kind === "github" || prepared.repository) &&
+      (job.mode ?? "readonly") === "edit" &&
+      prepared.canPush !== true
+    ) {
+      const message = `credential for ${prepared.repository ?? job.workspace?.repository} does not permit pushing; refusing to run an edit job whose changes could not be published`;
+      outcome.workspaceError = { code: "workspace_push_denied", message };
+      reason = `workspace_push_denied: ${message}`;
+    }
+
     try {
       if (authorized) mkdirSync(workspaceRoot, { recursive: true });
       writeFileSync(grantFile, `${JSON.stringify({
@@ -806,24 +823,30 @@ export class LocalWorker {
         }
       }
 
-      // Authorized branch push: a successful edit run on a push-scoped
-      // credential publishes HEAD to the authorized branch through the
-      // job-scoped transport (never the agent process env). A push
-      // failure fails the run with the named workspace error.
+      // Authorized branch push: a successful edit run publishes HEAD
+      // to the authorized branch through the job-scoped transport
+      // (never the agent process env). A credential that cannot push
+      // fails closed with the named error — an edit run must never
+      // report completion while its changes are about to be disposed.
       if (
         status === "completed" &&
         prepared &&
-        prepared.canPush === true &&
-        (job.mode ?? "readonly") === "edit" &&
-        typeof prepared.push === "function"
+        (prepared.kind === "github" || prepared.repository) &&
+        (job.mode ?? "readonly") === "edit"
       ) {
-        try {
-          const pushed = await prepared.push({ signal: controller.signal });
-          outcome.pushedSha = pushed?.sha ?? outcome.checkoutSha;
-        } catch (error) {
+        if (prepared.canPush !== true || typeof prepared.push !== "function") {
           status = "failed";
           exitCode = 1;
-          reason = `${error?.code ?? "workspace_push_failed"}: ${error?.message ?? String(error)}`;
+          reason = `workspace_push_denied: credential for ${prepared.repository ?? job.workspace?.repository} does not permit pushing`;
+        } else {
+          try {
+            const pushed = await prepared.push({ signal: controller.signal });
+            outcome.pushedSha = pushed?.sha ?? outcome.checkoutSha;
+          } catch (error) {
+            status = "failed";
+            exitCode = 1;
+            reason = `${error?.code ?? "workspace_push_failed"}: ${error?.message ?? String(error)}`;
+          }
         }
       }
     }

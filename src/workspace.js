@@ -231,7 +231,8 @@ export function validateRepositoryCredential(credential, request, { now = Date.n
     token,
     repository,
     ref,
-    branch: request.branch ?? ref,
+    // A SHA ref is a detached checkout, never a branch.
+    branch: isSha(ref) ? null : (request.branch ?? ref),
     sha,
     canPush: credentialCanPush(credential),
     expiresAt,
@@ -312,18 +313,47 @@ export class WorkspacePreparer {
     this.#now = now;
   }
 
-  async #requestCredential(request) {
+  async #requestCredential(request, signal) {
     if (!this.#provider) {
       throw new WorkspaceError(
         "workspace_auth_failed",
         "no repository credential provider configured; refusing to fall back to any owner credential",
       );
     }
+    const already = abortError(signal);
+    if (already) throw already;
+    // The provider receives the AbortSignal and the request is raced
+    // against it: cancellation settles preparation promptly (with
+    // scratch cleanup in the caller) even when the provider stalls
+    // and never observes the signal itself.
+    let pending;
     try {
-      if (typeof this.#provider === "function") return await this.#provider({ ...request });
-      const fn = this.#provider.requestCredential ?? this.#provider.requestRepositoryCredential ?? this.#provider.issue ?? this.#provider.getCredential;
-      return await fn.call(this.#provider, { ...request });
+      const payload = { ...request, signal };
+      pending = Promise.resolve(
+        typeof this.#provider === "function"
+          ? this.#provider(payload)
+          : (this.#provider.requestCredential ?? this.#provider.requestRepositoryCredential ?? this.#provider.issue ?? this.#provider.getCredential).call(this.#provider, payload),
+      );
     } catch (error) {
+      if (error instanceof WorkspaceError) throw error;
+      throw new WorkspaceError(
+        "workspace_auth_failed",
+        `repository credential request failed: ${redact(error?.message ?? String(error), null)}`,
+      );
+    }
+    try {
+      if (!signal) return await pending;
+      return await new Promise((resolvePromise, rejectPromise) => {
+        const onAbort = () => rejectPromise(abortError(signal));
+        signal.addEventListener("abort", onAbort, { once: true });
+        pending.then(
+          (value) => { signal.removeEventListener("abort", onAbort); resolvePromise(value); },
+          (error) => { signal.removeEventListener("abort", onAbort); rejectPromise(error); },
+        );
+      });
+    } catch (error) {
+      const aborted = abortError(signal);
+      if (aborted) throw aborted;
       if (error instanceof WorkspaceError) throw error;
       throw new WorkspaceError(
         "workspace_auth_failed",
@@ -397,12 +427,14 @@ export class WorkspacePreparer {
       const aborted = abortError(signal);
       if (aborted) throw aborted;
       const credential = validateRepositoryCredential(
-        await this.#requestCredential(request),
+        await this.#requestCredential(request, signal),
         request,
         { now: this.#now },
       );
       liveToken = credential.token;
-      const expectedSha = request.sha ?? credential.sha;
+      // A SHA ref names the exact commit to check out; a branch ref
+      // checks out its tip and is verified against any pinned SHA.
+      const expectedSha = request.sha ?? credential.sha ?? (isSha(request.ref) ? request.ref : null);
 
       mkdirSync(this.#scratchRoot, { recursive: true });
       runDir = mkdtempSync(join(this.#scratchRoot, "agent-runner-ws-"));
@@ -432,6 +464,18 @@ export class WorkspacePreparer {
         throw gitFailure(clone, { fallbackCode: "workspace_clone_failed", token: liveToken, action: "repository clone" });
       }
 
+      // A SHA ref has no branch to clone: detach HEAD at exactly that
+      // commit, then let the verification below compare it against
+      // the expected SHA (drift when a separately pinned SHA differs).
+      if (isSha(request.ref)) {
+        const checkout = await this.#run(["checkout", "--detach", request.ref], { cwd: checkoutDir, env, signal, token: liveToken });
+        const abortedAfterCheckout = abortError(signal);
+        if (abortedAfterCheckout) throw abortedAfterCheckout;
+        if (checkout.exitCode !== 0) {
+          throw gitFailure(checkout, { fallbackCode: "workspace_clone_failed", token: liveToken, action: "ref checkout" });
+        }
+      }
+
       const head = await this.#run(["rev-parse", "HEAD"], { cwd: checkoutDir, env, signal, token: liveToken });
       if (head.exitCode !== 0) {
         throw gitFailure(head, { fallbackCode: "workspace_clone_failed", token: liveToken, action: "checkout verification" });
@@ -449,30 +493,39 @@ export class WorkspacePreparer {
 
       let disposed = false;
       const tokenRef = { value: liveToken };
+      // Only non-secret scope fields are captured by the handle's
+      // closures — never the credential object, whose token must be
+      // droppable by dispose(). The token lives solely in tokenRef.
+      const scope = {
+        repository: credential.repository,
+        ref: credential.ref,
+        branch: credential.branch,
+        canPush: credential.canPush,
+      };
       const prepared = {
         kind: "github",
         path: checkoutDir,
         workspaceRoot: checkoutDir,
         scratchDir: runDir,
-        repository: request.repository,
-        ref: credential.ref,
-        branch: credential.branch,
+        repository: scope.repository,
+        ref: scope.ref,
+        branch: scope.branch,
         sha: actualSha,
         checkoutSha: actualSha,
-        canPush: credential.canPush,
+        canPush: scope.canPush,
         get disposed() { return disposed; },
         push: async ({ branch, signal: pushSignal } = {}) => {
           if (disposed || !tokenRef.value) {
             throw new WorkspaceError("workspace_push_denied", "workspace was already disposed; its per-run credential is gone");
           }
-          if (!credential.canPush) {
+          if (!scope.canPush) {
             throw new WorkspaceError("workspace_push_denied", `credential for ${request.repository} does not permit pushing`);
           }
-          const target = branch === undefined ? credential.branch : normalizeRef(branch);
-          if (!target || target !== credential.branch) {
+          const target = branch === undefined ? scope.branch : normalizeRef(branch);
+          if (!target || target !== scope.branch) {
             throw new WorkspaceError(
               "workspace_push_denied",
-              `credential for ${request.repository} authorizes pushes to ${credential.branch}, not ${target ?? "none"}`,
+              `credential for ${request.repository} authorizes pushes to ${scope.branch}, not ${target ?? "none"}`,
             );
           }
           const pushEnv = this.#gitEnv(tokenRef.value, paths);
@@ -621,6 +674,7 @@ export function createFakeGit({ refs = {}, credentials = {} } = {}) {
       }
       clone.sha = target;
       writeFileSync(join(cloneDirOf(clone), ".git", "HEAD"), `${target}\n`);
+      writeFileSync(join(cloneDirOf(clone), "README.md"), `checked out ${target}\n`);
       return { exitCode: 0, stdout: "", stderr: "" };
     }
 

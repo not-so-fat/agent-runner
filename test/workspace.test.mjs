@@ -146,6 +146,45 @@ test("fake git checks out the requested SHA and permits an authorized branch pus
     await prepared.dispose();
     assert.equal(existsSync(prepared.path), false);
     assert.deepEqual(readdirSync(scratchRoot), []);
+    // Disposal drops the per-run credential: pushing afterwards is
+    // denied by name instead of using a retained token.
+    await assert.rejects(
+      prepared.push(),
+      (error) => error instanceof WorkspaceError && error.code === "workspace_push_denied",
+    );
+
+    // A SHA ref checks out exactly that commit (detached), whether or
+    // not a separate pinned SHA repeats it — never the default tip.
+    const shaFake = createFakeGit({
+      refs: { [REPO]: { main: SHA_A, feature: SHA_B } },
+      credentials: { [TOKEN]: { repository: REPO, branches: ["main", "feature"], canPush: true } },
+    });
+    const shaPreparer = createWorkspacePreparer({
+      scratchRoot,
+      now: () => NOW,
+      runGit: shaFake.runGit,
+      credentialProvider: async (request) => ({
+        token: TOKEN,
+        repository: request.repository,
+        ref: request.ref,
+        sha: request.sha ?? request.ref,
+        canPush: false,
+        expiresAt: NOW + 60_000,
+      }),
+    });
+    for (const workspace of [
+      { repository: REPO, ref: SHA_B },
+      { repository: REPO, ref: SHA_B, sha: SHA_B },
+    ]) {
+      const shaPrepared = await shaPreparer.prepare(githubJob({ id: "job-ws-sha-ref", workspace }));
+      assert.equal(shaPrepared.sha, SHA_B);
+      assert.equal(shaPrepared.checkoutSha, SHA_B);
+      assert.equal(shaPrepared.branch, null);
+      assert.ok(readFileSync(join(shaPrepared.path, "README.md"), "utf8").includes(SHA_B));
+      assertNoTokenInCalls(shaFake, TOKEN);
+      await shaPrepared.dispose();
+    }
+    assert.deepEqual(readdirSync(scratchRoot), []);
   } finally {
     rmSync(scratchRoot, { recursive: true, force: true });
   }
@@ -177,6 +216,36 @@ test("ref drift and cross-repository or mismatched credentials are rejected by n
     );
     assert.deepEqual(readdirSync(scratchRoot), []);
     assert.ok(!JSON.stringify(driftEvents).includes(TOKEN));
+
+    // A SHA ref contradicted by a separately pinned SHA reports drift
+    // after checkout, rather than silently checking out either one.
+    const shaMismatchPreparer = createWorkspacePreparer({
+      scratchRoot,
+      now: () => NOW,
+      runGit: createFakeGit({
+        refs: { [REPO]: { main: SHA_A, feature: SHA_B } },
+        credentials: { [TOKEN]: { repository: REPO, branches: ["main", "feature"], canPush: true } },
+      }).runGit,
+      credentialProvider: async (request) => ({
+        token: TOKEN,
+        repository: request.repository,
+        ref: request.ref,
+        sha: request.sha ?? request.ref,
+        canPush: true,
+        expiresAt: NOW + 60_000,
+      }),
+    });
+    await assert.rejects(
+      shaMismatchPreparer.prepare(
+        githubJob({ id: "job-ws-sha-mismatch", workspace: { repository: REPO, ref: SHA_B, sha: SHA_A } }),
+      ),
+      (error) =>
+        error instanceof WorkspaceError &&
+        error.code === "workspace_ref_drift" &&
+        error.message.includes(SHA_A) &&
+        error.message.includes(SHA_B),
+    );
+    assert.deepEqual(readdirSync(scratchRoot), []);
 
     // Cross-repository credential: rejected before any git runs.
     const crossFake = fakeWith();
@@ -340,6 +409,56 @@ test("non-code work requests no Git credential; auth failure cleans scratch with
     assert.ok(!outcomeJson.includes(BAD_TOKEN));
     assert.ok(!outcomeJson.includes(OWNER_TOKEN));
     assert.ok(!JSON.stringify(authCompletions).includes(OWNER_TOKEN));
+
+    // Cancellation interrupts a stalled credential request: prepare
+    // settles promptly with the named abort error and clean scratch,
+    // even though the provider never settles on its own.
+    const stalledPreparer = createWorkspacePreparer({
+      scratchRoot,
+      now: () => NOW,
+      runGit: fakeWith().runGit,
+      credentialProvider: () => new Promise(() => {}),
+    });
+    const controller = new AbortController();
+    const stalled = stalledPreparer.prepare(githubJob({ id: "job-ws-cancel" }), { signal: controller.signal });
+    controller.abort();
+    await assert.rejects(
+      stalled,
+      (error) => error instanceof WorkspaceError && error.code === "workspace_aborted",
+    );
+    assert.deepEqual(readdirSync(scratchRoot), ["worker-scratch"]);
+    assert.ok(readdirSync(workerScratch).every((name) => !name.startsWith("agent-runner-ws-")));
+
+    // An edit job whose credential cannot push fails closed by name
+    // before launch, instead of completing and losing its edits to
+    // disposal; its scratch is still cleaned.
+    const readOnlyPreparer = createWorkspacePreparer({
+      scratchRoot,
+      now: () => NOW,
+      runGit: fakeWith().runGit,
+      credentialProvider: async (request) => credentialFor(request, { canPush: false }),
+    });
+    const deniedCompletions = [];
+    const deniedWorker = createLocalWorker({
+      pullNode: stubPull(deniedCompletions),
+      adapter,
+      workspacePreparer: readOnlyPreparer,
+      scratchRoot: workerScratch,
+    });
+    const deniedJob = githubJob({ id: "job-ws-push-denied" });
+    assert.equal(deniedJob.mode, "edit");
+    const runsBefore = adapterRuns;
+    const deniedOutcome = await deniedWorker.runClaimed({
+      jobId: deniedJob.id, attemptId: "attempt-ws-denied", fencingToken: 7, job: deniedJob,
+    });
+    assert.equal(deniedOutcome.status, "failed");
+    assert.match(deniedOutcome.reason, /^workspace_push_denied: /);
+    assert.equal(deniedOutcome.workspaceError.code, "workspace_push_denied");
+    assert.equal(adapterRuns, runsBefore, "adapter must not launch an edit job that cannot push");
+    assert.equal(deniedCompletions.length, 1);
+    assert.equal(deniedCompletions[0].status, "failed");
+    assert.deepEqual(readdirSync(scratchRoot), ["worker-scratch"]);
+    assert.deepEqual(readdirSync(workerScratch), []);
   } finally {
     if (previousOwnerToken === undefined) delete process.env.GH_TOKEN;
     else process.env.GH_TOKEN = previousOwnerToken;
