@@ -266,6 +266,69 @@ test("cancellation surfaces the terminal result; unavailable resume node is a ty
   });
   badClient.close();
 
+  // Credential-free clients (ownerId alone, grantId alone, reference
+  // alone) fail locally as OwnerAuthError on every typed operation and
+  // send nothing to the transport — a known ownerId cannot impersonate.
+  const bareFx = createFixtureTransport({ now });
+  const bareClient = createSubmitClient({ transport: bareFx, now, ownerId: "owner-deck-1" });
+  const sentBeforeBare = bareFx.sent.length;
+  const completionFields = {
+    attemptId: "attempt-bare-1",
+    jobId: v.deckEditJob.id,
+    nodeId: "node-dealer-1",
+    leaseId: "lease-bare-1",
+    fencingToken: 1,
+    status: "completed",
+    exitCode: 0,
+    artifactRefs: [],
+  };
+  for (const attempt of [
+    () => bareClient.status(v.deckEditJob.id),
+    () => bareClient.list(),
+    () => bareClient.submit(clone(v.deckEditJob)),
+    () => bareClient.cancel(v.deckEditJob.id),
+    () => bareClient.resume(v.deckEditJob.id),
+    () => bareClient.capacity(),
+    () => bareClient.drain(),
+    () => bareClient.wait(v.deckEditJob.id),
+    () => bareClient.stream(v.deckEditJob.id),
+    () => bareClient.completeAttempt(completionFields),
+  ]) {
+    // eslint-disable-next-line no-await-in-loop
+    await assert.rejects(attempt(), OwnerAuthError);
+  }
+  assert.equal(bareFx.sent.length, sentBeforeBare, "credential-free client sent nothing");
+  bareClient.close();
+
+  for (const options of [
+    { ownerId: "owner-deck-1", grantId: "grant-deck-edit-1" },
+    { ownerId: "owner-deck-1", authReference: v.deckEditGrant.reference },
+    { ownerId: "owner-deck-1", grantId: "grant-deck-edit-1", authReference: "" },
+  ]) {
+    const partial = createSubmitClient({ transport: bareFx, now, ...options });
+    // eslint-disable-next-line no-await-in-loop
+    await assert.rejects(partial.status(v.deckEditJob.id), OwnerAuthError);
+    partial.close();
+  }
+
+  // Raw credential-free / partial envelopes are rejected by the fixture
+  // itself, without echoing any presented credential.
+  const rawClient = new clientModule.Client({ transport: bareFx, now });
+  for (const auth of [
+    { ownerId: "owner-deck-1" },
+    { ownerId: "owner-deck-1", grantId: "grant-deck-edit-1" },
+    { ownerId: "owner-deck-1", reference: v.deckEditGrant.reference },
+  ]) {
+    const resp = await rawClient.request(api.SUBMIT_TYPES.STATUS, {
+      jobId: v.deckEditJob.id,
+      auth,
+    });
+    assert.equal(resp.payload.error.code, "owner_unauthorized");
+    assert.ok(!resp.payload.error.message.includes(v.deckEditGrant.reference));
+  }
+  rawClient.close();
+  await bareFx.close();
+
   // CLI: unavailable resume node exits nonzero with the typed code, and the
   // (correct) credential from the environment appears in neither stream.
   const cliDown = runCli(

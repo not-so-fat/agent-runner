@@ -19,6 +19,7 @@ import {
   TERMINAL_JOB_STATUSES,
   replayEvents,
   validateAttemptCompletion,
+  validateGrant,
   validateJob,
 } from "./protocol.js";
 import { SUBMIT_TYPES } from "./client.js";
@@ -160,7 +161,10 @@ export class FixtureTransport {
   }
 
   // Returns an error payload, or null when the owner authentication passes.
-  // Messages never echo the presented credential.
+  // A credential is always required: grantId plus the opaque reference
+  // bound to that grant, presented by the grant's subject and currently
+  // valid. OwnerId alone, grantId alone and reference alone are all
+  // rejected. Messages never echo the presented credential.
   #authError(auth, job) {
     if (!isObject(auth) || !isNonEmptyString(auth.ownerId)) {
       return { code: "owner_unauthorized", message: "owner authentication required" };
@@ -168,25 +172,26 @@ export class FixtureTransport {
     if (job && auth.ownerId !== job.owner?.id) {
       return { code: "owner_unauthorized", message: "authenticated owner does not match job owner" };
     }
-    if (auth.grantId !== undefined) {
-      const grant = this.#grants.get(auth.grantId);
-      if (!grant) return { code: "owner_unauthorized", message: "owner authentication failed" };
-      if (auth.ownerId !== grant.subject?.id) {
-        return { code: "owner_unauthorized", message: "authenticated owner does not match grant subject" };
-      }
-      if (auth.reference !== undefined && auth.reference !== grant.reference) {
-        return { code: "owner_unauthorized", message: "owner authentication failed" };
-      }
-      if (job) {
-        for (const scope of job.requiredScopes ?? []) {
-          if (!grant.scopes.includes(scope)) {
-            return { code: "owner_unauthorized", message: "grant does not hold a required scope" };
-          }
+    if (!isNonEmptyString(auth.grantId) || !isNonEmptyString(auth.reference)) {
+      return { code: "owner_unauthorized", message: "owner authentication failed" };
+    }
+    const grant = this.#grants.get(auth.grantId);
+    if (!grant) return { code: "owner_unauthorized", message: "owner authentication failed" };
+    if (auth.ownerId !== grant.subject?.id) {
+      return { code: "owner_unauthorized", message: "authenticated owner does not match grant subject" };
+    }
+    if (auth.reference !== grant.reference) {
+      return { code: "owner_unauthorized", message: "owner authentication failed" };
+    }
+    if (!validateGrant(grant, { now: this.#now }).ok) {
+      return { code: "owner_unauthorized", message: "owner authentication failed" };
+    }
+    if (job) {
+      for (const scope of job.requiredScopes ?? []) {
+        if (!grant.scopes.includes(scope)) {
+          return { code: "owner_unauthorized", message: "grant does not hold a required scope" };
         }
       }
-    } else if (auth.reference !== undefined) {
-      const known = [...this.#grants.values()].some((g) => g.reference === auth.reference);
-      if (!known) return { code: "owner_unauthorized", message: "owner authentication failed" };
     }
     return null;
   }

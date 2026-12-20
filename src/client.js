@@ -157,7 +157,9 @@ export function createClient(options) {
 //
 // Owner authentication: the client is constructed with an authenticated
 // `ownerId` and either a v1 `grant` object or an opaque `authReference`
-// bound to a `grantId`. The credential is sent only inside the request
+// bound to a `grantId` — ownerId alone is never sufficient and every
+// operation fails locally with OwnerAuthError until a credential is
+// present. The credential is sent only inside the request
 // envelope (`payload.auth`) and is never included in results or error
 // messages. `wakeTarget` is an opaque caller-owned handle (string or
 // object) passed through to the service untouched; this library never
@@ -296,10 +298,27 @@ export class SubmitClient {
     if (!isNonEmptyString(this.#ownerId)) {
       throw new OwnerAuthError("owner authentication required: no authenticated ownerId");
     }
-    const auth = { ownerId: this.#ownerId };
-    if (this.#grantId !== undefined) auth.grantId = this.#grantId;
-    if (this.#authReference !== undefined) auth.reference = this.#authReference;
-    return auth;
+    // OwnerId alone is never a credential — impersonating a known owner
+    // must fail before anything is sent. A full grant object is validated
+    // locally first (shape, expiry, revocation, subject binding); the
+    // opaque path requires both grantId and its authReference. Either
+    // way the envelope always carries grantId + reference for the service
+    // to verify, and rejected messages never echo the credential.
+    if (isObject(this.#grant)) {
+      this.#assertGrantCurrent();
+      if (!isNonEmptyString(this.#grantId) || !isNonEmptyString(this.#authReference)) {
+        throw new OwnerAuthError(
+          "owner authentication required: validated grant or grantId + authReference required",
+        );
+      }
+    } else if (this.#grant !== null && this.#grant !== undefined) {
+      throw new OwnerAuthError("owner grant rejected: grant must be an object");
+    } else if (!isNonEmptyString(this.#grantId) || !isNonEmptyString(this.#authReference)) {
+      throw new OwnerAuthError(
+        "owner authentication required: validated grant or grantId + authReference required",
+      );
+    }
+    return { ownerId: this.#ownerId, grantId: this.#grantId, reference: this.#authReference };
   }
 
   #assertGrantCurrent() {
