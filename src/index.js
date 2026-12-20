@@ -79,4 +79,21 @@ export {
   createAdapterRegistry,
   createMemoryAdapter,
 } from "./adapters.js";
-export { Client, createClient } from "./client.js";
+export {
+  Client,
+  createClient,
+  SubmitClient,
+  createSubmitClient,
+  SubmitError,
+  OwnerAuthError,
+  ResumeUnavailableError,
+  JobNotFoundError,
+  SUBMIT_TYPES,
+} from "./client.js";
+export { FixtureTransport, createFixtureTransport } from "./fixture.js";
+export {
+  MCP_PROTOCOL_VERSION,
+  MCP_TOOLS,
+  createMcpHandler,
+  serveMcpStdio,
+} from "./mcp.js";
