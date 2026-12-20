@@ -3,7 +3,7 @@
 //
 // Legacy surface (--version/--help/protocol) is unchanged. The submit
 // commands (submit, status, list, wait, cancel, resume, transfer,
-// retarget, capacity, drain)
+// retarget, capacity, drain, fleet)
 // and the `mcp` stdio server all run through the typed SubmitClient over
 // an injected transport. This zero-dependency build ships the v1 fixture
 // transport (`--fixture`, built from the golden consumer vectors); owner
@@ -50,6 +50,8 @@ Commands:
   retarget <runId>  Retarget the wake handle given by --wake-target
   capacity          Print aggregate node capacity
   drain             Drain a node (default node unless --node)
+  fleet             Print the fleet snapshot as JSON (fleet --json);
+                    with --events, print fleet health events after --cursor
   mcp               Serve leader MCP tools as JSON-RPC lines on stdio
 
 Submit options:
@@ -62,6 +64,8 @@ Submit options:
   --node <id>                   Node to drain
   --to <ownerId>                New owner for transfer
   --expected-owner <ownerId>    Expected current owner for transfer CAS
+  --json                        Print JSON (fleet snapshot output)
+  --events                      (fleet) print health events after --cursor
 
 Owner credential: AGENT_RUNNER_GRANT_REFERENCE selects the grant reference
 for fixture authentication. It is never printed.`;
@@ -84,6 +88,10 @@ function parseArgs(argv) {
       if (value === undefined) throw new CliError(`missing value for ${arg}`);
       flags[arg.slice(2)] = value;
       i += 1;
+    } else if (arg === "--json") {
+      flags.json = true;
+    } else if (arg === "--events") {
+      flags.events = true;
     } else if (arg === "--fixture") {
       flags.fixture = true;
     } else if (arg === "--fixture-resume-unavailable") {
@@ -163,7 +171,7 @@ async function main() {
       return 0;
   }
 
-  const known = ["submit", "status", "list", "wait", "cancel", "resume", "transfer", "retarget", "capacity", "drain", "mcp"];
+  const known = ["submit", "status", "list", "wait", "cancel", "resume", "transfer", "retarget", "capacity", "drain", "fleet", "mcp"];
   if (!known.includes(command)) {
     console.error(`unknown argument: ${command}\n\n${USAGE}`);
     return 1;
@@ -252,6 +260,15 @@ async function main() {
         return 0;
       case "drain":
         print(await client.drain({ nodeId: flags.node }));
+        return 0;
+      case "fleet":
+        if (flags.events) {
+          print(await client.fleetEvents({ cursor: flags.cursor }));
+        } else {
+          // fleet --json: the snapshot (JSON is this CLI's normal output
+          // for every command; --json is accepted explicitly here).
+          print(await client.fleet());
+        }
         return 0;
       case "mcp":
         await serveMcpStdio({ client });

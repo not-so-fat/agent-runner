@@ -107,6 +107,14 @@ import {
   isDealerWork,
   normalizePlacementQuery,
 } from "./placement.js";
+import {
+  buildFleetSnapshot as projectFleetSnapshot,
+  createFleetCursor,
+  encodeFleetCursor,
+  fleetIncidentConditions,
+  fleetIncidentKey,
+  parseFleetCursor,
+} from "./fleet.js";
 
 /** Pull-node heartbeat cadence in milliseconds (15s). */
 export const HEARTBEAT_INTERVAL_MS = 15_000;
@@ -255,6 +263,31 @@ CREATE TABLE IF NOT EXISTS enrolment_tokens (
   expires_at INTEGER NOT NULL,
   used_at INTEGER,
   created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fleet_health_events (
+  seq INTEGER PRIMARY KEY,
+  event_id TEXT NOT NULL UNIQUE,
+  type TEXT NOT NULL,
+  incident_key TEXT NOT NULL,
+  node_id TEXT,
+  client_id TEXT,
+  account_id TEXT,
+  reason TEXT NOT NULL,
+  ts INTEGER NOT NULL,
+  event_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fleet_incidents (
+  incident_key TEXT PRIMARY KEY,
+  type TEXT NOT NULL,
+  node_id TEXT,
+  client_id TEXT,
+  account_id TEXT,
+  since INTEGER NOT NULL,
+  seq INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fleet_login_state (
+  node_id TEXT PRIMARY KEY,
+  signed_in INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS pending_grant_revokes (
   job_id TEXT PRIMARY KEY,
@@ -662,8 +695,10 @@ export class JobDispatcher {
     bad(fields.freeRamMb !== undefined && (!Number.isFinite(fields.freeRamMb) || fields.freeRamMb < 0), "freeRamMb must be a non-negative finite number when present");
     bad(fields.freeSlots !== undefined && (!Number.isInteger(fields.freeSlots) || fields.freeSlots < 0), "freeSlots must be a non-negative integer when present");
     bad(fields.load !== undefined && (!Number.isFinite(fields.load) || fields.load < 0), "load must be a non-negative finite number when present");
-    bad(fields.cliLogin !== undefined && !(typeof fields.cliLogin === "string" && fields.cliLogin.length > 0), "cliLogin must be a non-empty string when present");
-    bad(fields.cliAccount !== undefined && !(typeof fields.cliAccount === "string" && fields.cliAccount.length > 0), "cliAccount must be a non-empty string when present");
+    // A null cliLogin/cliAccount clears the stored login (an expired
+    // login reported by heartbeat); any other non-string still fails.
+    bad(fields.cliLogin !== undefined && fields.cliLogin !== null && !(typeof fields.cliLogin === "string" && fields.cliLogin.length > 0), "cliLogin must be a non-empty string or null when present");
+    bad(fields.cliAccount !== undefined && fields.cliAccount !== null && !(typeof fields.cliAccount === "string" && fields.cliAccount.length > 0), "cliAccount must be a non-empty string or null when present");
     if (fields.kind !== undefined && !NODE_KINDS.includes(fields.kind)) {
       errors.push(`kind must be one of ${NODE_KINDS.join(", ")} (only local VPS pull nodes are supported initially)`);
     }
@@ -1103,6 +1138,210 @@ export class JobDispatcher {
     });
   }
 
+  // -- fleet snapshot / health events -------------------------------------------
+  //
+  // The fleet projection reads only ids, statuses, reasons, weights and
+  // quota numbers from the stored rows: job JSON is narrowed to
+  // client/account/weight before it reaches the builder, so prompts,
+  // wake targets and grant references never enter a snapshot. Accounts
+  // are resolved once per (client, account) through placement against
+  // running usage, so each account is counted once however many nodes
+  // or jobs name it.
+
+  #buildFleetSnapshot() {
+    const at = this.#now();
+    const context = this.#placementContext();
+    const jobRows = this.#db.prepare(
+      "SELECT * FROM jobs ORDER BY created_at ASC, job_id ASC",
+    ).all();
+    const jobs = jobRows.map((row) => {
+      const job = JSON.parse(row.job_json);
+      return {
+        jobId: row.job_id,
+        status: row.status,
+        reason: row.status_reason ?? null,
+        nodeId: row.current_node_id ?? null,
+        originalNodeId: row.original_node_id ?? null,
+        clientId: job.clientId ?? null,
+        accountId: job.accountId ?? null,
+        weight: job.weight ?? 1,
+      };
+    });
+    const placement = this.#placement ?? new Placement({ now: this.#now });
+    const pairs = new Map();
+    const addPair = (clientId, accountId) => {
+      if (!clientId && !accountId) return;
+      pairs.set(JSON.stringify([clientId ?? null, accountId ?? null]), [clientId ?? null, accountId ?? null]);
+    };
+    for (const job of jobs) addPair(job.clientId, job.accountId);
+    const manualCaps = this.#placement?.config?.manualCapsMap;
+    if (manualCaps instanceof Map) {
+      for (const key of manualCaps.keys()) {
+        if (typeof key !== "string") continue;
+        const colon = key.indexOf(":");
+        if (colon >= 0) {
+          addPair(key.slice(0, colon) || null, key.slice(colon + 1) || null);
+        } else {
+          const byAccount = jobs.find((j) => j.accountId === key);
+          const byClient = jobs.find((j) => j.clientId === key);
+          if (byAccount) addPair(byAccount.clientId, byAccount.accountId);
+          else if (byClient) addPair(byClient.clientId, byClient.accountId);
+          else addPair(null, key);
+        }
+      }
+    }
+    const accounts = [];
+    for (const [clientId, accountId] of pairs.values()) {
+      const evaluation = placement.evaluate({
+        clientId,
+        accountId,
+        weight: 1,
+        nodes: context.nodes,
+        accountUsage: context.accountUsage,
+        useReservations: false,
+      });
+      accounts.push({
+        clientId: evaluation.account.clientId,
+        accountId: evaluation.account.accountId,
+        status: evaluation.account.status,
+        capWeight: evaluation.account.capWeight,
+        usedWeight: evaluation.account.usedWeight,
+      });
+    }
+    return projectFleetSnapshot({ nodes: context.nodes, jobs, accounts, now: at });
+  }
+
+  // Publish newly active fleet incidents (node_lost / login_expired /
+  // account_capped) into the durable log and rearm recovered ones, in one
+  // transaction. Repeating the observation while a condition holds
+  // publishes nothing; the incident and login-state rows persist across
+  // restarts, so dedup survives a reconnect.
+  #observeFleet(snapshot) {
+    return this.#tx(() => {
+      const previousSignedIn = {};
+      for (const row of this.#db.prepare("SELECT node_id, signed_in FROM fleet_login_state").all()) {
+        previousSignedIn[row.node_id] = row.signed_in === 1;
+      }
+      const { conditions, signedInByNode } = fleetIncidentConditions(snapshot, previousSignedIn);
+      const currentKeys = new Set(conditions.map((c) => fleetIncidentKey(c)));
+      const activeKeys = new Set(
+        this.#db.prepare("SELECT incident_key FROM fleet_incidents").all().map((r) => r.incident_key),
+      );
+      for (const key of activeKeys) {
+        if (!currentKeys.has(key)) {
+          this.#db.prepare("DELETE FROM fleet_incidents WHERE incident_key = ?").run(key);
+          activeKeys.delete(key);
+        }
+      }
+      const at = Number.isFinite(snapshot?.ts) ? snapshot.ts : this.#now();
+      let seq = this.#db.prepare("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM fleet_health_events").get().max_seq + 1;
+      const published = [];
+      for (const condition of conditions) {
+        const key = fleetIncidentKey(condition);
+        if (activeKeys.has(key)) continue;
+        const event = {
+          contractVersion: CONTRACT_VERSION,
+          eventId: this.#generateId("fleet-event"),
+          seq,
+          ts: at,
+          type: condition.type,
+          reason: condition.reason,
+        };
+        if (condition.nodeId != null) event.nodeId = condition.nodeId;
+        if (condition.clientId != null) event.clientId = condition.clientId;
+        if (condition.accountId != null) event.accountId = condition.accountId;
+        this.#db.prepare(
+          `INSERT INTO fleet_health_events
+             (seq, event_id, type, incident_key, node_id, client_id, account_id, reason, ts, event_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          seq, event.eventId, event.type, key,
+          condition.nodeId ?? null, condition.clientId ?? null, condition.accountId ?? null,
+          condition.reason, at, JSON.stringify(event),
+        );
+        this.#db.prepare(
+          `INSERT INTO fleet_incidents (incident_key, type, node_id, client_id, account_id, since, seq)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ).run(key, condition.type, condition.nodeId ?? null, condition.clientId ?? null, condition.accountId ?? null, at, seq);
+        activeKeys.add(key);
+        published.push(event);
+        seq += 1;
+      }
+      for (const [nodeId, signedIn] of Object.entries(signedInByNode)) {
+        this.#db.prepare(
+          `INSERT INTO fleet_login_state (node_id, signed_in) VALUES (?, ?)
+           ON CONFLICT(node_id) DO UPDATE SET signed_in = excluded.signed_in`,
+        ).run(nodeId, signedIn ? 1 : 0);
+      }
+      return published;
+    });
+  }
+
+  #publishFleetHealth() {
+    return this.#observeFleet(this.#buildFleetSnapshot());
+  }
+
+  /**
+   * Fleet snapshot: healthy/drained/offline nodes with running jobs,
+   * queued jobs with their reasons, and per-account quota counted once
+   * per account. Reading a snapshot also observes fleet health, so a
+   * transition that no heartbeat/sweep observed yet is still published
+   * exactly once. No prompt, wake target, grant reference or credential
+   * ever appears in the result.
+   */
+  async fleetSnapshot({ principal } = {}) {
+    if (principal !== undefined) requirePrincipal(principal);
+    const snapshot = this.#buildFleetSnapshot();
+    this.#observeFleet(snapshot);
+    return snapshot;
+  }
+
+  /** Alias for fleetSnapshot. */
+  async getFleetSnapshot(options) { return this.fleetSnapshot(options); }
+
+  /**
+   * Deduplicated fleet health events after a cursor (`cursor` encoded
+   * fleet cursor, a cursor object, or `afterSeq`). A reconnecting reader
+   * resumes from its last cursor and loses no transition. Returns
+   * `{ events, afterSeq, cursor }` with events ascending by seq.
+   */
+  async readFleetHealthEvents({ principal, cursor, afterSeq, limit } = {}) {
+    if (principal !== undefined) requirePrincipal(principal);
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
+      fail("validation", "limit must be a positive integer when present");
+    }
+    let from;
+    if (cursor !== undefined && cursor !== null) {
+      try {
+        from = (typeof cursor === "string" ? parseFleetCursor(cursor) : createFleetCursor(cursor)).afterSeq;
+      } catch (error) {
+        if (error instanceof TypeError) fail("validation", error.message);
+        throw error;
+      }
+    } else if (afterSeq !== undefined && afterSeq !== null) {
+      if (!Number.isInteger(afterSeq) || afterSeq < 0) fail("validation", "afterSeq must be a non-negative integer");
+      from = afterSeq;
+    } else {
+      from = 0;
+    }
+    const sql = limit !== undefined
+      ? "SELECT event_json FROM fleet_health_events WHERE seq > ? ORDER BY seq ASC LIMIT ?"
+      : "SELECT event_json FROM fleet_health_events WHERE seq > ? ORDER BY seq ASC";
+    const rows = limit !== undefined
+      ? this.#db.prepare(sql).all(from, limit)
+      : this.#db.prepare(sql).all(from);
+    const events = rows.map((r) => JSON.parse(r.event_json));
+    const last = events.at(-1)?.seq ?? from;
+    return {
+      events,
+      afterSeq: last,
+      cursor: encodeFleetCursor(createFleetCursor({ afterSeq: last })),
+    };
+  }
+
+  /** Alias for readFleetHealthEvents. */
+  async fleetHealthEvents(options) { return this.readFleetHealthEvents(options); }
+
   // -- submit / status / list --------------------------------------------------
 
   /**
@@ -1328,6 +1567,7 @@ export class JobDispatcher {
       return this.#record(row, { deduplicated: false, event: appended });
     });
     if (appended) {
+      this.#publishFleetHealth();
       this.#notify(jobId);
       await this.#revokeGrantTerminal(jobId, "canceled");
     }
@@ -1441,7 +1681,7 @@ export class JobDispatcher {
     const credential = this.#generateSecret("node-credential");
     const credentialHash = this.#hashSecret(credential);
     const snap = this.#snapshotColumns({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind });
-    return this.#tx(() => {
+    const enrolled = this.#tx(() => {
       const tokenHash = this.#hashSecret(enrolmentToken);
       const token = this.#db.prepare("SELECT * FROM enrolment_tokens WHERE token_hash = ?").get(tokenHash);
       if (!token) fail("enrolment_invalid", "unknown enrolment token");
@@ -1481,6 +1721,8 @@ export class JobDispatcher {
       }
       return { ...this.#nodeRecord(this.#requireNodeRow(nodeId)), credential };
     });
+    this.#publishFleetHealth();
+    return enrolled;
   }
 
   /**
@@ -1494,7 +1736,7 @@ export class JobDispatcher {
     if (typeof nodeId !== "string" || nodeId.length === 0) fail("validation", "nodeId must be a non-empty string");
     this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind });
     const at = this.#now();
-    return this.#tx(() => {
+    this.#tx(() => {
       const existing = this.#nodeRow(nodeId);
       if (existing && (existing.state ?? "active") === "removed") {
         fail("unauthorized", `node ${nodeId} has been removed; enrol again with a fresh enrolment token`);
@@ -1517,6 +1759,10 @@ export class JobDispatcher {
         snap.load, snap.cliLogin, snap.cliAccount);
       return this.#nodeRecord(this.#requireNodeRow(nodeId));
     });
+    // Enrolment is a recovery observation for a returning node.
+    const enrolled = this.#nodeRecord(this.#requireNodeRow(nodeId));
+    this.#publishFleetHealth();
+    return enrolled;
   }
 
   /** Node record including lifecycle state and last heartbeat snapshot. */
@@ -1544,6 +1790,7 @@ export class JobDispatcher {
       this.#db.prepare("UPDATE nodes SET available = 0 WHERE node_id = ?").run(nodeId);
     }
     const current = this.#requireNodeRow(nodeId);
+    this.#publishFleetHealth();
     return { nodeId, available: Boolean(available), state: current.state ?? "active", draining: this.#isDraining(current) };
   }
 
@@ -1555,12 +1802,14 @@ export class JobDispatcher {
    * persists until `undrainNode` (or reactivation/removal/re-enrolment).
    */
   async drainNode({ nodeId, credential } = {}) {
-    return this.#tx(() => {
+    const out = this.#tx(() => {
       const row = this.#requireNodeRow(nodeId);
       this.#checkNodeCredential(row, credential);
       this.#db.prepare("UPDATE nodes SET state = 'draining', available = 0, draining = 1 WHERE node_id = ?").run(nodeId);
       return this.#nodeRecord(this.#requireNodeRow(nodeId));
     });
+    this.#publishFleetHealth();
+    return out;
   }
 
   /**
@@ -1570,7 +1819,7 @@ export class JobDispatcher {
    * online.
    */
   async undrainNode({ nodeId, credential } = {}) {
-    return this.#tx(() => {
+    const out = this.#tx(() => {
       const row = this.#requireNodeRow(nodeId);
       this.#checkNodeCredential(row, credential);
       if ((row.state ?? "active") === "draining") {
@@ -1580,6 +1829,8 @@ export class JobDispatcher {
       }
       return this.#nodeRecord(this.#requireNodeRow(nodeId));
     });
+    this.#publishFleetHealth();
+    return out;
   }
 
   /**
@@ -1605,6 +1856,7 @@ export class JobDispatcher {
       ).run(nodeId);
       return this.#nodeRecord(this.#requireNodeRow(nodeId));
     });
+    this.#publishFleetHealth();
     for (const jobId of lostJobIds) this.#notify(jobId);
     for (const jobId of lostJobIds) await this.#revokeGrantTerminal(jobId, "lost");
     return { ...record, lostJobIds };
@@ -1707,6 +1959,10 @@ export class JobDispatcher {
     if (manager) {
       for (const renewedJobId of record.renewedJobIds) manager.updateLease(renewedJobId, at + this.#leaseMs);
     }
+    // A heartbeat is a recovery observation: it rearms lost-node and
+    // login incidents for this node (and publishes an expired login when
+    // the heartbeat clears cliLogin), exactly once per incident.
+    this.#publishFleetHealth();
     return record;
   }
 
@@ -1754,6 +2010,9 @@ export class JobDispatcher {
         }
       }
     });
+    // Publish one node_lost event per newly offline node; repeating the
+    // sweep while the node stays lost publishes nothing further.
+    this.#publishFleetHealth();
     for (const jobId of lostJobIds) this.#notify(jobId);
     for (const jobId of lostJobIds) await this.#revokeGrantTerminal(jobId, "lost");
     return { at, expiredAt: at, offlineNodeIds, lostJobIds, lostJobs };
@@ -1768,9 +2027,15 @@ export class JobDispatcher {
    * (and whose weight fits). Records the original node on first claim.
    */
   async claimNext({ nodeId, credential } = {}) {
-    const run = async () => (this.#placement
-      ? this.#claimNextPlaced(nodeId, credential)
-      : this.#claimNextTx(nodeId, credential));
+    const run = async () => {
+      const out = this.#placement
+        ? await this.#claimNextPlaced(nodeId, credential)
+        : this.#claimNextTx(nodeId, credential);
+      // Starting work can consume the last of an account's quota: observe
+      // so a newly capped account publishes exactly one event here.
+      if (out) this.#publishFleetHealth();
+      return out;
+    };
     const result = this.#claimChain.then(run, run);
     this.#claimChain = result.catch(() => {});
     return result;
@@ -2072,6 +2337,8 @@ export class JobDispatcher {
       this.#restoreCapacity(row);
       return this.#record(row, { event, artifactRefs });
     });
+    // Terminal commits free quota: observe so a capped account rearms.
+    this.#publishFleetHealth();
     this.#notify(jobId);
     await this.#revokeGrantTerminal(jobId, status);
     record.snapshot = this.#statusSnapshot(this.#requireJob(jobId));
@@ -2110,6 +2377,7 @@ export class JobDispatcher {
         swept.push({ ...this.#record(row, { event }), snapshot: this.#statusSnapshot(row) });
       }
     });
+    if (lost.length > 0) this.#publishFleetHealth();
     for (const jobId of lost) this.#notify(jobId);
     for (const jobId of lost) await this.#revokeGrantTerminal(jobId, "lost");
     return swept;
@@ -2351,6 +2619,8 @@ export class JobDispatcher {
    *   POST /nodes/:id/undrain       clear drain (body: { credential? })
    *   POST /nodes/:id/remove        remove (body: { credential? })
    *   POST /leases/expire           expire stale nodes/leases (60s without heartbeat)
+   *   GET  /fleet                   fleet snapshot (nodes, running/queued jobs, account quota)
+   *   GET  /fleet/health-events     deduplicated fleet health events (query: cursor? | afterSeq?)
    * Returns `{ status, body }`; JobError codes map to HTTP-ish statuses and
    * `node_unavailable` is returned in the body, not thrown past the handler.
    */
@@ -2430,6 +2700,22 @@ export class JobDispatcher {
             weight: query.weight !== undefined ? Number(query.weight) : 1,
             labels,
             jobId: query.jobId,
+          }),
+        };
+      }
+      if (verb === "GET" && segments.length === 1 && segments[0] === "fleet") {
+        requirePrincipal(principal);
+        return { status: 200, body: await this.fleetSnapshot({ principal }) };
+      }
+      if (verb === "GET" && segments.length === 2 && segments[0] === "fleet" && segments[1] === "health-events") {
+        requirePrincipal(principal);
+        return {
+          status: 200,
+          body: await this.readFleetHealthEvents({
+            principal,
+            cursor: query.cursor,
+            afterSeq: query.afterSeq !== undefined ? Number(query.afterSeq) : undefined,
+            limit: query.limit !== undefined ? Number(query.limit) : undefined,
           }),
         };
       }

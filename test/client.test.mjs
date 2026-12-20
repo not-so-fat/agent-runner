@@ -123,8 +123,9 @@ test("CLI and MCP submit the same fixture to one job; wait blocks without pollin
   assert.deepEqual(
     listed.result.tools.map((t) => t.name).sort(),
     [
-      "cancel_job", "dealer_complete", "dealer_stream", "drain_jobs", "job_capacity",
-      "job_status", "list_jobs", "resume_job", "retarget_job_callback", "submit_job",
+      "cancel_job", "dealer_complete", "dealer_stream", "drain_jobs", "fleet_health_events",
+      "fleet_snapshot", "job_capacity", "job_status", "list_jobs", "resume_job",
+      "retarget_job_callback", "submit_job",
       "transfer_job", "wait_job",
     ],
   );
