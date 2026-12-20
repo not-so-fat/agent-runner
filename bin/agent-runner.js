@@ -174,12 +174,15 @@ async function main() {
       }
       case "status": {
         const jobId = requireJobId(rest, command);
-        const status = await client.status(jobId);
         if (flags.cursor === undefined) {
-          print(status);
+          print(await client.status(jobId));
         } else {
+          // Resume first: it may advance the job, so the snapshot must be
+          // the post-resume one (or a status fetched after resume), never
+          // a status captured before it.
           const resumed = await client.resume(jobId, { cursor: flags.cursor });
-          print({ ...status, events: resumed.events, cursor: resumed.cursor });
+          const base = resumed.status ?? (await client.status(jobId));
+          print({ ...base, events: resumed.events, cursor: resumed.cursor });
         }
         return 0;
       }

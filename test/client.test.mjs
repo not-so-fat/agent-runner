@@ -135,6 +135,27 @@ test("CLI and MCP submit the same fixture to one job; wait blocks without pollin
   assert.equal(mcpSubmit.result.structuredContent.runId, submitted.runId);
   assert.equal(mcpSubmit.result.structuredContent.reason, "awaiting-capacity");
   assert.match(mcpSubmit.result.content[0].text, /job-deck-edit-1/);
+  // job_status with a cursor must describe one coherent post-resume
+  // state: this is the first resume-triggering call on mcpFx (job still
+  // queued at seq 1); resume releases the pending events and completes
+  // the job, so snapshot status/seq/reason, events and cursor must agree
+  // (not the stale queued snapshot merged over terminal events).
+  const mcpStatus = await handler.handle({
+    jsonrpc: "2.0", id: 35, method: "tools/call",
+    params: {
+      name: "job_status",
+      arguments: { jobId: submitted.runId, cursor: mcpSubmit.result.structuredContent.cursor },
+    },
+  });
+  assert.equal(mcpStatus.result.isError, false);
+  const mcpSnapshot = mcpStatus.result.structuredContent;
+  assert.deepEqual(mcpSnapshot.events.map((e) => e.seq), [2, 3, 4, 5]);
+  assert.equal(mcpSnapshot.status, "completed");
+  assert.equal(mcpSnapshot.seq, 5);
+  assert.equal(mcpSnapshot.reason, null);
+  assert.equal(parseCursor(mcpSnapshot.cursor).afterSeq, 5);
+  assert.equal(mcpSnapshot.events.at(-1).kind, "terminal");
+  assert.equal(mcpSnapshot.events.at(-1).payload.status, "completed");
   const mcpResume = await handler.handle({
     jsonrpc: "2.0", id: 4, method: "tools/call",
     params: {
@@ -179,6 +200,20 @@ test("CLI and MCP submit the same fixture to one job; wait blocks without pollin
     "CLI resume prints events after the last cursor",
   );
   assert.equal(parseCursor(resumeLines.at(-1).cursor).afterSeq, 5);
+
+  // CLI status --cursor in a fresh process: resume releases the pending
+  // events and completes the job, so the printed snapshot, events,
+  // sequence and cursor must describe one coherent state.
+  const cliStatus = runCli(["status", cliAck.runId, "--cursor", cliAck.cursor, "--fixture"]);
+  assert.equal(cliStatus.status, 0, cliStatus.stderr);
+  const cliSnapshot = JSON.parse(cliStatus.stdout.trim().split("\n")[0]);
+  assert.deepEqual(cliSnapshot.events.map((e) => e.seq), [2, 3, 4, 5]);
+  assert.equal(cliSnapshot.status, "completed");
+  assert.equal(cliSnapshot.seq, 5);
+  assert.equal(cliSnapshot.reason, null);
+  assert.equal(parseCursor(cliSnapshot.cursor).afterSeq, 5);
+  assert.equal(cliSnapshot.events.at(-1).kind, "terminal");
+  assert.equal(cliSnapshot.events.at(-1).payload.status, "completed");
 
   const cliWait = runCli(["wait", cliAck.runId, "--fixture"]);
   assert.equal(cliWait.status, 0, cliWait.stderr);

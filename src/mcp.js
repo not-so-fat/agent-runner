@@ -122,10 +122,13 @@ async function callTool(client, name, args = {}) {
     case "submit_job":
       return client.submit(args.job, { wakeTarget: args.wakeTarget });
     case "job_status": {
-      const status = await client.status(args.jobId);
-      if (args.cursor === undefined) return status;
+      if (args.cursor === undefined) return client.status(args.jobId);
+      // Resume first: it may advance the job, so the snapshot must be the
+      // post-resume one (or a status fetched after resume), never a status
+      // captured before it.
       const resumed = await client.resume(args.jobId, { cursor: args.cursor });
-      return { ...status, events: resumed.events, cursor: resumed.cursor };
+      const base = resumed.status ?? (await client.status(args.jobId));
+      return { ...base, events: resumed.events, cursor: resumed.cursor };
     }
     case "list_jobs":
       return { jobs: await client.list() };
