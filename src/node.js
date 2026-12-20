@@ -45,7 +45,7 @@ export class Node {
         typeof budget.capacitySnapshot !== "function" ||
         typeof budget.runningJobIds !== "function")
     ) {
-      throw new TypeError("budget must be a LinuxBudget (capacitySnapshot/runningJobIds)");
+      throw new TypeError("budget must provide capacitySnapshot()/runningJobIds() (see LinuxBudget/DarwinBudget)");
     }
     this.id = id;
     this.capabilities = [...capabilities];
@@ -318,7 +318,7 @@ export class LocalWorker {
       throw new TypeError("LocalWorker requires an adapter with run(spec, options)");
     }
     if (budget !== null && (typeof budget.reserve !== "function" || typeof budget.release !== "function")) {
-      throw new TypeError("budget must be a LinuxBudget (reserve/release)");
+      throw new TypeError("budget must provide reserve()/release() (see LinuxBudget/DarwinBudget)");
     }
     if (launcher !== null && typeof launcher.launch !== "function") {
       throw new TypeError("launcher must provide launch({ jobId, weight, command })");

@@ -21,6 +21,7 @@ import { createPullNode } from "../src/leases.js";
 import { createLocalWorker } from "../src/node.js";
 import { createLaunchAdapter } from "../src/adapters.js";
 import { createLinuxBudget, createLinuxUnitLauncher, createSpawnRunner } from "../src/linux-budget.js";
+import { createDarwinBudget, createDarwinLauncher } from "../src/darwin.js";
 
 const FIXTURE_NOW = 1_700_000_000_000;
 
@@ -226,7 +227,7 @@ async function runNodeCommand(rest, flags) {
         "node run-one requires --db <dispatcher file> (or --fixture for the in-memory smoke fixture)",
       );
     }
-    const nodeId = flags.node ?? "node-vps-1";
+    const nodeId = flags.node ?? (process.platform === "darwin" ? "node-mac-1" : "node-vps-1");
     const credential = flags.credential ?? process.env.AGENT_RUNNER_NODE_CREDENTIAL;
     if (!credential) {
       throw new CliError(
@@ -235,8 +236,14 @@ async function runNodeCommand(rest, flags) {
     }
     const dispatcher = createJobDispatcher({ path: flags.db });
     try {
-      const budget = createLinuxBudget();
-      const launcher = createLinuxUnitLauncher({ budget, runner: createSystemdRunner(flags["systemd-runner"] ?? null) });
+      // Darwin hosts use the soft watchdog budget/launcher (weighted
+      // admission, memory-pressure claim pause, 2s process-tree samples,
+      // caffeinate keep-awake lease); Linux hosts keep the transient
+      // systemd-unit launcher.
+      const budget = process.platform === "darwin" ? createDarwinBudget() : createLinuxBudget();
+      const launcher = process.platform === "darwin"
+        ? createDarwinLauncher({ budget })
+        : createLinuxUnitLauncher({ budget, runner: createSystemdRunner(flags["systemd-runner"] ?? null) });
       const pull = createPullNode({
         dispatcher,
         nodeId,
