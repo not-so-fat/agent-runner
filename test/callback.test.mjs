@@ -10,8 +10,10 @@
 //     wake target, the old owner loses status/cancel, a conflicting
 //     (stale expected-owner) transfer fails — at the dispatcher (including
 //     a transfer landing while the hook is in flight, whose late exit 0
-//     must not ack the retargeted delivery) and via the typed client + MCP
-//     tools over the fixture;
+//     must not ack the retargeted delivery, and a parked wait of the old
+//     owner revoked by the transfer) and via the typed client + MCP
+//     tools over the fixture (including a cross-grant idempotency
+//     collision with the target owner);
 // (3) every terminal state (completed, canceled, lost via lease-expiry
 //     sweep) commits exactly one outbox delivery transactionally, no hook
 //     configured means nothing is invoked, and deduped/late terminal
@@ -426,6 +428,48 @@ test("transfer during pending delivery retargets the retry; old owner loses acce
     assert.equal(ackedBack[0].attempts, 1);
   } finally {
     d2.close();
+  }
+
+  // Pending-wait boundary: owner A's parked wait on the running job must
+  // be revoked by the transfer itself (forbidden, immediately), not
+  // woken by the worker's later terminal with the terminal event. The
+  // new owner's parked wait resolves with that terminal.
+  const r3 = rig(":memory:");
+  const d3 = r3.open({ withHook: false });
+  const jobWait = makeJob("job-cb-wait-transfer", "idem-cb-wait-transfer", "owner-a");
+  try {
+    await d3.submit({ principal: ownerA, job: jobWait, wakeTarget: "wake-wait" });
+    await d3.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"] });
+    r3.tick();
+    const claimedWait = await d3.claimNext({ nodeId: "node-1" });
+    let waitOutcome = null;
+    const parkedWait = d3.wait({ principal: ownerA, jobId: jobWait.id, afterSeq: 2 });
+    parkedWait.then(
+      (value) => { waitOutcome = { value }; },
+      (error) => { waitOutcome = { error }; },
+    );
+    for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    assert.equal(waitOutcome, null, "owner A's wait is parked on the running job");
+    await d3.transferOwnership({
+      principal: ownerA, jobId: jobWait.id,
+      newOwnerId: "owner-b", expectedOwnerId: "owner-a",
+    });
+    for (let i = 0; i < 50 && waitOutcome === null; i += 1) await Promise.resolve();
+    assert.ok(
+      waitOutcome?.error instanceof JobError && waitOutcome.error.code === "forbidden",
+      "parked wait is revoked with forbidden as soon as the transfer commits",
+    );
+    const ownerWait = d3.wait({ principal: ownerB, jobId: jobWait.id, afterSeq: 2 });
+    r3.tick();
+    await d3.complete({
+      jobId: jobWait.id, nodeId: "node-1", attemptId: claimedWait.attemptId,
+      fencingToken: claimedWait.fencingToken, status: "completed", exitCode: 0,
+    });
+    const woken = await ownerWait;
+    assert.equal(woken.status, "completed");
+    assert.deepEqual(woken.events.map((e) => [e.seq, e.kind]), [[3, "terminal"]]);
+  } finally {
+    d3.close();
   }
 
   // The same boundaries through the typed client (and MCP) over the fixture.

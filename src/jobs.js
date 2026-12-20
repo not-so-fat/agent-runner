@@ -962,6 +962,11 @@ export class JobDispatcher {
     const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : null;
     for (;;) {
       const row = this.#requireJob(jobId);
+      // Re-check ownership on every iteration: an owner transfer landing
+      // while this wait is parked wakes it (see transferOwnership), and
+      // the former owner must fail here instead of reading the events or
+      // terminal snapshot that woke the wait.
+      requireOwner(row, principal);
       const events = this.#eventsAfter(jobId, from);
       if (events.length > 0 || TERMINAL.has(row.status)) {
         const lastSeq = events.length > 0 ? events[events.length - 1].seq : from;
@@ -1598,7 +1603,8 @@ export class JobDispatcher {
    * match at commit time (`owner_conflict` when a competing transfer
    * already landed — `expectedOwnerId` defaults to the caller). On success
    * the old owner immediately loses status/cancel (owner-scoped reads
-   * fail `forbidden`, lists exclude the job), and a supplied `wakeTarget`
+   * fail `forbidden`, lists exclude the job, and parked `wait`s are woken
+   * to re-check ownership), and a supplied `wakeTarget`
    * retargets every still-pending callback delivery so the next retry
    * goes to the new target. Works in any job status, including terminal
    * with a delivery still pending. No job event is appended.
@@ -1640,6 +1646,9 @@ export class JobDispatcher {
       this.#persistJob(row);
       return this.#record(row, { previousOwnerId, newOwnerId, retargeted });
     });
+    // Wake parked waits so the former owner is revoked now (its next loop
+    // iteration fails `forbidden`) instead of at the next job event.
+    this.#notify(jobId);
     record.snapshot = this.#statusSnapshot(this.#requireJob(record.jobId));
     return record;
   }
