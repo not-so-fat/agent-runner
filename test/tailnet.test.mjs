@@ -2,7 +2,9 @@
 //
 // Three deterministic cases, doubles and virtual time only, no live
 // service calls and no real sockets:
-//   (1) replay with another identity, a revoked node, the wrong
+//   (1) replay with another identity (peer identity comes only from
+//       listener-attested connection metadata, never the wire), a
+//       peer-unbound enrolment token, a revoked node, the wrong
 //       server and missing listener config all fail closed — before
 //       any send/listen — and the worker client opens no inbound
 //       socket; node RPCs are fenced from submit/admin traffic.
@@ -21,6 +23,7 @@ import { createJobDispatcher, JobError } from "../src/jobs.js";
 import { createPullNode } from "../src/leases.js";
 import {
   TailnetError,
+  connectionPeerId,
   createTailnetDispatcher,
   createTailnetNodeClient,
   generateTailnetServerKeys,
@@ -69,9 +72,11 @@ function harness({ placement = false } = {}) {
 }
 
 // Verified-peer double: attests the two known tailnet peers and nobody
-// else (the production verifier attests the socket's Tailscale peer).
-const verifyPeer = (peer) => {
-  const id = peer?.peerId;
+// else, from listener-supplied connection metadata only (the
+// production verifier attests the socket's Tailscale peer; wire
+// requests carry no peer identity for it to read).
+const verifyPeer = (connection) => {
+  const id = connectionPeerId(connection);
   return id === PEER_MAC || id === PEER_OTHER ? { peerId: id } : null;
 };
 
@@ -127,7 +132,12 @@ async function enrolVpsDirect(d, nodeId = "node-vps-1") {
   });
 }
 
-// In-memory duplex double: client send -> tailnet handler, recording sends.
+// In-memory duplex double: client send -> listener double -> tailnet
+// handler, recording sends. The listener double attests the
+// connection peer for the socket it serves (`sendFor(peerId)`) and
+// passes it to the handler as the separate connection argument —
+// exactly what the production listener does with the socket's
+// verified Tailscale peer. The wire request itself carries no peer.
 function tailnetStack(d, { peerId = PEER_MAC } = {}) {
   const handler = createTailnetDispatcher({
     dispatcher: d,
@@ -136,10 +146,11 @@ function tailnetStack(d, { peerId = PEER_MAC } = {}) {
     serverSigningKey: SERVER_KEYS.privateKey,
   });
   const sends = [];
-  const send = async (request) => {
+  const sendFor = (connectionPeerIdValue) => async (request) => {
     sends.push(request);
-    return handler.handle(request);
+    return handler.handle(request, { peerId: connectionPeerIdValue });
   };
+  const send = sendFor(peerId);
   const client = createTailnetNodeClient({
     send,
     peer: { peerId },
@@ -149,7 +160,7 @@ function tailnetStack(d, { peerId = PEER_MAC } = {}) {
     remoteOptIn: true,
     nodeId: "node-mac-1",
   });
-  return { handler, client, sends, send };
+  return { handler, client, sends, send, sendFor };
 }
 
 function macPullNode(client, enrolmentToken, { credential, snapshot } = {}) {
@@ -250,7 +261,35 @@ test("replay, revoked node, wrong server and missing listener config fail closed
       }),
       isJobCode("validation"),
     );
+    // A peer-unbound token (issued without `peerId`) cannot create a
+    // remote node for anyone — neither an attacker peer nor the peer
+    // enrolment later expects — while local enrolment retains it.
+    const unboundToken = await d.createEnrolmentToken({ nodeId: "node-mac-unbound" });
+    assert.equal(unboundToken.peerId, null);
+    await assert.rejects(
+      enrolMacDirect(d, { nodeId: "node-mac-unbound", peerId: "attacker-peer", token: unboundToken }),
+      isJobCode("enrolment_invalid"),
+    );
+    await assert.rejects(
+      enrolMacDirect(d, { nodeId: "node-mac-unbound", peerId: PEER_MAC, token: unboundToken }),
+      isJobCode("enrolment_invalid"),
+    );
+    await assert.rejects(d.getNode({ nodeId: "node-mac-unbound" }), isJobCode("not_found"));
+    const localUnbound = await d.enrolNodeWithToken({
+      enrolmentToken: unboundToken.enrolmentToken, nodeId: "node-mac-unbound", kind: "local-vps",
+      capabilities: ["read"], capacity: { totalWeight: 1, availableWeight: 1 },
+      labels: { host: "vps" }, os: "linux/x64",
+    });
+    assert.equal(localUnbound.peerId, null);
+    assert.equal(localUnbound.peerBound, false);
 
+    // Queue order puts the host:vps remote job first: the legacy
+    // (placement-disabled) claim path must skip it on labels and take
+    // only the matching host:mac opt-in job.
+    await d.submit({
+      principal: OWNER,
+      job: makeJob("job-tailnet-0-vps", { constraints: { remote: true, labels: { host: "vps" } } }),
+    });
     await d.submit({
       principal: OWNER,
       job: makeJob("job-tailnet-1", { constraints: { remote: true, labels: { host: "mac" } } }),
@@ -258,44 +297,71 @@ test("replay, revoked node, wrong server and missing listener config fail closed
 
     // Replay with the right credential from another verified identity —
     // and from an unverified peer — fails before any state changes.
+    // Peer identity arrives only as the listener-supplied connection
+    // argument, never inside the wire request.
     const heartbeatAt = (await d.getNode({ nodeId: "node-mac-1" })).heartbeatAt;
     await assert.rejects(
       handler.handle({
-        rpc: "node.heartbeat", peer: { peerId: PEER_OTHER }, serverId: SERVER_ID, nonce: nextNonce(),
+        rpc: "node.heartbeat", serverId: SERVER_ID, nonce: nextNonce(),
         nodeId: "node-mac-1", credential, payload: {},
-      }),
+      }, { peerId: PEER_OTHER }),
       isJobCode("unauthorized"),
     );
     await assert.rejects(
       handler.handle({
-        rpc: "node.heartbeat", peer: { peerId: "peer-attacker" }, serverId: SERVER_ID, nonce: nextNonce(),
+        rpc: "node.heartbeat", serverId: SERVER_ID, nonce: nextNonce(),
+        nodeId: "node-mac-1", credential, payload: {},
+      }, { peerId: "peer-attacker" }),
+      isTailnetCode("unauthorized"),
+    );
+    await assert.rejects(
+      handler.handle({
+        rpc: "node.claim", serverId: SERVER_ID, nonce: nextNonce(),
+        nodeId: "node-mac-1", payload: {},
+      }, { peerId: PEER_MAC }),
+      isJobCode("unauthorized"),
+    );
+    // A peer claimed inside the wire request attests nobody: with no
+    // listener connection metadata the call fails closed, and with a
+    // different attested connection peer the stolen credential plus
+    // forged wire peer still mismatches the bound peer.
+    await assert.rejects(
+      handler.handle({
+        rpc: "node.heartbeat", peer: { peerId: PEER_MAC }, serverId: SERVER_ID, nonce: nextNonce(),
         nodeId: "node-mac-1", credential, payload: {},
       }),
       isTailnetCode("unauthorized"),
     );
     await assert.rejects(
       handler.handle({
-        rpc: "node.claim", peer: { peerId: PEER_MAC }, serverId: SERVER_ID, nonce: nextNonce(),
-        nodeId: "node-mac-1", payload: {},
-      }),
+        rpc: "node.heartbeat", peer: { peerId: PEER_MAC }, serverId: SERVER_ID, nonce: nextNonce(),
+        nodeId: "node-mac-1", credential, payload: { peerId: PEER_MAC },
+      }, { peerId: PEER_OTHER }),
       isJobCode("unauthorized"),
     );
     // Wrong server identity is refused at the handler before dispatch.
     await assert.rejects(
       handler.handle({
-        rpc: "node.heartbeat", peer: { peerId: PEER_MAC }, serverId: "dispatcher-evil", nonce: nextNonce(),
+        rpc: "node.heartbeat", serverId: "dispatcher-evil", nonce: nextNonce(),
         nodeId: "node-mac-1", credential, payload: {},
-      }),
+      }, { peerId: PEER_MAC }),
       isTailnetCode("wrong_server"),
     );
     assert.equal((await d.getNode({ nodeId: "node-mac-1" })).heartbeatAt, heartbeatAt);
 
     // The bound peer claims normally through the outbound-only client,
-    // which exposes no listener of its own.
+    // which exposes no listener of its own and sends no peer identity
+    // on the wire. The claim skips the queued host:vps remote job on
+    // labels (legacy path, placement disabled) and takes only the
+    // matching host:mac opt-in job; a second claim gets nothing.
     assert.equal(client.listen, undefined);
     const claimed = await client.claimNext({ nodeId: "node-mac-1", credential });
     assert.equal(claimed.jobId, "job-tailnet-1");
     assert.equal(claimed.nodeId, "node-mac-1");
+    assert.ok(sends.length > 0);
+    assert.ok(sends.every((r) => r.peer === undefined && r.payload?.peerId === undefined && r.payload?.peer === undefined));
+    assert.equal(await client.claimNext({ nodeId: "node-mac-1", credential }), null);
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-tailnet-0-vps" })).status, "queued");
 
     // Wrong server at the client: a rogue that reads the (public)
     // expected serverId out of the request and echoes it back still
@@ -344,7 +410,7 @@ test("replay, revoked node, wrong server and missing listener config fail closed
     // (fresh nonce) is likewise discarded.
     let capturedResponse;
     const capturingClient = createTailnetNodeClient({
-      send: async (request) => { capturedResponse = await handler.handle(request); return capturedResponse; },
+      send: async (request) => { capturedResponse = await handler.handle(request, { peerId: PEER_MAC }); return capturedResponse; },
       peer: { peerId: PEER_MAC },
       expectedServerId: SERVER_ID,
       expectedServerPublicKey: SERVER_KEYS.publicKey,
@@ -394,11 +460,11 @@ test("replay, revoked node, wrong server and missing listener config fail closed
     // Node RPCs are fenced from submit/admin traffic on this transport.
     for (const rpc of ["job.submit", "enrolment.issue", "node.remove", "fleet.snapshot"]) {
       await assert.rejects(
-        handler.handle({ rpc, peer: { peerId: PEER_MAC }, serverId: SERVER_ID, nonce: nextNonce(), payload: {} }),
+        handler.handle({ rpc, serverId: SERVER_ID, nonce: nextNonce(), payload: {} }, { peerId: PEER_MAC }),
         isTailnetCode("forbidden"),
       );
     }
-    assert.equal((await d.list({ principal: OWNER })).length, 1);
+    assert.equal((await d.list({ principal: OWNER })).length, 2);
     assert.ok(sends.length > 0);
 
     // The generic submit/admin surface never trusts a body-claimed
@@ -421,14 +487,14 @@ test("replay, revoked node, wrong server and missing listener config fail closed
     // The refused generic enrol did not consume the token: enrolment
     // through the attested tailnet transport still succeeds.
     const trustedEnrol = await handler.handle({
-      rpc: "node.enrol", peer: { peerId: PEER_MAC }, serverId: SERVER_ID, nonce: nextNonce(),
+      rpc: "node.enrol", serverId: SERVER_ID, nonce: nextNonce(),
       payload: {
         enrolmentToken: genericToken.enrolmentToken, nodeId: "node-mac-generic",
         kind: "tailnet-mac", mcpEndpoint: MCP_ENDPOINT,
         capabilities: ["read"], capacity: { totalWeight: 1, availableWeight: 1 },
         labels: { host: "mac" }, os: "darwin/arm64",
       },
-    });
+    }, { peerId: PEER_MAC });
     assert.equal(typeof trustedEnrol.result.credential, "string");
     assert.equal(trustedEnrol.result.peerId, PEER_MAC);
     // Token issuance on the generic surface likewise binds only the
@@ -464,9 +530,9 @@ test("replay, revoked node, wrong server and missing listener config fail closed
     assert.deepEqual(removed.lostJobIds, ["job-tailnet-1"]);
     await assert.rejects(
       handler.handle({
-        rpc: "node.heartbeat", peer: { peerId: PEER_MAC }, serverId: SERVER_ID, nonce: nextNonce(),
+        rpc: "node.heartbeat", serverId: SERVER_ID, nonce: nextNonce(),
         nodeId: "node-mac-1", credential, payload: {},
-      }),
+      }, { peerId: PEER_MAC }),
       isJobCode("unauthorized"),
     );
     await assert.rejects(
@@ -539,7 +605,7 @@ test("a healthy labelled Mac gets only matching opt-in work; default and host:vp
 test("lease renewal survives reconnect without a second claim", async () => {
   const { dispatcher: d, tick } = harness({ placement: true });
   try {
-    const { client, send } = tailnetStack(d);
+    const { client, sendFor } = tailnetStack(d);
     const macToken = await d.createEnrolmentToken({ nodeId: "node-mac-1", peerId: PEER_MAC });
     const pull1 = macPullNode(client, macToken.enrolmentToken);
     await pull1.enrol();
@@ -563,7 +629,7 @@ test("lease renewal survives reconnect without a second claim", async () => {
     // peer and credential renews the running job's lease in place.
     tick(15_000);
     const reconnectClient = createTailnetNodeClient({
-      send, peer: { peerId: PEER_MAC }, expectedServerId: SERVER_ID,
+      send: sendFor(PEER_MAC), peer: { peerId: PEER_MAC }, expectedServerId: SERVER_ID,
       expectedServerPublicKey: SERVER_KEYS.publicKey,
       workerMcpEndpoint: MCP_ENDPOINT, remoteOptIn: true, nodeId: "node-mac-1",
     });
@@ -593,7 +659,7 @@ test("lease renewal survives reconnect without a second claim", async () => {
     // A reconnect presenting another peer cannot renew the lease.
     tick(15_000);
     const wrongClient = createTailnetNodeClient({
-      send, peer: { peerId: PEER_OTHER }, expectedServerId: SERVER_ID,
+      send: sendFor(PEER_OTHER), peer: { peerId: PEER_OTHER }, expectedServerId: SERVER_ID,
       expectedServerPublicKey: SERVER_KEYS.publicKey,
       workerMcpEndpoint: MCP_ENDPOINT, remoteOptIn: true, nodeId: "node-mac-1",
     });

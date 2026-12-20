@@ -440,14 +440,21 @@ The dispatcher bind is explicit: the dispatcher is constructed with
 `tailnet: { bind, serverId, allowRemote: true }` (a concrete,
 non-wildcard `host:port`; partial config fails construction before any
 socket), and `startTailnetListener` hands that resolved bind to an
-injected `listen` factory that owns the real socket. Enrolment tokens
+injected `listen` factory that owns the real socket and calls
+`handler.handle(wireRequest, connection)` with connection metadata
+derived from the socket's verified Tailscale peer. Enrolment tokens
 may bind the expected verified Tailscale peer identity
-(`createEnrolmentToken({ peerId })`); a Mac enrolment must present that
-peer plus a configured worker MCP endpoint, and both are stored on the
-node row. Every later call (heartbeat, claim, fenced log/artifact/
-complete, drain) must present the same verified peer — a credential
-replayed from another identity fails `unauthorized`, and `removeNode`
-revokes credential and peer binding together. The worker client
+(`createEnrolmentToken({ peerId })`); a Mac enrolment must present a
+peer-bound token (an unbound token is refused for remote enrolment;
+local enrolment retains unbound tokens) plus that peer and a
+configured worker MCP endpoint, and both are stored on the node row.
+Peer identity reaches the dispatcher only as that listener-attested
+connection metadata — the node client sends no peer on the wire and
+the handler ignores any wire-claimed peer — so every later call
+(heartbeat, claim, fenced log/artifact/complete, drain) is checked
+against the connection's verified peer: a credential replayed from
+another identity fails `unauthorized`, and `removeNode` revokes
+credential and peer binding together. The worker client
 (`createTailnetNodeClient`, usable directly as the `PullNode`
 dispatcher) is outbound-only: it opens no inbound socket, requires
 explicit `remoteOptIn` plus a worker MCP endpoint before it will enrol
@@ -468,9 +475,11 @@ tailnet transport, which talks only to the node-RPC allowlist
 (submit, enrolment issuance, node removal and fleet traffic are
 refused there before dispatch). Placement completes the boundary: a `tailnet-mac`
 node fits only work with `constraints.remote`/`allowRemote` whose
-labels match (e.g. `host:mac`), so default and `host:vps` work stays
-on the VPS and lease renewal after a reconnect (same peer, same
-credential) extends the running job's lease without a second claim.
+labels match (e.g. `host:mac`) — enforced on the legacy claim path
+too, so the boundary holds without Placement configured — so default
+and `host:vps` work stays on the VPS and lease renewal after a
+reconnect (same peer, same credential) extends the running job's
+lease without a second claim.
 
 Focused evidence: `node --test test/tailnet.test.mjs` (three
 deterministic cases on doubles and virtual time, no live sockets) —

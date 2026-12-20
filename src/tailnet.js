@@ -21,9 +21,15 @@
 //     (`serverId` must equal the configured dispatcher identity), so a
 //     node talking to the wrong server is refused before dispatch;
 //   - the peer identity is whatever the injected `verifyPeer` attests
-//     for the connection (the production verifier reads the verified
-//     Tailscale peer of the socket), never a client-claimed id — the
-//     handler overwrites any payload peer with the verified one;
+//     for the connection, and connection metadata reaches the handler
+//     only as a separate listener-supplied argument
+//     (`handle(request, connection)`), never inside the wire request:
+//     the node client sends no peer identity at all, the handler
+//     ignores any `peer` a wire request carries, and the production
+//     listener derives the connection's Tailscale peer from the
+//     socket itself — so a stolen credential plus a claimed peer id
+//     on the wire attests nobody. The handler overwrites any payload
+//     peer with the verified one;
 //   - the dispatcher binds that verified peer to the single-use
 //     enrolment and to the issued credential (see src/jobs.js), so a
 //     replayed token or credential from another peer is refused;
@@ -174,6 +180,24 @@ export function normalizePeerIdentity(peer) {
   return peerId === null ? null : Object.freeze({ peerId });
 }
 
+/**
+ * The peer id attested by listener-supplied connection metadata (a
+ * peer-id string, `{ peerId }`/`{ id }`, `{ peer: ... }`, or
+ * `{ verifiedPeerId }`), or null when the connection carries none.
+ * Listeners build this from the socket's verified Tailscale peer —
+ * never from wire-request fields, which the handler ignores.
+ */
+export function connectionPeerId(connection) {
+  if (isNonEmptyString(connection)) return connection;
+  if (isObject(connection)) {
+    if (isNonEmptyString(connection.verifiedPeerId)) return connection.verifiedPeerId;
+    if (connection.connection !== undefined) return connectionPeerId(connection.connection);
+    const nested = peerIdOf(connection.peer ?? connection.verifiedPeer);
+    if (nested !== null) return nested;
+  }
+  return peerIdOf(connection);
+}
+
 // -- server proof (cryptographic server authentication) ------------------------
 
 /**
@@ -249,11 +273,18 @@ const DISPATCHER_METHODS = [
  * Create the tailnet dispatcher handler over a JobDispatcher-shaped
  * `dispatcher`. The bind config is resolved eagerly (missing listener
  * config throws here, before any listener exists), `verifyPeer` —
- * `(peer) => verifiedPeer | null`, sync or async — is required (only
- * peer identities it attests reach the dispatcher, bound-peer checks
- * included), and `serverSigningKey` (Ed25519 private key) is required
- * to sign server proofs. `handle({ rpc, peer, serverId, nonce,
- * nodeId, credential, payload })` requires the client's per-request
+ * `(connection) => verifiedPeer | null`, sync or async — is required
+ * (only peer identities it attests reach the dispatcher, bound-peer
+ * checks included), and `serverSigningKey` (Ed25519 private key) is
+ * required to sign server proofs. `handle(request, connection)`
+ * takes the wire request `{ rpc, serverId, nonce, nodeId,
+ * credential, payload }` and, separately, listener-supplied
+ * connection metadata attesting the socket's Tailscale peer (e.g.
+ * `{ peerId }` derived by the listener from the verified socket
+ * peer). Peer identity is read only from that connection argument
+ * via `verifyPeer(connection)`; any `peer`/`peerId` inside the wire
+ * request is caller-claimed and ignored, and a missing connection
+ * fails closed. The handler requires the client's per-request
  * `nonce` challenge and resolves to `{ ok: true, serverId, result,
  * proof }`, where `proof` is the base64 Ed25519 signature over the
  * server-proof transcript binding serverId, RPC, nonce and result;
@@ -271,7 +302,7 @@ export function createTailnetDispatcher({ dispatcher, tailnet, bind, serverId, a
   }
   const signingKey = normalizeServerSigningKey(serverSigningKey);
 
-  async function handle(request = {}) {
+  async function handle(request = {}, connection = undefined) {
     if (!isObject(request)) fail("validation", "tailnet request must be an object");
     const { rpc } = request;
     const payload = isObject(request.payload) ? request.payload : {};
@@ -287,9 +318,14 @@ export function createTailnetDispatcher({ dispatcher, tailnet, bind, serverId, a
     if (!isNonEmptyString(request.nonce) || request.nonce.length > 256) {
       fail("validation", "tailnet request requires a nonce (server-proof challenge) of 1..256 characters");
     }
+    // Peer identity comes only from listener-supplied connection
+    // metadata (second argument, derived from the socket's verified
+    // Tailscale peer) — never from the wire request, whose `peer`
+    // field is caller-claimed and ignored here.
     let verifiedPeerId = null;
     try {
-      verifiedPeerId = peerIdOf(await verifyPeer(request.peer));
+      const verified = await verifyPeer(connection);
+      verifiedPeerId = verified === true ? connectionPeerId(connection) : peerIdOf(verified);
     } catch {
       verifiedPeerId = null;
     }
@@ -352,7 +388,11 @@ export function createTailnetDispatcher({ dispatcher, tailnet, bind, serverId, a
  * handler })` factory, which owns the real socket and returns its
  * server handle. Config is validated first: with a missing/invalid
  * listener config this throws and `listen` is never called, so no
- * socket opens.
+ * socket opens. The listener factory must call
+ * `handler.handle(wireRequest, connection)` with connection metadata
+ * derived from the socket's verified Tailscale peer (never from
+ * wire-request fields) — that separate argument is the only peer
+ * identity the handler trusts.
  */
 export function startTailnetListener(options = {}) {
   const { handler, listen } = options;
@@ -379,7 +419,10 @@ export function startTailnetListener(options = {}) {
  * `expectedServerId` and an `expectedServerPublicKey` (the dispatcher
  * Ed25519 public key); enrol and claim additionally require
  * `remoteOptIn: true` and a non-empty `workerMcpEndpoint`. Violations
- * throw before `send` is called. Each request carries a fresh random
+ * throw before `send` is called. The configured peer identity is a
+ * local fail-closed gate only: it is never serialized onto the wire
+ * (peer identity reaches the dispatcher solely as listener-attested
+ * connection metadata on the server side). Each request carries a fresh random
  * `nonce` challenge, and every response must carry a valid server
  * proof — an Ed25519 signature by the expected server key over the
  * transcript binding serverId, RPC, that nonce and the result. A
@@ -414,6 +457,7 @@ export function createTailnetNodeClient({
     }
     const payload = { ...(isObject(args) ? args : {}) };
     delete payload.peerId;
+    delete payload.peer;
     delete payload.credential;
     if (rpc === "node.enrol" && payload.mcpEndpoint === undefined) {
       payload.mcpEndpoint = workerMcpEndpoint;
@@ -422,7 +466,6 @@ export function createTailnetNodeClient({
     const nonce = randomBytes(16).toString("hex");
     const response = await send({
       rpc,
-      peer: { peerId },
       serverId: expectedServerId,
       nonce,
       nodeId: requestNodeId,

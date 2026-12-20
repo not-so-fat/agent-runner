@@ -179,6 +179,7 @@ export {
   resolveTailnetConfig,
   peerIdOf,
   normalizePeerIdentity,
+  connectionPeerId,
   createTailnetDispatcher,
   startTailnetListener,
   createTailnetNodeClient,

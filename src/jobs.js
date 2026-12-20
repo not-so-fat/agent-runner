@@ -67,10 +67,15 @@
 // dispatcher was constructed with an explicit `tailnet` bind config
 // (`{ bind, serverId, allowRemote: true }` — partial config fails
 // construction closed, before any socket). Enrolment tokens may bind
-// an expected verified Tailscale peer identity; a `tailnet-mac`
-// enrolment must present that peer plus a configured worker MCP
-// endpoint, both stored on the node row. Every later credential call
-// (heartbeat, claim, fenced writes, drain) must present the same
+// an expected verified Tailscale peer identity, and a `tailnet-mac`
+// enrolment must present a peer-bound token (an unbound token is
+// refused for remote enrolment; local enrolment retains unbound
+// tokens) plus that peer and a configured worker MCP endpoint, both
+// stored on the node row. Remote claims enforce explicit opt-in and
+// label matching on both the placed and the legacy claim paths, so a
+// Mac takes only matching opt-in work even without Placement. Every
+// later credential call (heartbeat, claim, fenced writes, drain) must
+// present the same
 // verified peer (`peerId`) as the enrolment — a replay from another
 // identity fails `unauthorized` even with the right credential, and
 // `removeNode` revokes credential and peer binding together. Local
@@ -116,6 +121,7 @@ import {
 } from "./protocol.js";
 import { computeCallbackBackoffMs, invokeCallbackHook } from "./callback.js";
 import {
+  DEFAULT_PLACEMENT_LABELS,
   DeckGrantManager,
   Placement,
   isDealerWork,
@@ -155,6 +161,10 @@ const UNASSIGNED_NODE = "unassigned";
 
 function fail(code, message) {
   throw new JobError(code, message);
+}
+
+function isPlainLabelObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 /**
@@ -1768,6 +1778,13 @@ export class JobDispatcher {
       if (token.node_id !== nodeId) {
         fail("enrolment_invalid", `enrolment token is bound to node ${token.node_id}, not ${nodeId}`);
       }
+      // Remote enrolment requires a peer-bound token: an unbound token
+      // (issued without `peerId`) must never enrol a tailnet-mac node,
+      // or any peer holding it could bind the new credential to itself.
+      // Local enrolment retains unbound tokens.
+      if (kind === TAILNET_NODE_KIND && token.peer_id == null) {
+        fail("enrolment_invalid", "tailnet-mac enrolment requires a peer-bound enrolment token (issued with the verified peer identity); an unbound token is refused");
+      }
       if (token.peer_id != null && boundPeerId !== token.peer_id) {
         fail("enrolment_invalid", "enrolment token is bound to a different verified tailnet peer identity; replay from another identity is refused");
       }
@@ -2324,7 +2341,18 @@ export class JobDispatcher {
         const job = JSON.parse(candidate.job_json);
         const required = job.constraints?.capabilities ?? [];
         if (!required.every((cap) => capabilities.has(cap))) continue;
-        if ((node.kind ?? DEFAULT_NODE_KIND) === TAILNET_NODE_KIND && !isRemoteOptInJob(job)) continue;
+        if ((node.kind ?? DEFAULT_NODE_KIND) === TAILNET_NODE_KIND) {
+          if (!isRemoteOptInJob(job)) continue;
+          // Placement-disabled remote claims enforce the same label
+          // boundary as placed claims: effective labels (placement
+          // defaults overlaid with the job's) must match the node's
+          // labels, so a Mac never takes default/host:vps work.
+          const nodeLabels = JSON.parse(node.labels_json ?? "{}");
+          const jobLabels = isPlainLabelObject(job.constraints?.labels) ? job.constraints.labels
+            : isPlainLabelObject(job.labels) ? job.labels : {};
+          const effectiveLabels = { ...DEFAULT_PLACEMENT_LABELS, ...jobLabels };
+          if (!Object.entries(effectiveLabels).every(([key, value]) => nodeLabels[key] === value)) continue;
+        }
         if (node.available_weight !== null && job.weight > node.available_weight) continue;
         // Resume affinity: a queued job that already ran is only claimable
         // by its recorded node.
@@ -2360,7 +2388,7 @@ export class JobDispatcher {
           capacity: node.total_weight === null
             ? { totalWeight: 1_000_000, availableWeight: 1_000_000 }
             : { totalWeight: node.total_weight, availableWeight: Math.max(node.available_weight, job.weight) },
-          labels: {}, enrolledAt: node.enrolled_at,
+          labels: JSON.parse(node.labels_json ?? "{}"), enrolledAt: node.enrolled_at,
         };
         claimOut = createClaim({
           claimId: this.#generateId("claim"), nodeId, jobId: row.job_id,
