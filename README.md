@@ -24,6 +24,7 @@ requires SQLite).
 | `@not-so-fat/agent-runner/leases` | Pull-node client: single-use enrol, identity-bound credential, outbound claim, 15s heartbeat snapshot, 60s fenced lease. |
 | `@not-so-fat/agent-runner/linux-budget` | Per-job and aggregate Linux worker budgets: reservation ledger, systemd slice/unit properties, fail-closed transient-unit launcher over an injected runner. |
 | `@not-so-fat/agent-runner/placement` | Weighted placement: `capacity(client, account, weight, labels)`, account quota (manual caps until probes land), atomic reservation, leader/Dealer-slot preference, and Deck grant admission/renewal/revoke over an injected grant client. |
+| `@not-so-fat/agent-runner/fleet` | Fleet snapshot projection (healthy/drained nodes, running jobs, queue reasons, per-account quota counted once) and the deduplicated health-event log (`node_lost` / `login_expired` / `account_capped`) with cursor replay. |
 
 The package also installs an `agent-runner` binary:
 
@@ -113,9 +114,9 @@ agent-runner mcp --fixture               # MCP tools over stdio JSON-RPC
 (`createFixtureTransport`, golden vectors, virtual time, no service). MCP
 tools mirror the typed operations: `submit_job`, `job_status`, `list_jobs`,
 `wait_job`, `cancel_job`, `resume_job`, `transfer_job`,
-`retarget_job_callback`, `job_capacity`, `drain_jobs`, plus
-`dealer_stream` and `dealer_complete`. Focused evidence lives in
-`test/client.test.mjs`.
+`retarget_job_callback`, `job_capacity`, `drain_jobs`, `fleet_snapshot`,
+`fleet_health_events`, plus `dealer_stream` and `dealer_complete`.
+Focused evidence lives in `test/client.test.mjs`.
 
 ## Durable job queue (`@not-so-fat/agent-runner/jobs`)
 
@@ -428,6 +429,45 @@ after cleanup; cancel terminates the launch, releases the unit, and
 leaves no grant file; drain holds new work while the current run
 finishes in isolated scratch.
 
+## Fleet snapshots and health events
+
+`JobDispatcher.fleetSnapshot()` projects the enrolled nodes (healthy,
+drained, offline or removed, with stale heartbeats flagged), running
+jobs, queued jobs with their reasons, and per-account quota into one
+snapshot (also `GET /fleet`). Accounts are resolved once per
+`(client, account)` against running usage and counted once however many
+nodes or jobs name them; a fully consumed known cap is `capped` with
+remainder 0, an unconfigured account stays `unknown` with a null
+remainder. The projection carries only ids, statuses, reasons, weights
+and quota numbers — job prompts, wake targets, grant references and
+node credentials are narrowed out before it is built, and the typed
+client rejects any fleet payload carrying such keys. The same snapshot
+is available as `client.fleet()`, the MCP tool `fleet_snapshot`, and
+`agent-runner fleet --json --fixture` (the two-node fixture:
+`createFleetFixtureSnapshot`).
+
+Health transitions publish into a durable, sequenced log
+(`readFleetHealthEvents`, `GET /fleet/health-events`, MCP
+`fleet_health_events`, `client.fleetEvents({ cursor })`): one
+`node_lost` event per lost node, one `login_expired` per expired CLI
+login and one `account_capped` per newly capped account. Observing the
+same condition again — a repeated expiry sweep, a repeated failed
+heartbeat, another snapshot read — emits nothing; recovery (heartbeat,
+fresh login, freed quota or a raised cap) rearms the incident, so the
+next occurrence publishes again. Events are observed on heartbeats,
+expiry sweeps, drains, enrolment, claims, terminal commits and snapshot
+reads, and the incident/login state persists in SQLite, so dedup
+survives a restart. A fleet cursor (`encodeFleetCursor`) replays
+exactly the transitions after it: reconnecting and resuming from the
+last cursor loses none.
+
+Focused evidence: `node --test test/fleet.test.mjs` (three deterministic
+cases on doubles and virtual time) — the two-node dispatcher snapshot
+with counted-once accounts and no leaked secret/prompt; one event per
+incident across repeated failures with rearm-on-recovery for all three
+transition types and cursor reconnect; and the client/MCP/CLI fixture
+path returning the same snapshot and transitions.
+
 ## Local development
 
 No install step is needed (zero dependencies); the committed
@@ -444,6 +484,7 @@ node --test test/linux-budget.test.mjs  # Linux budget / transient-unit checks
 node --test test/callback.test.mjs      # durable callbacks / owner transfer checks
 node --test test/placement.test.mjs     # weighted placement / quota / Deck-grant checks
 node --test test/node.test.mjs          # local pull worker claim→cleanup checks
+node --test test/fleet.test.mjs         # fleet snapshot / health-event checks
 ```
 
 ## Pack and install locally (offline)

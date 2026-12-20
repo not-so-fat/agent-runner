@@ -23,6 +23,11 @@ import {
   validateJob,
 } from "./protocol.js";
 import { SUBMIT_TYPES } from "./client.js";
+import {
+  FleetHealthLog,
+  buildFleetSnapshot,
+  validateFleetSnapshot,
+} from "./fleet.js";
 
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const isNonEmptyString = (v) => typeof v === "string" && v.length > 0;
@@ -44,6 +49,51 @@ function idempotencyScope(job) {
 
 const FIXTURE_NODE_ID = "node-dealer-1";
 const FIXTURE_CAPACITY = Object.freeze({ totalWeight: 10, availableWeight: 7 });
+
+/**
+ * The two-node fleet fixture: one healthy node running a job and one
+ * drained node, a queued job with its reason, and one account projected
+ * by both nodes (cap 10, used 2) that must be counted exactly once.
+ * Built through the same `buildFleetSnapshot` projection the durable
+ * dispatcher uses, so the fixture and the real snapshot agree in shape.
+ */
+export function createFleetFixtureSnapshot({ now = () => 1_700_000_000_000 } = {}) {
+  const base = typeof now === "function" ? now() : now;
+  const account = { clientId: "client-deck-1", accountId: "acct-deck-1", status: "active", capWeight: 10, usedWeight: 2 };
+  return buildFleetSnapshot({
+    now: base,
+    nodes: [
+      {
+        nodeId: "node-dealer-1", state: "active", draining: false, available: true,
+        kind: "local-vps", labels: { host: "vps", pool: "local-vps" },
+        capabilities: ["read", "write"], capacity: { totalWeight: 10, availableWeight: 7 },
+        os: "linux/x64", freeCpu: 3, freeRamMb: 3072, freeSlots: 2, load: 0.4,
+        cliLogin: "runner", cliAccount: "acct-deck-1",
+        enrolledAt: base - 120_000, heartbeatAt: base - 5_000,
+      },
+      {
+        nodeId: "node-vps-2", state: "draining", draining: true, available: false,
+        kind: "local-vps", labels: { host: "vps", pool: "local-vps" },
+        capabilities: ["read", "write"], capacity: { totalWeight: 10, availableWeight: 10 },
+        os: "linux/x64", freeCpu: 4, freeRamMb: 4096, freeSlots: 3, load: 0.1,
+        cliLogin: "runner", cliAccount: "acct-deck-1",
+        enrolledAt: base - 240_000, heartbeatAt: base - 10_000,
+      },
+    ],
+    jobs: [
+      {
+        jobId: "job-fleet-running-1", status: "running", reason: null,
+        nodeId: "node-dealer-1", clientId: "client-deck-1", accountId: "acct-deck-1", weight: 2,
+      },
+      {
+        jobId: "job-fleet-queued-1", status: "queued", reason: "awaiting-capacity",
+        originalNodeId: "node-vps-2", clientId: "client-deck-1", accountId: "acct-deck-1", weight: 3,
+      },
+    ],
+    // The same account projected once per node: counted once, used 2.
+    accounts: [{ ...account }, { ...account }],
+  });
+}
 
 function snapshotFromEvent(event, previous) {
   if (event.kind === "status" || event.kind === "terminal") {
@@ -77,6 +127,8 @@ export class FixtureTransport {
   #grants = new Map();
   #counter = 0;
   #drainedNodes = new Set();
+  #fleetSnapshot;
+  #fleetLog;
   sent = [];
 
   constructor({
@@ -103,6 +155,11 @@ export class FixtureTransport {
         this.#grants.set(grant.id, clone(grant));
       }
     }
+    this.#fleetSnapshot = createFleetFixtureSnapshot({ now: this.#now });
+    this.#fleetLog = new FleetHealthLog({ now: this.#now });
+    // Baseline observation: the healthy/drained fixture has no active
+    // incident, so a fresh transport starts with an empty health log.
+    this.#fleetLog.observe(clone(this.#fleetSnapshot));
     if (seedGoldenJob) {
       const events = clone(GOLDEN_VECTORS.events);
       this.#addRecord({
@@ -117,6 +174,39 @@ export class FixtureTransport {
 
   get jobCount() {
     return this.#records.size;
+  }
+
+  /** Current fleet snapshot fixture (clone). Reading it observes health. */
+  fleetSnapshot() {
+    this.#observeFleet();
+    return clone(this.#fleetSnapshot);
+  }
+
+  /**
+   * Replace the fleet snapshot fixture (test injection point). Accepts a
+   * built snapshot; publishing is deduplicated, so observing the same
+   * unhealthy snapshot repeatedly emits one event per incident.
+   */
+  setFleetSnapshot(snapshot) {
+    const check = validateFleetSnapshot(snapshot);
+    if (!check.ok) throw new TypeError(`invalid fleet snapshot: ${check.errors.join("; ")}`);
+    this.#fleetSnapshot = clone(snapshot);
+    return clone(this.#fleetSnapshot);
+  }
+
+  /** Observe the current fleet snapshot; returns newly published events. */
+  observeFleetHealth() {
+    return this.#observeFleet();
+  }
+
+  /** Fleet health events after a cursor/afterSeq from the fixture log. */
+  readFleetHealthEvents(args = {}) {
+    this.#observeFleet();
+    return this.#fleetLog.read(args);
+  }
+
+  #observeFleet() {
+    return this.#fleetLog.observe(clone(this.#fleetSnapshot));
   }
 
   /** Cloned jobs currently held by the fixture, in insertion order. */
@@ -524,6 +614,16 @@ export class FixtureTransport {
           wakeTarget: clone(record.wakeTarget),
           retargeted: 0,
         });
+      }
+      case SUBMIT_TYPES.FLEET_SNAPSHOT: {
+        const authError = this.#authError(payload.auth);
+        if (authError) return this.#fail(request, authError.code, authError.message, {});
+        return ok({ snapshot: this.fleetSnapshot() });
+      }
+      case SUBMIT_TYPES.FLEET_HEALTH: {
+        const authError = this.#authError(payload.auth);
+        if (authError) return this.#fail(request, authError.code, authError.message, {});
+        return ok(this.readFleetHealthEvents({ cursor: payload.cursor, afterSeq: payload.afterSeq }));
       }
       case SUBMIT_TYPES.COMPLETE_ATTEMPT: {
         const { completion, auth } = payload;

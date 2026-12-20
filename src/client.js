@@ -22,6 +22,13 @@ import {
   validateJobStatus,
   createMessage,
 } from "./protocol.js";
+import {
+  createFleetCursor,
+  encodeFleetCursor,
+  parseFleetCursor,
+  validateFleetHealthEvent,
+  validateFleetSnapshot,
+} from "./fleet.js";
 
 export class Client {
   #send;
@@ -179,6 +186,8 @@ export const SUBMIT_TYPES = Object.freeze({
   EVENTS_READ: "events.read",
   CAPACITY: "job.capacity",
   DRAIN: "node.drain",
+  FLEET_SNAPSHOT: "fleet.snapshot",
+  FLEET_HEALTH: "fleet.health.read",
   COMPLETE_ATTEMPT: MESSAGE_TYPES.ATTEMPT_COMPLETE,
 });
 
@@ -477,6 +486,69 @@ export class SubmitClient {
       capacity: p.capacity,
     };
   }
+
+  /**
+   * Fleet snapshot: healthy/drained/offline nodes, running jobs, queued
+   * jobs with their reasons and per-account quota counted once per
+   * account. The snapshot is validated on arrival — a payload carrying a
+   * prompt, wake target, credential or other secret-bearing key is
+   * rejected as `invalid_fleet` instead of being handed to the caller.
+   */
+  async fleet({ timeoutMs = 0 } = {}) {
+    const auth = this.#auth();
+    this.#assertGrantCurrent();
+    const p = await this.#request(SUBMIT_TYPES.FLEET_SNAPSHOT, { auth }, { timeoutMs });
+    const snapshot = p.snapshot ?? p.fleet;
+    const check = validateFleetSnapshot(snapshot);
+    if (!check.ok) {
+      throw new SubmitError(`invalid fleet snapshot: ${check.errors.join("; ")}`, { code: "invalid_fleet" });
+    }
+    return snapshot;
+  }
+
+  /** Alias for fleet(). */
+  async fleetSnapshot(options) { return this.fleet(options); }
+
+  /**
+   * Deduplicated fleet health events after a cursor (encoded fleet
+   * cursor, a cursor object, or `afterSeq`): `node_lost`, `login_expired`
+   * and `account_capped` transitions, one event per incident, replayed
+   * by sequence so a reconnect loses none. Resolves with
+   * `{ events, afterSeq, cursor }`.
+   */
+  async fleetEvents({ cursor, afterSeq, timeoutMs = 0 } = {}) {
+    const auth = this.#auth();
+    this.#assertGrantCurrent();
+    let from = 0;
+    if (cursor !== undefined && cursor !== null) {
+      from = (typeof cursor === "string" ? parseFleetCursor(cursor) : createFleetCursor(cursor)).afterSeq;
+    } else if (afterSeq !== undefined && afterSeq !== null) {
+      if (!Number.isInteger(afterSeq) || afterSeq < 0) {
+        throw new TypeError("fleet cursor afterSeq must be a non-negative integer");
+      }
+      from = afterSeq;
+    }
+    const p = await this.#request(
+      SUBMIT_TYPES.FLEET_HEALTH,
+      { cursor: createFleetCursor({ afterSeq: from }), afterSeq: from, auth },
+      { timeoutMs },
+    );
+    if (!Array.isArray(p.events)) {
+      throw new SubmitError("invalid fleet health events: events must be an array", { code: "invalid_fleet" });
+    }
+    const events = p.events.map((event) => {
+      const check = validateFleetHealthEvent(event);
+      if (!check.ok) {
+        throw new SubmitError(`invalid fleet health event: ${check.errors.join("; ")}`, { code: "invalid_fleet" });
+      }
+      return event;
+    });
+    const last = Number.isInteger(p.afterSeq) ? p.afterSeq : (events.at(-1)?.seq ?? from);
+    return { events, afterSeq: last, cursor: encodeFleetCursor(createFleetCursor({ afterSeq: last })) };
+  }
+
+  /** Alias for fleetEvents(). */
+  async healthEvents(options) { return this.fleetEvents(options); }
 
   /**
    * Transfer job ownership to `newOwnerId` (compare-and-swap). Only the
