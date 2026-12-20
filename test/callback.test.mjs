@@ -1,0 +1,422 @@
+// Focused checks for durable terminal callbacks and owner transfer.
+//
+// Three deterministic cases, doubles and virtual time only, no live service
+// calls (the hook is an injected spawn double recording argv; the typed
+// client runs over the in-memory fixture transport):
+// (1) the hook exits 75, the dispatcher restarts on the same file, the same
+//     delivery retries with backoff until exit 0, and the acknowledgement
+//     survives another restart without redelivery;
+// (2) a transfer during pending delivery retargets the retry to the new
+//     wake target, the old owner loses status/cancel, a conflicting
+//     (stale expected-owner) transfer fails — at the dispatcher and via
+//     the typed client + MCP tools over the fixture;
+// (3) every terminal state (completed, canceled, lost via lease-expiry
+//     sweep) commits exactly one outbox delivery transactionally, no hook
+//     configured means nothing is invoked, and deduped/late terminal
+//     writes never create a second delivery.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { GOLDEN_VECTORS } from "../src/protocol.js";
+import { createJobDispatcher, JobError } from "../src/jobs.js";
+import { createSubmitClient, OwnerAuthError, OwnerConflictError } from "../src/client.js";
+import { createFixtureTransport } from "../src/fixture.js";
+import { createMcpHandler } from "../src/mcp.js";
+import { callbackArgv, computeCallbackBackoffMs } from "../src/callback.js";
+
+const NOW = 1_700_000_000_000;
+const clone = (value) => structuredClone(value);
+
+// Injected spawn double for the configured hook: records argv, exits with
+// the queued codes in order (0 once the queue drains).
+function fakeHook(exitCodes = []) {
+  const calls = [];
+  const queue = [...exitCodes];
+  const spawn = (cmd, argv, opts) => {
+    calls.push({ cmd, argv: [...argv], shell: opts?.shell });
+    const code = queue.length > 0 ? queue.shift() : 0;
+    const child = new EventEmitter();
+    child.kill = () => queueMicrotask(() => child.emit("close", null, "SIGKILL"));
+    queueMicrotask(() => child.emit("close", code, null));
+    return child;
+  };
+  return { calls, spawn };
+}
+
+// Dispatcher rig sharing one virtual clock and id counter across restarts
+// on the same database file.
+function rig(dbPath) {
+  let t = NOW;
+  let n = 0;
+  return {
+    now: () => t,
+    tick(ms = 1_000) { t += ms; return t; },
+    set(ms) { t = ms; },
+    open({ hook = null, withHook = true } = {}) {
+      return createJobDispatcher({
+        path: dbPath,
+        now: () => t,
+        idGenerator: () => `id-${++n}`,
+        callbackHook: withHook && hook ? "/hooks/wake" : null,
+        callbackSpawn: hook?.spawn,
+        callbackBaseMs: 1_000,
+        callbackMaxMs: 30_000,
+      });
+    },
+  };
+}
+
+function makeJob(id, idempotencyKey, ownerId) {
+  const job = clone(GOLDEN_VECTORS.deckEditJob);
+  job.id = id;
+  job.idempotencyKey = idempotencyKey;
+  job.owner = { kind: "deck", id: ownerId };
+  job.createdAt = NOW;
+  return job;
+}
+
+const isCode = (code) => (error) => error instanceof JobError && error.code === code;
+
+async function submitClaimComplete(d, r, { job, wakeTarget, owner }) {
+  await d.submit({ principal: owner, job, wakeTarget });
+  await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"] });
+  r.tick();
+  const claimed = await d.claimNext({ nodeId: "node-1" });
+  r.tick();
+  await d.complete({
+    jobId: job.id, nodeId: "node-1", attemptId: claimed.attemptId,
+    fencingToken: claimed.fencingToken, status: "completed", exitCode: 0,
+  });
+  return claimed;
+}
+
+test("hook exit 75 survives restart; retry acks at exit 0 and stays acked across another restart", async () => {
+  // Hook contract units: opaque targets stay one argv entry, backoff doubles.
+  assert.deepEqual(callbackArgv("wake target with spaces", "job-1"), ["wake target with spaces", "job-1"]);
+  assert.deepEqual(callbackArgv({ ref: "wake://leader/1" }, "job-1"), ['{"ref":"wake://leader/1"}', "job-1"]);
+  assert.equal(computeCallbackBackoffMs(1, { baseMs: 1_000 }), 1_000);
+  assert.equal(computeCallbackBackoffMs(2, { baseMs: 1_000 }), 2_000);
+  assert.equal(computeCallbackBackoffMs(9, { baseMs: 1_000, maxMs: 30_000 }), 30_000);
+
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-callback-"));
+  const dbPath = join(dir, "jobs.sqlite");
+  const r = rig(dbPath);
+  const owner = { ownerId: "owner-a", sessionId: "s1" };
+  const job = makeJob("job-cb-restart", "idem-cb-restart", "owner-a");
+  try {
+    const hook75 = fakeHook([75]);
+    const d = r.open({ hook: hook75 });
+    const submitted = await d.submit({ principal: owner, job, wakeTarget: "wake-target-A" });
+    assert.equal(submitted.status, "queued");
+    assert.equal(submitted.wakeTarget, "wake-target-A");
+    await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"] });
+    r.tick();
+    const claimed = await d.claimNext({ nodeId: "node-1" });
+    r.tick();
+    await d.complete({
+      jobId: job.id, nodeId: "node-1", attemptId: claimed.attemptId,
+      fencingToken: claimed.fencingToken, status: "completed", exitCode: 0,
+    });
+
+    const pending = await d.listCallbacks({ principal: owner, jobId: job.id });
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].status, "pending");
+    assert.equal(pending[0].terminalStatus, "completed");
+    assert.equal(pending[0].terminalSeq, 3);
+    assert.equal(pending[0].runId, job.id);
+    assert.equal(pending[0].wakeTarget, "wake-target-A");
+    assert.equal(pending[0].attempts, 0);
+
+    const tFail = r.now();
+    const first = await d.dispatchCallbacks();
+    assert.equal(first.length, 1);
+    assert.equal(first[0].exitCode, 75);
+    assert.equal(first[0].acked, false);
+    assert.equal(first[0].attempts, 1);
+    assert.equal(first[0].nextAttemptAt, tFail + 1_000);
+    assert.deepEqual(hook75.calls, [
+      { cmd: "/hooks/wake", argv: ["wake-target-A", "job-cb-restart"], shell: false },
+    ]);
+
+    // Not due yet at the same virtual instant: no second invocation.
+    assert.deepEqual(await d.dispatchCallbacks(), []);
+    assert.equal(hook75.calls.length, 1);
+    const stillPending = await d.listCallbacks({ principal: owner, jobId: job.id });
+    assert.equal(stillPending[0].status, "pending");
+    assert.equal(stillPending[0].attempts, 1);
+    assert.equal(stillPending[0].lastExitCode, 75);
+    d.close();
+
+    // Dispatcher restart on the same file: the same delivery is still
+    // pending and retries once due; exit 0 acknowledges it.
+    const hook0 = fakeHook([0]);
+    const d2 = r.open({ hook: hook0 });
+    try {
+      assert.deepEqual(await d2.dispatchCallbacks(), [], "retry waits for its backoff instant");
+      r.tick(1_000);
+      const second = await d2.dispatchCallbacks();
+      assert.equal(second.length, 1);
+      assert.equal(second[0].exitCode, 0);
+      assert.equal(second[0].acked, true);
+      assert.equal(second[0].attempts, 2);
+      assert.deepEqual(hook0.calls, [
+        { cmd: "/hooks/wake", argv: ["wake-target-A", "job-cb-restart"], shell: false },
+      ]);
+      const acked = await d2.listCallbacks({ principal: owner, jobId: job.id });
+      assert.equal(acked.length, 1);
+      assert.equal(acked[0].status, "acked");
+      assert.equal(acked[0].ackedAt, r.now());
+    } finally {
+      d2.close();
+    }
+
+    // Another restart: the acknowledgement persists — no redelivery.
+    const hookNever = fakeHook([]);
+    const d3 = r.open({ hook: hookNever });
+    try {
+      r.tick(60_000);
+      assert.deepEqual(await d3.dispatchCallbacks(), []);
+      assert.equal(hookNever.calls.length, 0);
+      const acked = await d3.listCallbacks({ principal: owner, jobId: job.id });
+      assert.equal(acked.length, 1);
+      assert.equal(acked[0].status, "acked");
+      assert.equal(acked[0].attempts, 2);
+      assert.equal((await d3.status({ principal: owner, jobId: job.id })).status, "completed");
+    } finally {
+      d3.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("transfer during pending delivery retargets the retry; old owner loses access; conflicting transfer fails", async () => {
+  const r = rig(":memory:");
+  const hook = fakeHook([75, 0]);
+  const d = r.open({ hook });
+  const ownerA = { ownerId: "owner-a", sessionId: "s1" };
+  const ownerB = { ownerId: "owner-b", sessionId: "s2" };
+  const job = makeJob("job-cb-transfer", "idem-cb-transfer", "owner-a");
+  try {
+    await submitClaimComplete(d, r, { job, wakeTarget: "wake-old", owner: ownerA });
+    const first = await d.dispatchCallbacks();
+    assert.equal(first[0].acked, false);
+    assert.deepEqual(hook.calls[0].argv, ["wake-old", "job-cb-transfer"]);
+
+    const moved = await d.transferOwnership({
+      principal: ownerA, jobId: job.id,
+      newOwnerId: "owner-b", expectedOwnerId: "owner-a", wakeTarget: "wake-new",
+    });
+    assert.equal(moved.ownerId, "owner-b");
+    assert.equal(moved.previousOwnerId, "owner-a");
+    assert.equal(moved.wakeTarget, "wake-new");
+    assert.equal(moved.retargeted, 1);
+    assert.equal(moved.job.owner.id, "owner-b");
+
+    // Old owner loses status/cancel/retarget and sees no deliveries.
+    await assert.rejects(d.status({ principal: ownerA, jobId: job.id }), isCode("forbidden"));
+    await assert.rejects(d.cancel({ principal: ownerA, jobId: job.id }), isCode("forbidden"));
+    await assert.rejects(
+      d.retargetCallback({ principal: ownerA, jobId: job.id, wakeTarget: "wake-stolen" }),
+      isCode("forbidden"),
+    );
+    assert.deepEqual(await d.listCallbacks({ principal: ownerA, jobId: job.id }), []);
+    assert.deepEqual(await d.list({ principal: ownerA }), []);
+
+    // New owner sees the job and its pending delivery at the new target.
+    const held = await d.status({ principal: ownerB, jobId: job.id });
+    assert.equal(held.ownerId, "owner-b");
+    assert.equal(held.wakeTarget, "wake-new");
+    const pending = await d.listCallbacks({ principal: ownerB, jobId: job.id });
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].wakeTarget, "wake-new");
+
+    // Conflicting transfers fail: stale expected owner (CAS) and a repeat
+    // by the dispossessed old owner (authorization).
+    await assert.rejects(
+      d.transferOwnership({
+        principal: ownerB, jobId: job.id,
+        newOwnerId: "owner-c", expectedOwnerId: "owner-a",
+      }),
+      isCode("owner_conflict"),
+    );
+    await assert.rejects(
+      d.transferOwnership({ principal: ownerA, jobId: job.id, newOwnerId: "owner-b", expectedOwnerId: "owner-a" }),
+      isCode("forbidden"),
+    );
+
+    // The retry after backoff goes to the new target and acknowledges.
+    r.tick(1_000);
+    const second = await d.dispatchCallbacks();
+    assert.equal(second.length, 1);
+    assert.equal(second[0].acked, true);
+    assert.deepEqual(hook.calls[1].argv, ["wake-new", "job-cb-transfer"]);
+    assert.equal(hook.calls.length, 2);
+    const acked = await d.listCallbacks({ principal: ownerB, jobId: job.id });
+    assert.equal(acked[0].status, "acked");
+    assert.equal(acked[0].wakeTarget, "wake-new");
+
+    // Transfer/retarget append no job events: the stream is unchanged.
+    const events = await d.readEvents({ principal: ownerB, jobId: job.id, afterSeq: 0 });
+    assert.deepEqual(events.events.map((e) => e.seq), [1, 2, 3]);
+  } finally {
+    d.close();
+  }
+
+  // The same boundaries through the typed client (and MCP) over the fixture.
+  const now = () => NOW;
+  const otherGrant = {
+    ...clone(GOLDEN_VECTORS.deckEditGrant),
+    id: "grant-other-1",
+    subject: { kind: "deck", id: "owner-other" },
+    reference: "grant-ref-other-1",
+  };
+  const fx = createFixtureTransport({ now, additionalGrants: [otherGrant] });
+  const clientA = createSubmitClient({ transport: fx, now, grant: clone(GOLDEN_VECTORS.deckEditGrant) });
+  const clientJob = { ...clone(GOLDEN_VECTORS.deckEditJob), id: "job-cb-client", idempotencyKey: "idem-cb-client" };
+  await clientA.submit(clientJob, { wakeTarget: "wake-client-old" });
+  const moved = await clientA.transfer(clientJob.id, {
+    newOwnerId: "owner-other", wakeTarget: "wake-client-new",
+  });
+  assert.equal(moved.ownerId, "owner-other");
+  assert.equal(moved.previousOwnerId, "owner-deck-1");
+  assert.equal(moved.wakeTarget, "wake-client-new");
+  assert.equal(moved.runId, "job-cb-client");
+  await assert.rejects(clientA.status(clientJob.id), OwnerAuthError);
+  await assert.rejects(clientA.cancel(clientJob.id), OwnerAuthError);
+
+  const clientB = createSubmitClient({ transport: fx, now, grant: clone(otherGrant) });
+  assert.equal((await clientB.status(clientJob.id)).wakeTarget, "wake-client-new");
+  await assert.rejects(
+    clientB.transfer(clientJob.id, { newOwnerId: "owner-deck-1", expectedOwnerId: "owner-deck-1" }),
+    (error) => error instanceof OwnerConflictError && error.code === "owner_conflict",
+  );
+  const retargeted = await clientB.retargetCallback(clientJob.id, { wakeTarget: "wake-client-newer" });
+  assert.equal(retargeted.wakeTarget, "wake-client-newer");
+  assert.equal((await clientB.status(clientJob.id)).wakeTarget, "wake-client-newer");
+
+  const mcp = createMcpHandler({ client: clientB });
+  const mcpRetarget = await mcp.handle({
+    jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "retarget_job_callback", arguments: { jobId: clientJob.id, wakeTarget: "wake-via-mcp" } },
+  });
+  assert.equal(mcpRetarget.result.isError, false);
+  assert.equal(mcpRetarget.result.structuredContent.wakeTarget, "wake-via-mcp");
+  const mcpConflict = await mcp.handle({
+    jsonrpc: "2.0", id: 2, method: "tools/call",
+    params: {
+      name: "transfer_job",
+      arguments: { jobId: clientJob.id, newOwnerId: "owner-deck-1", expectedOwnerId: "owner-deck-1" },
+    },
+  });
+  assert.equal(mcpConflict.result.isError, true);
+  assert.equal(JSON.parse(mcpConflict.result.content[0].text).error.code, "owner_conflict");
+  clientA.close();
+  clientB.close();
+  await fx.close();
+});
+
+test("completed, canceled and lost each commit exactly one delivery; no configured hook invokes nothing", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-callback-states-"));
+  const dbPath = join(dir, "jobs.sqlite");
+  const r = rig(dbPath);
+  const owner = { ownerId: "owner-a", sessionId: "s1" };
+  const spy = fakeHook([]);
+  const d = r.open({ hook: spy, withHook: false });
+  try {
+    await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"] });
+
+    // completed via the fenced worker terminal hook.
+    const jobDone = makeJob("job-cb-complete", "idem-cb-complete", "owner-a");
+    await submitClaimComplete(d, r, { job: jobDone, wakeTarget: "wake-1", owner });
+
+    // canceled via owner cancel before any claim; wake target defaults to
+    // the job callback ref.
+    const jobCancel = makeJob("job-cb-cancel", "idem-cb-cancel", "owner-a");
+    await d.submit({ principal: owner, job: jobCancel });
+    r.tick();
+    const canceled = await d.cancel({ principal: owner, jobId: jobCancel.id });
+    assert.equal(canceled.status, "canceled");
+
+    // lost via lease-expiry sweep at exactly the lease boundary.
+    const jobLost = makeJob("job-cb-lost", "idem-cb-lost", "owner-a");
+    await d.submit({ principal: owner, job: jobLost, wakeTarget: "wake-3" });
+    r.tick();
+    const claimedLost = await d.claimNext({ nodeId: "node-1" });
+    assert.equal(claimedLost.jobId, jobLost.id);
+    r.set(claimedLost.leaseExpiresAt);
+    const swept = await d.sweepExpiredLeases();
+    assert.deepEqual(swept.map((s) => [s.jobId, s.status]), [["job-cb-lost", "lost"]]);
+    assert.equal(swept[0].event.payload.status, "lost");
+
+    const byJob = new Map();
+    for (const id of [jobDone.id, jobCancel.id, jobLost.id]) {
+      const rows = await d.listCallbacks({ principal: owner, jobId: id });
+      assert.equal(rows.length, 1, `exactly one delivery for ${id}`);
+      byJob.set(id, rows[0]);
+    }
+    assert.equal(byJob.get(jobDone.id).terminalStatus, "completed");
+    assert.equal(byJob.get(jobDone.id).wakeTarget, "wake-1");
+    assert.equal(byJob.get(jobCancel.id).terminalStatus, "canceled");
+    assert.equal(byJob.get(jobCancel.id).wakeTarget, GOLDEN_VECTORS.deckEditJob.callback.ref);
+    assert.equal(byJob.get(jobLost.id).terminalStatus, "lost");
+    assert.equal(byJob.get(jobLost.id).wakeTarget, "wake-3");
+    for (const row of byJob.values()) {
+      assert.equal(row.status, "pending");
+      assert.equal(row.runId, row.jobId);
+    }
+
+    // Only the configured hook is ever invoked: none configured, no calls.
+    assert.deepEqual(await d.dispatchCallbacks(), []);
+    assert.equal(spy.calls.length, 0);
+
+    // Deduplicated cancel and late worker writes create no second delivery.
+    const again = await d.cancel({ principal: owner, jobId: jobCancel.id });
+    assert.equal(again.deduplicated, true);
+    await assert.rejects(
+      d.complete({
+        jobId: jobLost.id, nodeId: "node-1", attemptId: claimedLost.attemptId,
+        fencingToken: claimedLost.fencingToken, status: "completed", exitCode: 0,
+      }),
+      isCode("already_terminal"),
+    );
+    for (const id of [jobDone.id, jobCancel.id, jobLost.id]) {
+      assert.equal((await d.listCallbacks({ principal: owner, jobId: id })).length, 1);
+    }
+  } finally {
+    d.close();
+  }
+
+  // Reopen with a hook: all three pending deliveries acknowledge exactly
+  // once each, with wake target and run id as separate argv entries.
+  const hook0 = fakeHook([0, 0, 0]);
+  const d2 = r.open({ hook: hook0 });
+  try {
+    const outcomes = await d2.dispatchCallbacks();
+    assert.equal(outcomes.length, 3);
+    assert.ok(outcomes.every((o) => o.acked && o.exitCode === 0));
+    const argvPairs = hook0.calls.map((c) => c.argv).sort();
+    assert.deepEqual(argvPairs, [
+      ["wake-1", "job-cb-complete"],
+      ["wake-3", "job-cb-lost"],
+      [GOLDEN_VECTORS.deckEditJob.callback.ref, "job-cb-cancel"],
+    ].sort());
+    for (const call of hook0.calls) {
+      assert.equal(call.cmd, "/hooks/wake");
+      assert.equal(call.argv.length, 2);
+      assert.equal(call.shell, false);
+    }
+    assert.equal((await d2.listCallbacks({ principal: owner, status: "acked" })).length, 3);
+    assert.deepEqual(await d2.listCallbacks({ principal: owner, status: "pending" }), []);
+    assert.deepEqual(await d2.dispatchCallbacks(), [], "acked deliveries never redeliver");
+    assert.equal(hook0.calls.length, 3);
+  } finally {
+    d2.close();
+  }
+  rmSync(dir, { recursive: true, force: true });
+});

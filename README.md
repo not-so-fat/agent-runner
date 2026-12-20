@@ -19,7 +19,8 @@ requires SQLite).
 | `@not-so-fat/agent-runner/client` | Generic request/response client plus the typed submit client (`createSubmitClient`) over an injected transport. |
 | `@not-so-fat/agent-runner/fixture` | Deterministic in-memory v1 fixture transport built from the golden vectors. |
 | `@not-so-fat/agent-runner/mcp` | Leader MCP tools (including Dealer stream/completion) over a typed submit client. |
-| `@not-so-fat/agent-runner/jobs` | Durable SQLite job queue / loopback dispatcher: authenticated submit/status/list/wait/cancel/resume, idempotent by owner/key, fenced claim/terminal hooks. |
+| `@not-so-fat/agent-runner/jobs` | Durable SQLite job queue / loopback dispatcher: authenticated submit/status/list/wait/cancel/resume/transfer, idempotent by owner/key, fenced claim/terminal hooks, transactional callback outbox. |
+| `@not-so-fat/agent-runner/callback` | Terminal-callback hook invocation: opaque wake target + run id argv, exit-0 acknowledgement, exponential backoff. |
 | `@not-so-fat/agent-runner/linux-budget` | Per-job and aggregate Linux worker budgets: reservation ledger, systemd slice/unit properties, fail-closed transient-unit launcher over an injected runner. |
 
 The package also installs an `agent-runner` binary:
@@ -106,7 +107,8 @@ agent-runner mcp --fixture               # MCP tools over stdio JSON-RPC
 `--fixture` selects the in-memory v1 fixture transport
 (`createFixtureTransport`, golden vectors, virtual time, no service). MCP
 tools mirror the typed operations: `submit_job`, `job_status`, `list_jobs`,
-`wait_job`, `cancel_job`, `resume_job`, `job_capacity`, `drain_jobs`, plus
+`wait_job`, `cancel_job`, `resume_job`, `transfer_job`,
+`retarget_job_callback`, `job_capacity`, `drain_jobs`, plus
 `dealer_stream` and `dealer_complete`. Focused evidence lives in
 `test/client.test.mjs`.
 
@@ -138,6 +140,67 @@ plus direct async methods: `submit`, `status`, `list`, `wait`, `cancel`,
 
 Focused evidence: `node --test test/jobs.test.mjs` (three deterministic
 cases on doubles and virtual time).
+
+## Durable terminal callbacks and owner transfer
+
+Every terminal commit — worker completion in any terminal status
+including `lost`, owner cancel, and the lease-expiry sweep
+(`sweepExpiredLeases`, which marks still-running jobs whose lease has
+expired as `lost`) — inserts exactly one pending row into the durable
+`callback_outbox` table in the same SQLite transaction as the terminal
+record. A job therefore never loses its terminal callback across a
+crash, and `UNIQUE(job_id)` plus the single-terminal guards mean a
+deduplicated cancel or a late worker write never creates a second
+delivery. Jobs that reached a terminal state before the outbox existed
+are backfilled one pending delivery on open.
+
+Delivery invokes only the hook configured at construction
+(`callbackHook`, a single executable path; `callbackSpawn` is injectable
+for tests) as:
+
+```
+<hook> <wakeTarget> <runId>
+```
+
+`wakeTarget` (the opaque handle from submit — default the job's
+`callback.ref` — or an object JSON-encoded into the one argv entry) and
+the run id are separate argv elements, never passed through a shell,
+and the runner never parses or routes on the target: session routing
+stays outside the runner, in whatever the hook wakes. `dispatchCallbacks({ limit })`
+attempts each due pending delivery once per call: exit `0` acknowledges
+(persisted, so an acknowledged delivery is never redelivered, including
+across restarts); exit `75` — the documented temporary-failure code —
+and every other failure (non-zero exit, signal, spawn error, optional
+`callbackTimeoutMs` timeout) stays pending with exponential backoff
+(`callbackBaseMs` doubling to `callbackMaxMs`) on the injected clock.
+With no hook configured, dispatch is a no-op and rows remain pending.
+`listCallbacks({ jobId?, status? })` shows an owner's deliveries.
+
+Ownership moves with authorized compare-and-swap:
+`transferOwnership({ newOwnerId, expectedOwnerId?, wakeTarget? })`
+requires the current owner as principal (`forbidden` otherwise) and the
+expected current owner to still match at commit (`owner_conflict` on a
+losing race or an idempotency-key collision under the new owner; the
+expected owner defaults to the caller). After transfer the old owner
+loses status/cancel (owner-scoped reads fail `forbidden`, lists exclude
+the job). A `wakeTarget` supplied with the transfer — or via
+`retargetCallback({ wakeTarget })` at any time — retargets every
+still-pending delivery, so a retry after transfer is invoked with the
+new target; acknowledged deliveries are never rewritten, and neither
+operation appends a job event. The typed client mirrors both:
+`client.transfer(jobId, { newOwnerId, expectedOwnerId, wakeTarget })`
+(rejecting conflicts with `OwnerConflictError`) and
+`client.retargetCallback(jobId, { wakeTarget })`, also exposed as the
+MCP tools `transfer_job` / `retarget_job_callback` and the CLI commands
+`transfer` / `retarget`. The fixture double implements the same
+boundaries (its `retargeted` count is 0 — it has no delivery engine).
+
+Focused evidence: `node --test test/callback.test.mjs` — hook exit 75
+then dispatcher restart retries the same delivery to exit 0 and the
+acknowledgement survives another restart; transfer during pending
+delivery retargets the retry, the old owner loses status/cancel and a
+conflicting transfer fails; completed/canceled/lost each commit exactly
+one delivery.
 
 ## Launch adapters
 
@@ -227,6 +290,7 @@ node --test test/client.test.mjs    # typed submit client / CLI / MCP checks
 node --test test/jobs.test.mjs      # durable fenced job queue checks
 node --test test/adapters.test.mjs  # launch-adapter snapshot / boundary checks
 node --test test/linux-budget.test.mjs  # Linux budget / transient-unit checks
+node --test test/callback.test.mjs      # durable callbacks / owner transfer checks
 ```
 
 ## Pack and install locally (offline)
