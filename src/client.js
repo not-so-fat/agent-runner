@@ -333,19 +333,28 @@ export class SubmitClient {
   }
 
   async #request(type, payload, { timeoutMs = 0 } = {}) {
-    const response = await this.#client.request(type, payload, { timeoutMs });
+    // Transport exceptions and service diagnostics can echo the entire auth
+    // envelope. Only expose local messages and recognized service codes.
+    let response;
+    try {
+      response = await this.#client.request(type, payload, { timeoutMs });
+    } catch {
+      throw new SubmitError("transport request failed", { code: "transport_error" });
+    }
     const p = response.payload ?? {};
     const error = isObject(p.error) ? p.error : null;
     const code = error?.code ?? p.code;
     if (error || code || typeof p.error === "string") {
-      const message = error?.message ?? (typeof p.error === "string" ? p.error : `service error (${code})`);
-      const jobId = p.jobId ?? payload.jobId;
-      if (code === "owner_unauthorized") throw new OwnerAuthError(message, { jobId });
+      const jobId = payload.jobId ?? payload.job?.id ?? payload.completion?.jobId;
+      if (code === "owner_unauthorized") throw new OwnerAuthError(undefined, { jobId });
       if (code === "resume_node_unavailable") {
-        throw new ResumeUnavailableError(message, { jobId, resumeAffinity: p.resumeAffinity ?? error?.resumeAffinity });
+        const affinity = p.resumeAffinity ?? error?.resumeAffinity;
+        const resumeAffinity = affinity && !JSON.stringify(affinity).includes(this.#authReference) ? affinity : undefined;
+        throw new ResumeUnavailableError("resume node unavailable", { jobId, resumeAffinity });
       }
-      if (code === "job_not_found") throw new JobNotFoundError(message, { jobId });
-      throw new SubmitError(message, { code: code ?? "service_error", jobId });
+      if (code === "job_not_found") throw new JobNotFoundError("job not found", { jobId });
+      const safeCode = ["invalid_job", "job_terminal", "unsupported_type"].includes(code) ? code : "service_error";
+      throw new SubmitError("service request failed", { code: safeCode, jobId });
     }
     return p;
   }

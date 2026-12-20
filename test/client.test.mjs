@@ -303,6 +303,31 @@ test("cancellation surfaces the terminal result; unavailable resume node is a ty
   });
   badClient.close();
 
+  for (const mode of ["response", "throw", "reject", "string"]) {
+    const echo = createSubmitClient({
+      ownerId: "owner-deck-1", grantId: "grant-deck-edit-1", authReference: sentinel, now,
+      send({ id, payload }) {
+        const message = `bad credential ${payload.auth.reference} token=secret-extra`;
+        if (mode === "throw") throw new Error(message);
+        if (mode === "reject") return Promise.reject(new Error(message));
+        const error = mode === "string" ? message : { code: "owner_unauthorized", message };
+        echo.client.handleMessage({ payload: { replyTo: id, error } });
+      },
+    });
+    await assert.rejects(echo.status(v.deckEditJob.id), (error) => {
+      if (mode === "response") assert.ok(error instanceof OwnerAuthError);
+      assert.ok(![sentinel, "secret-extra"].some((secret) => (error.stack + JSON.stringify(error)).includes(secret)));
+      return true;
+    });
+    const reply = await createMcpHandler({ client: echo }).handle({
+      jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "job_status", arguments: { jobId: v.deckEditJob.id } },
+    });
+    assert.equal(reply.result.isError, true);
+    assert.ok(![sentinel, "secret-extra"].some((secret) => JSON.stringify(reply).includes(secret)));
+    echo.close();
+  }
+
   // Credential-free clients (ownerId alone, grantId alone, reference
   // alone) fail locally as OwnerAuthError on every typed operation and
   // send nothing to the transport — a known ownerId cannot impersonate.
