@@ -71,6 +71,7 @@ export class FixtureTransport {
     holdTerminal = false,
     seedGoldenJob = true,
     availableResumeNodes,
+    additionalGrants,
   } = {}) {
     this.#now = now;
     this.#autoStream = autoStream;
@@ -79,8 +80,14 @@ export class FixtureTransport {
     this.#availableResumeNodes = new Set(
       availableResumeNodes ?? [goldenEdit.resumeAffinity, FIXTURE_NODE_ID],
     );
-    for (const grant of [GOLDEN_VECTORS.deckReadonlyGrant, GOLDEN_VECTORS.deckEditGrant]) {
-      this.#grants.set(grant.id, clone(grant));
+    // Golden grants plus any caller-supplied grants (multi-owner doubles
+    // seed a second owner's grant here so list isolation is testable
+    // through the authenticated submit path).
+    const extras = Array.isArray(additionalGrants) ? additionalGrants : [];
+    for (const grant of [GOLDEN_VECTORS.deckReadonlyGrant, GOLDEN_VECTORS.deckEditGrant, ...extras]) {
+      if (isObject(grant) && isNonEmptyString(grant.id)) {
+        this.#grants.set(grant.id, clone(grant));
+      }
     }
     if (seedGoldenJob) {
       const events = clone(GOLDEN_VECTORS.events);
@@ -317,7 +324,12 @@ export class FixtureTransport {
       case SUBMIT_TYPES.LIST: {
         const authError = this.#authError(payload.auth);
         if (authError) return this.#fail(request, authError.code, authError.message, {});
-        return ok({ jobs: [...this.#records.values()].map((r) => this.#withSnapshot(r)) });
+        // Only jobs owned by the authenticated owner are visible; other
+        // owners' jobs are neither returned nor hinted at.
+        const jobs = [...this.#records.values()]
+          .filter((r) => r.job.owner?.id === payload.auth.ownerId)
+          .map((r) => this.#withSnapshot(r));
+        return ok({ jobs });
       }
       case SUBMIT_TYPES.CANCEL: {
         const record = recordFor(payload.jobId);

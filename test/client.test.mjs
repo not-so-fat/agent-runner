@@ -5,10 +5,12 @@
 // reason + run ID printed), resume event reading from the last cursor, and
 // wait blocks on the streamed terminal event without polling status,
 // (2) cancellation surfaces the terminal result, an unavailable resume
-// node maps to a typed error (CLI exits nonzero) and no credential appears
-// in any output, (3) status/list/capacity/drain plus the Dealer stream and
-// completion primitives share one transport, with owner-authentication and
-// opaque-wakeTarget boundaries.
+// node maps to a typed error (CLI exits nonzero), credential-free
+// clients and envelopes are rejected, and no credential appears in any
+// output, (3) status/list/capacity/drain plus the Dealer stream and
+// completion primitives share one transport, with owner-authentication
+// (list shows only the authenticated owner's jobs) and opaque-wakeTarget
+// boundaries.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -349,7 +351,13 @@ test("cancellation surfaces the terminal result; unavailable resume node is a ty
 });
 
 test("status/list/capacity/drain and Dealer stream/completion share one transport; owner and wakeTarget boundaries hold", async () => {
-  const fx = createFixtureTransport({ now });
+  const otherGrant = {
+    ...clone(v.deckReadonlyGrant),
+    id: "grant-other-1",
+    subject: { kind: "deck", id: "owner-other" },
+    reference: "grant-ref-other-1",
+  };
+  const fx = createFixtureTransport({ now, additionalGrants: [otherGrant] });
   const client = editClient(fx);
 
   // Status of the preloaded fixture job starts queued with its reason.
@@ -371,6 +379,28 @@ test("status/list/capacity/drain and Dealer stream/completion share one transpor
   assert.equal(drained.drained, true);
   assert.equal(drained.nodeId, "node-dealer-1");
   assert.deepEqual(drained.runningJobIds, [v.deckEditJob.id]);
+
+  // List isolation: a second owner's job is visible only to that owner,
+  // and this owner cannot read it by id either.
+  const otherClient = createSubmitClient({ transport: fx, now, grant: clone(otherGrant) });
+  const otherJob = {
+    ...customJob({ id: "job-other", idempotencyKey: "idem-other-1" }),
+    owner: { kind: "deck", id: "owner-other" },
+    grantId: otherGrant.id,
+  };
+  await otherClient.submit(otherJob);
+  assert.deepEqual(
+    (await client.list()).map((s) => s.jobId),
+    [v.deckEditJob.id],
+    "deck owner list excludes job-other",
+  );
+  assert.deepEqual(
+    (await otherClient.list()).map((s) => [s.jobId, s.status]),
+    [["job-other", "queued"]],
+    "other owner list contains only its own job",
+  );
+  await assert.rejects(client.status("job-other"), OwnerAuthError);
+  otherClient.close();
 
   // Opaque wakeTarget passes through submit and status untouched.
   const roClient = readonlyClient(fx);
