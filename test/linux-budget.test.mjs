@@ -90,6 +90,10 @@ test("captured unit properties show per-weight ceilings, no swap, OOM kill, low 
   assert.equal(unitsForWeight("light"), 1);
   assert.equal(unitsForWeight(2), 2);
   assert.throws(() => unitsForWeight(3), /unknown worker weight/);
+  // Inherited Object.prototype keys are not weights: lookup is own-key only.
+  for (const inherited of ["toString", "constructor", "__proto__", "valueOf"]) {
+    assert.throws(() => unitsForWeight(inherited), /unknown worker weight/, inherited);
+  }
 
   // Pure properties: slice carries the aggregate ceiling and yields CPU.
   const budget = createLinuxBudget();
@@ -208,6 +212,26 @@ test("a fifth unit or insufficient CPU refuses a claim; residual fit is advertis
   assert.equal(heartbeat.payload.contractVersion, "1.0.0");
   assert.equal(heartbeat.payload.ts, NOW);
   assert.deepEqual(validateNodeHeartbeat(heartbeat.payload), { ok: true, errors: [] });
+
+  // Inherited-property names refuse like any unknown weight and never
+  // corrupt the ledger (no NaN units/memory, residual stays in budget).
+  const inheritedBudget = createLinuxBudget();
+  for (const inherited of ["toString", "constructor", "__proto__"]) {
+    const checked = inheritedBudget.check(inherited);
+    assert.equal(checked.ok, false, inherited);
+    assert.equal(checked.weight, null, inherited);
+    assert.equal(checked.units, null, inherited);
+    assert.match(checked.errors.join("; "), /unknown worker weight/, inherited);
+    assert.throws(
+      () => inheritedBudget.reserve({ jobId: `bad-${inherited}`, weight: inherited }),
+      /refused claim.*unknown worker weight/,
+      inherited,
+    );
+  }
+  assert.equal(inheritedBudget.residual().reservedUnits, 0);
+  assert.equal(inheritedBudget.residual().availableUnits, 4);
+  assert.equal(inheritedBudget.residual().reservedMemoryBytes, 0);
+  assert.equal(inheritedBudget.check("heavy").ok, true, "valid claim still fits after refusals");
 });
 
 test("failed preflight never starts a bare process; OOM frees only the affected reservation", async () => {

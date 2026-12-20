@@ -45,7 +45,7 @@ const fail = (errors) => new TypeError(errors.join("; "));
  * anything else.
  */
 export function unitsForWeight(weight) {
-  if (typeof weight === "string" && weight in WEIGHT_UNITS) return WEIGHT_UNITS[weight];
+  if (typeof weight === "string" && Object.hasOwn(WEIGHT_UNITS, weight)) return WEIGHT_UNITS[weight];
   if (Number.isInteger(weight)) {
     for (const units of Object.values(WEIGHT_UNITS)) {
       if (units === weight) return weight;
