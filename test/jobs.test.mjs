@@ -3,7 +3,8 @@
 // Three deterministic cases, doubles and virtual time only, no live service
 // calls: (1) repeat submit across a restart yields the one queued ID, claim
 // selection is serialized, and cursor wait delivers just later events,
-// (2) cancel commits one terminal record despite a late worker write,
+// (2) an expired lease and an incomplete fence fail stale_fence, and cancel
+// commits one terminal record despite a late worker write,
 // (3) owner boundaries: another session of the owner can read/cancel, a
 // different owner fails, and resume targets only the recorded node or
 // returns node_unavailable.
@@ -155,6 +156,34 @@ test("cancel commits one terminal record despite a late worker write", async () 
     // A writer with the wrong fence fails before cancel too.
     await assert.rejects(d.appendLog({ ...fence, fencingToken: 99, stream: "stdout", text: "stale\n" }), isCode("stale_fence"));
 
+    // The persisted lease bounds match the lease the claim handed out.
+    assert.equal(claimed.leaseAcquiredAt, claimed.lease.acquiredAt);
+    assert.equal(claimed.leaseExpiresAt, claimed.lease.expiresAt);
+
+    // The full fence is required: omitting the node, the attempt or the
+    // token fails stale_fence before any mutation, even though every
+    // presented part matches the current holder.
+    await assert.rejects(
+      d.complete({ jobId: job.id, attemptId: claimed.attemptId, fencingToken: claimed.fencingToken, status: "completed", exitCode: 0 }),
+      isCode("stale_fence"),
+    );
+    await assert.rejects(
+      d.appendLog({ jobId: job.id, nodeId: "node-1", fencingToken: claimed.fencingToken, stream: "stdout", text: "no-attempt\n" }),
+      isCode("stale_fence"),
+    );
+    await assert.rejects(
+      d.appendArtifact({ jobId: job.id, nodeId: "node-1", attemptId: claimed.attemptId, artifactRef: "artifact-no-token" }),
+      isCode("stale_fence"),
+    );
+
+    // At lease expiry (`now >= expiresAt`, the protocol boundary) the old
+    // holder is fenced out even with token, node and attempt all matching:
+    // no event is appended and no terminal record is committed.
+    tick(120_000); // exactly to the claim's expiresAt (default lease 120_000 ms)
+    await assert.rejects(d.appendLog({ ...fence, stream: "stdout", text: "too-late\n" }), isCode("stale_fence"));
+    await assert.rejects(d.complete({ ...fence, status: "completed", exitCode: 0 }), isCode("stale_fence"));
+    assert.equal((await d.status({ principal: owner, jobId: job.id })).status, "running");
+
     tick();
     const canceled = await d.cancel({ principal: owner, jobId: job.id, reason: "canceled by owner" });
     assert.equal(canceled.status, "canceled");
@@ -235,6 +264,8 @@ test("another session of the owner can read/cancel, a different owner fails, res
     assert.equal(resumed.currentNodeId, "node-1");
     assert.equal(resumed.fencingToken, claimed.fencingToken + 1);
     assert.notEqual(resumed.attemptId, claimed.attemptId);
+    // Resume persists fresh lease bounds for the new holder.
+    assert.ok(resumed.leaseExpiresAt > claimed.leaseExpiresAt);
 
     // The other session of the owner can cancel; the stranger still cannot.
     tick();

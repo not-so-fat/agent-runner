@@ -5,7 +5,10 @@
 // key. This module opens no sockets: the "loopback" dispatcher is an
 // in-process handler (`handle`) plus direct async methods, which keeps tests
 // on doubles and virtual time with no live service calls. `listen` is never
-// called here.
+// called here. `node:sqlite` (added in Node 22.5.0) is loaded lazily at
+// construction, not at import time, so importing this module — or the
+// package root, which re-exports it — never fails on a runtime without it;
+// constructing a dispatcher there raises a clear error instead.
 //
 // Authorization is by owner, not by session: any authenticated session whose
 // principal owner matches the job owner may read/cancel/resume it, and a
@@ -13,16 +16,20 @@
 // v1 job contract (and, when a grant is supplied, the job against it).
 //
 // Fencing: every claim bumps the job's fencing token. Worker writes
-// (log/artifact/completion) must present the current token, node and attempt;
-// a cancel bumps the token and commits the single terminal record, so a late
-// worker write fails `stale_fence` instead of creating a second terminal.
+// (log/artifact/completion) must present the current token, node and attempt
+// under an unexpired lease: claims and resumes persist the lease bounds
+// (`lease_acquired_at`/`lease_expires_at` alongside `lease_id`), and a write
+// at or after `lease_expires_at` fails `stale_fence` even when the token,
+// node and attempt still match. A cancel bumps the token and commits the
+// single terminal record, so a late worker write fails `stale_fence`
+// instead of creating a second terminal.
 // Executor selection is serialized: claims run on a promise chain inside
 // `BEGIN IMMEDIATE` transactions, so concurrent claimants cannot take the
 // same job. Resume targets only the node recorded at first claim
 // (`originalNodeId`) or fails `node_unavailable`; it never falls over to a
 // different node.
 
-import { DatabaseSync } from "node:sqlite";
+import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
 
 import {
@@ -55,6 +62,23 @@ const UNASSIGNED_NODE = "unassigned";
 
 function fail(code, message) {
   throw new JobError(code, message);
+}
+
+/**
+ * Load `node:sqlite`'s DatabaseSync on first construction, not at import
+ * time. `node:sqlite` was added in Node 22.5.0; a runtime without it must
+ * still be able to import this module (and the package root that re-exports
+ * it) — only constructing a dispatcher requires SQLite.
+ */
+function loadDatabaseSync() {
+  try {
+    return createRequire(import.meta.url)("node:sqlite").DatabaseSync;
+  } catch {
+    throw new Error(
+      "node:sqlite is unavailable in this Node runtime; the durable job " +
+        "queue requires Node >= 22.5.0 (node:sqlite was added in 22.5.0)",
+    );
+  }
 }
 
 /** Owner id for a principal: a bare id string or `{ ownerId | owner.id }`. */
@@ -98,6 +122,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   current_node_id TEXT,
   attempt_id TEXT,
   lease_id TEXT,
+  lease_acquired_at INTEGER,
+  lease_expires_at INTEGER,
   fencing_token INTEGER NOT NULL,
   next_seq INTEGER NOT NULL DEFAULT 1,
   created_at INTEGER NOT NULL,
@@ -142,10 +168,26 @@ export class JobDispatcher {
     this.#now = now;
     this.#idGenerator = idGenerator;
     this.#leaseMs = leaseMs;
-    this.#db = new DatabaseSync(path);
+    this.#db = new (loadDatabaseSync())(path);
     this.#db.exec("PRAGMA journal_mode = WAL");
     this.#db.exec("PRAGMA foreign_keys = ON");
     this.#db.exec(SCHEMA);
+    this.#ensureLeaseColumns();
+  }
+
+  // Databases created before lease bounds were persisted lack the columns;
+  // add them in place so reopening an existing file keeps every job row.
+  // Rows predating the migration have null bounds and hold no current lease.
+  #ensureLeaseColumns() {
+    const columns = new Set(
+      this.#db.prepare("PRAGMA table_info(jobs)").all().map((row) => row.name),
+    );
+    if (!columns.has("lease_acquired_at")) {
+      this.#db.exec("ALTER TABLE jobs ADD COLUMN lease_acquired_at INTEGER");
+    }
+    if (!columns.has("lease_expires_at")) {
+      this.#db.exec("ALTER TABLE jobs ADD COLUMN lease_expires_at INTEGER");
+    }
   }
 
   close() {
@@ -197,6 +239,8 @@ export class JobDispatcher {
       currentNodeId: row.current_node_id ?? null,
       attemptId: row.attempt_id ?? null,
       leaseId: row.lease_id ?? null,
+      leaseAcquiredAt: row.lease_acquired_at ?? null,
+      leaseExpiresAt: row.lease_expires_at ?? null,
       fencingToken: row.fencing_token,
       seq: lastSeq,
       lastSeq,
@@ -256,10 +300,12 @@ export class JobDispatcher {
     this.#db.prepare(
       `UPDATE jobs SET status = ?, status_reason = ?, original_node_id = ?,
          current_node_id = ?, attempt_id = ?, lease_id = ?,
+         lease_acquired_at = ?, lease_expires_at = ?,
          fencing_token = ?, next_seq = ?, updated_at = ? WHERE job_id = ?`,
     ).run(
       row.status, row.status_reason ?? null, row.original_node_id ?? null,
       row.current_node_id ?? null, row.attempt_id ?? null, row.lease_id ?? null,
+      row.lease_acquired_at ?? null, row.lease_expires_at ?? null,
       row.fencing_token, row.next_seq, row.updated_at, row.job_id,
     );
   }
@@ -271,6 +317,12 @@ export class JobDispatcher {
     return rows.map((r) => JSON.parse(r.event_json));
   }
 
+  // The full worker fence is required: fencing token, holding node and
+  // attempt must all be presented and match the current holder, and the
+  // persisted lease must still be unexpired (`now < lease_expires_at`, the
+  // same boundary as protocol `validateLeaseFence`). Omitting any part of
+  // the fence is a mismatch, not a skip — every worker write (log,
+  // artifact, completion) goes through here before any mutation.
   #checkFence(row, { nodeId, attemptId, fencingToken }) {
     if (TERMINAL.has(row.status)) {
       fail("already_terminal", `job ${row.job_id} is already ${row.status}; the terminal record is final`);
@@ -278,11 +330,18 @@ export class JobDispatcher {
     if (fencingToken !== row.fencing_token) {
       fail("stale_fence", `stale fencing token ${fencingToken}; current fence is ${row.fencing_token}`);
     }
-    if (nodeId !== undefined && nodeId !== row.current_node_id) {
+    if (nodeId !== row.current_node_id) {
       fail("stale_fence", `node ${nodeId} does not hold job ${row.job_id} (current node: ${row.current_node_id ?? "none"})`);
     }
-    if (attemptId !== undefined && attemptId !== row.attempt_id) {
+    if (attemptId !== row.attempt_id) {
       fail("stale_fence", `attempt ${attemptId} does not hold job ${row.job_id} (current attempt: ${row.attempt_id ?? "none"})`);
+    }
+    const now = this.#now();
+    if (row.lease_id == null || row.lease_expires_at == null) {
+      fail("stale_fence", `job ${row.job_id} is not held under a current lease; no worker write is current`);
+    }
+    if (now >= row.lease_expires_at) {
+      fail("stale_fence", `lease ${row.lease_id} for job ${row.job_id} expired at ${row.lease_expires_at} (now ${now}); the fence is no longer current`);
     }
   }
 
@@ -339,6 +398,8 @@ export class JobDispatcher {
         current_node_id: null,
         attempt_id: this.#generateId("attempt"),
         lease_id: null,
+        lease_acquired_at: null,
+        lease_expires_at: null,
         fencing_token: 1,
         next_seq: 1,
         created_at: Number.isFinite(job.createdAt) ? job.createdAt : at,
@@ -346,10 +407,11 @@ export class JobDispatcher {
       };
       this.#db.prepare(
         `INSERT INTO jobs (job_id, owner_id, idempotency_key, job_json, status, status_reason,
-           original_node_id, current_node_id, attempt_id, lease_id, fencing_token, next_seq, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           original_node_id, current_node_id, attempt_id, lease_id, lease_acquired_at, lease_expires_at,
+           fencing_token, next_seq, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(row.job_id, row.owner_id, row.idempotency_key, row.job_json, row.status, row.status_reason,
-        null, null, row.attempt_id, null, row.fencing_token, 1, row.created_at, row.updated_at);
+        null, null, row.attempt_id, null, null, null, row.fencing_token, 1, row.created_at, row.updated_at);
       createdEvent = this.#insertEvent(row, {
         kind: "status",
         status: "queued",
@@ -509,6 +571,9 @@ export class JobDispatcher {
       row.fencing_token += 1;
       row.attempt_id = this.#generateId("attempt");
       row.lease_id = this.#generateId("lease");
+      const at = this.#now();
+      row.lease_acquired_at = at;
+      row.lease_expires_at = at + this.#leaseMs;
       row.current_node_id = target;
       row.status = "running";
       row.status_reason = null;
@@ -604,6 +669,9 @@ export class JobDispatcher {
         row.fencing_token += 1;
         row.attempt_id = this.#generateId("attempt");
         row.lease_id = this.#generateId("lease");
+        const at = this.#now();
+        row.lease_acquired_at = at;
+        row.lease_expires_at = at + this.#leaseMs;
         row.current_node_id = nodeId;
         row.original_node_id = row.original_node_id ?? nodeId;
         row.status = "running";
@@ -617,10 +685,10 @@ export class JobDispatcher {
           this.#db.prepare("UPDATE nodes SET available_weight = available_weight - ? WHERE node_id = ?")
             .run(job.weight, nodeId);
         }
-        const at = this.#now();
         const lease = createLeaseFence({
           leaseId: row.lease_id, jobId: row.job_id, nodeId,
-          fencingToken: row.fencing_token, acquiredAt: at, expiresAt: at + this.#leaseMs,
+          fencingToken: row.fencing_token,
+          acquiredAt: row.lease_acquired_at, expiresAt: row.lease_expires_at,
         }, { now: this.#now });
         const enrol = {
           contractVersion: CONTRACT_VERSION, nodeId,
