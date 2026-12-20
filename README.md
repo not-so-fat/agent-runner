@@ -449,7 +449,7 @@ mismatch stages inspectably with `integrityOk: false` instead of
 publishing.
 
 Publication is the dispatcher's pre-terminal hook:
-`createJobDispatcher({ preTerminalHook: createOutboxPreTerminalHook(outbox) })`
+`createJobDispatcher({ preTerminalHook: createOutboxPreTerminalHook(outbox), recoverDeferredPublication: createOutboxPublicationRecoverer(outbox) })`
 runs inside worker `complete()` after the fence check and before the
 terminal transaction inserts the terminal event and its callback
 outbox row. On a `completed` completion it re-validates every staged
@@ -464,12 +464,23 @@ transaction re-checks both), and aborts — deleting the temp bundle —
 when that transaction fails. An owner transfer, cancel, lease loss
 or lease expiry landing while the hook runs therefore publishes
 nothing: no stale bundle under a former owner and no success bundle
-without a terminal record. Only after the rename can the success
-callback be dispatched. A rejection — missing required result,
-integrity failure, wrong fence/leader — withholds the terminal record
-entirely: the job stays running under its lease (later `lost` on
-expiry, never published as a success) and staged partials remain
-inspectable via `outbox.inspect({ jobId })`. A duplicate stage/publish
+without a terminal record. The terminal commit's callback row starts
+`held` with the bundle's recovery descriptor persisted beside it and
+activates to `pending` only after the rename succeeds, so the success
+callback can never dispatch ahead of a missing bundle: a
+deferred-commit failure (e.g. the destination swapped after
+preparation) surfaces from `complete()` with the callback still held,
+and a crash between rename and activation is recovered from the
+descriptor after restart (`recoverHeldCallbacks`, also run at the
+head of every dispatch). Every untrusted read — staging, staged
+revalidation, manifests — opens the pathname once with `O_NOFOLLOW`
+and validates/reads that same descriptor (type, inode identity,
+canonical authorization, capped read, final hash), so swapping the
+pathname mid-check cannot redirect a read. A rejection at prepare
+time — missing required result, integrity failure, wrong fence/leader
+— withholds the terminal record entirely: the job stays running under
+its lease (later `lost` on expiry, never published as a success) and
+staged partials remain inspectable via `outbox.inspect({ jobId })`. A duplicate stage/publish
 of identical bytes deduplicates to the one sequenced entry and the
 byte-identical published bundle; different bytes conflict. A completed
 worker run whose required result cannot be staged surfaces as a failed
@@ -483,8 +494,11 @@ transcript publish through the hook before the callback with duplicate
 deduplication; required-missing-result failure and hook-withheld
 terminal until lease loss with inspectable partials, plus transfer /
 cancel / lease-expiry races landing between bundle preparation and
-the terminal commit publishing nothing stale; and boundary
-rejections for traversal, symlink, other leader, wrong fence, ledger
+the terminal commit publishing nothing stale, a deferred-commit
+failure after the terminal commit leaving the callback `held` until
+descriptor recovery across a restart publishes and activates it; and
+boundary rejections for traversal, symlink (including deterministic
+check-then-open swap races), other leader, wrong fence, ledger
 destinations and integrity.
 
 ## Fleet snapshots and health events

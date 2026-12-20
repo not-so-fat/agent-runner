@@ -190,8 +190,10 @@ export function createNode(options) {
 // are staged into the isolated outbox under the claim fence (and
 // announced as sequenced artifact events) before cleanup removes the
 // scratch dir. The dispatcher then publishes the staged bundle through
-// its pre-terminal hook before committing the terminal record or
-// enqueueing the success callback (`createOutboxPreTerminalHook`). A
+// its pre-terminal hook: the bundle is prepared before the terminal
+// commit, its callback row starts held beside the recovery descriptor,
+// and publication + activation complete before the callback can ever
+// dispatch (`createOutboxPreTerminalHook`). A
 // completed run whose required result is missing, unreadable, a
 // symlink, or otherwise unstagenable surfaces as a failed completion
 // instead of a silent success; staged partials remain inspectable in
@@ -944,7 +946,9 @@ export class LocalWorker {
       if (this.#outbox && outcome.status === "completed") {
         // The dispatcher's pre-terminal hook published the staged
         // bundle during complete() (deferred commit runs before
-        // complete returns), so before any callback can dispatch.
+        // complete returns; on a deferred-commit failure complete()
+        // throws instead and the callback stays held until descriptor
+        // recovery publishes and activates it).
         // Surface the published destination refs on the outcome; the
         // staged refs stay recorded separately.
         try {

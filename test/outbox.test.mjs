@@ -15,11 +15,16 @@
 // it lost — partials remain inspectable, nothing published; the same
 // case races owner transfer, owner cancel and lease expiry into the
 // window between bundle preparation and the terminal commit and
-// asserts no stale bundle survives; (3) direct
+// asserts no stale bundle survives, then fails the deferred rename
+// after the terminal commit (destination swapped) and asserts the
+// callback stays held — never dispatched — until descriptor recovery
+// across a restart publishes the bundle and activates it; (3) direct
 // boundary assertions: traversal, symlink (source, intermediate, and
-// destination components), other-leader, wrong/expired fence, ledger
-// and leader-tree destinations, and length/hash integrity failures are
-// all rejected without reading forbidden trees or publishing anything.
+// destination components, plus deterministic check-then-open swap
+// races against the no-follow descriptor reads), other-leader,
+// wrong/expired fence, ledger and leader-tree destinations, and
+// length/hash integrity failures are all rejected without reading
+// forbidden trees or publishing anything.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -40,7 +45,7 @@ import { createLaunchAdapter } from "../src/adapters.js";
 import { createLinuxBudget, unitNameForJobId } from "../src/linux-budget.js";
 import {
   OutboxError, RESULT_KIND, TRANSCRIPT_KIND,
-  createFencedOutbox, createOutboxPreTerminalHook,
+  createFencedOutbox, createOutboxPreTerminalHook, createOutboxPublicationRecoverer,
 } from "../src/outbox.js";
 
 const NOW = 1_700_000_000_000;
@@ -539,6 +544,93 @@ test("required missing result surfaces failure; hook rejection withholds termina
     const partialE = outbox.inspect({ jobId: "job-outbox-race-expiry" });
     assert.equal(partialE.status, "staged");
     assert.ok(partialE.artifacts.every((a) => a.stagedExists), "partials remain inspectable after loss");
+
+    // Part F: deferred publication fails AFTER the terminal commit
+    // (destination swapped to a symlink between bundle preparation and
+    // the deferred rename). The job is terminal completed and
+    // complete() surfaces the failure, but the callback row must stay
+    // `held` — never dispatchable without its bundle. After the swap
+    // is removed and the dispatcher restarts over the same file, the
+    // persisted descriptor recovers the publication and only then
+    // activates the callback, which fires exactly once with the
+    // bundle already in place.
+    t += 5_000;
+    const dbPathF = join(root, "jobs-held.sqlite");
+    const destF = join(briefsRoot, LEADER, "job-outbox-held");
+    const heldHook = callbackDouble(() => ({
+      resultExists: existsSync(join(destF, "result.json")),
+    }));
+    let sabotageDestF = false;
+    const makeDispatcherF = () => createJobDispatcher({
+      path: dbPathF,
+      now,
+      idGenerator: () => `id-${++n}`,
+      callbackHook: "/hooks/wake",
+      callbackSpawn: heldHook.spawn,
+      preTerminalHook: async (ctx) => {
+        const result = await innerHook(ctx);
+        if (sabotageDestF && result && ctx.jobId === "job-outbox-held") {
+          // Prepared bundle exists beside the destination; swap the
+          // destination component itself before the deferred rename.
+          symlinkSync(join(root, "ledger"), destF, "dir");
+        }
+        return result;
+      },
+      recoverDeferredPublication: createOutboxPublicationRecoverer(outbox),
+    });
+    let dF = makeDispatcherF();
+    const intervalsF = intervalCapture();
+    const { pull: pullF } = await setupWorker({
+      dispatcher: dF, intervals: intervalsF, cli: fakeCli({}), budget: createLinuxBudget(), outbox, root,
+    });
+    await dF.submit({ principal: OWNER, job: makeJob("job-outbox-held", "idem-outbox-held", workspace) });
+    const claimF = await pullF.claimNext();
+    assert.equal(claimF.jobId, "job-outbox-held");
+    const fenceF = {
+      jobId: "job-outbox-held", nodeId: "node-vps-1", attemptId: claimF.attemptId,
+      fencingToken: claimF.fencingToken, leaseExpiresAt: claimF.leaseExpiresAt,
+    };
+    outbox.stage({ jobId: "job-outbox-held", leaderId: LEADER, fence: fenceF, kind: RESULT_KIND, sourcePath: raceResultSrc });
+    outbox.stage({ jobId: "job-outbox-held", leaderId: LEADER, fence: fenceF, kind: TRANSCRIPT_KIND, sourcePath: raceTranscriptSrc });
+    sabotageDestF = true;
+    await assert.rejects(
+      pullF.complete({
+        jobId: "job-outbox-held", attemptId: claimF.attemptId,
+        fencingToken: claimF.fencingToken, status: "completed", exitCode: 0, artifactRefs: [],
+      }),
+      isOutboxCode("symlink_rejected"),
+    );
+    sabotageDestF = false;
+    assert.equal(lstatSync(destF).isSymbolicLink(), true, "destination was swapped after preparation");
+    assert.equal((await dF.status({ principal: OWNER, jobId: "job-outbox-held" })).status, "completed",
+      "terminal record committed before the deferred rename ran");
+    const heldRows = await dF.listCallbacks({ principal: OWNER, jobId: "job-outbox-held", status: "held" });
+    assert.equal(heldRows.length, 1, "success callback is held, not pending, after publication failure");
+    assert.equal(heldRows[0].terminalStatus, "completed");
+    assert.deepEqual(await dF.dispatchCallbacks(), [], "held callback never dispatches while sabotaged");
+    assert.equal(heldHook.calls.length, 0, "callback hook never invoked ahead of its bundle");
+    assert.equal((await dF.listCallbacks({ principal: OWNER, jobId: "job-outbox-held", status: "held" })).length, 1,
+      "failed in-dispatch recovery leaves the callback held");
+    assert.equal(existsSync(join(destF, "result.json")), false, "no bundle behind the swapped destination");
+    // Remove the swap and restart over the same database file: the
+    // durable descriptor (not the lost in-memory handle) must finish
+    // the publication and only then activate the callback.
+    rmSync(destF);
+    dF.close();
+    dF = makeDispatcherF();
+    const recovered = await dF.recoverHeldCallbacks();
+    assert.deepEqual(recovered, [{ jobId: "job-outbox-held", recovered: true, error: null }]);
+    assert.equal(readFileSync(join(destF, "result.json"), "utf8"), RACE_RESULT_BYTES,
+      "recovery published the staged bundle from its descriptor");
+    assert.equal(outbox.inspect({ jobId: "job-outbox-held" }).status, "published");
+    assert.equal((await dF.listCallbacks({ principal: OWNER, jobId: "job-outbox-held", status: "pending" })).length, 1,
+      "callback activated only after recovery published");
+    const dispatchedF = await dF.dispatchCallbacks();
+    assert.equal(dispatchedF.length, 1);
+    assert.equal(dispatchedF[0].acked, true);
+    assert.equal(heldHook.calls.length, 1, "callback fired exactly once, after recovery");
+    assert.equal(heldHook.calls[0].resultExists, true, "bundle in place before the recovered callback ran");
+    dF.close();
   } finally {
     d.close();
     rmSync(root, { recursive: true, force: true });

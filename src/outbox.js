@@ -37,15 +37,23 @@
 // the hook runs therefore fails the terminal compare-and-swap and
 // leaves no published bundle behind — never a stale bundle under a
 // former owner, never a success bundle with no terminal record. The
-// rename still lands before the terminal commit's callback row can be
-// dispatched, so a success callback can never fire ahead of the
-// published files, and a hook rejection (missing required result,
-// integrity failure, wrong fence/leader) withholds the terminal
-// record entirely — the job stays running (and is eventually `lost`
-// on lease expiry) while the staged partial artifacts remain
-// inspectable in the outbox. Direct callers use `publish()` =
-// prepare + commit in one step; `preparePublish()` exposes the
-// deferred handle the hook registers with the dispatcher.
+// terminal commit's callback row starts `held` with the bundle's
+// recovery descriptor persisted beside it, and the dispatcher activates
+// it only after the deferred rename succeeds — so a success callback
+// can never fire ahead of the published files, and a deferred-commit
+// failure (destination swapped after preparation, rename error)
+// surfaces from `complete()` with the callback still held, never
+// dispatchable. A crash between the rename and activation is recovered
+// from the descriptor (`recoverPublication`, wired as the dispatcher's
+// `recoverDeferredPublication`): an already-renamed identical bundle
+// verifies without rewriting, a never-renamed one is published from
+// the staged copies. A hook rejection at prepare time (missing
+// required result, integrity failure, wrong fence/leader) still
+// withholds the terminal record entirely — the job stays running (and
+// is eventually `lost` on lease expiry) while the staged partial
+// artifacts remain inspectable in the outbox. Direct callers use
+// `publish()` = prepare + commit in one step; `preparePublish()`
+// exposes the deferred handle the hook registers with the dispatcher.
 //
 // A duplicate upload of the same bytes for a kind is a no-op returning
 // the first sequenced entry; publishing an already-published identical
@@ -929,11 +937,34 @@ export class FencedOutbox {
     const prepared = this.#prepareBundle(this.#publishContext(args));
     let settled = null;
     let aborted = false;
+    // Durable recovery descriptor: persisted by the dispatcher in the
+    // terminal transaction (with the callback row held) so a crash
+    // between the rename in commit() and callback activation can be
+    // finished by recoverPublication() after a restart. Contains no
+    // secrets and no user bytes — identity, destination, fence token,
+    // and per-kind length/hash only.
+    const descriptor = {
+      kind: "outbox_bundle",
+      version: 1,
+      jobId: prepared.jobId,
+      leaderId: prepared.leaderId,
+      destDir: prepared.destDir,
+      fencingToken: prepared.manifest.fence.fencingToken,
+      entries: Object.values(prepared.manifest.artifacts)
+        .sort((a, b) => a.seq - b.seq)
+        .map((entry) => ({
+          kind: entry.kind,
+          filename: entry.filename,
+          sha256: entry.sha256,
+          sizeBytes: entry.sizeBytes,
+        })),
+    };
     return {
       jobId: prepared.jobId,
       leaderId: prepared.leaderId,
       destination: prepared.destDir,
       deduplicated: prepared.deduplicated,
+      descriptor,
       artifacts: Object.values(prepared.manifest.artifacts)
         .sort((a, b) => a.seq - b.seq)
         .map((entry) => ({ ...entry })),
@@ -951,6 +982,57 @@ export class FencedOutbox {
         this.#abortBundle(prepared);
       },
     };
+  }
+
+  /**
+   * Finish (or verify) a deferred publication from its durable
+   * descriptor — the dispatcher's crash-recovery entry point, wired as
+   * `recoverDeferredPublication` via `createOutboxPublicationRecoverer`.
+   * The descriptor (persisted in the terminal transaction beside the
+   * held callback row) must match the staged manifest exactly: leader,
+   * fence token, and every sequenced entry's kind/filename/length/hash.
+   * The destination is then re-validated and the bundle published from
+   * the staged copies (descriptor-verified, descriptor-read) exactly as
+   * `publish()` would — an already-renamed identical bundle verifies
+   * true without rewriting, a never-renamed one is renamed now.
+   * Returns true only when the bundle is durable at the destination;
+   * any mismatch or validation failure returns false (fail closed: the
+   * dispatcher keeps the callback held). Lease currency is deliberately
+   * not re-checked: authorization was established by the terminal
+   * compare-and-swap that persisted the descriptor.
+   */
+  recoverPublication(descriptor) {
+    try {
+      if (!descriptor || descriptor.kind !== "outbox_bundle" || descriptor.version !== 1) {
+        return false;
+      }
+      const { jobId, leaderId, destDir } = descriptor;
+      assertSafeSegment(jobId, "jobId");
+      assertSafeSegment(leaderId, "leaderId");
+      const leaderDir = join(this.#briefsRoot, leaderId);
+      if (destDir !== join(leaderDir, jobId)) return false;
+      const manifest = this.#loadManifest(jobId);
+      if (!manifest || manifest.leaderId !== leaderId) return false;
+      if (descriptor.fencingToken !== manifest.fence?.fencingToken) return false;
+      const entries = Object.values(manifest.artifacts ?? {}).sort((a, b) => a.seq - b.seq);
+      const descEntries = Array.isArray(descriptor.entries) ? descriptor.entries : null;
+      if (!descEntries || descEntries.length !== entries.length) return false;
+      const sameEntries = entries.every((entry, i) => {
+        const desc = descEntries[i];
+        return desc !== null && typeof desc === "object"
+          && desc.kind === entry.kind
+          && desc.filename === entry.filename
+          && desc.sha256 === entry.sha256
+          && desc.sizeBytes === entry.sizeBytes;
+      });
+      if (!sameEntries) return false;
+      this.#checkDestination(leaderDir, destDir);
+      const prepared = this.#prepareBundle({ jobId, leaderId, manifest, leaderDir, destDir });
+      this.#finalizeBundle(prepared);
+      return true;
+    } catch {
+      return false;
+    }
   }
 }
 
@@ -974,8 +1056,12 @@ export function createFencedOutbox(options) {
  * transaction commits under the same owner/fence, and aborts it —
  * deleting the temp bundle, publishing nothing — when that transaction
  * fails for any reason (owner transfer, cancel, lease loss/expiry
- * landing while the hook ran). An outbox double without
- * `preparePublish` falls back to publishing directly in the hook.
+ * landing while the hook ran). The registration carries the bundle's
+ * durable recovery descriptor, which the dispatcher persists with the
+ * held callback row; `createOutboxPublicationRecoverer` finishes the
+ * publication after a crash between rename and activation. An outbox
+ * double without `preparePublish` falls back to publishing directly in
+ * the hook.
  */
 export function createOutboxPreTerminalHook(outbox, { requiredKinds = [RESULT_KIND] } = {}) {
   if (!outbox || typeof outbox.publish !== "function") {
@@ -1004,8 +1090,23 @@ export function createOutboxPreTerminalHook(outbox, { requiredKinds = [RESULT_KI
         commit: () => prepared.commit(),
         abort: () => prepared.abort(),
         handle: prepared,
+        descriptor: prepared.descriptor ?? null,
       });
     }
     return prepared;
   };
+}
+
+/**
+ * Adapt an outbox to the dispatcher's `recoverDeferredPublication`
+ * option: verify/complete a persisted outbox_bundle descriptor (see
+ * `FencedOutbox#recoverPublication`). Wire it alongside the
+ * pre-terminal hook so held callbacks recover after a crash between
+ * filesystem publication and callback activation.
+ */
+export function createOutboxPublicationRecoverer(outbox) {
+  if (!outbox || typeof outbox.recoverPublication !== "function") {
+    throw new TypeError("createOutboxPublicationRecoverer requires an outbox with recoverPublication()");
+  }
+  return async (descriptor) => outbox.recoverPublication(descriptor);
 }

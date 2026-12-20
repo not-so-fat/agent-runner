@@ -178,6 +178,7 @@ export {
   FencedOutbox,
   createFencedOutbox,
   createOutboxPreTerminalHook,
+  createOutboxPublicationRecoverer,
   sha256Hex,
   stagedArtifactRef,
 } from "./outbox.js";
