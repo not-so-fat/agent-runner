@@ -114,6 +114,7 @@ export {
   createLoopbackDispatcher,
   principalOwnerId,
 } from "./jobs.js";
+export {
   WORKERS_SLICE,
   UNIT_MEMORY_BYTES,
   DEFAULT_TOTAL_UNITS,
