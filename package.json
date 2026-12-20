@@ -29,7 +29,7 @@
     "node": ">=22.5.0"
   },
   "scripts": {
-    "test": "node --test test/package.test.mjs test/protocol.test.mjs test/jobs.test.mjs"
+    "test": "node --test test/package.test.mjs test/protocol.test.mjs test/jobs.test.mjs test/adapters.test.mjs"
   },
   "keywords": [
     "agent",

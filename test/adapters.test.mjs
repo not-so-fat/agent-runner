@@ -1,0 +1,709 @@
+// Focused launch-adapter checks for Claude, Codex, Cursor and Muse.
+//
+// Three deterministic cases, doubles and virtual fixtures only, no live
+// service calls: (1) synthetic argv / MCP / parsed-event snapshots for
+// each runtime in edit+resume and readonly forms, (2) run()/send() over
+// spawn doubles through the adapter registry, (3) boundary checks —
+// readonly cannot request edits, unsupported combinations fail before
+// spawn, and sentinel daemon/Linear secrets stay out of the child env,
+// argv, MCP config, events and logs.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import * as api from "../src/index.js";
+import * as adaptersModule from "../src/adapters.js";
+
+const {
+  LAUNCH_RUNTIMES,
+  LaunchAdapterError,
+  buildLaunchPlan,
+  buildChildEnv,
+  validateLaunchSpec,
+  parseRuntimeLine,
+  createEventParser,
+  createLaunchAdapter,
+  createAdapterRegistry,
+} = api;
+
+const PARENT_ENV = { PATH: "/usr/bin:/bin", HOME: "/home/fixture" };
+const MUSE_SESSION = "123e4567-e89b-1234-a567-426614174000";
+
+const DECK = {
+  url: "https://deck.example.test",
+  deckId: "deck-fixture-1",
+  runToken: "run-token-fixture",
+};
+const EXTRA_MCP = [
+  { name: "agent-deck", command: "/usr/bin/deck-mcp", args: ["--stdio"] },
+  { name: "extra", url: "https://mcp.example.test/sse" },
+];
+const EXPECTED_MCP_CONFIG = {
+  mcpServers: {
+    "agent-deck": {
+      command: "/usr/bin/deck-mcp",
+      args: ["--stdio"],
+      env: {
+        AGENT_DECK_WORKSPACE_ROOT: "/workspaces/fixture",
+        AGENT_DECK_URL: "https://deck.example.test",
+        AGENT_DECK_ID: "deck-fixture-1",
+        AGENT_DECK_RUN_TOKEN: "run-token-fixture",
+        AGENT_RUN_GRANT_REF: "grant-ref-fixture",
+      },
+    },
+    extra: { url: "https://mcp.example.test/sse" },
+  },
+};
+
+function baseSpec(overrides = {}) {
+  return {
+    prompt: "Fix the fixture.",
+    mode: "edit",
+    workspaceRoot: "/workspaces/fixture",
+    scratchDir: "/tmp/scratch-fixture",
+    deck: DECK,
+    grantRef: "grant-ref-fixture",
+    extraMcpServers: EXTRA_MCP,
+    ...overrides,
+  };
+}
+
+test("snapshots argv, MCP and parsed events for claude, codex, cursor and muse", () => {
+  assert.equal(api.buildLaunchPlan, adaptersModule.buildLaunchPlan);
+  assert.deepEqual([...LAUNCH_RUNTIMES], ["claude", "codex", "cursor", "muse"]);
+
+  const claude = buildLaunchPlan(
+    baseSpec({ runtime: "claude", model: "claude-sonnet-fixture", resumeId: "session-claude-1", pins: { effort: "high" } }),
+    { parentEnv: PARENT_ENV },
+  );
+  assert.deepEqual(claude.argv, [
+    "claude", "--print", "--output-format", "stream-json", "--verbose",
+    "--model", "claude-sonnet-fixture",
+    "--resume", "session-claude-1",
+    "--effort", "high",
+    "--permission-mode", "acceptEdits",
+    "--add-dir=/tmp/scratch-fixture",
+    `--mcp-config=${JSON.stringify({
+      mcpServers: {
+        "agent-deck": EXPECTED_MCP_CONFIG.mcpServers["agent-deck"],
+        extra: { type: "http", url: "https://mcp.example.test/sse" },
+      },
+    })}`,
+    "--strict-mcp-config",
+    "Fix the fixture.",
+  ]);
+
+  // codex exec resume has no --add-dir/--profile flags (verified against
+  // `codex exec resume --help`), so the resume fixture omits scratch/profile;
+  // both are covered by the fresh readonly snapshot below.
+  const codex = buildLaunchPlan(
+    baseSpec({
+      runtime: "codex",
+      model: "gpt-fixture",
+      resumeId: "thread-codex-1",
+      pins: { effort: "high" },
+      scratchDir: undefined,
+    }),
+    { parentEnv: PARENT_ENV },
+  );
+  assert.deepEqual(codex.argv, [
+    "codex", "exec", "resume", "--json",
+    "--model", "gpt-fixture",
+    "-c", 'model_reasoning_effort="high"',
+    "-c", 'mcp_servers.agent-deck.command="/usr/bin/deck-mcp"',
+    "-c", 'mcp_servers.agent-deck.args=["--stdio"]',
+    "-c", 'mcp_servers.agent-deck.env.AGENT_DECK_ID="deck-fixture-1"',
+    "-c", 'mcp_servers.agent-deck.env.AGENT_DECK_RUN_TOKEN="run-token-fixture"',
+    "-c", 'mcp_servers.agent-deck.env.AGENT_DECK_URL="https://deck.example.test"',
+    "-c", 'mcp_servers.agent-deck.env.AGENT_DECK_WORKSPACE_ROOT="/workspaces/fixture"',
+    "-c", 'mcp_servers.agent-deck.env.AGENT_RUN_GRANT_REF="grant-ref-fixture"',
+    "-c", 'mcp_servers.extra.url="https://mcp.example.test/sse"',
+    "thread-codex-1",
+    "Fix the fixture.",
+  ]);
+
+  const cursor = buildLaunchPlan(
+    baseSpec({ runtime: "cursor", model: "cursor-fixture", resumeId: "chat-cursor-1" }),
+    { parentEnv: PARENT_ENV },
+  );
+  assert.deepEqual(cursor.argv, [
+    "cursor-agent", "--print", "--output-format", "stream-json",
+    "--model", "cursor-fixture",
+    "--resume", "chat-cursor-1",
+    "--sandbox", "enabled",
+    "--force",
+    "--trust", "--workspace", "/workspaces/fixture",
+    "--add-dir", "/tmp/scratch-fixture",
+    "Fix the fixture.",
+  ]);
+
+  const muse = buildLaunchPlan(
+    baseSpec({
+      runtime: "muse",
+      model: "muse-fixture",
+      resumeId: MUSE_SESSION,
+      pins: { effort: "high", profile: "profile-fixture" },
+    }),
+    { parentEnv: PARENT_ENV },
+  );
+  assert.deepEqual(muse.argv, [
+    "muse", "exec", "--json",
+    "--model", "muse-fixture",
+    "--reasoning-effort", "high",
+    "--permission-profile", "profile-fixture",
+    "--workspace", "/workspaces/fixture",
+    "--trust-workspace",
+    "--session-id", MUSE_SESSION,
+    "--disable-approval",
+    "Fix the fixture.",
+  ]);
+
+  // Preserved across all four: canonical MCP config, Deck binding env,
+  // scratch TMPDIR (codex resume excepted above), workspace cwd.
+  for (const plan of [claude, codex, cursor, muse]) {
+    assert.deepEqual(plan.mcpConfig, EXPECTED_MCP_CONFIG, plan.runtime);
+    assert.equal(plan.env.AGENT_DECK_URL, DECK.url, plan.runtime);
+    assert.equal(plan.env.AGENT_DECK_ID, DECK.deckId, plan.runtime);
+    assert.equal(plan.env.AGENT_DECK_WORKSPACE_ROOT, "/workspaces/fixture", plan.runtime);
+    assert.equal(plan.env.AGENT_DECK_RUN_TOKEN, DECK.runToken, plan.runtime);
+    assert.equal(plan.env.AGENT_RUN_GRANT_REF, "grant-ref-fixture", plan.runtime);
+    assert.equal(plan.env.PATH, PARENT_ENV.PATH, plan.runtime);
+    assert.equal(plan.cwd, "/workspaces/fixture", plan.runtime);
+    assert.ok(Object.isFrozen(plan) && Object.isFrozen(plan.argv), "plan is frozen");
+  }
+  assert.equal(claude.env.TMPDIR, "/tmp/scratch-fixture");
+  assert.equal(cursor.env.TMPDIR, "/tmp/scratch-fixture");
+  assert.equal(muse.env.TMPDIR, "/tmp/scratch-fixture");
+  assert.equal(cursor.mcpConfigPath, "/workspaces/fixture/.cursor/mcp.json");
+  assert.equal(muse.mcpCommands.length, 2);
+  assert.deepEqual(JSON.parse(muse.mcpCommands[0][4]), EXPECTED_MCP_CONFIG.mcpServers["agent-deck"]);
+
+  // Readonly forms: no edit-enabling flag per runtime.
+  const codexReadonly = buildLaunchPlan(
+    baseSpec({ runtime: "codex", mode: "readonly", model: "gpt-fixture", pins: { profile: "profile-fixture" } }),
+    { parentEnv: PARENT_ENV },
+  );
+  assert.deepEqual(codexReadonly.argv, [
+    "codex", "exec", "--json",
+    "--model", "gpt-fixture",
+    "--sandbox", "read-only",
+    "-C", "/workspaces/fixture",
+    "--add-dir", "/tmp/scratch-fixture",
+    "--profile", "profile-fixture",
+    "-c", 'mcp_servers.agent-deck.command="/usr/bin/deck-mcp"',
+    "-c", 'mcp_servers.agent-deck.args=["--stdio"]',
+    "-c", 'mcp_servers.agent-deck.env.AGENT_DECK_ID="deck-fixture-1"',
+    "-c", 'mcp_servers.agent-deck.env.AGENT_DECK_RUN_TOKEN="run-token-fixture"',
+    "-c", 'mcp_servers.agent-deck.env.AGENT_DECK_URL="https://deck.example.test"',
+    "-c", 'mcp_servers.agent-deck.env.AGENT_DECK_WORKSPACE_ROOT="/workspaces/fixture"',
+    "-c", 'mcp_servers.agent-deck.env.AGENT_RUN_GRANT_REF="grant-ref-fixture"',
+    "-c", 'mcp_servers.extra.url="https://mcp.example.test/sse"',
+    "Fix the fixture.",
+  ]);
+  const claudeReadonly = buildLaunchPlan(
+    baseSpec({ runtime: "claude", mode: "readonly", resumeId: undefined }),
+    { parentEnv: PARENT_ENV },
+  );
+  assert.ok(claudeReadonly.argv.includes("plan"));
+  assert.ok(claudeReadonly.argv.includes("Edit,Write,NotebookEdit"));
+  assert.ok(!claudeReadonly.argv.some((a) => a.includes("acceptEdits") || a.includes("bypass")));
+  const cursorReadonly = buildLaunchPlan(
+    baseSpec({ runtime: "cursor", mode: "readonly", resumeId: undefined }),
+    { parentEnv: PARENT_ENV },
+  );
+  assert.ok(cursorReadonly.argv.includes("plan") && cursorReadonly.argv.includes("enabled"));
+  assert.ok(!cursorReadonly.argv.includes("--force") && !cursorReadonly.argv.includes("--yolo"));
+  const museReadonly = buildLaunchPlan(
+    baseSpec({ runtime: "muse", mode: "readonly", resumeId: undefined, pins: {} }),
+    { parentEnv: PARENT_ENV },
+  );
+  assert.ok(museReadonly.argv.includes("--disable-write") && museReadonly.argv.includes("--disable-shell"));
+  assert.ok(!museReadonly.argv.includes("--disable-sandbox") && !museReadonly.argv.includes("--disable-approval") && !museReadonly.argv.includes("--yolo"));
+
+  // Parsed events: one synthetic native stream per runtime.
+  const lines = {
+    claude: [
+      '{"type":"system","subtype":"init","session_id":"session-claude-1"}',
+      '{"type":"assistant","message":{"content":[{"type":"text","text":"Working."},{"type":"tool_use","name":"Read","input":{"path":"a.md"}}]},"session_id":"session-claude-1"}',
+      '{"type":"result","subtype":"success","result":"Done.","session_id":"session-claude-1"}',
+    ],
+    codex: [
+      '{"type":"thread.started","thread_id":"thread-codex-1"}',
+      '{"type":"item.completed","item":{"type":"agent_message","text":"Working."}}',
+      '{"type":"item.completed","item":{"type":"command_execution","command":"git status","aggregated_output":"clean","exit_code":0}}',
+      '{"type":"turn.completed","usage":{}}',
+    ],
+    cursor: [
+      '{"type":"system","subtype":"init","session_id":"chat-cursor-1"}',
+      '{"type":"assistant","message":{"content":[{"type":"text","text":"Working."}]},"session_id":"chat-cursor-1"}',
+      '{"type":"result","subtype":"success","result":"Done.","session_id":"chat-cursor-1"}',
+    ],
+    muse: [
+      `{"type":"session","session_id":"${MUSE_SESSION}"}`,
+      `{"type":"message","role":"assistant","content":"Working.","session_id":"${MUSE_SESSION}"}`,
+      `{"type":"result","result":"Done.","session_id":"${MUSE_SESSION}"}`,
+    ],
+  };
+  const expected = {
+    claude: [
+      { runtime: "claude", kind: "session", sessionId: "session-claude-1", subtype: "init" },
+      { runtime: "claude", kind: "message", text: "Working.", sessionId: "session-claude-1" },
+      { runtime: "claude", kind: "tool", text: '{"path":"a.md"}', sessionId: "session-claude-1", toolName: "Read" },
+      { runtime: "claude", kind: "result", text: "Done.", sessionId: "session-claude-1", subtype: "success" },
+    ],
+    codex: [
+      { runtime: "codex", kind: "session", sessionId: "thread-codex-1" },
+      { runtime: "codex", kind: "message", text: "Working." },
+      { runtime: "codex", kind: "tool", text: "clean", toolName: "command_execution", exitCode: 0 },
+      { runtime: "codex", kind: "result" },
+    ],
+    cursor: [
+      { runtime: "cursor", kind: "session", sessionId: "chat-cursor-1", subtype: "init" },
+      { runtime: "cursor", kind: "message", text: "Working.", sessionId: "chat-cursor-1" },
+      { runtime: "cursor", kind: "result", text: "Done.", sessionId: "chat-cursor-1", subtype: "success" },
+    ],
+    muse: [
+      { runtime: "muse", kind: "session", sessionId: MUSE_SESSION },
+      { runtime: "muse", kind: "message", text: "Working.", sessionId: MUSE_SESSION },
+      { runtime: "muse", kind: "result", text: "Done.", sessionId: MUSE_SESSION },
+    ],
+  };
+  for (const runtime of LAUNCH_RUNTIMES) {
+    assert.deepEqual(lines[runtime].flatMap((l) => parseRuntimeLine(runtime, l)), expected[runtime], runtime);
+  }
+  // Chunk-split lines still parse as single events via the stateful parser.
+  const parser = createEventParser("claude");
+  const [first, second] = lines.claude;
+  const splitAt = 17;
+  const chunked = [
+    ...parser.push(first.slice(0, splitAt)),
+    ...parser.push(`${first.slice(splitAt)}\n${second}\n`),
+    ...parser.flush(),
+  ];
+  assert.deepEqual(chunked, expected.claude.slice(0, 3));
+});
+
+test("run and send execute through spawn doubles behind the registry interface", async () => {
+  const plans = [];
+  const logged = [];
+  const claudeDouble = (plan) => {
+    plans.push(plan);
+    return {
+      exitCode: 0,
+      lines: [
+        '{"type":"system","subtype":"init","session_id":"session-claude-1"}\n{"type":"assistant","message":{"content":[{"type":"text","text":"Working."}]},"session_id":"session-claude-1"}\n',
+        '{"type":"result","subtype":"success","result":"Done.","session_id":"session-claude-1"}\n',
+      ],
+    };
+  };
+  const claude = createLaunchAdapter("claude", {
+    spawnFn: claudeDouble,
+    parentEnv: PARENT_ENV,
+    onEvent: (event) => logged.push(event),
+  });
+  assert.equal(claude.binary, "claude");
+  assert.equal(createLaunchAdapter("cursor").binary, "cursor-agent");
+  assert.equal(createLaunchAdapter("muse").binary, "muse");
+
+  // Launch adapters satisfy the existing AdapterRegistry send() contract.
+  const registry = createAdapterRegistry();
+  registry.register("claude", claude);
+  assert.equal(registry.require("claude"), claude);
+  assert.deepEqual(registry.list(), ["claude"]);
+
+  const sent = await registry.require("claude").send({
+    type: "job.request",
+    payload: {
+      prompt: "Fix the fixture.",
+      mode: "edit",
+      model: "claude-sonnet-fixture",
+      workspace: { path: "/workspaces/fixture", ref: "main" },
+      resumeAffinity: "session-claude-1",
+      scratchDir: "/tmp/scratch-fixture",
+      pins: { effort: "high" },
+      deck: DECK,
+      grantRef: "grant-ref-fixture",
+      extraMcpServers: EXTRA_MCP,
+    },
+  });
+  assert.equal(plans.length, 1);
+  assert.equal(plans[0].argv[0], "claude");
+  assert.equal(plans[0].resumeId, "session-claude-1");
+  assert.equal(sent.exitCode, 0);
+  assert.equal(sent.sessionId, "session-claude-1");
+  assert.deepEqual(sent.events.map((e) => e.kind), ["session", "message", "result"]);
+  assert.deepEqual(logged, sent.events);
+
+  // A per-call spawnFn may be an async iterable of raw chunks (Muse here).
+  async function* museChunks() {
+    yield `{"type":"session","session_id":"${MUSE_SESSION}"}\n{"type":"message","content":"Working."}\n`;
+    yield `{"type":"result","result":"Done."}\n`;
+  }
+  const muse = createLaunchAdapter("muse", { parentEnv: PARENT_ENV });
+  const museResult = await muse.run(
+    baseSpec({ runtime: "muse", mode: "edit", resumeId: undefined, pins: {} }),
+    { spawnFn: () => museChunks() },
+  );
+  assert.deepEqual(museResult.events.map((e) => e.kind), ["session", "message", "result"]);
+  assert.equal(museResult.sessionId, MUSE_SESSION);
+  assert.equal(museResult.plan.argv[0], "muse");
+});
+
+test("boundaries: secrets stay out and unsupported combinations fail before spawn", async () => {
+  const SENTINEL_DAEMON = "sentinel-daemon-secret-value";
+  const SENTINEL_LINEAR = "sentinel-linear-key-value";
+  const parentEnv = {
+    PATH: "/usr/bin:/bin",
+    HOME: "/home/fixture",
+    DAEMON_SECRET: SENTINEL_DAEMON,
+    LINEAR_API_KEY: SENTINEL_LINEAR,
+    AGENT_DECK_RUN_TOKEN: "parent-run-token-must-not-win",
+    ANTHROPIC_API_KEY: "provider-key-claude",
+    OPENAI_API_KEY: "provider-key-codex",
+    CURSOR_API_KEY: "provider-key-cursor",
+  };
+  const authByRuntime = {
+    claude: ["ANTHROPIC_API_KEY", "provider-key-claude"],
+    codex: ["OPENAI_API_KEY", "provider-key-codex"],
+    cursor: ["CURSOR_API_KEY", "provider-key-cursor"],
+    muse: [null, null],
+  };
+
+  for (const runtime of LAUNCH_RUNTIMES) {
+    const plan = buildLaunchPlan(baseSpec({ runtime, resumeId: runtime === "muse" ? MUSE_SESSION : undefined }), {
+      parentEnv,
+    });
+    assert.ok(!("DAEMON_SECRET" in plan.env), runtime);
+    assert.ok(!("LINEAR_API_KEY" in plan.env), runtime);
+    const envJson = JSON.stringify(plan.env);
+    assert.ok(!envJson.includes(SENTINEL_DAEMON) && !envJson.includes(SENTINEL_LINEAR), runtime);
+    // Deck binding comes from the spec, not the parent environment, and
+    // playbook access is scoped by the grant reference — never a Linear key.
+    assert.equal(plan.env.AGENT_DECK_RUN_TOKEN, "run-token-fixture", runtime);
+    assert.equal(plan.env.AGENT_RUN_GRANT_REF, "grant-ref-fixture", runtime);
+    const [authKey, authValue] = authByRuntime[runtime];
+    if (authKey) assert.equal(plan.env[authKey], authValue, runtime);
+    else assert.ok(!("ANTHROPIC_API_KEY" in plan.env) && !("OPENAI_API_KEY" in plan.env), "muse copies no provider keys");
+    assert.ok(!JSON.stringify(plan.argv).includes(SENTINEL_DAEMON), runtime);
+    assert.ok(!JSON.stringify(plan.mcpConfig).includes(SENTINEL_LINEAR), runtime);
+    assert.deepEqual(buildChildEnv(runtime, baseSpec({ runtime }), parentEnv), plan.env, runtime);
+  }
+
+  // Events and caller logs are scrubbed even when a child echoes secrets.
+  const logged = [];
+  const echoing = createLaunchAdapter("claude", {
+    parentEnv,
+    onEvent: (event) => logged.push(event),
+    spawnFn: () => ({
+      exitCode: 0,
+      lines: [`{"type":"assistant","message":{"content":[{"type":"text","text":"leak ${SENTINEL_DAEMON} ${SENTINEL_LINEAR} run-token-fixture"}]},"session_id":"session-claude-1"}\n`],
+    }),
+  });
+  const echoed = await echoing.run(baseSpec({ runtime: "claude" }));
+  const eventJson = JSON.stringify({ events: echoed.events, logged });
+  assert.ok(!eventJson.includes(SENTINEL_DAEMON), "daemon sentinel absent from events/logs");
+  assert.ok(!eventJson.includes(SENTINEL_LINEAR), "linear sentinel absent from events/logs");
+  assert.ok(!eventJson.includes("run-token-fixture"), "run token absent from events/logs");
+  assert.match(echoed.events[0].text, /\[REDACTED\]/);
+
+  // Readonly cannot request edits, for every runtime.
+  for (const runtime of LAUNCH_RUNTIMES) {
+    assert.throws(
+      () => buildLaunchPlan(baseSpec({ runtime, mode: "readonly", sandbox: "workspace-write" }), { parentEnv }),
+      (e) => e instanceof LaunchAdapterError && /readonly mode requires sandbox read-only/.test(e.message),
+      runtime,
+    );
+  }
+
+  // Unsupported combinations fail before spawn (spawner never invoked).
+  let spawnCalls = 0;
+  const counting = createLaunchAdapter("claude", {
+    parentEnv,
+    spawnFn: () => {
+      spawnCalls += 1;
+      return { lines: [] };
+    },
+  });
+  await assert.rejects(
+    counting.run(baseSpec({ runtime: "claude", mode: "readonly", sandbox: "danger-full-access" })),
+    LaunchAdapterError,
+  );
+  assert.equal(spawnCalls, 0);
+
+  const badSpecs = [
+    ["edit with read-only sandbox", baseSpec({ runtime: "codex", sandbox: "read-only" }), /edit mode requires/],
+    ["claude danger-full-access", baseSpec({ runtime: "claude", sandbox: "danger-full-access" }), /claude has no danger-full-access/],
+    ["codex resume + scratch", baseSpec({ runtime: "codex", resumeId: "thread-1" }), /resume has no --add-dir/],
+    ["codex resume + explicit sandbox", baseSpec({ runtime: "codex", resumeId: "thread-1", scratchDir: undefined, sandbox: "workspace-write" }), /inherits the sandbox/],
+    ["codex readonly resume", baseSpec({ runtime: "codex", mode: "readonly", resumeId: "thread-1", scratchDir: undefined }), /cannot enforce a read-only sandbox/],
+    ["codex resume + profile pin", baseSpec({ runtime: "codex", resumeId: "thread-1", scratchDir: undefined, pins: { profile: "p" } }), /no --profile/],
+    ["cursor effort pin", baseSpec({ runtime: "cursor", pins: { effort: "high" } }), /no effort flag/],
+    ["claude profile pin", baseSpec({ runtime: "claude", pins: { profile: "p" } }), /no profile flag/],
+    ["muse non-UUID resume", baseSpec({ runtime: "muse", resumeId: "session-deck-1" }), /session UUID/],
+    ["unknown runtime", baseSpec({ runtime: "other" }), /unsupported runtime/],
+    ["unknown spec field", baseSpec({ runtime: "claude", turbo: true }), /unsupported launch spec field/],
+    ["unknown pin", baseSpec({ runtime: "claude", pins: { warp: "9" } }), /unsupported pin/],
+    ["invalid claude effort", baseSpec({ runtime: "claude", pins: { effort: "ultra" } }), /not valid for claude/],
+    ["mcp env denied reference", baseSpec({ runtime: "claude", extraMcpServers: [{ name: "x", command: "/bin/x", env: { SAFE: "${DAEMON_SECRET}" } }] }), /not an allowlisted variable/],
+    ["mcp env literal sentinel", baseSpec({ runtime: "claude", extraMcpServers: [{ name: "x", command: "/bin/x", env: { SAFE: SENTINEL_DAEMON } }] }), /must not embed a parent-environment secret/],
+    ["mcp duplicate name", baseSpec({ runtime: "claude", extraMcpServers: [{ name: "x", command: "/bin/x" }, { name: "x", url: "https://mcp.example.test/" }] }), /duplicates MCP server/],
+    ["mcp command and url", baseSpec({ runtime: "claude", extraMcpServers: [{ name: "x", command: "/bin/x", url: "https://mcp.example.test/" }] }), /exactly one of command or url/],
+    ["codex mcp headers", baseSpec({ runtime: "codex", extraMcpServers: [{ name: "x", url: "https://mcp.example.test/", headers: { A: "b" } }] }), /headers is unsupported for codex/],
+    ["spec env linear key", baseSpec({ runtime: "claude", env: { LINEAR_API_KEY: "x" } }), /secret-shaped/],
+    ["spec env literal sentinel", baseSpec({ runtime: "claude", env: { SAFE_KEY: SENTINEL_DAEMON } }), /must not embed a parent-environment secret/],
+    ["spec env reserved binding", baseSpec({ runtime: "claude", env: { AGENT_DECK_RUN_TOKEN: "x" } }), /reserved/],
+    ["deck non-http url", baseSpec({ runtime: "claude", deck: { url: "ftp://deck.example.test" } }), /valid http/],
+  ];
+  for (const [label, spec, pattern] of badSpecs) {
+    assert.throws(
+      () => buildLaunchPlan(spec, { parentEnv }),
+      (e) => e instanceof LaunchAdapterError && pattern.test(e.message),
+      label,
+    );
+    const check = validateLaunchSpec(spec, { parentEnv });
+    assert.equal(check.ok, false, label);
+    assert.ok(check.errors.length > 0, label);
+  }
+  assert.throws(() => createLaunchAdapter("other"), /unsupported runtime/);
+  assert.deepEqual(validateLaunchSpec(baseSpec({ runtime: "muse", resumeId: MUSE_SESSION }), { parentEnv }), {
+    ok: true,
+    errors: [],
+  });
+
+  // Launch-scoped MCP setup must not permanently mutate project config:
+  // the Cursor path anchors to workspaceRoot (not the spawn cwd override),
+  // both runtimes see merged config only during the run, prior project
+  // config is restored byte-for-byte afterwards — including on spawn or
+  // materialize failure — and newly created files/dirs are removed.
+  const tmp = mkdtempSync(join(tmpdir(), "agent-runner-adapters-"));
+  try {
+    const ws = join(tmp, "workspace");
+    const cwdOverride = join(tmp, "launcher-cwd");
+    mkdirSync(ws, { recursive: true });
+    mkdirSync(cwdOverride, { recursive: true });
+
+    const cursorFake = join(tmp, "fake-cursor.mjs");
+    writeFileSync(cursorFake, [
+      "#!/usr/bin/env node",
+      'import { readFileSync, writeFileSync } from "node:fs";',
+      'import { join } from "node:path";',
+      "const argv = process.argv.slice(2);",
+      'const wi = argv.indexOf("--workspace");',
+      "const wsDir = wi >= 0 ? argv[wi + 1] : process.cwd();",
+      "if (process.env.CAPTURE_PATH) {",
+      '  try { writeFileSync(process.env.CAPTURE_PATH, readFileSync(join(wsDir, ".cursor", "mcp.json"), "utf8")); } catch {}',
+      "}",
+      'const delayMs = Number(process.env.FAKE_DELAY_MS ?? 0);',
+      "if (delayMs > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs);",
+      'console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "chat-fake-1" }));',
+      'console.log(JSON.stringify({ type: "result", subtype: "success", result: "Done.", session_id: "chat-fake-1" }));',
+      'process.exit(process.env.FAKE_FAIL === "1" ? 1 : 0);',
+      "",
+    ].join("\n"));
+    chmodSync(cursorFake, 0o755);
+
+    const museFake = join(tmp, "fake-muse.mjs");
+    writeFileSync(museFake, [
+      "#!/usr/bin/env node",
+      'import { mkdirSync, readFileSync, writeFileSync } from "node:fs";',
+      'import { dirname, join } from "node:path";',
+      "const argv = process.argv.slice(2);",
+      'const wi = argv.indexOf("--workspace");',
+      "const wsDir = wi >= 0 ? argv[wi + 1] : process.cwd();",
+      'const settingsPath = join(wsDir, ".muse", "settings.json");',
+      "function load() { try { return JSON.parse(readFileSync(settingsPath, \"utf8\")); } catch { return {}; } }",
+      'if (argv[0] === "mcp" && argv[1] === "add-json") {',
+      "  const cfg = JSON.parse(argv[3]);",
+      "  const settings = load();",
+      "  settings.mcpServers = { ...(settings.mcpServers ?? {}), [argv[2]]: cfg };",
+      "  mkdirSync(dirname(settingsPath), { recursive: true });",
+      '  writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\\n");',
+      '  process.exit(process.env.FAKE_FAIL_MCP === "1" ? 1 : 0);',
+      "}",
+      "if (process.env.CAPTURE_PATH) {",
+      '  try { writeFileSync(process.env.CAPTURE_PATH, readFileSync(settingsPath, "utf8")); } catch {}',
+      "}",
+      'console.log(JSON.stringify({ type: "session", session_id: "' + MUSE_SESSION + '" }));',
+      'console.log(JSON.stringify({ type: "message", role: "assistant", content: "Working.", session_id: "' + MUSE_SESSION + '" }));',
+      'console.log(JSON.stringify({ type: "result", result: "Done.", session_id: "' + MUSE_SESSION + '" }));',
+      'process.exit(process.env.FAKE_FAIL === "1" ? 1 : 0);',
+      "",
+    ].join("\n"));
+    chmodSync(museFake, 0o755);
+
+    const cursorPlan = buildLaunchPlan(
+      baseSpec({ runtime: "cursor", workspaceRoot: ws, cwd: cwdOverride, binary: cursorFake }),
+      { parentEnv: PARENT_ENV },
+    );
+    assert.equal(cursorPlan.mcpConfigPath, join(ws, ".cursor", "mcp.json"), "cursor MCP path anchors to workspaceRoot");
+    assert.equal(cursorPlan.workspaceRoot, ws);
+    assert.equal(cursorPlan.cwd, cwdOverride, "spawn cwd override is preserved");
+    assert.equal(cursorPlan.argv[cursorPlan.argv.indexOf("--workspace") + 1], ws);
+
+    const cursorCapture = join(tmp, "cursor-capture.json");
+    const priorCursorConfig = `${JSON.stringify({ mcpServers: { keep: { url: "https://keep.example.test/" } } }, null, 2)}\n`;
+    mkdirSync(join(ws, ".cursor"), { recursive: true });
+    writeFileSync(join(ws, ".cursor", "mcp.json"), priorCursorConfig);
+    const cursorAdapter = createLaunchAdapter("cursor", { parentEnv: PARENT_ENV });
+    const cursorRun = await cursorAdapter.run(
+      baseSpec({ runtime: "cursor", workspaceRoot: ws, cwd: cwdOverride, binary: cursorFake, env: { CAPTURE_PATH: cursorCapture } }),
+    );
+    assert.equal(cursorRun.exitCode, 0);
+    const duringCursor = JSON.parse(readFileSync(cursorCapture, "utf8"));
+    assert.equal(duringCursor.mcpServers["agent-deck"].env.AGENT_DECK_RUN_TOKEN, DECK.runToken, "merged config visible during run");
+    assert.deepEqual(duringCursor.mcpServers.keep, { url: "https://keep.example.test/" });
+    assert.equal(readFileSync(join(ws, ".cursor", "mcp.json"), "utf8"), priorCursorConfig, "prior cursor config restored");
+    assert.ok(!existsSync(join(cwdOverride, ".cursor")), "nothing written under the spawn cwd override");
+
+    rmSync(join(ws, ".cursor"), { recursive: true, force: true });
+    const cursorFail = await cursorAdapter.run(
+      baseSpec({ runtime: "cursor", workspaceRoot: ws, binary: cursorFake, env: { CAPTURE_PATH: cursorCapture, FAKE_FAIL: "1" } }),
+    );
+    assert.equal(cursorFail.exitCode, 1);
+    assert.equal(JSON.parse(readFileSync(cursorCapture, "utf8")).mcpServers["agent-deck"].env.AGENT_DECK_RUN_TOKEN, DECK.runToken);
+    assert.ok(!existsSync(join(ws, ".cursor", "mcp.json")), "created cursor config removed after failed run");
+    assert.ok(!existsSync(join(ws, ".cursor")), "created .cursor dir removed after failed run");
+
+    const museCapture = join(tmp, "muse-capture.json");
+    const priorMuseSettings = `${JSON.stringify({ mcpServers: { keep: { url: "https://keep.example.test/" } } }, null, 2)}\n`;
+    mkdirSync(join(ws, ".muse"), { recursive: true });
+    writeFileSync(join(ws, ".muse", "settings.json"), priorMuseSettings);
+    const museAdapter = createLaunchAdapter("muse", { parentEnv: PARENT_ENV });
+    const museRun = await museAdapter.run(
+      baseSpec({ runtime: "muse", workspaceRoot: ws, cwd: cwdOverride, binary: museFake, resumeId: undefined, pins: {}, env: { CAPTURE_PATH: museCapture } }),
+    );
+    assert.equal(museRun.exitCode, 0);
+    const duringMuse = JSON.parse(readFileSync(museCapture, "utf8"));
+    assert.equal(duringMuse.mcpServers["agent-deck"].env.AGENT_DECK_RUN_TOKEN, DECK.runToken, "muse servers registered in workspace during run");
+    assert.deepEqual(duringMuse.mcpServers.keep, { url: "https://keep.example.test/" });
+    assert.equal(readFileSync(join(ws, ".muse", "settings.json"), "utf8"), priorMuseSettings, "prior muse settings restored");
+    assert.ok(!existsSync(join(cwdOverride, ".muse")), "nothing written under the spawn cwd override");
+
+    let museRegisterError = null;
+    try {
+      await museAdapter.run(baseSpec({ runtime: "muse", workspaceRoot: ws, binary: museFake, resumeId: undefined, pins: {}, env: { FAKE_FAIL_MCP: "1" } }));
+    } catch (error) {
+      museRegisterError = error;
+    }
+    assert.ok(museRegisterError instanceof Error, "muse registration failure rejects");
+    assert.match(museRegisterError.message, /exit|failed/i);
+    // execFile embeds the full command line (add-json carries the run
+    // token): the rejected error must be redacted before propagation.
+    assert.ok(!museRegisterError.message.includes(DECK.runToken), "run token absent from registration error message");
+    assert.ok(!String(museRegisterError.cmd ?? "").includes(DECK.runToken), "run token absent from registration error cmd");
+    assert.ok(!String(museRegisterError.stdout ?? "").includes(DECK.runToken), "run token absent from registration error stdout");
+    assert.ok(!String(museRegisterError.stderr ?? "").includes(DECK.runToken), "run token absent from registration error stderr");
+    assert.equal(readFileSync(join(ws, ".muse", "settings.json"), "utf8"), priorMuseSettings, "muse settings restored when registration fails");
+
+    rmSync(join(ws, ".muse"), { recursive: true, force: true });
+    const museFail = await museAdapter.run(
+      baseSpec({ runtime: "muse", mode: "readonly", workspaceRoot: ws, binary: museFake, resumeId: undefined, pins: {}, env: { CAPTURE_PATH: museCapture, FAKE_FAIL: "1" } }),
+    );
+    assert.equal(museFail.exitCode, 1);
+    assert.equal(JSON.parse(readFileSync(museCapture, "utf8")).mcpServers["agent-deck"].env.AGENT_DECK_RUN_TOKEN, DECK.runToken);
+    assert.ok(!existsSync(join(ws, ".muse")), "created .muse dir removed after failed readonly run");
+
+    // Concurrent launches for one workspace are serialized across the
+    // whole snapshot/materialize/run/restore region: run B must never
+    // snapshot run A's merged config (token A) and restore it last.
+    // A finishes first (shorter delay); without serialization B would
+    // restore its snapshot containing token A, permanently contaminating
+    // the prior config below.
+    mkdirSync(join(ws, ".cursor"), { recursive: true });
+    writeFileSync(join(ws, ".cursor", "mcp.json"), priorCursorConfig);
+    const cursorCaptureA = join(tmp, "cursor-capture-a.json");
+    const cursorCaptureB = join(tmp, "cursor-capture-b.json");
+    const [cursorRunA, cursorRunB] = await Promise.all([
+      cursorAdapter.run(
+        baseSpec({
+          runtime: "cursor",
+          workspaceRoot: ws,
+          binary: cursorFake,
+          deck: { ...DECK, runToken: "run-token-A" },
+          env: { CAPTURE_PATH: cursorCaptureA, FAKE_DELAY_MS: "40" },
+        }),
+      ),
+      cursorAdapter.run(
+        baseSpec({
+          runtime: "cursor",
+          workspaceRoot: ws,
+          binary: cursorFake,
+          deck: { ...DECK, runToken: "run-token-B" },
+          env: { CAPTURE_PATH: cursorCaptureB, FAKE_DELAY_MS: "120" },
+        }),
+      ),
+    ]);
+    assert.equal(cursorRunA.exitCode, 0);
+    assert.equal(cursorRunB.exitCode, 0);
+    assert.equal(JSON.parse(readFileSync(cursorCaptureA, "utf8")).mcpServers["agent-deck"].env.AGENT_DECK_RUN_TOKEN, "run-token-A", "run A saw its own token");
+    assert.equal(JSON.parse(readFileSync(cursorCaptureB, "utf8")).mcpServers["agent-deck"].env.AGENT_DECK_RUN_TOKEN, "run-token-B", "run B saw its own token");
+    assert.equal(readFileSync(join(ws, ".cursor", "mcp.json"), "utf8"), priorCursorConfig, "concurrent launches restore prior config byte-for-byte (no token contamination)");
+
+    // Restoration is verified, never silently best-effort. A child that
+    // replaces the touched config path with a directory heals back to
+    // the snapshot; a child that locks the config read-only makes the
+    // launch reject with a redacted MCP_RESTORE_FAILED instead of
+    // resolving while the run token remains in the repository config.
+    const cursorReplaceFake = join(tmp, "fake-cursor-replace.mjs");
+    writeFileSync(cursorReplaceFake, [
+      "#!/usr/bin/env node",
+      'import { mkdirSync, rmSync, writeFileSync } from "node:fs";',
+      'import { join } from "node:path";',
+      "const argv = process.argv.slice(2);",
+      'const wsDir = argv[argv.indexOf("--workspace") + 1];',
+      'const cfg = join(wsDir, ".cursor", "mcp.json");',
+      'rmSync(cfg, { recursive: true, force: true });',
+      'mkdirSync(cfg, { recursive: true });',
+      'writeFileSync(join(cfg, "nested.txt"), "child was here\\n");',
+      'console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "chat-fake-1" }));',
+      'console.log(JSON.stringify({ type: "result", subtype: "success", result: "Done.", session_id: "chat-fake-1" }));',
+      "",
+    ].join("\n"));
+    chmodSync(cursorReplaceFake, 0o755);
+    const replaceRun = await cursorAdapter.run(baseSpec({ runtime: "cursor", workspaceRoot: ws, binary: cursorReplaceFake }));
+    assert.equal(replaceRun.exitCode, 0);
+    assert.equal(readFileSync(join(ws, ".cursor", "mcp.json"), "utf8"), priorCursorConfig, "directory-replaced config healed to prior bytes");
+    assert.ok(!readFileSync(join(ws, ".cursor", "mcp.json"), "utf8").includes(DECK.runToken), "run token absent after healed restore");
+
+    const cursorLockFake = join(tmp, "fake-cursor-lock.mjs");
+    writeFileSync(cursorLockFake, [
+      "#!/usr/bin/env node",
+      'import { chmodSync } from "node:fs";',
+      'import { join } from "node:path";',
+      "const argv = process.argv.slice(2);",
+      'const wsDir = argv[argv.indexOf("--workspace") + 1];',
+      'chmodSync(join(wsDir, ".cursor", "mcp.json"), 0o444);',
+      'chmodSync(join(wsDir, ".cursor"), 0o555);',
+      'console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "chat-fake-1" }));',
+      'console.log(JSON.stringify({ type: "result", subtype: "success", result: "Done.", session_id: "chat-fake-1" }));',
+      "",
+    ].join("\n"));
+    chmodSync(cursorLockFake, 0o755);
+    const lockDir = join(ws, ".cursor");
+    const lockCfg = join(lockDir, "mcp.json");
+    let restoreFailure = null;
+    try {
+      await cursorAdapter.run(baseSpec({ runtime: "cursor", workspaceRoot: ws, binary: cursorLockFake }));
+    } catch (error) {
+      restoreFailure = error;
+    } finally {
+      chmodSync(lockDir, 0o755);
+      if (existsSync(lockCfg)) chmodSync(lockCfg, 0o644);
+    }
+    assert.ok(restoreFailure instanceof LaunchAdapterError, "failed restoration rejects instead of resolving as success");
+    assert.equal(restoreFailure.code, "MCP_RESTORE_FAILED");
+    assert.match(restoreFailure.message, /restoration failed/i);
+    assert.ok(!restoreFailure.message.includes(DECK.runToken), "run token absent from restoration error");
+    assert.ok(!String(restoreFailure.cause?.message ?? "").includes(DECK.runToken), "run token absent from restoration cause");
+    // The token-bearing file is still on disk under the lock — exactly
+    // what used to leak silently — so the rejection is the proof the
+    // token cannot be left behind without the caller knowing.
+    assert.ok(readFileSync(lockCfg, "utf8").includes(DECK.runToken), "locked token config remains, loudly reported");
+    writeFileSync(lockCfg, priorCursorConfig);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

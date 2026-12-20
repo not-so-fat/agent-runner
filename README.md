@@ -15,7 +15,7 @@ requires SQLite).
 | `@not-so-fat/agent-runner/protocol` | Versioned wire protocol (`PROTOCOL_VERSION`, message types, validation). Side-effect free: loading it starts no service. |
 | `@not-so-fat/agent-runner/dispatcher` | In-memory job dispatcher with an injectable clock. |
 | `@not-so-fat/agent-runner/node` | Worker node descriptor, hello/heartbeat messages, explicit start/stop. |
-| `@not-so-fat/agent-runner/adapters` | Adapter registry plus an in-memory adapter double. |
+| `@not-so-fat/agent-runner/adapters` | Adapter registry, an in-memory adapter double, and the unified Claude/Codex/Cursor/Muse launch adapters. |
 | `@not-so-fat/agent-runner/client` | Request/response client over an injected transport. |
 | `@not-so-fat/agent-runner/jobs` | Durable SQLite job queue / loopback dispatcher: authenticated submit/status/list/wait/cancel/resume, idempotent by owner/key, fenced claim/terminal hooks. |
 
@@ -93,6 +93,62 @@ plus direct async methods: `submit`, `status`, `list`, `wait`, `cancel`,
 Focused evidence: `node --test test/jobs.test.mjs` (three deterministic
 cases on doubles and virtual time).
 
+## Launch adapters
+
+One adapter interface covers all four agent CLIs. `createLaunchAdapter(runtime)`
+returns an adapter with pure `buildLaunch(spec)` / `parseLine(line)` helpers
+and a registry-compatible `send(message)` / `run(spec)` that executes through
+an injectable spawner (the real child-process spawner by default):
+
+```js
+import { createLaunchAdapter } from "@not-so-fat/agent-runner/adapters";
+
+const adapter = createLaunchAdapter("codex");
+const spec = {
+  prompt: "Fix the fixture.",
+  mode: "edit",                    // "readonly" | "edit"
+  model: "gpt-fixture",
+  resumeId: "thread-1",            // optional
+  scratchDir: "/tmp/scratch",      // optional; bound as TMPDIR / --add-dir
+  pins: { effort: "high" },        // optional per-runtime pins
+  deck: { url: "https://deck.example.test", deckId: "deck-1", runToken: "..." },
+  grantRef: "grant-ref-1",         // scoped grant for playbook access
+  workspaceRoot: "/workspaces/x",
+  extraMcpServers: [{ name: "agent-deck", command: "/usr/bin/deck-mcp" }],
+};
+const plan = adapter.buildLaunch(spec);
+const { events, exitCode, sessionId } = await adapter.run(spec);
+```
+
+A spec preserves model, resume ID, sandbox (`read-only` / `workspace-write` /
+`danger-full-access`, derived from mode when omitted), scratch, pins, extra
+MCP servers and the Deck URL/workspace/run-token binding for every runtime.
+`buildLaunchPlan(spec)` is pure and throws `LaunchAdapterError` before any
+spawn on an unsupported combination — readonly with a writable sandbox,
+Codex `exec resume` with a sandbox/scratch/profile override or a readonly
+resume (the resumed session's sandbox is inherited), a non-UUID Muse resume
+ID, Claude `danger-full-access` (no sandbox equivalent), Cursor effort pins,
+Codex MCP headers, unknown fields/pins, and secret-shaped env requests.
+
+Native streams normalize to one event shape
+(`{ runtime, kind, text?, sessionId?, toolName?, exitCode?, subtype? }`) via
+`parseRuntimeLine` or the chunk-safe `createEventParser`.
+
+The child environment is constructed explicitly: only allowlisted parent
+variables, the runtime's own provider-auth variables, validated `spec.env`
+additions, the scratch `TMPDIR`, and the Deck binding (`AGENT_DECK_URL`,
+`AGENT_DECK_ID`, `AGENT_DECK_WORKSPACE_ROOT`, `AGENT_DECK_RUN_TOKEN`,
+`AGENT_RUN_GRANT_REF`) reach the child. Daemon/dealer secrets in the parent
+environment never appear in the child env, argv, MCP config, events or logs;
+event text is scrubbed of denied parent values and the run token. MCP config
+is canonical (`{ mcpServers }`) on the plan for every runtime: Claude takes
+`--mcp-config`, Codex takes `-c mcp_servers.*` overrides, Cursor materializes
+`.cursor/mcp.json` under the launched workspace, and Muse applies
+`muse mcp add-json --project` from the workspace. The real spawner snapshots
+the touched project files before registering and restores them afterwards
+(success or failure alike), so launch MCP setup — run token included — never
+persists in the repository and a readonly run leaves the tree untouched.
+
 ## Local development
 
 No install step is needed (zero dependencies); the committed
@@ -102,6 +158,7 @@ No install step is needed (zero dependencies); the committed
 node --test test/package.test.mjs   # focused packaging checks
 node --test test/protocol.test.mjs  # v1 contract / golden-vector checks
 node --test test/jobs.test.mjs      # durable fenced job queue checks
+node --test test/adapters.test.mjs  # launch-adapter snapshot / boundary checks
 ```
 
 ## Pack and install locally (offline)

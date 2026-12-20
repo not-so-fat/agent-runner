@@ -1,7 +1,20 @@
-// Transport/executor adapter registry plus an in-memory test double.
+// Transport/executor adapter registry, an in-memory test double, and the
+// unified Claude / Codex / Cursor / Muse launch adapters.
 //
 // An adapter is any object providing `send(message)`. The registry only
 // stores and looks up adapters; it performs no I/O itself.
+//
+// Launch adapters sit behind that same registry interface: each runtime
+// adapter provides `send(message)` (building a launch plan from the
+// message payload and running it through an injectable spawner) plus the
+// pure `buildLaunch(spec)` / `parseLine(line)` pair. Building a plan is
+// side-effect free and throws LaunchAdapterError before any spawn on an
+// unsupported combination, so a bad spec can never reach a child process.
+
+import { spawn, execFile } from "node:child_process";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { JOB_MODES } from "./protocol.js";
 
 export class AdapterRegistry {
   #adapters = new Map();
@@ -78,4 +91,1399 @@ export function createMemoryAdapter(name = "memory") {
       listener = null;
     },
   };
+}
+
+// ---------------------------------------------------------------------------
+// Launch adapters: Claude, Codex, Cursor and Muse behind one interface.
+//
+// A launch spec names the preserved Deck client fields:
+//   runtime      "claude" | "codex" | "cursor" | "muse"
+//   prompt       non-empty prompt text (final argv element)
+//   mode         "readonly" | "edit" (default "readonly")
+//   model        optional model id, preserved verbatim per runtime
+//   resumeId     optional session/thread/chat id to resume
+//   sandbox      "read-only" | "workspace-write" | "danger-full-access";
+//                derived from mode when omitted. Readonly requires
+//                "read-only"; edit requires "workspace-write" or
+//                "danger-full-access" — a contradiction fails before spawn.
+//   scratchDir   optional scratch directory; bound as TMPDIR and, where the
+//                runtime has an extra-writable-dir flag, as --add-dir
+//   pins         { effort?, profile? } pinned per runtime (see matrix below)
+//   extraMcpServers  [{ name, command?, args?, url?, headers?, env? }]
+//   deck         { url, deckId?, runToken?, mcpServerName? } Deck binding
+//   grantRef     opaque scoped-grant reference for playbook access
+//   workspaceRoot required workspace path (spawn cwd unless cwd is given)
+//   cwd          optional spawn cwd override
+//   binary       optional executable override (single token, no whitespace)
+//   env          optional explicit child-env additions (validated)
+//
+// Child environment is constructed explicitly, never inherited wholesale:
+// only an allowlist of parent variables (PATH/HOME/…) and each runtime's
+// own provider-auth variables are copied, plus the Deck binding variables
+// AGENT_DECK_URL, AGENT_DECK_ID, AGENT_DECK_WORKSPACE_ROOT,
+// AGENT_DECK_RUN_TOKEN and AGENT_RUN_GRANT_REF taken from the spec.
+// Daemon/dealer secrets in the parent environment (any *SECRET*, *LINEAR*,
+// *PASSWORD*, *_TOKEN*, *_API_KEY* not on the runtime auth allowlist, …)
+// are never copied into the child env, MCP config, argv or events.
+// ---------------------------------------------------------------------------
+
+export const LAUNCH_RUNTIMES = Object.freeze(["claude", "codex", "cursor", "muse"]);
+export const SANDBOX_MODES = Object.freeze([
+  "read-only",
+  "workspace-write",
+  "danger-full-access",
+]);
+
+export class LaunchAdapterError extends Error {
+  constructor(message, code = "UNSUPPORTED") {
+    super(message);
+    this.name = "LaunchAdapterError";
+    this.code = code;
+  }
+}
+
+const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+const isNonEmptyString = (v) => typeof v === "string" && v.length > 0;
+const fail = (errors) => {
+  throw new LaunchAdapterError(errors.join("; "));
+};
+
+function deepFreeze(value) {
+  if (value && typeof value === "object") {
+    for (const child of Object.values(value)) deepFreeze(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+// Per-runtime facts, grounded in each CLI's own --help:
+// - binary: the non-interactive entry point (`codex exec`, `muse exec`,
+//   `claude --print`, `cursor-agent --print`).
+// - authEnv: the runtime's own provider credential variables. These are
+//   the only secret-shaped parent variables ever copied to the child.
+// - efforts: valid pins.effort values; null means the CLI has no effort
+//   flag (Cursor takes effort inside the model string instead).
+// - profile: whether pins.profile maps to a native flag.
+const RUNTIME_INFO = Object.freeze({
+  claude: {
+    binary: "claude",
+    authEnv: ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
+    efforts: ["low", "medium", "high", "xhigh", "max"],
+    profile: false,
+  },
+  codex: {
+    binary: "codex",
+    authEnv: ["OPENAI_API_KEY", "CODEX_HOME"],
+    efforts: ["minimal", "low", "medium", "high", "xhigh"],
+    profile: true,
+  },
+  cursor: {
+    binary: "cursor-agent",
+    authEnv: ["CURSOR_API_KEY", "CURSOR_API_KEY_FILE"],
+    efforts: null,
+    profile: false,
+  },
+  muse: {
+    binary: "muse",
+    authEnv: [],
+    efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
+    profile: true,
+  },
+});
+
+// Parent variables safe to copy into every child, plus runtime auth above.
+const BASE_ENV_ALLOWLIST = ["PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "SHELL"];
+
+// Secret-shaped names are denied everywhere except the explicit allowlists
+// applied by name in buildChildEnv. The Deck binding names are set by the
+// builder itself from the spec, never copied from the parent environment.
+const DENIED_ENV_RE = /(SECRET|PASSWORD|PASSWD|PRIVATE_?KEY|LINEAR|DAEMON|DEALER|CREDENTIAL|AUTHORIZATION|API_?KEY|_TOKEN$|TOKEN$)/i;
+const RESERVED_ENV_KEYS = new Set([
+  "AGENT_DECK_URL",
+  "AGENT_DECK_ID",
+  "AGENT_DECK_WORKSPACE_ROOT",
+  "AGENT_DECK_RUN_TOKEN",
+  "AGENT_RUN_GRANT_REF",
+  "TMPDIR",
+]);
+
+/** Replace every occurrence of each secret value in `text` with [REDACTED]. */
+export function redactSecrets(text, values = []) {
+  let out = String(text);
+  for (const value of values) {
+    if (isNonEmptyString(value)) out = out.split(value).join("[REDACTED]");
+  }
+  return out;
+}
+
+/** Secret values present in a parent env that must never reach a child. */
+function deniedParentValues(runtime, parentEnv) {
+  const allowed = new Set([
+    ...BASE_ENV_ALLOWLIST,
+    ...RUNTIME_INFO[runtime].authEnv,
+    ...RESERVED_ENV_KEYS,
+  ]);
+  const values = [];
+  for (const [key, value] of Object.entries(parentEnv ?? {})) {
+    if (allowed.has(key)) continue;
+    if (DENIED_ENV_RE.test(key) && isNonEmptyString(value)) values.push(value);
+  }
+  return values;
+}
+
+function assertNoDeniedValues(label, text, deniedValues) {
+  for (const value of deniedValues) {
+    if (typeof text === "string" && text.includes(value)) {
+      fail([`${label} must not embed a parent-environment secret value`]);
+    }
+  }
+}
+
+/**
+ * Construct the explicit child environment for a launch. Only allowlisted
+ * parent variables, the runtime's own auth variables, validated spec.env
+ * additions, the scratch TMPDIR and the Deck binding are present.
+ */
+export function buildChildEnv(runtime, spec, parentEnv = process.env) {
+  if (!RUNTIME_INFO[runtime]) fail([`unsupported runtime: ${JSON.stringify(runtime ?? null)}`]);
+  const env = {};
+  for (const key of [...BASE_ENV_ALLOWLIST, ...RUNTIME_INFO[runtime].authEnv]) {
+    if (isNonEmptyString(parentEnv?.[key])) env[key] = parentEnv[key];
+  }
+  for (const [key, value] of Object.entries(spec?.env ?? {})) {
+    if (RESERVED_ENV_KEYS.has(key)) fail([`env.${key} is reserved for the launch binding`]);
+    if (DENIED_ENV_RE.test(key)) fail([`env.${key} is a secret-shaped name and must not be set explicitly`]);
+    if (typeof value !== "string") fail([`env.${key} must be a string`]);
+    env[key] = value;
+  }
+  if (isNonEmptyString(spec?.scratchDir)) env.TMPDIR = spec.scratchDir;
+  if (isNonEmptyString(spec?.workspaceRoot)) env.AGENT_DECK_WORKSPACE_ROOT = spec.workspaceRoot;
+  const deck = spec?.deck ?? {};
+  if (isNonEmptyString(deck.url)) env.AGENT_DECK_URL = deck.url;
+  const deckId = deck.deckId ?? spec?.deckId;
+  if (isNonEmptyString(deckId)) env.AGENT_DECK_ID = deckId;
+  if (isNonEmptyString(deck.runToken)) env.AGENT_DECK_RUN_TOKEN = deck.runToken;
+  if (isNonEmptyString(spec?.grantRef)) env.AGENT_RUN_GRANT_REF = spec.grantRef;
+  return env;
+}
+
+// -- launch spec validation / normalization ----------------------------------
+
+const SPEC_KEYS = new Set([
+  "runtime", "prompt", "mode", "model", "resumeId", "resumeAffinity", "sandbox",
+  "scratchDir", "pins", "extraMcpServers", "deck", "deckId", "grantRef",
+  "workspaceRoot", "cwd", "binary", "env",
+]);
+const PIN_KEYS = new Set(["effort", "profile"]);
+const MCP_SERVER_KEYS = new Set(["name", "command", "args", "url", "headers", "env"]);
+const MCP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const TOML_BARE_KEY_RE = /^[A-Za-z0-9_-]+$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function checkHttpUrl(value, label) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    fail([`${label} must be a valid http(s) URL`]);
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    fail([`${label} must be a valid http(s) URL`]);
+  }
+  return value;
+}
+
+function normalizeMcpServers(spec, runtime, parentEnv, bindingEnv, deniedValues) {
+  const raw = spec.extraMcpServers ?? [];
+  if (!Array.isArray(raw)) fail(["extraMcpServers must be an array"]);
+  const deckServerName = spec.deck?.mcpServerName ?? "agent-deck";
+  const seen = new Set();
+  return raw.map((server, index) => {
+    const label = `extraMcpServers[${index}]`;
+    if (!isObject(server)) fail([`${label} must be an object`]);
+    for (const key of Object.keys(server)) {
+      if (!MCP_SERVER_KEYS.has(key)) fail([`${label}.${key} is not a supported MCP server field`]);
+    }
+    if (!isNonEmptyString(server.name) || !MCP_NAME_RE.test(server.name)) {
+      fail([`${label}.name must match ${MCP_NAME_RE}`]);
+    }
+    if (seen.has(server.name)) fail([`${label}.name duplicates MCP server ${server.name}`]);
+    seen.add(server.name);
+    const hasCommand = server.command !== undefined;
+    const hasUrl = server.url !== undefined;
+    if (hasCommand === hasUrl) fail([`${label} must set exactly one of command or url`]);
+
+    const env = {};
+    for (const [key, value] of Object.entries(server.env ?? {})) {
+      if (!ENV_NAME_RE.test(key)) fail([`${label}.env.${key} is not a valid environment name`]);
+      if (DENIED_ENV_RE.test(key)) fail([`${label}.env.${key} is a secret-shaped name and must not be set explicitly`]);
+      if (typeof value !== "string") fail([`${label}.env.${key} must be a string`]);
+      const ref = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(value);
+      if (ref) {
+        const name = ref[1];
+        if (name in bindingEnv) {
+          env[key] = bindingEnv[name];
+        } else if (
+          [...BASE_ENV_ALLOWLIST, ...RUNTIME_INFO[runtime].authEnv].includes(name) &&
+          isNonEmptyString(parentEnv?.[name])
+        ) {
+          env[key] = parentEnv[name];
+        } else {
+          fail([`${label}.env.${key} references ${name}, which is not an allowlisted variable`]);
+        }
+      } else {
+        assertNoDeniedValues(`${label}.env.${key}`, value, deniedValues);
+        env[key] = value;
+      }
+    }
+    if (server.name === deckServerName) Object.assign(env, bindingEnv);
+
+    const normalized = { name: server.name };
+    if (hasCommand) {
+      if (!isNonEmptyString(server.command) || /\s/.test(server.command)) {
+        fail([`${label}.command must be a single executable token without whitespace`]);
+      }
+      if (server.args !== undefined && (!Array.isArray(server.args) || server.args.some((a) => typeof a !== "string"))) {
+        fail([`${label}.args must be an array of strings`]);
+      }
+      normalized.command = server.command;
+      normalized.args = [...(server.args ?? [])];
+    } else {
+      checkHttpUrl(server.url, `${label}.url`);
+      normalized.url = server.url;
+    }
+    if (server.headers !== undefined) {
+      if (!isObject(server.headers)) fail([`${label}.headers must be an object`]);
+      if (runtime === "codex") fail([`${label}.headers is unsupported for codex (no per-invocation header flag)`]);
+      normalized.headers = {};
+      for (const [key, value] of Object.entries(server.headers)) {
+        if (typeof value !== "string") fail([`${label}.headers.${key} must be a string`]);
+        assertNoDeniedValues(`${label}.headers.${key}`, value, deniedValues);
+        normalized.headers[key] = value;
+      }
+    }
+    if (Object.keys(env).length > 0) {
+      if (runtime === "codex") {
+        for (const key of Object.keys(env)) {
+          if (!TOML_BARE_KEY_RE.test(key)) fail([`${label}.env.${key} is not a valid codex config key`]);
+        }
+      }
+      normalized.env = env;
+    }
+    return normalized;
+  });
+}
+
+function normalizeSpec(spec, parentEnv) {
+  if (!isObject(spec)) fail(["launch spec must be an object"]);
+  for (const key of Object.keys(spec)) {
+    if (!SPEC_KEYS.has(key)) fail([`unsupported launch spec field: ${key}`]);
+  }
+  const runtime = spec.runtime;
+  if (!RUNTIME_INFO[runtime]) {
+    fail([`unsupported runtime: ${JSON.stringify(runtime ?? null)} (expected one of ${LAUNCH_RUNTIMES.join(", ")})`]);
+  }
+  if (!isNonEmptyString(spec.prompt)) fail(["prompt must be a non-empty string"]);
+  const mode = spec.mode ?? "readonly";
+  if (!JOB_MODES.includes(mode)) fail([`mode must be one of ${JOB_MODES.join(", ")}`]);
+  if (!isNonEmptyString(spec.workspaceRoot)) fail(["workspaceRoot must be a non-empty string"]);
+  if (spec.cwd !== undefined && !isNonEmptyString(spec.cwd)) fail(["cwd must be a non-empty string when present"]);
+  if (spec.model !== undefined && !isNonEmptyString(spec.model)) fail(["model must be a non-empty string when present"]);
+  if (spec.scratchDir !== undefined && !isNonEmptyString(spec.scratchDir)) fail(["scratchDir must be a non-empty string when present"]);
+  if (spec.binary !== undefined && (!isNonEmptyString(spec.binary) || /\s/.test(spec.binary))) {
+    fail(["binary must be a single executable token without whitespace"]);
+  }
+  if (spec.deckId !== undefined && !isNonEmptyString(spec.deckId)) fail(["deckId must be a non-empty string when present"]);
+  if (spec.grantRef !== undefined && !isNonEmptyString(spec.grantRef)) fail(["grantRef must be a non-empty string when present"]);
+
+  const resumeId = spec.resumeId ?? spec.resumeAffinity ?? null;
+  if (resumeId !== null && !isNonEmptyString(resumeId)) fail(["resumeId must be a non-empty string when present"]);
+
+  const sandboxExplicit = spec.sandbox !== undefined;
+  const sandbox = spec.sandbox ?? (mode === "readonly" ? "read-only" : "workspace-write");
+  if (!SANDBOX_MODES.includes(sandbox)) fail([`sandbox must be one of ${SANDBOX_MODES.join(", ")}`]);
+  if (mode === "readonly" && sandbox !== "read-only") {
+    fail([`readonly mode requires sandbox read-only, got ${sandbox}`]);
+  }
+  if (mode === "edit" && sandbox === "read-only") {
+    fail(["edit mode requires sandbox workspace-write or danger-full-access, got read-only"]);
+  }
+  if (runtime === "claude" && sandbox === "danger-full-access") {
+    fail(["claude has no danger-full-access sandbox equivalent (--dangerously-skip-permissions is a permission bypass, not a sandbox)"]);
+  }
+  if (runtime === "muse" && resumeId !== null && !UUID_RE.test(resumeId)) {
+    fail(["muse resumeId must be a session UUID (muse exec --session-id takes a UUID)"]);
+  }
+  if (runtime === "codex" && resumeId !== null) {
+    if (mode === "readonly") fail(["codex exec resume cannot enforce a read-only sandbox (it inherits the resumed session sandbox); a readonly resume is unsupported"]);
+    if (sandboxExplicit) fail(["codex exec resume inherits the sandbox of the resumed session; an explicit sandbox override is unsupported"]);
+    if (spec.scratchDir !== undefined) fail(["codex exec resume has no --add-dir; scratchDir is unsupported with a resumed session"]);
+  }
+
+  const pins = spec.pins ?? {};
+  if (!isObject(pins)) fail(["pins must be an object"]);
+  for (const key of Object.keys(pins)) {
+    if (!PIN_KEYS.has(key)) fail([`unsupported pin: ${key}`]);
+  }
+  if (pins.effort !== undefined && !isNonEmptyString(pins.effort)) fail(["pins.effort must be a non-empty string when present"]);
+  if (pins.profile !== undefined && !isNonEmptyString(pins.profile)) fail(["pins.profile must be a non-empty string when present"]);
+  const info = RUNTIME_INFO[runtime];
+  if (pins.effort !== undefined) {
+    if (info.efforts === null) fail([`${runtime} has no effort flag; pins.effort is unsupported (encode effort in the model string)`]);
+    if (!info.efforts.includes(pins.effort)) fail([`pins.effort ${pins.effort} is not valid for ${runtime} (expected one of ${info.efforts.join(", ")})`]);
+  }
+  if (pins.profile !== undefined && !info.profile) fail([`${runtime} has no profile flag; pins.profile is unsupported`]);
+  if (runtime === "codex" && resumeId !== null && pins.profile !== undefined) {
+    fail(["codex exec resume has no --profile flag; pins.profile is unsupported with a resumed session"]);
+  }
+
+  const deck = spec.deck ?? null;
+  if (deck !== null) {
+    if (!isObject(deck)) fail(["deck must be an object"]);
+    for (const key of Object.keys(deck)) {
+      if (!["url", "deckId", "runToken", "mcpServerName"].includes(key)) fail([`unsupported deck field: ${key}`]);
+    }
+    if (!isNonEmptyString(deck.url)) fail(["deck.url must be a non-empty string when deck binding is present"]);
+    checkHttpUrl(deck.url, "deck.url");
+    if (deck.deckId !== undefined && !isNonEmptyString(deck.deckId)) fail(["deck.deckId must be a non-empty string when present"]);
+    if (deck.runToken !== undefined && !isNonEmptyString(deck.runToken)) fail(["deck.runToken must be a non-empty string when present"]);
+    if (deck.mcpServerName !== undefined && !MCP_NAME_RE.test(deck.mcpServerName ?? "")) {
+      fail([`deck.mcpServerName must match ${MCP_NAME_RE}`]);
+    }
+  }
+  const resolvedDeckId = deck?.deckId ?? spec.deckId ?? null;
+
+  const deniedValues = deniedParentValues(runtime, parentEnv);
+  if (spec.env !== undefined) {
+    if (!isObject(spec.env)) fail(["env must be an object"]);
+    for (const [key, value] of Object.entries(spec.env)) {
+      if (RESERVED_ENV_KEYS.has(key)) fail([`env.${key} is reserved for the launch binding`]);
+      if (!ENV_NAME_RE.test(key)) fail([`env.${key} is not a valid environment name`]);
+      if (DENIED_ENV_RE.test(key)) fail([`env.${key} is a secret-shaped name and must not be set explicitly`]);
+      if (typeof value !== "string") fail([`env.${key} must be a string`]);
+      assertNoDeniedValues(`env.${key}`, value, deniedValues);
+    }
+  }
+
+  const bindingEnv = { AGENT_DECK_WORKSPACE_ROOT: spec.workspaceRoot };
+  if (deck?.url) bindingEnv.AGENT_DECK_URL = deck.url;
+  if (resolvedDeckId) bindingEnv.AGENT_DECK_ID = resolvedDeckId;
+  if (deck?.runToken) bindingEnv.AGENT_DECK_RUN_TOKEN = deck.runToken;
+  if (spec.grantRef) bindingEnv.AGENT_RUN_GRANT_REF = spec.grantRef;
+
+  const extraMcpServers = normalizeMcpServers(spec, runtime, parentEnv, bindingEnv, deniedValues);
+
+  return {
+    runtime,
+    prompt: spec.prompt,
+    mode,
+    model: spec.model ?? null,
+    resumeId,
+    sandbox,
+    sandboxExplicit,
+    scratchDir: spec.scratchDir ?? null,
+    pins: { effort: pins.effort ?? null, profile: pins.profile ?? null },
+    deck: {
+      url: deck?.url ?? null,
+      deckId: resolvedDeckId,
+      runToken: deck?.runToken ?? null,
+      mcpServerName: deck?.mcpServerName ?? "agent-deck",
+    },
+    grantRef: spec.grantRef ?? null,
+    workspaceRoot: spec.workspaceRoot,
+    cwd: spec.cwd ?? spec.workspaceRoot,
+    binary: spec.binary ?? info.binary,
+    env: spec.env ?? {},
+    extraMcpServers,
+    bindingEnv,
+    deniedValues,
+  };
+}
+
+/** Non-throwing spec validation: `{ ok, errors }` in the protocol style. */
+export function validateLaunchSpec(spec, { parentEnv = process.env } = {}) {
+  try {
+    normalizeSpec(spec, parentEnv);
+    return { ok: true, errors: [] };
+  } catch (error) {
+    return { ok: false, errors: [error instanceof Error ? error.message : String(error)] };
+  }
+}
+
+// -- per-runtime argv builders -------------------------------------------------
+//
+// Flag choices follow each CLI's --help. Readonly never emits an
+// edit-enabling flag: no --dangerously-skip-permissions / bypassPermissions
+// (Claude), no workspace-write/danger sandbox (Codex), no --force/--yolo
+// (Cursor), no --yolo/--disable-sandbox/--disable-approval (Muse).
+
+function canonicalMcpServer(server) {
+  if (server.command !== undefined) {
+    const out = { command: server.command };
+    if (server.args?.length) out.args = [...server.args];
+    if (server.env && Object.keys(server.env).length) out.env = { ...server.env };
+    return out;
+  }
+  const out = { url: server.url };
+  if (server.headers && Object.keys(server.headers).length) out.headers = { ...server.headers };
+  return out;
+}
+
+function mcpConfigOf(servers) {
+  if (servers.length === 0) return null;
+  return { mcpServers: Object.fromEntries(servers.map((s) => [s.name, canonicalMcpServer(s)])) };
+}
+
+const tomlString = (value) => JSON.stringify(value);
+
+function codexMcpArgs(servers) {
+  const args = [];
+  for (const server of servers) {
+    const base = `mcp_servers.${server.name}`;
+    if (server.command !== undefined) {
+      args.push("-c", `${base}.command=${tomlString(server.command)}`);
+      if (server.args?.length) args.push("-c", `${base}.args=${JSON.stringify(server.args)}`);
+      for (const key of Object.keys(server.env ?? {}).sort()) {
+        args.push("-c", `${base}.env.${key}=${tomlString(server.env[key])}`);
+      }
+    } else {
+      args.push("-c", `${base}.url=${tomlString(server.url)}`);
+    }
+  }
+  return args;
+}
+
+function claudeMcpConfig(servers) {
+  const native = {};
+  for (const server of servers) {
+    native[server.name] =
+      server.command !== undefined
+        ? canonicalMcpServer(server)
+        : { type: "http", ...canonicalMcpServer(server) };
+  }
+  return { mcpServers: native };
+}
+
+function argsForClaude(n) {
+  const args = ["--print", "--output-format", "stream-json", "--verbose"];
+  if (n.model) args.push("--model", n.model);
+  if (n.resumeId) args.push("--resume", n.resumeId);
+  if (n.pins.effort) args.push("--effort", n.pins.effort);
+  if (n.mode === "readonly") {
+    args.push("--permission-mode", "plan", "--disallowedTools", "Edit,Write,NotebookEdit");
+  } else {
+    args.push("--permission-mode", "acceptEdits");
+  }
+  if (n.scratchDir) args.push(`--add-dir=${n.scratchDir}`);
+  if (n.extraMcpServers.length) {
+    args.push(`--mcp-config=${JSON.stringify(claudeMcpConfig(n.extraMcpServers))}`, "--strict-mcp-config");
+  }
+  args.push(n.prompt);
+  return args;
+}
+
+function argsForCodex(n) {
+  if (n.resumeId) {
+    const args = ["exec", "resume", "--json"];
+    if (n.model) args.push("--model", n.model);
+    if (n.pins.effort) args.push("-c", `model_reasoning_effort=${tomlString(n.pins.effort)}`);
+    args.push(...codexMcpArgs(n.extraMcpServers));
+    args.push(n.resumeId, n.prompt);
+    return args;
+  }
+  const args = ["exec", "--json"];
+  if (n.model) args.push("--model", n.model);
+  args.push("--sandbox", n.sandbox);
+  args.push("-C", n.cwd);
+  if (n.scratchDir) args.push("--add-dir", n.scratchDir);
+  if (n.pins.profile) args.push("--profile", n.pins.profile);
+  if (n.pins.effort) args.push("-c", `model_reasoning_effort=${tomlString(n.pins.effort)}`);
+  args.push(...codexMcpArgs(n.extraMcpServers));
+  args.push(n.prompt);
+  return args;
+}
+
+function argsForCursor(n) {
+  const args = ["--print", "--output-format", "stream-json"];
+  if (n.model) args.push("--model", n.model);
+  if (n.resumeId) args.push("--resume", n.resumeId);
+  if (n.mode === "readonly") args.push("--mode", "plan");
+  args.push("--sandbox", n.sandbox === "danger-full-access" ? "disabled" : "enabled");
+  if (n.mode === "edit") args.push("--force");
+  args.push("--trust", "--workspace", n.workspaceRoot);
+  if (n.scratchDir) args.push("--add-dir", n.scratchDir);
+  args.push(n.prompt);
+  return args;
+}
+
+function argsForMuse(n) {
+  const args = ["exec", "--json"];
+  if (n.model) args.push("--model", n.model);
+  if (n.pins.effort) args.push("--reasoning-effort", n.pins.effort);
+  if (n.pins.profile) args.push("--permission-profile", n.pins.profile);
+  args.push("--workspace", n.workspaceRoot, "--trust-workspace");
+  if (n.resumeId) args.push("--session-id", n.resumeId);
+  if (n.mode === "readonly") {
+    // Muse has no plan mode; write tools and the shell are disabled so a
+    // readonly run cannot request edits through either path.
+    args.push("--disable-write", "--disable-shell");
+  } else {
+    // Unattended edit runs cannot answer approval prompts; the OS sandbox
+    // stays on unless danger-full-access was requested explicitly.
+    args.push("--disable-approval");
+  }
+  if (n.sandbox === "danger-full-access") args.push("--disable-sandbox");
+  args.push(n.prompt);
+  return args;
+}
+
+const ARGS_FOR = { claude: argsForClaude, codex: argsForCodex, cursor: argsForCursor, muse: argsForMuse };
+
+/**
+ * Build a frozen launch plan `{ runtime, mode, sandbox, model, resumeId,
+ * command, argv, cwd, env, mcpConfig, ... }` for a spec. Pure: performs no
+ * I/O and spawns nothing. Throws LaunchAdapterError before any spawn on an
+ * unsupported runtime, spec field, pin, sandbox/mode combination, MCP
+ * server or secret-shaped environment request.
+ *
+ * `mcpConfig` is the canonical `{ mcpServers }` shape for every runtime.
+ * Claude/Codex encode it in argv; Cursor materializes it to `.cursor/mcp.json`
+ * under `workspaceRoot` (`mcpConfigPath` — never the spawn `cwd` override,
+ * which Cursor does not launch) and Muse applies it with
+ * `muse mcp add-json --project` from `workspaceRoot` (`mcpCommands`) when
+ * the real spawner runs. That spawner snapshots the touched project files
+ * before registering and restores them afterwards, so launch-scoped
+ * MCP setup (run token included) never persists in the repository — not on
+ * success, not on spawn failure, not on registration failure. Restoration
+ * is verified against the snapshot; a restoration failure (e.g. an
+ * edit-capable child changed permissions or replaced a touched config
+ * path) rejects with a redacted `MCP_RESTORE_FAILED` error instead of
+ * returning success with launch-scoped config left behind. Concurrent
+ * launches that touch the same workspace's files are serialized for the
+ * whole snapshot/materialize/run/restore region, so one run can never
+ * snapshot (and later restore) another run's merged config. Registration
+ * failures are redacted before propagation: `execFile` errors embed the
+ * full command line, whose `add-json` argument carries the run token.
+ */
+export function buildLaunchPlan(spec, { parentEnv = process.env } = {}) {
+  const n = normalizeSpec(spec, parentEnv);
+  const args = ARGS_FOR[n.runtime](n);
+  const plan = {
+    runtime: n.runtime,
+    mode: n.mode,
+    sandbox: n.sandbox,
+    model: n.model,
+    resumeId: n.resumeId,
+    command: n.binary,
+    argv: [n.binary, ...args],
+    cwd: n.cwd,
+    workspaceRoot: n.workspaceRoot,
+    env: buildChildEnv(n.runtime, n, parentEnv),
+    mcpConfig: mcpConfigOf(n.extraMcpServers),
+  };
+  if (n.extraMcpServers.length && n.runtime === "cursor") {
+    // Cursor launches --workspace workspaceRoot, so its MCP config must live
+    // there too; the spawn cwd override must not relocate it.
+    plan.mcpConfigPath = join(n.workspaceRoot, ".cursor", "mcp.json");
+  }
+  if (n.extraMcpServers.length && n.runtime === "muse") {
+    plan.mcpCommands = n.extraMcpServers.map((s) => [
+      n.binary,
+      "mcp",
+      "add-json",
+      s.name,
+      JSON.stringify(canonicalMcpServer(s)),
+      "--project",
+    ]);
+  }
+  return deepFreeze(plan);
+}
+
+// -- stream normalization ------------------------------------------------------
+//
+// One parsed-event shape for every runtime:
+//   { runtime, kind, text?, sessionId?, toolName?, exitCode?, subtype? }
+// kind is "session" | "message" | "tool" | "result" | "error" | "log".
+// Only those fields are copied out of a native line — unknown fields are
+// dropped, so parent secrets and provider payloads cannot leak into
+// events. Text is scrubbed with the caller's redact values. Non-JSON
+// lines and unrecognized objects become log events; known noise
+// (partial-message deltas, reasoning items, item.started) is dropped.
+
+function makeEvent(runtime, kind, fields, redactValues) {
+  const out = { runtime, kind };
+  if (fields.text !== undefined && fields.text !== null) out.text = redactSecrets(String(fields.text), redactValues);
+  if (fields.sessionId) out.sessionId = fields.sessionId;
+  if (fields.toolName) out.toolName = fields.toolName;
+  if (Number.isInteger(fields.exitCode)) out.exitCode = fields.exitCode;
+  if (fields.subtype) out.subtype = fields.subtype;
+  return out;
+}
+
+function contentText(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    const parts = content
+      .map((block) => (typeof block?.text === "string" ? block.text : null))
+      .filter((part) => part !== null);
+    return parts.length ? parts.join("") : JSON.stringify(content);
+  }
+  return content === undefined ? undefined : JSON.stringify(content);
+}
+
+function eventsFromBlocks(runtime, content, redactValues, sessionId) {
+  if (typeof content === "string") {
+    return content ? [makeEvent(runtime, "message", { text: content, sessionId }, redactValues)] : [];
+  }
+  if (!Array.isArray(content)) return [];
+  const events = [];
+  for (const block of content) {
+    if (block?.type === "text" && typeof block.text === "string" && block.text) {
+      events.push(makeEvent(runtime, "message", { text: block.text, sessionId }, redactValues));
+    } else if (block?.type === "tool_use") {
+      events.push(makeEvent(runtime, "tool", {
+        toolName: block.name,
+        text: block.input !== undefined ? JSON.stringify(block.input) : undefined,
+        sessionId,
+      }, redactValues));
+    } else if (block?.type === "tool_result") {
+      events.push(makeEvent(runtime, "tool", {
+        toolName: block.name,
+        text: contentText(block.content),
+        sessionId,
+      }, redactValues));
+    }
+    // "thinking" and other block types are dropped as noise.
+  }
+  return events;
+}
+
+function parseClaudeLike(runtime, obj, redactValues) {
+  const sessionId = obj.session_id ?? obj.sessionId;
+  switch (obj.type) {
+    case "system":
+      return [makeEvent(runtime, "session", { sessionId, subtype: obj.subtype }, redactValues)];
+    case "assistant":
+      return eventsFromBlocks(runtime, obj.message?.content, redactValues, sessionId);
+    case "user": {
+      const content = obj.message?.content;
+      if (Array.isArray(content)) {
+        return eventsFromBlocks(runtime, content.filter((b) => b?.type === "tool_result"), redactValues, sessionId);
+      }
+      return [];
+    }
+    case "result":
+    case "error": {
+      const subtype = obj.subtype;
+      const text = typeof obj.result === "string" ? obj.result : obj.message;
+      const kind = obj.type === "error" || subtype?.startsWith?.("error") ? "error" : "result";
+      return [makeEvent(runtime, kind, { text, sessionId, subtype }, redactValues)];
+    }
+    case "tool_call":
+      return [makeEvent(runtime, "tool", {
+        toolName: obj.name ?? obj.tool_call?.name,
+        text: contentText(obj.arguments ?? obj.input ?? obj.tool_call?.arguments),
+        sessionId,
+      }, redactValues)];
+    case "stream_event":
+      return [];
+    default:
+      return undefined;
+  }
+}
+
+function parseCodexEvent(obj, redactValues) {
+  const runtime = "codex";
+  switch (obj.type) {
+    case "thread.started":
+      return [makeEvent(runtime, "session", { sessionId: obj.thread_id }, redactValues)];
+    case "turn.started":
+    case "item.started":
+      return [];
+    case "item.completed": {
+      const item = obj.item ?? {};
+      if (item.type === "agent_message") {
+        return item.text ? [makeEvent(runtime, "message", { text: item.text }, redactValues)] : [];
+      }
+      if (item.type === "command_execution") {
+        return [makeEvent(runtime, "tool", {
+          toolName: "command_execution",
+          text: item.aggregated_output ?? item.command,
+          exitCode: item.exit_code,
+        }, redactValues)];
+      }
+      if (item.type === "reasoning") return [];
+      const text = contentText(item.output ?? item.result ?? item.text ?? item.changes);
+      return text ? [makeEvent(runtime, "tool", { toolName: item.tool ?? item.server ?? item.type, text }, redactValues)] : [];
+    }
+    case "turn.completed":
+      return [makeEvent(runtime, "result", {}, redactValues)];
+    case "turn.failed":
+      return [makeEvent(runtime, "error", { text: obj.error?.message ?? obj.message }, redactValues)];
+    case "error":
+      return [makeEvent(runtime, "error", { text: obj.message }, redactValues)];
+    default:
+      return undefined;
+  }
+}
+
+function parseMuseEvent(obj, redactValues) {
+  const runtime = "muse";
+  const sessionId = obj.session_id ?? obj.sessionId ?? obj.session?.id ?? obj.thread_id;
+  if (obj.type === "session" || obj.type === "system") {
+    return [makeEvent(runtime, "session", { sessionId, subtype: obj.subtype }, redactValues)];
+  }
+  if (obj.type === "error") {
+    return [makeEvent(runtime, "error", { text: obj.message ?? obj.error?.message ?? obj.text, sessionId }, redactValues)];
+  }
+  if (obj.type === "result") {
+    const raw = obj.result ?? obj.text ?? obj.output;
+    return [makeEvent(runtime, "result", { text: typeof raw === "string" ? raw : contentText(raw), sessionId, subtype: obj.subtype }, redactValues)];
+  }
+  if (obj.type === "tool_call" || obj.type === "tool_use" || obj.type === "tool") {
+    return [makeEvent(runtime, "tool", {
+      toolName: obj.name ?? obj.tool?.name,
+      text: contentText(obj.arguments ?? obj.input ?? obj.tool?.arguments),
+      sessionId,
+    }, redactValues)];
+  }
+  if (["message", "assistant", "response", "assistant_message"].includes(obj.type)) {
+    const events = eventsFromBlocks(runtime, obj.message?.content ?? obj.content, redactValues, sessionId);
+    if (events.length) return events;
+    if (typeof obj.text === "string" && obj.text) {
+      return [makeEvent(runtime, "message", { text: obj.text, sessionId }, redactValues)];
+    }
+    return [];
+  }
+  if (typeof obj.text === "string" && obj.text) {
+    return [makeEvent(runtime, "message", { text: obj.text, sessionId }, redactValues)];
+  }
+  if (obj.content !== undefined) return eventsFromBlocks(runtime, obj.content, redactValues, sessionId);
+  return undefined;
+}
+
+/**
+ * Parse one native output line into unified events. The line is redacted
+ * with `redactValues` before any text reaches an event.
+ */
+export function parseRuntimeLine(runtime, line, { stream = "stdout", redactValues = [] } = {}) {
+  if (!RUNTIME_INFO[runtime]) fail([`unsupported runtime: ${JSON.stringify(runtime ?? null)}`]);
+  const text = String(line).replace(/\r$/, "");
+  if (!text.trim()) return [];
+  if (stream !== "stdout") {
+    return [makeEvent(runtime, "log", { text }, redactValues)];
+  }
+  let obj;
+  try {
+    obj = JSON.parse(text);
+  } catch {
+    return [makeEvent(runtime, "log", { text }, redactValues)];
+  }
+  if (obj === null || typeof obj !== "object" || Array.isArray(obj)) {
+    return [makeEvent(runtime, "log", { text }, redactValues)];
+  }
+  const events =
+    runtime === "codex"
+      ? parseCodexEvent(obj, redactValues)
+      : runtime === "muse"
+        ? parseMuseEvent(obj, redactValues)
+        : parseClaudeLike(runtime, obj, redactValues);
+  return events ?? [makeEvent(runtime, "log", { text }, redactValues)];
+}
+
+/**
+ * Stateful parser for chunked streams: buffers partial lines per stream
+ * so a line split across chunks still parses as one event.
+ */
+export function createEventParser(runtime, { redactValues = [] } = {}) {
+  if (!RUNTIME_INFO[runtime]) fail([`unsupported runtime: ${JSON.stringify(runtime ?? null)}`]);
+  const buffers = new Map();
+  const drain = (stream, flushAll) => {
+    const buffered = buffers.get(stream) ?? "";
+    const parts = buffered.split("\n");
+    const complete = flushAll ? parts : parts.slice(0, -1);
+    buffers.set(stream, flushAll ? "" : (parts.at(-1) ?? ""));
+    return complete.flatMap((line) => parseRuntimeLine(runtime, line, { stream, redactValues }));
+  };
+  return {
+    runtime,
+    push(chunk, { stream = "stdout" } = {}) {
+      buffers.set(stream, (buffers.get(stream) ?? "") + String(chunk));
+      return drain(stream, false);
+    },
+    flush() {
+      return [...buffers.keys()].flatMap((stream) => drain(stream, true));
+    },
+  };
+}
+
+// -- running a plan ------------------------------------------------------------
+
+function collectStringValues(value, out = []) {
+  if (typeof value === "string") {
+    if (value) out.push(value);
+  } else if (Array.isArray(value)) {
+    value.forEach((item) => collectStringValues(item, out));
+  } else if (value && typeof value === "object") {
+    Object.values(value).forEach((item) => collectStringValues(item, out));
+  }
+  return out;
+}
+
+/**
+ * Rebuild a child-process failure with every secret value redacted from
+ * its message and output fields. `execFile` failures embed the full
+ * command line (including arguments), and Muse's `mcp add-json` argument
+ * carries the run token, so the raw error must never propagate to a
+ * caller that may log it.
+ */
+function redactError(error, redactValues) {
+  const values = [...new Set((redactValues ?? []).filter(isNonEmptyString))];
+  const clean = new Error(redactSecrets(error?.message ?? String(error), values));
+  clean.name = error?.name ?? "Error";
+  for (const key of ["code", "signal", "killed"]) {
+    if (error && key in error) clean[key] = error[key];
+  }
+  if (error && "stdout" in error) clean.stdout = redactSecrets(error.stdout ?? "", values);
+  if (error && "stderr" in error) clean.stderr = redactSecrets(error.stderr ?? "", values);
+  if (error && "cmd" in error) clean.cmd = redactSecrets(error.cmd ?? "", values);
+  return clean;
+}
+
+function secretEnvValues(env) {
+  return Object.entries(env ?? {})
+    .filter(([key]) => DENIED_ENV_RE.test(key) || RESERVED_ENV_KEYS.has(key))
+    .map(([, value]) => value);
+}
+
+function execFileAsync(command, args, options, redactValues = []) {
+  const values = [...secretEnvValues(options?.env), ...redactValues];
+  return new Promise((resolvePromise, rejectPromise) => {
+    execFile(command, args, options, (error) =>
+      error ? rejectPromise(redactError(error, values)) : resolvePromise(),
+    );
+  });
+}
+
+function readBytesOrNull(path) {
+  try {
+    return readFileSync(path);
+  } catch {
+    return null;
+  }
+}
+
+function snapshotFile(path) {
+  return { path, bytes: readBytesOrNull(path) };
+}
+
+function lstatOrNull(path) {
+  try {
+    return lstatSync(path);
+  } catch {
+    return null;
+  }
+}
+
+/** Remove whatever sits at `path` (file, symlink or directory tree). */
+function removePath(path) {
+  const st = lstatOrNull(path);
+  if (!st) return;
+  if (st.isSymbolicLink() || !st.isDirectory()) unlinkSync(path);
+  else rmSync(path, { recursive: true, force: true });
+}
+
+/** Ensure `path` is a real directory, replacing a child-planted obstruction. */
+function ensureDir(path) {
+  const st = lstatOrNull(path);
+  if (st && !st.isDirectory()) removePath(path);
+  mkdirSync(path, { recursive: true });
+}
+
+/**
+ * Restore one snapshotted file and verify the result against the snapshot.
+ * A child may have replaced the path (file ↔ directory, symlink) while
+ * running, so obstructions are removed first. Any failure — including a
+ * post-restore mismatch — throws instead of being swallowed: returning
+ * success with launch-scoped config (run token included) left behind
+ * would silently leak the token into the repository.
+ */
+function restoreFile(snapshot) {
+  let failure = null;
+  try {
+    if (snapshot.bytes === null) {
+      removePath(snapshot.path);
+    } else {
+      ensureDir(dirname(snapshot.path));
+      const st = lstatOrNull(snapshot.path);
+      if (st && (st.isDirectory() || st.isSymbolicLink())) removePath(snapshot.path);
+      writeFileSync(snapshot.path, snapshot.bytes);
+    }
+  } catch (error) {
+    failure = error;
+  }
+  if (!failure) {
+    const st = lstatOrNull(snapshot.path);
+    if (snapshot.bytes === null) {
+      if (st !== null) failure = new Error(`restored path still exists: ${snapshot.path}`);
+    } else if (!st?.isFile()) {
+      failure = new Error(`restored content does not match snapshot for ${snapshot.path}`);
+    } else {
+      const now = readBytesOrNull(snapshot.path);
+      if (now === null || !now.equals(snapshot.bytes)) {
+        failure = new Error(`restored content does not match snapshot for ${snapshot.path}`);
+      }
+    }
+  }
+  if (failure) throw failure;
+}
+
+// Recursive listing of a config tree (regular files and dirs; links skipped).
+function listTree(root) {
+  const files = new Map();
+  const dirs = [];
+  const walk = (dir, rel) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        dirs.push(childRel);
+        walk(join(dir, entry.name), childRel);
+      } else if (entry.isFile()) {
+        files.set(childRel, join(dir, entry.name));
+      }
+    }
+  };
+  walk(root, "");
+  return { files, dirs };
+}
+
+function snapshotTree(root) {
+  const { files, dirs } = listTree(root);
+  const bytes = new Map();
+  for (const [rel, path] of files) {
+    const content = readBytesOrNull(path);
+    if (content !== null) bytes.set(rel, content);
+  }
+  return { root, rootExisted: existsSync(root), files: bytes, dirs: new Set(dirs) };
+}
+
+function verifyTreeRestored(snap) {
+  const failVerify = () => {
+    throw new Error(`restored tree does not match snapshot for ${snap.root}`);
+  };
+  const st = lstatOrNull(snap.root);
+  if (!snap.rootExisted) {
+    if (st !== null) failVerify();
+    return;
+  }
+  if (!st?.isDirectory()) failVerify();
+  const current = listTree(snap.root);
+  for (const rel of current.files.keys()) {
+    if (!snap.files.has(rel)) failVerify();
+  }
+  for (const dir of current.dirs) {
+    if (!snap.dirs.has(dir)) failVerify();
+  }
+  for (const dir of snap.dirs) {
+    if (!current.dirs.includes(dir)) failVerify();
+  }
+  for (const [rel, bytes] of snap.files) {
+    const path = current.files.get(rel);
+    if (!path) failVerify();
+    const now = readBytesOrNull(path);
+    if (now === null || !now.equals(bytes)) failVerify();
+  }
+}
+
+/**
+ * Restore a snapshotted tree and verify it against the snapshot. Every
+ * operation failure is collected and thrown (paths/errno only, never file
+ * contents): silently continuing could leave launch-scoped config — run
+ * token included — behind in the repository.
+ */
+function restoreTree(snap) {
+  const failures = [];
+  const attempt = (fn) => {
+    try {
+      fn();
+    } catch (error) {
+      failures.push(error);
+    }
+  };
+  attempt(() => {
+    const current = listTree(snap.root);
+    for (const rel of current.files.keys()) {
+      if (!snap.files.has(rel)) attempt(() => removePath(join(snap.root, rel)));
+    }
+    const addedDirs = current.dirs
+      .filter((dir) => !snap.dirs.has(dir))
+      .sort((a, b) => b.length - a.length);
+    for (const dir of addedDirs) {
+      attempt(() => {
+        const path = join(snap.root, dir);
+        const st = lstatOrNull(path);
+        if (!st) return;
+        if (st.isDirectory()) rmdirSync(path);
+        else removePath(path);
+      });
+    }
+    for (const [rel, bytes] of snap.files) {
+      attempt(() => {
+        const path = join(snap.root, rel);
+        ensureDir(dirname(path));
+        const st = lstatOrNull(path);
+        if (st && (st.isDirectory() || st.isSymbolicLink())) removePath(path);
+        writeFileSync(path, bytes);
+      });
+    }
+    if (snap.rootExisted) {
+      attempt(() => ensureDir(snap.root));
+      for (const dir of snap.dirs) {
+        attempt(() => ensureDir(join(snap.root, dir)));
+      }
+    } else {
+      attempt(() => {
+        const st = lstatOrNull(snap.root);
+        if (!st) return;
+        if (st.isDirectory()) rmdirSync(snap.root);
+        else removePath(snap.root);
+      });
+    }
+  });
+  attempt(() => verifyTreeRestored(snap));
+  if (failures.length > 0) {
+    throw new Error(failures.map((f) => f?.message ?? String(f)).join("; "));
+  }
+}
+
+/**
+ * Capture every project file launch MCP setup may touch, returning a
+ * restore function. Cursor touches `.cursor/mcp.json` under the
+ * workspace; Muse project registration touches the workspace `.muse`
+ * settings tree (plus root `muse.json` / `.muse.json` when present).
+ * The restore function throws an aggregate error (paths/errno only) if
+ * any part fails verification — callers must not report success while
+ * launch-scoped config may still be on disk.
+ */
+function snapshotLaunchMcp(plan) {
+  const restores = [];
+  if (plan.mcpConfigPath) {
+    const dir = dirname(plan.mcpConfigPath);
+    const dirExisted = existsSync(dir);
+    const file = snapshotFile(plan.mcpConfigPath);
+    restores.push(() => {
+      restoreFile(file);
+      if (!dirExisted) {
+        const st = lstatOrNull(dir);
+        if (st) {
+          if (st.isDirectory()) rmdirSync(dir);
+          else removePath(dir);
+        }
+      }
+    });
+  }
+  if (plan.runtime === "muse" && plan.mcpCommands?.length) {
+    const root = plan.workspaceRoot ?? plan.cwd;
+    const tree = snapshotTree(join(root, ".muse"));
+    const rootFiles = [join(root, "muse.json"), join(root, ".muse.json")].map(snapshotFile);
+    restores.push(() => {
+      const failures = [];
+      try {
+        restoreTree(tree);
+      } catch (error) {
+        failures.push(error);
+      }
+      for (const file of rootFiles) {
+        try {
+          restoreFile(file);
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+      if (failures.length > 0) {
+        throw new Error(failures.map((f) => f?.message ?? String(f)).join("; "));
+      }
+    });
+  }
+  return () => {
+    const failures = [];
+    for (const restore of restores) {
+      try {
+        restore();
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    if (failures.length > 0) {
+      throw new Error(failures.map((f) => f?.message ?? String(f)).join("; "));
+    }
+  };
+}
+
+async function materializeMcp(plan) {
+  if (plan.mcpConfigPath && plan.mcpConfig) {
+    // Cursor reads MCP servers from .cursor/mcp.json in the launched workspace.
+    let existing = {};
+    try {
+      existing = JSON.parse(readFileSync(plan.mcpConfigPath, "utf8"));
+    } catch {
+      existing = {};
+    }
+    const merged = {
+      ...existing,
+      mcpServers: { ...(existing.mcpServers ?? {}), ...plan.mcpConfig.mcpServers },
+    };
+    mkdirSync(dirname(plan.mcpConfigPath), { recursive: true });
+    writeFileSync(plan.mcpConfigPath, `${JSON.stringify(merged, null, 2)}\n`);
+  }
+  for (const command of plan.mcpCommands ?? []) {
+    // Muse registers project MCP servers in settings via `mcp add-json`.
+    // --project scopes to the cwd project, so register from the launched
+    // workspace, not the spawn cwd override.
+    await execFileAsync(
+      command[0],
+      command.slice(1),
+      { cwd: plan.workspaceRoot ?? plan.cwd, env: plan.env },
+      collectStringValues(plan.mcpConfig),
+    );
+  }
+}
+
+// Per-workspace serialization for launches that materialize MCP config
+// into shared project files (Cursor `.cursor/mcp.json`, Muse `.muse`
+// settings). Snapshot/materialize/run/restore must be atomic per
+// workspace: without it, concurrent run B would snapshot run A's merged
+// config (run token included) and restore that snapshot last, permanently
+// contaminating the repository config even though both restores ran.
+const workspaceLocks = new Map();
+
+function workspaceLockKey(plan) {
+  let root = null;
+  if (plan.mcpConfigPath) root = dirname(dirname(plan.mcpConfigPath));
+  else if (plan.runtime === "muse" && plan.mcpCommands?.length) root = plan.workspaceRoot ?? plan.cwd;
+  if (!root) return null;
+  try {
+    return realpathSync(root);
+  } catch {
+    return resolve(root);
+  }
+}
+
+async function withWorkspaceLock(key, fn) {
+  if (!key) return fn();
+  const previous = workspaceLocks.get(key) ?? Promise.resolve();
+  let release;
+  const current = new Promise((resolvePromise) => {
+    release = resolvePromise;
+  });
+  const tail = previous.then(
+    () => current,
+    () => current,
+  );
+  workspaceLocks.set(key, tail);
+  await previous.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (workspaceLocks.get(key) === tail) workspaceLocks.delete(key);
+  }
+}
+
+/** Real spawner: the only path that starts a child process. */
+function defaultSpawn(plan, { parser, emit }) {
+  const run = async () => {
+    // Snapshot before registering launch MCP servers and restore after
+    // the run: the merged config (run token included) is visible to the
+    // child during the run only. Restoration is verified against the
+    // snapshot; if it fails (e.g. an edit-capable child changed
+    // permissions or replaced a touched config path) the launch rejects
+    // with a redacted MCP_RESTORE_FAILED error instead of returning
+    // success with the token left in the repository. A primary launch
+    // failure is preserved as `cause` in that case.
+    const restore = snapshotLaunchMcp(plan);
+    let result;
+    let primaryError = null;
+    try {
+      await materializeMcp(plan);
+      const redactValues = [...secretEnvValues(plan.env), ...collectStringValues(plan.mcpConfig)];
+      result = await new Promise((resolvePromise, rejectPromise) => {
+        const child = spawn(plan.command, plan.argv.slice(1), {
+          cwd: plan.cwd,
+          env: plan.env,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        child.stdout.on("data", (chunk) => parser.push(chunk).forEach(emit));
+        child.stderr.on("data", (chunk) => parser.push(chunk, { stream: "stderr" }).forEach(emit));
+        child.on("error", (error) => rejectPromise(redactError(error, redactValues)));
+        child.on("close", (code) => {
+          parser.flush().forEach(emit);
+          resolvePromise({ exitCode: code ?? 1 });
+        });
+      });
+    } catch (error) {
+      primaryError = error;
+    }
+    let restoreError = null;
+    try {
+      restore();
+    } catch (error) {
+      restoreError = error;
+    }
+    if (restoreError) {
+      // Restore errors carry paths/errno only (never file contents), so
+      // redacting the secret-shaped env values (run token, grant ref)
+      // is sufficient and keeps the message diagnosable.
+      const values = secretEnvValues(plan.env);
+      const clean = new LaunchAdapterError(
+        redactSecrets(
+          `MCP config restoration failed; launch-scoped configuration may still contain the run token (${restoreError.message})`,
+          values,
+        ),
+        "MCP_RESTORE_FAILED",
+      );
+      if (primaryError) clean.cause = redactError(primaryError, values);
+      throw clean;
+    }
+    if (primaryError) throw primaryError;
+    return result;
+  };
+  return withWorkspaceLock(workspaceLockKey(plan), run);
+}
+
+async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv }) {
+  if (!isObject(spec)) fail(["launch spec must be an object"]);
+  if (spec.runtime !== undefined && spec.runtime !== runtime) {
+    fail([`launch spec runtime ${JSON.stringify(spec.runtime)} does not match adapter runtime ${runtime}`]);
+  }
+  // Building the plan first is the fail-before-spawn gate: an unsupported
+  // combination throws here and the spawner is never invoked.
+  const plan = buildLaunchPlan({ ...spec, runtime }, { parentEnv });
+  const redactValues = [
+    ...deniedParentValues(runtime, parentEnv),
+    ...(isNonEmptyString(spec.deck?.runToken) ? [spec.deck.runToken] : []),
+  ];
+  const parser = createEventParser(runtime, { redactValues });
+  const events = [];
+  const emit = (event) => {
+    events.push(event);
+    onEvent?.(event);
+  };
+  const feed = (chunk, options) => parser.push(chunk, options).forEach(emit);
+
+  const spawnImpl = spawnFn ?? ((p, helpers) => defaultSpawn(p, helpers));
+  const helpers = { parser, emit, push: feed, flush: () => parser.flush().forEach(emit) };
+  const produced = await spawnImpl(plan, helpers);
+
+  let exitCode = 0;
+  const consume = async (value) => {
+    if (value === undefined || value === null) return;
+    if (typeof value === "string" || Buffer.isBuffer(value)) {
+      feed(value);
+      return;
+    }
+    if (typeof value[Symbol.asyncIterator] === "function") {
+      for await (const chunk of value) feed(chunk);
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const chunk of value) feed(chunk);
+      return;
+    }
+    if (typeof value === "object") {
+      if (Number.isInteger(value.exitCode)) exitCode = value.exitCode;
+      if (value.lines !== undefined) await consume(value.lines);
+      else if (value.stdout !== undefined) await consume(value.stdout);
+    }
+  };
+  await consume(produced);
+  parser.flush().forEach(emit);
+
+  const sessionEvent = events.find((event) => event.sessionId);
+  return {
+    plan,
+    events,
+    exitCode,
+    ...(sessionEvent ? { sessionId: sessionEvent.sessionId } : {}),
+  };
+}
+
+function specFromMessage(message) {
+  const payload = isObject(message?.payload) ? message.payload : (isObject(message) ? message : {});
+  const job = isObject(payload.job) ? payload.job : {};
+  const pick = (...values) => values.find((value) => value !== undefined);
+  return {
+    prompt: pick(payload.prompt, job.prompt),
+    mode: pick(payload.mode, job.mode),
+    model: pick(payload.model, job.model),
+    resumeId: pick(payload.resumeId, payload.resumeAffinity, job.resumeId, job.resumeAffinity),
+    sandbox: pick(payload.sandbox, job.sandbox),
+    scratchDir: pick(payload.scratchDir, job.scratchDir),
+    pins: pick(payload.pins, job.pins),
+    extraMcpServers: pick(payload.extraMcpServers, job.extraMcpServers),
+    deck: pick(payload.deck, job.deck),
+    deckId: pick(payload.deckId, job.deckId),
+    grantRef: pick(payload.grantRef, job.grantRef),
+    workspaceRoot: pick(payload.workspaceRoot, payload.workspace?.path, job.workspaceRoot, job.workspace?.path),
+    cwd: pick(payload.cwd, job.cwd),
+    binary: pick(payload.binary, job.binary),
+    env: pick(payload.env, job.env),
+  };
+}
+
+/**
+ * Create a launch adapter for one runtime. Options:
+ *   spawnFn   injectable spawner `(plan, helpers) => lines|{lines,exitCode}|asyncIterable`;
+ *             defaults to the real child-process spawner. Tests pass doubles.
+ *   parentEnv environment to build the explicit child env from (default process.env)
+ *   onEvent   called with every parsed event during run()/send()
+ *
+ * The adapter satisfies the AdapterRegistry contract via `send(message)`,
+ * which maps a protocol-shaped payload (prompt/mode/model/workspace/…)
+ * to a launch spec and runs it. `buildLaunch` and `parseLine` expose the
+ * pure pieces without spawning.
+ */
+export function createLaunchAdapter(runtime, { spawnFn, parentEnv = process.env, onEvent } = {}) {
+  if (!RUNTIME_INFO[runtime]) {
+    fail([`unsupported runtime: ${JSON.stringify(runtime ?? null)} (expected one of ${LAUNCH_RUNTIMES.join(", ")})`]);
+  }
+  const checkedSpec = (spec) => {
+    if (!isObject(spec)) fail(["launch spec must be an object"]);
+    if (spec.runtime !== undefined && spec.runtime !== runtime) {
+      fail([`launch spec runtime ${JSON.stringify(spec.runtime)} does not match adapter runtime ${runtime}`]);
+    }
+    return { ...spec, runtime };
+  };
+  const adapter = {
+    runtime,
+    name: runtime,
+    binary: RUNTIME_INFO[runtime].binary,
+    buildLaunch(spec, options = {}) {
+      return buildLaunchPlan(checkedSpec(spec), { parentEnv: options.parentEnv ?? parentEnv });
+    },
+    parseLine(line, options) {
+      return parseRuntimeLine(runtime, line, options);
+    },
+    createParser(options) {
+      return createEventParser(runtime, options);
+    },
+    run(spec, options = {}) {
+      return runWith(runtime, spec, {
+        spawnFn: options.spawnFn ?? spawnFn,
+        onEvent: options.onEvent ?? onEvent,
+        parentEnv: options.parentEnv ?? parentEnv,
+      });
+    },
+    async send(message) {
+      return adapter.run(specFromMessage(message));
+    },
+  };
+  return adapter;
 }
