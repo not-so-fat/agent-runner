@@ -23,6 +23,7 @@ requires SQLite).
 | `@not-so-fat/agent-runner/callback` | Terminal-callback hook invocation: opaque wake target + run id argv, exit-0 acknowledgement, exponential backoff. |
 | `@not-so-fat/agent-runner/leases` | Pull-node client: single-use enrol, identity-bound credential, outbound claim, 15s heartbeat snapshot, 60s fenced lease. |
 | `@not-so-fat/agent-runner/linux-budget` | Per-job and aggregate Linux worker budgets: reservation ledger, systemd slice/unit properties, fail-closed transient-unit launcher over an injected runner. |
+| `@not-so-fat/agent-runner/placement` | Weighted placement: `capacity(client, account, weight, labels)`, account quota (manual caps until probes land), atomic reservation, leader/Dealer-slot preference, and Deck grant admission/renewal/revoke over an injected grant client. |
 
 The package also installs an `agent-runner` binary:
 
@@ -310,6 +311,82 @@ back to a bare process. `handleOom(jobId)` frees only the affected job's
 reservation. See `test/linux-budget.test.mjs` for the captured-properties
 fixture.
 
+## Weighted placement, account quota and Deck grants
+
+`createPlacement` (`@not-so-fat/agent-runner/placement`) answers
+`capacity(client, account, weight, labels)` — also as one query object or
+derived from a job — over a registered node snapshot (`setNodes`), and
+`reserve(job, nodes)` records the fitting reservation synchronously: the
+check and the ledger update have no `await` between them, so contending
+claims in one process cannot both take the same capacity. Account usage
+and node weight already reserved count against later evaluations until
+`release(jobId)` frees them.
+
+A node fits only when every known dimension fits: health (active, not
+draining/offline, heartbeat within 60s), a signed-in CLI
+(`cliLogin` present, `cliAccount` matching the job account), capabilities,
+labels (required labels default to `host:vps`, merged with the query/job
+labels), resume/affinity node, CPU (`freeCpu` cores against
+`constraints.minFreeCpu`/`cpuMilliCores`), memory (`freeRamMb` against
+`minRamMb`), a free slot, and free weight (`capacity.availableWeight`).
+Leaders (`leader: true`, `role: "leader"`, or a `role=leader` label) rank
+first — a specific non-leader pull claim yields to a fitting leader — and
+when Dealer work is queued (`constraints.dealer`/`source: "dealer"`), a
+non-Dealer job cannot take a node's last eligible slot
+(`dealerReserveWeight`, default 1).
+
+Account quota is a manual cap input until live probes land: a static
+`manualCaps`/`accounts` map (keyed `client:account`, account, or client;
+value a cap weight or `{ capWeight|maxWeight, status }`), a synchronous
+`accountProvider(clientId, accountId)`, or `setAccountCap(...)` at runtime.
+Manual entries win over the provider. The overall status is reported
+distinctly: `capped` is a known zero (`availableWeight: 0` on every node,
+`fittingNodeIds: []`), `unknown` means the account is unconfigured or a
+needed probe field (CLI, CPU, memory, slots, weight, heartbeat) is absent
+— `availableWeight: null`, never a silent zero — and `no_fit` means the
+account could admit the weight but no node currently fits it. Admission
+fails closed on unknown; the per-node `reasons`/`unknownReasons` say why.
+
+Deck is reached only through grants. `DeckGrantManager` wraps an injected
+grant client — `check({ jobId, grantId, job, grant })`,
+`renew(grant, { expiresAt })`, `revoke(grant, { jobId, status })` — and
+normalizes results to `allowed` / `denied` / `unknown`. An explicit denial
+fails closed; a thrown error is an outage: admission reports `unknown`,
+the manager flips `degraded: true`, and nothing throws into the caller, so
+work stays queued and the process lives. `renewDue()` renews at exactly
+half a grant's TTL, only while the tracked lease is live (heartbeat and
+resume renewals update it via `updateLease`); an outage backs the entry
+off exponentially instead of killing anything. On terminal or lost,
+`revokeForJob` enqueues a durable pending revoke and attempts it;
+`retryRevokes()` retries due entries with backoff. The store is injected
+(`{ listPending, putPending, deletePending }`); with none, the queue is
+in-memory only.
+
+In `JobDispatcher` placement is opt-in — pass a `Placement` instance or
+config as `placement`, manual caps as `accountCaps`/`manualCaps`, and/or a
+Deck client as `deckGrants` — and the legacy claim path is unchanged
+without it. When enabled, `claimNext` checks Deck grants only for jobs
+that already fit the claiming node, then re-evaluates inside the
+serialized claim transaction: placement fit, the running transition and
+the node's weight decrement commit atomically, so with two contending
+claims only fitting work starts. The reservation and the tracked grant
+(`grantId`, lease bounds) are recorded after the commit. Every terminal
+commit (complete, cancel, lost sweeps, node removal) frees node weight and
+the placement reservation in its transaction, then revokes the job's Deck
+grant after the commit — an outage leaves a pending revoke in the
+SQLite `pending_grant_revokes` table (reloaded on reopen, so the retry is
+durable) while capacity is already free. `dispatcher.capacity(...)` runs
+the same evaluation over the enrolled nodes and running account usage
+(also `GET /capacity` in the loopback handler), folding in a live Deck
+check when a job is named.
+
+Focused evidence: `node --test test/placement.test.mjs` (three
+deterministic cases on doubles and virtual time) — contending claims with
+every filter, leader preference and the Dealer slot; capped-zero versus
+distinct unknown; and grant outage/denial, the half-TTL boundary, and
+durable revoke retry across a dispatcher restart freeing capacity on
+completed and lost alike.
+
 ## Local development
 
 No install step is needed (zero dependencies); the committed
@@ -324,6 +401,7 @@ node --test test/leases.test.mjs    # pull-node enrol/drain/lease-expiry checks
 node --test test/adapters.test.mjs  # launch-adapter snapshot / boundary checks
 node --test test/linux-budget.test.mjs  # Linux budget / transient-unit checks
 node --test test/callback.test.mjs      # durable callbacks / owner transfer checks
+node --test test/placement.test.mjs     # weighted placement / quota / Deck-grant checks
 ```
 
 ## Pack and install locally (offline)

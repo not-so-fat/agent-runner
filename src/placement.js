@@ -138,7 +138,8 @@ export function normalizePlacementQuery(...args) {
   } else {
     throw new TypeError("placement query must be a query object or (client, account, weight, labels)");
   }
-  const job = isObject(raw.job) ? raw.job : null;
+  const job = isObject(raw.job) ? raw.job
+    : (isNonEmptyString(raw.id) && (raw.clientId !== undefined || raw.accountId !== undefined || raw.prompt !== undefined) ? raw : null);
   const constraints = isObject(job?.constraints) ? job.constraints : {};
   const query = { ...raw };
   query.job = job;
@@ -181,9 +182,12 @@ function normalizeAccountEntry(entry) {
   if (entry === true) return { status: "active", capWeight: null, rawStatus: "active" };
   if (entry === false) return { status: "capped", capWeight: 0, rawStatus: "disabled" };
   if (isFiniteNumber(entry)) {
-    return entry >= 0
-      ? { status: "active", capWeight: entry, rawStatus: "active" }
-      : { status: "unknown", capWeight: null, rawStatus: "unknown" };
+    if (entry < 0) return { status: "unknown", capWeight: null, rawStatus: "unknown" };
+    // A zero manual cap is a capped account (known zero), not an active
+    // account that happens to have no headroom left.
+    return entry === 0
+      ? { status: "capped", capWeight: 0, rawStatus: "capped" }
+      : { status: "active", capWeight: entry, rawStatus: "active" };
   }
   if (!isObject(entry)) return { status: "unknown", capWeight: null, rawStatus: "unknown" };
   const rawStatus = typeof entry.status === "string" ? entry.status.toLowerCase() : "active";
@@ -196,11 +200,10 @@ function normalizeAccountEntry(entry) {
     return { status: "unknown", capWeight: null, rawStatus };
   }
   if (rawStatus === "active" || rawStatus === "ok" || rawStatus === "enabled" || rawStatus === "allowed") {
-    return {
-      status: "active",
-      capWeight: isFiniteNumber(capWeight) && capWeight >= 0 ? capWeight : null,
-      rawStatus,
-    };
+    const cap = isFiniteNumber(capWeight) && capWeight >= 0 ? capWeight : null;
+    return cap === 0
+      ? { status: "capped", capWeight: 0, rawStatus: "capped" }
+      : { status: "active", capWeight: cap, rawStatus };
   }
   return { status: "unknown", capWeight: null, rawStatus };
 }
@@ -230,7 +233,8 @@ function accountKeys(clientId, accountId) {
 
 function resolveAccount(config, clientId, accountId) {
   // Manual caps win: until live account probes land, an explicitly supplied
-  // cap is the input. A provider function is consulted only when no manual
+  // cap is the input. A synchronous provider function
+  // `(clientId, accountId) => entry` is consulted only when no manual
   // entry matches; a provider that throws reports unknown, not a silent 0.
   const manual = lookupInMap(config.manualCapsMap, accountKeys(clientId, accountId));
   if (manual !== undefined) {
@@ -473,7 +477,12 @@ function buildEvaluation(query, config, overlay) {
   const grantStatus = normalizeGrantStatus(query.grantStatus ?? query.grantDecision ?? null);
   const accountFits = accountInfo.status === "active"
     && (remainingWeight === null || remainingWeight >= query.weight);
-  const chosen = ranked[0] ?? null;
+  // A capped/unknown account or a denied/unknown grant admits nothing on
+  // any node: fittingNodeIds is the admissible set, so it stays empty
+  // even though individual nodes may look free (the per-node reasons show
+  // why, and the overall status carries capped/denied/unknown distinctly).
+  const admissibleRanked = accountFits && grantStatus !== "denied" && grantStatus !== "unknown" ? ranked : [];
+  const chosen = admissibleRanked[0] ?? null;
   const admissible = Boolean(chosen) && accountFits && grantStatus !== "denied" && grantStatus !== "unknown";
 
   let status;
@@ -488,7 +497,7 @@ function buildEvaluation(query, config, overlay) {
   if (status === "capped" || status === "denied") availableWeight = 0;
   else if (status === "unknown") availableWeight = null;
   else {
-    const sum = ranked.reduce((sum, n) => sum + (n.availableWeight ?? 0), 0);
+    const sum = admissibleRanked.reduce((sum, n) => sum + (n.availableWeight ?? 0), 0);
     availableWeight = remainingWeight === null ? sum : Math.min(sum, remainingWeight);
   }
 
@@ -509,9 +518,9 @@ function buildEvaluation(query, config, overlay) {
     availableWeight,
     eligibleWeight: status === "capped" || status === "denied" || status === "unknown"
       ? (status === "unknown" ? null : 0)
-      : ranked.reduce((sum, n) => sum + (n.availableWeight ?? 0), 0),
+      : admissibleRanked.reduce((sum, n) => sum + (n.availableWeight ?? 0), 0),
     chosenNodeId: admissible ? chosen.nodeId : null,
-    fittingNodeIds: ranked.map((n) => n.nodeId),
+    fittingNodeIds: admissibleRanked.map((n) => n.nodeId),
     nodes,
     unknownNodeIds: nodes.filter((n) => n.status === "unknown").map((n) => n.nodeId),
   };
@@ -681,6 +690,10 @@ export class Placement {
    * a repeat reserve for the same job returns the existing reservation.
    */
   reserve(...args) {
+    return this.#reserveWithEvaluation(args).reservation;
+  }
+
+  #reserveWithEvaluation(args) {
     let normalizedArgs = args;
     if (args.length >= 2 && Array.isArray(args[1])) {
       normalizedArgs = [{ ...(isObject(args[0]) ? args[0] : { job: args[0] }), nodes: args[1], ...(isObject(args[2]) ? args[2] : {}) }];
@@ -691,7 +704,9 @@ export class Placement {
       throw new TypeError("reserve requires a jobId (from the job or the query)");
     }
     const existing = this.#reservations.get(query.jobId);
-    if (existing) return existing;
+    if (existing) {
+      return { reservation: existing, evaluation: buildEvaluation(query, this.#config, this.#overlayFor(query, query.useReservations !== false)) };
+    }
     const evaluation = buildEvaluation(query, this.#config, this.#overlayFor(query, query.useReservations !== false));
     if (!evaluation.admissible) {
       throw new PlacementError(
@@ -699,7 +714,7 @@ export class Placement {
         evaluation,
       );
     }
-    return this.recordReservation({
+    const reservation = this.recordReservation({
       jobId: query.jobId,
       nodeId: evaluation.chosenNodeId,
       clientId: query.clientId,
@@ -707,13 +722,14 @@ export class Placement {
       weight: query.weight,
       labels: { ...evaluation.labels },
     });
+    return { reservation, evaluation };
   }
 
   /** Non-throwing reserve: `{ ok, reservation, evaluation }`. */
   tryReserve(...args) {
     try {
-      const reservation = this.reserve(...args);
-      return { ok: true, reservation, evaluation: this.evaluate(...args.length >= 2 && Array.isArray(args[1]) ? [{ ...(isObject(args[0]) ? args[0] : { job: args[0] }), nodes: args[1] }] : args) };
+      const { reservation, evaluation } = this.#reserveWithEvaluation(args);
+      return { ok: true, reservation, evaluation };
     } catch (error) {
       if (error instanceof PlacementError) return { ok: false, reservation: null, evaluation: error.evaluation, error };
       throw error;
@@ -1044,6 +1060,7 @@ export class DeckGrantManager {
       const result = await checkFn({ jobId: query.jobId ?? job?.id ?? null, grantId, job, grant: query.grant ?? null }, { now: this.#now });
       const { status, grant } = normalizeCheckResult(result);
       if (status === "allowed") { this.degraded = false; this.lastError = null; }
+      else if (status === "unknown") { this.degraded = true; this.lastError = "deck grant check reported unknown"; }
       return { status, allowed: status === "allowed", degraded: this.degraded, grantId, grant };
     } catch (error) {
       if (isExplicitDenialError(error)) {

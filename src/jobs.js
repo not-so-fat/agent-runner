@@ -357,6 +357,16 @@ export class JobDispatcher {
     if (accountProvider !== undefined) shorthand.accountProvider = accountProvider;
     if (placement instanceof Placement) {
       this.#placement = placement;
+      if ((deckClient || suppliedGrantManager) && !placement.grantManager && !suppliedGrantManager) {
+        placement.grantManager = new DeckGrantManager({
+          client: deckClient,
+          now,
+          store: revokeStore ?? this.#grantRevokeStore(),
+          grantTtlMs: grantTtlMs ?? leaseMs,
+          retryBaseMs: grantRetryBaseMs,
+          retryMaxMs: grantRetryMaxMs,
+        });
+      }
     } else if (placement !== null && placement !== undefined) {
       if (typeof placement !== "object" || Array.isArray(placement)) {
         throw new TypeError("placement must be a Placement instance or a config object");
