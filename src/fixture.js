@@ -306,6 +306,12 @@ export class FixtureTransport {
           return { code: "owner_unauthorized", message: "grant does not hold a required scope" };
         }
       }
+      // A deck-bound grant (every leader grant) authorizes only its
+      // provisioned deck; the binding is trusted Runner configuration,
+      // never taken from the submitted job.
+      if (isNonEmptyString(grant.deckId) && job.deckId !== grant.deckId) {
+        return { code: "owner_unauthorized", message: "grant does not authorize this deck" };
+      }
     }
     return null;
   }

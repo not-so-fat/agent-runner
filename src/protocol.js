@@ -397,6 +397,12 @@ export function validateJobForGrant(job, grant, { now = Date.now } = {}) {
       if (!grant.scopes.includes(scope)) errors.push(`grant is missing required scope: ${scope}`);
     }
   }
+  // A grant provisioned with a deck binding (every leader grant) authorizes
+  // only jobs for that deck; the binding comes from trusted provisioning
+  // configuration, never from the job being submitted.
+  if (isObject(job) && isObject(grant) && isNonEmptyString(grant.deckId) && job.deckId !== grant.deckId) {
+    errors.push("job.deckId must match the deck bound to the grant");
+  }
   return result(errors);
 }
 
@@ -439,6 +445,14 @@ export function validateGrantShape(grant) {
     errors.push("subject must be an object with a non-empty id");
   } else if (grant.subject.kind !== undefined && !isNonEmptyString(grant.subject.kind)) {
     errors.push("subject.kind must be a non-empty string when present");
+  }
+  // Optional deck binding on ordinary grants; leader grants must carry one
+  // (see createLeaderGrant) so their edit capability cannot be aimed at an
+  // arbitrary deck. The binding is trusted provisioning configuration.
+  if (grant.deckId !== undefined && !isNonEmptyString(grant.deckId)) {
+    errors.push("deckId must be a non-empty string when present");
+  } else if (grant.subject?.kind === "leader" && !isNonEmptyString(grant.deckId)) {
+    errors.push("deckId must be a non-empty string for a leader grant (the leader's provisioned deck)");
   }
   if (!Array.isArray(grant.scopes) || grant.scopes.length === 0) {
     errors.push("scopes must be a non-empty array (absent scope fails validation)");
@@ -578,7 +592,12 @@ export function createGrantRevokeMessage(grant, options = {}) {
 // A leader owner id is `leader:<name>`. Its grant is distinct per leader:
 // id `grant-leader-<name>-edit-1`, subject `{ kind: "leader", id:
 // "leader:<name>" }`, scopes exactly `[job.edit]` — the same edit
-// capability as the golden deck edit grant, nothing broader. The opaque
+// capability as the golden deck edit grant, nothing broader — and a
+// `deckId` binding to the leader's provisioned deck, so the grant
+// authorizes edit jobs for that deck only (`validateJobForGrant` and the
+// Runner authentication path reject any other `job.deckId`). The binding
+// is trusted operator configuration supplied at provisioning time; it is
+// never copied from a caller-supplied job at submit time. The opaque
 // `reference` is provisioned by the operator out of band and is never
 // derived from the leader name; provisioning a grant here only builds the
 // record, it does not register it with any Runner. Registration stays an
@@ -615,16 +634,22 @@ export function leaderGrantId(name) {
 /**
  * Provision the scoped Runner grant for one explicitly configured leader.
  * `reference` is the operator-provisioned opaque credential bound to the
- * grant (required, never derived from the name). The grant is limited to
- * the edit capability (`job.edit`); expiry defaults to one hour after
- * issue, mirroring the golden deck grants. Throws TypeError when the
- * leader name or grant fields are invalid. Returns a new frozen grant;
- * independent revocation uses `revokeGrant` on the result.
+ * grant (required, never derived from the name), and `deckId` is the
+ * leader's provisioned deck (required trusted configuration, never taken
+ * from a submitted job): the grant authorizes edit jobs for that deck
+ * only. The grant is limited to the edit capability (`job.edit`); expiry
+ * defaults to one hour after issue, mirroring the golden deck grants.
+ * Throws TypeError when the leader name or grant fields are invalid.
+ * Returns a new frozen grant; independent revocation uses `revokeGrant`
+ * on the result.
  */
-export function createLeaderGrant(name, { reference, expiresAt, issuedAt, now = Date.now } = {}) {
+export function createLeaderGrant(name, { reference, deckId, expiresAt, issuedAt, now = Date.now } = {}) {
   const errors = [...leaderNameErrors(name)];
   if (!isNonEmptyString(reference)) {
     errors.push("reference must be a non-empty string (provisioned out of band, never derived from the leader name)");
+  }
+  if (!isNonEmptyString(deckId)) {
+    errors.push("deckId must be a non-empty string (the leader's deck from trusted provisioning configuration, never from a submitted job)");
   }
   const at = now();
   const issued = issuedAt ?? at;
@@ -636,6 +661,7 @@ export function createLeaderGrant(name, { reference, expiresAt, issuedAt, now = 
     contractVersion: CONTRACT_VERSION,
     id: leaderGrantId(name),
     subject: { kind: "leader", id: leaderOwnerId(name) },
+    deckId,
     scopes: [SCOPES.JOB_EDIT],
     issuedAt: issued,
     expiresAt: expires,
