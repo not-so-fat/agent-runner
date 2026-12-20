@@ -6,7 +6,8 @@ published to a public registry. Follow this procedure for every release.
 
 ## Prerequisites
 
-- Node >= 20 and npm.
+- Node >= 22.5.0 and npm (`node:sqlite`, used by the `jobs` subpath, was
+  added in Node 22.5.0).
 - A clean working tree on the release commit.
 - The version in `package.json` and `PROTOCOL_VERSION` in
   `src/protocol.js` must match (the test suite asserts the packed version).

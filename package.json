@@ -17,6 +17,7 @@
     "./client": "./src/client.js",
     "./fixture": "./src/fixture.js",
     "./mcp": "./src/mcp.js",
+    "./jobs": "./src/jobs.js",
     "./package.json": "./package.json"
   },
   "bin": {
@@ -27,10 +28,10 @@
     "bin"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=22.5.0"
   },
   "scripts": {
-    "test": "node --test test/package.test.mjs test/protocol.test.mjs test/client.test.mjs"
+    "test": "node --test test/package.test.mjs test/protocol.test.mjs test/jobs.test.mjs test/adapters.test.mjs test/client.test.mjs"
   },
   "keywords": [
     "agent",
