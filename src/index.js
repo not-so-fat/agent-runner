@@ -197,3 +197,18 @@ export {
   createLinuxUnitLauncher,
   createSpawnRunner,
 } from "./linux-budget.js";
+export {
+  WORKSPACE_TOKEN_ENV,
+  WorkspaceError,
+  WorkspacePreparer,
+  createWorkspacePreparer,
+  prepareWorkspace,
+  createSpawnGitRunner,
+  createFakeGit,
+  normalizeRepository,
+  repositoryUrl,
+  normalizeRef,
+  resolveWorkspaceRequest,
+  workspaceNeedsGit,
+  validateRepositoryCredential,
+} from "./workspace.js";
