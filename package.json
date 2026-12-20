@@ -1,0 +1,42 @@
+{
+  "name": "@not-so-fat/agent-runner",
+  "version": "0.1.0",
+  "description": "Standalone Node scheduler and worker runtime.",
+  "type": "module",
+  "private": true,
+  "publishConfig": {
+    "access": "restricted"
+  },
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./protocol": "./src/protocol.js",
+    "./dispatcher": "./src/dispatcher.js",
+    "./node": "./src/node.js",
+    "./adapters": "./src/adapters.js",
+    "./client": "./src/client.js",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "agent-runner": "./bin/agent-runner.js"
+  },
+  "files": [
+    "src",
+    "bin"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/package.test.mjs"
+  },
+  "keywords": [
+    "agent",
+    "runner",
+    "scheduler",
+    "worker",
+    "protocol"
+  ],
+  "license": "MIT",
+  "author": "@not-so-fat"
+}

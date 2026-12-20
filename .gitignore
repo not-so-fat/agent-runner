@@ -2,3 +2,5 @@ node_modules/
 .temporal/
 .env
 *.log
+*.tgz
+*.tgz.sha256

@@ -1,0 +1,184 @@
+// Focused packaging checks for @not-so-fat/agent-runner 0.1.0.
+//
+// Three deterministic cases, doubles and virtual time only, no live service
+// calls: (1) pack dry-run lists the five entry points and the binary,
+// (2) an offline tarball install runs `agent-runner --version` -> 0.1.0,
+// (3) the production import graph stays standalone and loading protocol
+// starts no service.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const VERSION = "0.1.0";
+
+const ENTRY_POINT_FILES = [
+  "src/protocol.js",
+  "src/dispatcher.js",
+  "src/node.js",
+  "src/adapters.js",
+  "src/client.js",
+];
+const BINARY_FILE = "bin/agent-runner.js";
+
+function npmEnv(cacheDir) {
+  return {
+    ...process.env,
+    npm_config_cache: cacheDir,
+    npm_config_update_notifier: "false",
+  };
+}
+
+function tempDir(prefix) {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+test("npm pack --dry-run lists the five entry points and the binary", () => {
+  const cacheDir = tempDir("agent-runner-cache-");
+  try {
+    const out = execFileSync("npm", ["pack", "--dry-run", "--json"], {
+      cwd: root,
+      encoding: "utf8",
+      env: npmEnv(cacheDir),
+      timeout: 30_000,
+    });
+    const [pack] = JSON.parse(out);
+    assert.equal(pack.name, "@not-so-fat/agent-runner");
+    assert.equal(pack.version, VERSION);
+    // npm versions differ on whether paths carry a leading "package/".
+    const files = new Set(
+      pack.files.map((file) => file.path.replace(/^package\//, "")),
+    );
+    for (const entry of [...ENTRY_POINT_FILES, BINARY_FILE, "src/index.js", "package.json"]) {
+      assert.ok(files.has(entry), `pack missing ${entry}; got: ${[...files].sort().join(", ")}`);
+    }
+  } finally {
+    rmSync(cacheDir, { recursive: true, force: true });
+  }
+});
+
+test("offline tarball install prints 0.1.0 for agent-runner --version", () => {
+  const dir = tempDir("agent-runner-install-");
+  const cacheDir = join(dir, "npm-cache");
+  try {
+    const packOut = execFileSync(
+      "npm",
+      ["pack", "--json", "--pack-destination", dir],
+      { cwd: root, encoding: "utf8", env: npmEnv(cacheDir), timeout: 30_000 },
+    );
+    const tarball = join(dir, JSON.parse(packOut)[0].filename);
+
+    const consumerDir = join(dir, "consumer");
+    mkdirSync(consumerDir, { recursive: true });
+    writeFileSync(
+      join(consumerDir, "package.json"),
+      JSON.stringify({ name: "pack-consumer", version: "0.0.0", private: true, type: "module" }),
+    );
+    execFileSync(
+      "npm",
+      ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", tarball],
+      { cwd: consumerDir, encoding: "utf8", env: npmEnv(cacheDir), timeout: 30_000 },
+    );
+
+    const binPath = join(consumerDir, "node_modules", ".bin", "agent-runner");
+    const version = spawnSync(binPath, ["--version"], { cwd: consumerDir, encoding: "utf8" });
+    assert.equal(version.status, 0, version.stderr);
+    assert.equal(version.stdout.trim(), VERSION);
+
+    const protocol = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "--eval",
+        'import { PROTOCOL_VERSION } from "@not-so-fat/agent-runner/protocol"; process.stdout.write(PROTOCOL_VERSION);',
+      ],
+      { cwd: consumerDir, encoding: "utf8", timeout: 5_000 },
+    );
+    assert.equal(protocol.status, 0, protocol.stderr);
+    assert.equal(protocol.stdout.trim(), VERSION);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("production import graph has no forbidden imports and protocol starts no service", async () => {
+  const srcDir = join(root, "src");
+  const prodFiles = readdirSync(srcDir)
+    .filter((name) => name.endsWith(".js"))
+    .map((name) => join(srcDir, name));
+  prodFiles.push(join(root, "bin", "agent-runner.js"));
+
+  const forbidden = /\b(deck|dealer|box)\b/i;
+  const specifierRe =
+    /(?:\bfrom\s+|\bimport\s*\(?\s*|\brequire\s*\(\s*)["']([^"']+)["']/g;
+  for (const file of prodFiles) {
+    const source = readFileSync(file, "utf8");
+    for (const match of source.matchAll(specifierRe)) {
+      assert.ok(!forbidden.test(match[1]), `${file} imports forbidden specifier: ${match[1]}`);
+    }
+  }
+
+  const protocolSource = readFileSync(join(srcDir, "protocol.js"), "utf8");
+  assert.ok(!/createServer|\.listen\s*\(/.test(protocolSource), "protocol must not start a server");
+
+  // Loading protocol in a fresh process must exit promptly on its own;
+  // a started service would hold the event loop and hit the timeout.
+  const protocolUrl = new URL("../src/protocol.js", import.meta.url).href;
+  const child = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      `import { PROTOCOL_VERSION } from ${JSON.stringify(protocolUrl)}; process.stdout.write(PROTOCOL_VERSION);`,
+    ],
+    { cwd: root, encoding: "utf8", timeout: 2_000 },
+  );
+  assert.equal(child.error, undefined);
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.stdout.trim(), VERSION);
+
+  // Virtual-time smoke over doubles: memory adapter + dispatcher + client.
+  const now = () => 1_700_000_000_000;
+  const { createDispatcher } = await import("../src/dispatcher.js");
+  const { createClient } = await import("../src/client.js");
+  const { createAdapterRegistry, createMemoryAdapter } = await import("../src/adapters.js");
+  const { createNode } = await import("../src/node.js");
+
+  const dispatcher = createDispatcher({ now });
+  dispatcher.register("echo", (job) => ({ echo: job.echo }));
+
+  const transport = createMemoryAdapter();
+  const registry = createAdapterRegistry();
+  registry.register("memory", transport);
+  assert.equal(registry.require("memory"), transport);
+
+  const client = createClient({ transport, now });
+  const pending = client.request("echo", { echo: 7 });
+  const sentMessage = transport.sent.at(-1);
+  assert.equal(sentMessage.ts, 1_700_000_000_000);
+
+  const result = await dispatcher.dispatch(sentMessage);
+  assert.equal(result.payload.replyTo, sentMessage.id);
+  transport.emit(result);
+  const resolved = await pending;
+  assert.deepEqual(resolved.payload.result, { echo: 7 });
+  client.close();
+
+  const node = createNode({ id: "node-1", capabilities: ["echo"], now });
+  assert.equal(node.hello().type, "node.hello");
+  assert.equal(node.heartbeat().payload.nodeId, "node-1");
+  node.start();
+  node.stop();
+});
