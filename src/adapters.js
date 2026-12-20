@@ -1308,7 +1308,7 @@ function abortError() {
   return error;
 }
 
-function defaultSpawn(plan, { parser, emit, signal }) {
+function defaultSpawn(plan, { parser, emit, signal, abortGraceMs }) {
   const run = async () => {
     // Snapshot before registering launch MCP servers and restore after
     // the run: the merged config (run token included) is visible to the
@@ -1339,12 +1339,25 @@ function defaultSpawn(plan, { parser, emit, signal }) {
           flushed = true;
           parser.flush().forEach(emit);
         };
-        const onAbort = () => {
+        // Abort terminates the whole process group: SIGTERM first, then
+        // SIGKILL after a grace window if the tree is still up. The spawn
+        // promise settles only on `close`/`error`, so a caller awaiting
+        // this run cannot clean up while the tree is still alive.
+        const graceMs = Number.isFinite(abortGraceMs) ? abortGraceMs : 5_000;
+        let killTimer = null;
+        const signalGroup = (sig) => {
           try {
-            if (Number.isInteger(child.pid)) process.kill(-child.pid, "SIGTERM");
-            else child.kill?.("SIGTERM");
+            if (Number.isInteger(child.pid)) process.kill(-child.pid, sig);
+            else child.kill?.(sig);
           } catch {
-            try { child.kill?.("SIGTERM"); } catch { /* close/error still settles */ }
+            try { child.kill?.(sig); } catch { /* close/error still settles */ }
+          }
+        };
+        const onAbort = () => {
+          signalGroup("SIGTERM");
+          if (killTimer === null) {
+            killTimer = setTimeout(() => signalGroup("SIGKILL"), graceMs);
+            killTimer.unref?.();
           }
         };
         if (signal) {
@@ -1355,11 +1368,13 @@ function defaultSpawn(plan, { parser, emit, signal }) {
         child.stderr.on("data", (chunk) => parser.push(chunk, { stream: "stderr" }).forEach(emit));
         child.on("error", (error) => {
           signal?.removeEventListener?.("abort", onAbort);
+          if (killTimer !== null) clearTimeout(killTimer);
           flushParser();
           rejectPromise(redactError(error, redactValues));
         });
         child.on("close", (code) => {
           signal?.removeEventListener?.("abort", onAbort);
+          if (killTimer !== null) clearTimeout(killTimer);
           // Flush buffered lines before settling so a caller awaiting the
           // run observes every event the child produced.
           flushParser();
@@ -1396,7 +1411,7 @@ function defaultSpawn(plan, { parser, emit, signal }) {
   return withWorkspaceLock(workspaceLockKey(plan), run);
 }
 
-async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv, signal }) {
+async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv, signal, abortGraceMs }) {
   if (!isObject(spec)) fail(["launch spec must be an object"]);
   if (spec.runtime !== undefined && spec.runtime !== runtime) {
     fail([`launch spec runtime ${JSON.stringify(spec.runtime)} does not match adapter runtime ${runtime}`]);
@@ -1417,22 +1432,45 @@ async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv, signal }) {
   const feed = (chunk, options) => parser.push(chunk, options).forEach(emit);
 
   const spawnImpl = spawnFn ?? ((p, helpers) => defaultSpawn(p, helpers));
-  const helpers = { parser, emit, push: feed, flush: () => parser.flush().forEach(emit), signal };
-  // With a signal, an abort settles the run promptly even when a spawner
-  // double never resolves on its own; cooperative spawners also receive
-  // `helpers.signal` and can stop their own work. The spawned promise is
-  // raced (not just abandoned), so a late rejection stays handled.
+  const helpers = { parser, emit, push: feed, flush: () => parser.flush().forEach(emit), signal, abortGraceMs };
+  // With a signal, an abort must not settle the run while the spawner is
+  // still finishing: the real spawner terminates the process group
+  // (SIGTERM, then SIGKILL after the grace window), flushes the parser
+  // and restores launch MCP config before its promise settles, and
+  // cooperative spawners receive `helpers.signal` to stop their own work.
+  // So on abort we signal and then AWAIT the spawned promise — cleanup in
+  // callers (scratch/grant removal, completion) always happens after the
+  // tree is actually down and every event has been emitted.
   let produced;
   if (signal) {
     const spawned = Promise.resolve().then(() => spawnImpl(plan, helpers));
-    produced = await Promise.race([
-      spawned,
-      new Promise((_, rejectPromise) => {
-        if (signal.aborted) rejectPromise(abortError());
-        else signal.addEventListener?.("abort", () => rejectPromise(abortError()), { once: true });
-      }),
-    ]).catch((error) => {
-      if (signal.aborted || error?.name === "AbortError") return { exitCode: 130, aborted: true };
+    spawned.catch(() => {}); // settlement is awaited below on every path
+    const abortedResult = { exitCode: 130, aborted: true };
+    produced = await new Promise((resolvePromise, rejectPromise) => {
+      let settled = false;
+      const finish = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener?.("abort", onAbort);
+        fn(value);
+      };
+      const onAbort = () => {
+        spawned.then(
+          (value) => finish(resolvePromise, value),
+          () => finish(resolvePromise, abortedResult),
+        );
+      };
+      if (signal.aborted) queueMicrotask(onAbort);
+      else signal.addEventListener?.("abort", onAbort, { once: true });
+      spawned.then(
+        (value) => finish(resolvePromise, value),
+        (error) => {
+          if (signal.aborted) finish(resolvePromise, abortedResult);
+          else finish(rejectPromise, error);
+        },
+      );
+    }).catch((error) => {
+      if (signal.aborted || error?.name === "AbortError") return abortedResult;
       throw error;
     });
   } else {
@@ -1513,7 +1551,7 @@ function specFromMessage(message) {
  * to a launch spec and runs it. `buildLaunch` and `parseLine` expose the
  * pure pieces without spawning.
  */
-export function createLaunchAdapter(runtime, { spawnFn, parentEnv = process.env, onEvent, signal } = {}) {
+export function createLaunchAdapter(runtime, { spawnFn, parentEnv = process.env, onEvent, signal, abortGraceMs } = {}) {
   if (!RUNTIME_INFO[runtime]) {
     fail([`unsupported runtime: ${JSON.stringify(runtime ?? null)} (expected one of ${LAUNCH_RUNTIMES.join(", ")})`]);
   }
@@ -1543,6 +1581,7 @@ export function createLaunchAdapter(runtime, { spawnFn, parentEnv = process.env,
         onEvent: options.onEvent ?? onEvent,
         parentEnv: options.parentEnv ?? parentEnv,
         signal: options.signal ?? signal,
+        abortGraceMs: options.abortGraceMs ?? abortGraceMs,
       });
     },
     async send(message, options = {}) {
