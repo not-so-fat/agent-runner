@@ -10,6 +10,7 @@
 // retried, stop() escalates SIGTERM→SIGKILL within bounded grace
 // waits, and the production memory-pressure sampler drives the pause.
 
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -28,6 +29,7 @@ const {
   aggregateProcessTree,
   parsePsOutput,
   parseMemoryPressureOutput,
+  createMemoryPressureSampler,
   createKeepAwakeLeaseManager,
   createNode,
   validateCapacity,
@@ -553,4 +555,65 @@ test("stop escalates past a SIGTERM-ignoring process and never waits forever", a
   assert.equal(immortal.lease.released, true, "lease released instead of retained forever");
   assert.equal(keepAwake.handle, null);
   assert.equal(await immortal.stop(), false, "stop stays idempotent after the bounded give-up");
+});
+
+test("production memory_pressure sampler pauses claims until normal", async () => {
+  // The exact sampler factory the production Darwin branch wires in
+  // bin/agent-runner.js, driven by a fake `memory_pressure` runner.
+  let freePercent = 60;
+  let samplerFails = false;
+  const runnerCalls = [];
+  const runner = async (argv) => {
+    runnerCalls.push([...argv]);
+    if (samplerFails) return { code: 1, stdout: "", stderr: "memory_pressure unavailable" };
+    return { code: 0, stdout: `System-wide memory free percentage: ${freePercent}%\n`, stderr: "" };
+  };
+  const budget = createDarwinBudget({
+    totalUnits: 2,
+    pressureSampler: createMemoryPressureSampler({ runner }),
+  });
+
+  // Async sampler: sync checks read the cache that refreshPressure fills.
+  await budget.refreshPressure();
+  assert.deepEqual(runnerCalls.at(-1), ["memory_pressure"]);
+  assert.equal(budget.pressure(), "normal");
+  assert.equal(budget.check("light").ok, true);
+
+  freePercent = 5;
+  await budget.refreshPressure();
+  assert.equal(budget.pressure(), "critical");
+  assert.equal(budget.claimsPaused(), true);
+  assert.equal(budget.check("light").ok, false);
+  assert.match(budget.check("light").errors.join("; "), /memory pressure is critical: claims paused/);
+  assert.equal(budget.capacitySnapshot().availableWeight, 0, "heartbeats advertise no capacity while paused");
+  assert.throws(() => budget.reserve({ jobId: "job-x", weight: "light" }), /refused claim.*memory pressure/);
+
+  // An unreadable sampler fails closed for admission (warn), never open.
+  samplerFails = true;
+  await budget.refreshPressure();
+  assert.equal(budget.pressure(), "warn");
+  assert.equal(budget.claimsPaused(), true);
+  assert.equal(budget.capacitySnapshot().availableWeight, 0);
+
+  // Pressure back to normal: claims resume.
+  samplerFails = false;
+  freePercent = 60;
+  await budget.refreshPressure();
+  assert.equal(budget.pressure(), "normal");
+  assert.equal(budget.claimsPaused(), false);
+  assert.equal(budget.check("light").ok, true);
+
+  // Production wiring: the Darwin branch in bin/agent-runner.js really
+  // attaches this sampler and keeps the cached sample fresh while idle.
+  const binSource = readFileSync(new URL("../bin/agent-runner.js", import.meta.url), "utf8");
+  assert.match(
+    binSource,
+    /createDarwinBudget\(\{ pressureSampler: createMemoryPressureSampler\(\) \}\)/,
+    "production Darwin budget carries the memory_pressure sampler",
+  );
+  assert.match(
+    binSource,
+    /setInterval\(\(\) => \{ void budget\.refreshPressure\(\); \}/,
+    "idle hosts refresh cached pressure so heartbeats advertise the pause",
+  );
 });

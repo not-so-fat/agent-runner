@@ -21,7 +21,7 @@ import { createPullNode } from "../src/leases.js";
 import { createLocalWorker } from "../src/node.js";
 import { createLaunchAdapter } from "../src/adapters.js";
 import { createLinuxBudget, createLinuxUnitLauncher, createSpawnRunner } from "../src/linux-budget.js";
-import { createDarwinBudget, createDarwinLauncher } from "../src/darwin.js";
+import { createDarwinBudget, createDarwinLauncher, createMemoryPressureSampler } from "../src/darwin.js";
 
 const FIXTURE_NOW = 1_700_000_000_000;
 
@@ -239,9 +239,16 @@ async function runNodeCommand(rest, flags) {
       // Darwin hosts use the soft watchdog budget/launcher (weighted
       // admission, memory-pressure claim pause, 2s process-tree samples,
       // caffeinate keep-awake lease); Linux hosts keep the transient
-      // systemd-unit launcher.
-      const budget = process.platform === "darwin" ? createDarwinBudget() : createLinuxBudget();
-      const launcher = process.platform === "darwin"
+      // systemd-unit launcher. The Darwin budget must carry the
+      // production `memory_pressure` sampler: without one,
+      // refreshPressure() is a no-op, cached pressure stays `normal`,
+      // heartbeats keep advertising capacity, and real claims are
+      // never paused under memory pressure.
+      const isDarwin = process.platform === "darwin";
+      const budget = isDarwin
+        ? createDarwinBudget({ pressureSampler: createMemoryPressureSampler() })
+        : createLinuxBudget();
+      const launcher = isDarwin
         ? createDarwinLauncher({ budget })
         : createLinuxUnitLauncher({ budget, runner: createSystemdRunner(flags["systemd-runner"] ?? null) });
       const pull = createPullNode({
@@ -268,12 +275,24 @@ async function runNodeCommand(rest, flags) {
           : [],
         grantRef: (job) => job.grantRef ?? process.env.AGENT_RUNNER_GRANT_REFERENCE ?? undefined,
       });
+      // Keep the cached pressure sample fresh even while idle (no job
+      // running, watchdog stopped) so heartbeat snapshots — which read
+      // the cache synchronously — advertise zero capacity under
+      // pressure instead of a stale `normal`. Launch and watchdog
+      // ticks refresh on their own cadence as well.
+      let pressureTimer = null;
+      if (isDarwin) {
+        void budget.refreshPressure();
+        pressureTimer = setInterval(() => { void budget.refreshPressure(); }, budget.config.watchdogIntervalMs);
+        pressureTimer.unref?.();
+      }
       worker.start();
       try {
         const outcome = await worker.runNext();
         print(outcome ?? { status: null, reason: "no claimable work" });
         return outcome?.status === "completed" ? 0 : 1;
       } finally {
+        if (pressureTimer !== null) clearInterval(pressureTimer);
         worker.stop();
       }
     } finally {

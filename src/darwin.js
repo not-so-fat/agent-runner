@@ -235,6 +235,7 @@ export class DarwinBudget {
   #reservations = new Map();
   #seq = 0;
   #sampler;
+  #samplerAsync = false;
   #pressure = Object.freeze({ level: "normal", freePercent: null });
 
   constructor(config = {}, options = {}) {
@@ -251,14 +252,39 @@ export class DarwinBudget {
     return parseMemoryPressureSample(sample, thresholdsOf(this.config));
   }
 
-  /** Current cached pressure sample, consulting a sync sampler if set. */
+  /**
+   * Current cached pressure sample, consulting a sync sampler if set.
+   * An async sampler (the production `memory_pressure` sampler) cannot
+   * drive the sync admission checks: the launcher/watchdog refresh
+   * loop feeds those via `refreshPressure()`. The first sync read
+   * probes it once and observes the promise — a dropped rejection
+   * would surface as an unhandled rejection, and re-invoking it on
+   * every sync read would spawn a sampler process per heartbeat
+   * snapshot. Once known-async, sync reads use the cache only.
+   */
   pressureSample() {
-    if (this.#sampler) {
+    if (this.#sampler && !this.#samplerAsync) {
       try {
         const sampled = this.#sampler();
-        // An async sampler cannot drive the sync admission checks; the
-        // launcher/watchdog refresh loop feeds those via refreshPressure().
-        if (!isThenable(sampled)) this.#pressure = this.#parse(sampled);
+        if (isThenable(sampled)) {
+          this.#samplerAsync = true;
+          Promise.resolve(sampled).then(
+            (value) => {
+              try {
+                this.#pressure = this.#parse(value);
+              } catch {
+                this.#pressure = Object.freeze({ level: "warn", freePercent: null });
+              }
+            },
+            () => {
+              // Unreadable pressure fails closed for admission (claims
+              // pause) while leaving running jobs untouched.
+              this.#pressure = Object.freeze({ level: "warn", freePercent: null });
+            },
+          );
+        } else {
+          this.#pressure = this.#parse(sampled);
+        }
       } catch {
         // Unreadable pressure fails closed for admission (claims pause)
         // while leaving running jobs untouched.
