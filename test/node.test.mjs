@@ -337,6 +337,60 @@ test("fake CLI receives Deck skill binding, writes local result; status replays 
     assert.equal(failOutcome.grantFileRemoved, true);
     assert.equal(existsSync(failOutcome.grantFile), false);
     assert.equal((await d.status({ principal: OWNER, jobId: "job-node-fail-1" })).status, "failed");
+
+    // Persistent stop failure: the retry also fails, so completion is
+    // withheld while the unit stays live — never a terminal job over a
+    // running unit. The reservation and the running claim are retained
+    // for reconciliation; grant/scratch cleanup still lands.
+    const stuckBudget = createLinuxBudget();
+    let stuckStopCalls = 0;
+    let stuckHandle = null;
+    const stuckLauncher = {
+      async launch({ jobId, weight, plan, helpers }) {
+        const reservation = stuckBudget.reserve({ jobId, weight });
+        stuckHandle = {
+          jobId,
+          reservation,
+          unitName: unitNameForJobId(jobId),
+          async stop() {
+            stuckStopCalls += 1;
+            throw new TypeError(`failed to stop ${unitNameForJobId(jobId)} (reservation kept)`);
+          },
+        };
+        stuckHandle.done = (async () => cli(plan, helpers))();
+        stuckHandle.done.catch(() => {});
+        return stuckHandle;
+      },
+      getHandle() { return stuckHandle; },
+    };
+    const stuckWorker = createLocalWorker({
+      pullNode: pull,
+      adapter,
+      dispatcher: d,
+      budget: stuckBudget,
+      launcher: stuckLauncher,
+      workspaces: [root],
+      scratchRoot,
+      deck: { url: "https://deck.example.test" },
+      skillServers: [{ name: "agent-deck", command: "deck-mcp" }],
+      grantReferences: { "grant-deck-edit-1": "grant-ref-deck-edit-1" },
+      setIntervalFn: intervals.setIntervalFn,
+      clearIntervalFn: intervals.clearIntervalFn,
+      cancelPollMs: 1_000,
+    });
+    await d.submit({ principal: OWNER, job: makeJob("job-node-stuck-1", "idem-node-stuck-1", workspace) });
+    const stuckOutcome = await stuckWorker.runNext();
+    assert.equal(stuckOutcome.intendedStatus, "completed");
+    assert.equal(stuckOutcome.completionWithheld, true);
+    assert.equal(stuckOutcome.completedAfterCleanup, false);
+    assert.equal(stuckOutcome.completionError.code, "containment_not_released");
+    assert.equal(stuckOutcome.unitReleased, false);
+    assert.ok(stuckStopCalls >= 2, "stop retried before withholding completion");
+    assert.equal(stuckBudget.has("job-node-stuck-1"), true, "reservation retained under the live unit");
+    assert.equal(stuckOutcome.grantFileRemoved, true);
+    assert.equal(existsSync(stuckOutcome.grantFile), false);
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-node-stuck-1" })).status, "running", "no terminal record over a live unit");
+    assert.equal(stuckWorker.cancel("job-node-stuck-1"), true, "active run retained for reconciliation");
   } finally {
     d.close();
     rmSync(root, { recursive: true, force: true });
@@ -439,7 +493,7 @@ test("drain rejects new work while the current run finishes in isolated scratch;
     spawnFn: cli,
   });
   try {
-    const { worker } = await setupWorker({
+    const { pull, worker } = await setupWorker({
       dispatcher: d, intervals, adapter, budget, launcher,
       workspaces: [join(root, "authorized")], scratchRoot,
     });
@@ -488,6 +542,71 @@ test("drain rejects new work while the current run finishes in isolated scratch;
     assert.equal(slinkOutcome.isolatedWorkspace, true, "symlink escape falls back to isolated scratch");
     assert.equal(slinkOutcome.workspaceRoot, slinkOutcome.scratchDir);
     assert.equal(existsSync(outsideTarget), false, "link target outside the authorized root untouched");
+
+    // Cyclic workspace symlinks (a two-link loop and a self-link) must
+    // degrade to isolated scratch inside the cleanup lifecycle — never
+    // a stack overflow before cleanup that leaks the active run.
+    symlinkSync(join(authorizedRoot, "cycle-b"), join(authorizedRoot, "cycle-a"), "dir");
+    symlinkSync(join(authorizedRoot, "cycle-a"), join(authorizedRoot, "cycle-b"), "dir");
+    symlinkSync(join(authorizedRoot, "self"), join(authorizedRoot, "self"), "dir");
+    await d.submit({ principal: OWNER, job: makeJob("job-cycle-1", "idem-cycle-1", join(authorizedRoot, "cycle-a")) });
+    await d.submit({ principal: OWNER, job: makeJob("job-cycle-2", "idem-cycle-2", join(authorizedRoot, "self")) });
+    const cycleOutcome = await worker.runNext();
+    assert.equal(cycleOutcome.jobId, "job-cycle-1");
+    assert.equal(cycleOutcome.status, "completed");
+    assert.equal(cycleOutcome.isolatedWorkspace, true, "symlink cycle falls back to isolated scratch");
+    assert.equal(cycleOutcome.workspaceRoot, cycleOutcome.scratchDir);
+    assert.equal(existsSync(cycleOutcome.scratchDir), false, "scratch cleaned after cycle run");
+    assert.equal(worker.cancel("job-cycle-1"), false, "no active run leaked after cycle run");
+    const selfOutcome = await worker.runNext();
+    assert.equal(selfOutcome.jobId, "job-cycle-2");
+    assert.equal(selfOutcome.status, "completed");
+    assert.equal(selfOutcome.isolatedWorkspace, true, "self-link falls back to isolated scratch");
+
+    // Contained Cursor launch: launch MCP setup wraps the launcher
+    // spawn, so the materialized `.cursor/mcp.json` (Deck binding with
+    // the grant ref) is on disk while the contained CLI runs and is
+    // restored away afterwards — inspecting plan.mcpConfig alone would
+    // mask a contained launch that never received its config file.
+    const cursorSeen = {};
+    const cursorCli = async (plan) => {
+      cursorSeen.exists = existsSync(plan.mcpConfigPath);
+      cursorSeen.cfg = cursorSeen.exists ? JSON.parse(readFileSync(plan.mcpConfigPath, "utf8")) : null;
+      return {
+        exitCode: 0,
+        lines: [
+          `{"type":"system","subtype":"init","session_id":"session-cursor-1"}\n`
+          + `{"type":"result","subtype":"success","result":"Done.","session_id":"session-cursor-1"}\n`,
+        ],
+      };
+    };
+    const cursorBudget = createLinuxBudget();
+    const cursorLauncher = fakeLauncher(cursorBudget, order, cursorCli);
+    const cursorAdapter = createLaunchAdapter("cursor", { parentEnv: PARENT_ENV, spawnFn: cursorCli });
+    const cursorWorker = createLocalWorker({
+      pullNode: pull,
+      adapter: cursorAdapter,
+      dispatcher: d,
+      budget: cursorBudget,
+      launcher: cursorLauncher,
+      workspaces: [authorizedRoot],
+      scratchRoot,
+      deck: { url: "https://deck.example.test" },
+      skillServers: [{ name: "agent-deck", command: "deck-mcp" }],
+      grantReferences: { "grant-deck-edit-1": "grant-ref-deck-edit-1" },
+      setIntervalFn: intervals.setIntervalFn,
+      clearIntervalFn: intervals.clearIntervalFn,
+      cancelPollMs: 1_000,
+    });
+    const cursorWs = join(authorizedRoot, "cursor-ws");
+    mkdirSync(cursorWs, { recursive: true });
+    await d.submit({ principal: OWNER, job: makeJob("job-cursor-1", "idem-cursor-1", cursorWs) });
+    const cursorOutcome = await cursorWorker.runNext();
+    assert.equal(cursorOutcome.status, "completed");
+    assert.equal(cursorSeen.exists, true, "contained cursor CLI saw materialized .cursor/mcp.json");
+    assert.equal(cursorSeen.cfg.mcpServers["agent-deck"].env.AGENT_RUN_GRANT_REF, "grant-ref-deck-edit-1");
+    assert.equal(existsSync(join(cursorWs, ".cursor", "mcp.json")), false, "cursor config restored after contained run");
+    assert.equal(existsSync(join(cursorWs, ".cursor")), false, "created .cursor dir removed after contained run");
 
     // CLI wiring: `node run-one` runs claim→cleanup against the fixture
     // fake CLI; `dispatcher enrol` issues a credential on a --db file.

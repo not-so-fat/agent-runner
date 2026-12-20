@@ -175,7 +175,10 @@ export function createNode(options) {
 // cancel (polled readback) or a local `cancel()` aborts the adapter run,
 // which terminates the child process tree. Events flush before cleanup,
 // cleanup (unit stop/release, grant-file and scratch removal) always lands
-// before the single fenced completion, and the adapter session id is
+// before the single fenced completion — and if the unit stop persistently
+// fails, completion is withheld (running claim and reservation retained
+// for reconciliation) rather than completing over a live unit. The
+// adapter session id is
 // preserved as resume data on the outcome. `drain()` rejects new claims
 // locally and at the dispatcher while the current run finishes normally.
 
@@ -219,11 +222,20 @@ const STALE_CODES = new Set(["already_terminal", "stale_fence"]);
  * target instead of being treated as a plain missing name, so
  * `<root>/link -> <outside>` can never pass as `<root>/link`. Purely
  * lexical comparison would authorize exactly that escape.
+ *
+ * Symlink chains are followed iteratively with a visited set and a hop
+ * budget: a cyclic link (`a -> b -> a`, or a self-link) makes `realpath`
+ * fail with ELOOP and a naive recursive follow would overflow the stack
+ * before the run's cleanup wiring exists. A cycle (or an over-long
+ * chain) canonicalizes to null — never authorized, never a crash.
  */
+const MAX_SYMLINK_HOPS = 40;
+
 function canonicalPath(path) {
   let current = resolve(path);
   const suffix = [];
-  for (;;) {
+  const visited = new Set();
+  for (let hops = 0; hops <= MAX_SYMLINK_HOPS; hops += 1) {
     try {
       const real = realpathSync(current);
       return suffix.length ? join(real, ...suffix.reverse()) : real;
@@ -231,8 +243,17 @@ function canonicalPath(path) {
       let linkStat = null;
       try { linkStat = lstatSync(current); } catch { linkStat = null; }
       if (linkStat?.isSymbolicLink()) {
-        const target = resolve(dirname(current), readlinkSync(current));
-        return canonicalPath(suffix.length ? join(target, ...[...suffix].reverse()) : target);
+        if (visited.has(current)) return null;
+        visited.add(current);
+        let target;
+        try {
+          target = resolve(dirname(current), readlinkSync(current));
+        } catch {
+          return null;
+        }
+        current = suffix.length ? join(target, ...[...suffix].reverse()) : target;
+        suffix.length = 0;
+        continue;
       }
       const parent = dirname(current);
       if (parent === current) return resolve(path);
@@ -240,12 +261,25 @@ function canonicalPath(path) {
       current = parent;
     }
   }
+  return null;
 }
 
-function isAuthorizedWorkspace(candidate, roots) {
-  if (typeof candidate !== "string" || candidate.length === 0) return false;
-  const target = canonicalPath(candidate);
-  return roots.some((root) => target === root || target.startsWith(root + sep));
+/**
+ * The candidate's canonical path when it sits inside an authorized root,
+ * else null. Unresolvable candidates (symlink cycles, dangling loops)
+ * are unauthorized: the caller falls back to isolated scratch inside
+ * the guarded run/cleanup flow instead of rejecting before cleanup.
+ */
+function authorizedCanonical(candidate, roots) {
+  if (typeof candidate !== "string" || candidate.length === 0) return null;
+  let target;
+  try {
+    target = canonicalPath(candidate);
+  } catch {
+    return null;
+  }
+  if (target === null) return null;
+  return roots.some((root) => target === root || target.startsWith(root + sep)) ? target : null;
 }
 
 export class LocalWorker {
@@ -294,7 +328,13 @@ export class LocalWorker {
     this.#dispatcher = dispatcher;
     this.#budget = budget;
     this.#launcher = launcher;
-    this.#workspaces = workspaces.map((root) => canonicalPath(root));
+    // An unresolvable root (e.g. a symlink cycle) authorizes nothing:
+    // fail closed by dropping it instead of throwing at construction.
+    this.#workspaces = workspaces
+      .map((root) => {
+        try { return canonicalPath(root); } catch { return null; }
+      })
+      .filter((root) => root !== null);
     this.#scratchRoot = scratchRoot;
     this.#deck = deck;
     this.#skillServers = [...skillServers];
@@ -414,13 +454,6 @@ export class LocalWorker {
     const onCallerAbort = () => controller.abort();
     signal?.addEventListener?.("abort", onCallerAbort, { once: true });
 
-    mkdirSync(this.#scratchRoot, { recursive: true });
-    const runDir = mkdtempSync(join(this.#scratchRoot, "agent-runner-run-"));
-    const grantFile = join(runDir, "grant.json");
-    const authorized = isAuthorizedWorkspace(job.workspace?.path, this.#workspaces);
-    // Run in the canonical path so spawn/mkdir cannot follow a symlink
-    // out of the authorized root after the check.
-    const workspaceRoot = authorized ? canonicalPath(job.workspace.path) : runDir;
     const actor = this.#actorForJob(job, claim);
     const grantRef = this.#grantRefFor(job);
     const weight = budgetWeightFor(job.weight);
@@ -431,10 +464,10 @@ export class LocalWorker {
       reason: null,
       exitCode: null,
       actor,
-      workspaceRoot,
-      isolatedWorkspace: !authorized,
-      scratchDir: runDir,
-      grantFile,
+      workspaceRoot: null,
+      isolatedWorkspace: true,
+      scratchDir: null,
+      grantFile: null,
       grantFileRemoved: false,
       unitName: unitNameForJobId(jobId),
       weight,
@@ -444,6 +477,7 @@ export class LocalWorker {
       artifactRefs: [],
       unitReleased: false,
       completedAfterCleanup: false,
+      completionWithheld: false,
       aborted: false,
       appendErrors: [],
       cleanupErrors: [],
@@ -458,6 +492,36 @@ export class LocalWorker {
     let exitCode = 1;
     let runResult = null;
     let sessionId = null;
+    let runDir = null;
+    let grantFile = null;
+    let workspaceRoot = null;
+    let authorized = false;
+
+    // Scratch creation and workspace authorization sit INSIDE the
+    // guarded setup/cleanup flow: the claim is already in `#active`, so
+    // a throw here (scratch failure, unresolvable workspace symlink
+    // cycle) must degrade to a controlled setup failure — or, for an
+    // unauthorized candidate, isolated scratch — with grant/scratch
+    // cleanup and the single completion still landing below, never a
+    // rejected runClaimed leaking the active entry and claimed job.
+    try {
+      mkdirSync(this.#scratchRoot, { recursive: true });
+      runDir = mkdtempSync(join(this.#scratchRoot, "agent-runner-run-"));
+      grantFile = join(runDir, "grant.json");
+      // Run in the canonical path so spawn/mkdir cannot follow a symlink
+      // out of the authorized root after the check.
+      const canonicalWorkspace = authorizedCanonical(job.workspace?.path, this.#workspaces);
+      authorized = canonicalWorkspace !== null;
+      workspaceRoot = authorized ? canonicalWorkspace : runDir;
+    } catch (error) {
+      reason = `run setup failed: ${error?.message ?? String(error)}`;
+      authorized = false;
+      workspaceRoot = runDir;
+    }
+    outcome.workspaceRoot = workspaceRoot;
+    outcome.isolatedWorkspace = !authorized;
+    outcome.scratchDir = runDir;
+    outcome.grantFile = grantFile;
 
     try {
       if (authorized) mkdirSync(workspaceRoot, { recursive: true });
@@ -674,21 +738,73 @@ export class LocalWorker {
       // launch whose stop is still due) must not be left live.
       try { handle = this.#launcher.getHandle?.(jobId) ?? null; } catch { handle = null; }
     }
+    // Tracks the FINAL stop attempt: a failed first attempt retried to
+    // success still releases; only a persistently failing stop withholds.
+    let stopOk = true;
+    const tryStop = async (candidate) => {
+      try {
+        await candidate.stop();
+        stopOk = true;
+        return true;
+      } catch (error) {
+        stopOk = false;
+        outcome.cleanupErrors.push({ code: error?.code ?? "error", message: error?.message ?? String(error) });
+        return false;
+      }
+    };
+    if (handle && typeof handle.stop === "function") {
+      if (!(await tryStop(handle))) {
+        // One immediate retry through the launcher-retained handle: a
+        // transient stop failure still releases in-run; only a
+        // persistent failure withholds completion below. The budget
+        // reservation is never freed directly here — the launcher
+        // keeps it until the unit is actually down.
+        let retry = handle;
+        try { retry = this.#launcher?.getHandle?.(jobId) ?? handle; } catch { retry = handle; }
+        if (retry) await tryStop(retry);
+      }
+    } else if (this.#budget && reservation) {
+      try {
+        this.#budget.release(jobId);
+      } catch (error) {
+        stopOk = false;
+        outcome.cleanupErrors.push({ code: error?.code ?? "error", message: error?.message ?? String(error) });
+      }
+    }
+    // Containment counts as released only when the final stop attempt
+    // succeeded AND no budget reservation survives (the launcher
+    // retains both while its stop fails). With neither budget nor
+    // handle there is nothing to release.
+    const containmentReleased = stopOk && (this.#budget ? !this.#budget.has(jobId) : true);
+    outcome.unitReleased = containmentReleased;
     try {
-      if (handle && typeof handle.stop === "function") await handle.stop();
-      else if (this.#budget && reservation) this.#budget.release(jobId);
+      if (grantFile) rmSync(grantFile, { force: true });
     } catch (error) {
       outcome.cleanupErrors.push({ code: error?.code ?? "error", message: error?.message ?? String(error) });
     }
-    outcome.unitReleased = this.#budget
-      ? !this.#budget.has(jobId)
-      : Boolean(handle && outcome.cleanupErrors.length === 0);
-    try { rmSync(grantFile, { force: true }); } catch (error) {
+    outcome.grantFileRemoved = grantFile ? !existsSync(grantFile) : true;
+    try {
+      if (runDir) rmSync(runDir, { recursive: true, force: true });
+    } catch (error) {
       outcome.cleanupErrors.push({ code: error?.code ?? "error", message: error?.message ?? String(error) });
     }
-    outcome.grantFileRemoved = !existsSync(grantFile);
-    try { rmSync(runDir, { recursive: true, force: true }); } catch (error) {
-      outcome.cleanupErrors.push({ code: error?.code ?? "error", message: error?.message ?? String(error) });
+
+    // A live unit must never hide behind a terminal job: when the stop
+    // persistently fails, withhold the fenced completion entirely. The
+    // running claim is NOT forgotten and the active controller is kept,
+    // so the job stays claimed (and budget-reserved) at the dispatcher
+    // until containment reconciles — lease expiry or an operator stop
+    // of the retained handle — instead of completing over a live unit.
+    if (!containmentReleased) {
+      outcome.completionWithheld = true;
+      outcome.completionError = {
+        code: "containment_not_released",
+        message: `containment for job ${jobId} was not stopped/released; completion withheld so a live unit is not hidden behind a terminal job`,
+      };
+      outcome.status = status;
+      outcome.completedAfterCleanup = false;
+      signal?.removeEventListener?.("abort", onCallerAbort);
+      return outcome;
     }
 
     // The single fenced completion lands only after cleanup. A dispatcher
