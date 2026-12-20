@@ -11,12 +11,15 @@
 // the unit, leaves no grant file, and never creates a second terminal,
 // (3) drain rejects new claims (locally and at the dispatcher) while the
 // current run finishes in an isolated scratch workspace, and the
-// `node run-one` / `dispatcher enrol` CLI commands run the same wiring.
+// `node run-one` / `dispatcher enrol` CLI commands run the same wiring —
+// production contained wiring (real unit launcher, streaming spawn
+// runner, bin) driven only through injectable double runners, never a
+// live systemd.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,7 +29,7 @@ import { createJobDispatcher, JobError } from "../src/jobs.js";
 import { createPullNode } from "../src/leases.js";
 import { createLocalWorker } from "../src/node.js";
 import { createLaunchAdapter } from "../src/adapters.js";
-import { createLinuxBudget, unitNameForJobId } from "../src/linux-budget.js";
+import { createLinuxBudget, createLinuxUnitLauncher, unitNameForJobId } from "../src/linux-budget.js";
 
 const NOW = 1_700_000_000_000;
 const OWNER = { ownerId: "owner-deck-1" };
@@ -646,34 +649,242 @@ test("drain rejects new work while the current run finishes in isolated scratch;
     assert.notEqual(prodNoDb.status, 0);
     assert.match(prodNoDb.stderr, /--db/);
 
-    // …and with --db + the enrolled node's credential it consumes the
-    // queued claim already in that file (here the real systemd preflight
-    // fails closed in this sandbox, so the run lands failed — the point
-    // is the queued job, not a fixture job, is what got claimed).
+    // Production contained wiring, no live systemd: the REAL
+    // LinuxUnitLauncher driven by an injectable streaming double runner,
+    // through the real LocalWorker. The double holds the contained CLI
+    // open on a gate after streaming its first lines, so sequenced
+    // events must arrive during execution (not after exit), and the
+    // generated systemd-run argv must carry the adapter cwd as the
+    // unit WorkingDirectory (the fake launcher above executes the plan
+    // directly and would mask a dropped cwd). When WorkingDirectory is
+    // missing the double falls back to a temp dir, so a regression
+    // cannot write into the repo cwd.
+    const prodWorkspace = join(root, "prod-ws");
+    mkdirSync(prodWorkspace, { recursive: true });
+    const prodCalls = [];
+    let releaseProdGate;
+    const prodGate = new Promise((resolvePromise) => { releaseProdGate = resolvePromise; });
+    let markProdEntered;
+    const prodEntered = new Promise((resolvePromise) => { markProdEntered = resolvePromise; });
+    let prodCommandTail = null;
+    const prodRunner = async (argv, callbacks = {}) => {
+      prodCalls.push([...argv]);
+      if (argv[0] === "systemctl" && argv[2] === "show" && argv[3] === "agent-deck-workers.slice") {
+        return { code: 0, stdout: "LoadState=loaded\nCPUWeight=10\nMemoryMax=4G\n", stderr: "" };
+      }
+      if (argv[0] === "systemd-run") {
+        const props = {};
+        const setenv = {};
+        argv.forEach((arg, i) => {
+          if (arg === "-p") {
+            const eq = argv[i + 1].indexOf("=");
+            props[argv[i + 1].slice(0, eq)] = argv[i + 1].slice(eq + 1);
+          }
+        });
+        for (const arg of argv) {
+          if (!arg.startsWith("--setenv=")) continue;
+          const kv = arg.slice("--setenv=".length);
+          setenv[kv.slice(0, kv.indexOf("="))] = kv.slice(kv.indexOf("=") + 1);
+        }
+        prodCommandTail = argv.slice(argv.indexOf("--") + 1);
+        const workDir = props.WorkingDirectory ?? join(root, "no-working-directory");
+        mkdirSync(workDir, { recursive: true });
+        const mcpArg = prodCommandTail.find((arg) => arg.startsWith("--mcp-config="));
+        const skillGrantRef = mcpArg
+          ? JSON.parse(mcpArg.slice("--mcp-config=".length)).mcpServers?.["agent-deck"]?.env?.AGENT_RUN_GRANT_REF ?? null
+          : null;
+        writeFileSync(join(workDir, "result.json"), `${JSON.stringify({
+          ok: true,
+          actor: setenv.LEXICON_ACTOR ?? null,
+          grantRef: setenv.AGENT_RUN_GRANT_REF ?? null,
+          skillGrantRef,
+          workingDirectory: props.WorkingDirectory ?? null,
+        })}\n`);
+        const sessionId = "session-prod-1";
+        callbacks.onStdout?.(`{"type":"system","subtype":"init","session_id":"${sessionId}"}\n`);
+        callbacks.onStdout?.(`{"type":"assistant","message":{"content":[{"type":"text","text":"Working."}]},"session_id":"${sessionId}"}\n`);
+        markProdEntered();
+        await prodGate;
+        callbacks.onStdout?.(`{"type":"result","subtype":"success","result":"Done.","session_id":"${sessionId}"}\n`);
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (argv[0] === "systemctl" && argv[2] === "stop") return { code: 0, stdout: "", stderr: "" };
+      return { code: 1, stdout: "", stderr: `unexpected argv: ${argv.join(" ")}` };
+    };
+    const prodBudget = createLinuxBudget();
+    const prodLauncher = createLinuxUnitLauncher({ budget: prodBudget, runner: prodRunner });
+    let bareCalls = 0;
+    const bareAdapter = createLaunchAdapter("claude", {
+      parentEnv: PARENT_ENV,
+      spawnFn: async () => { bareCalls += 1; return { exitCode: 0, lines: [] }; },
+    });
+    const prodWorker = createLocalWorker({
+      pullNode: pull,
+      adapter: bareAdapter,
+      dispatcher: d,
+      budget: prodBudget,
+      launcher: prodLauncher,
+      workspaces: [root],
+      scratchRoot,
+      deck: { url: "https://deck.example.test" },
+      skillServers: [{ name: "agent-deck", command: "deck-mcp" }],
+      grantReferences: { "grant-deck-edit-1": "grant-ref-deck-edit-1" },
+      setIntervalFn: intervals.setIntervalFn,
+      clearIntervalFn: intervals.clearIntervalFn,
+      cancelPollMs: 1_000,
+    });
+    await d.submit({ principal: OWNER, job: makeJob("job-prod-1", "idem-prod-1", prodWorkspace) });
+    const observed = [];
+    let prodSettled = false;
+    const prodRun = prodWorker.runNext({ onEvent: (event) => observed.push(event) })
+      .then((outcome) => { prodSettled = true; return outcome; });
+    try {
+      await prodEntered;
+      assert.equal(prodSettled, false, "contained CLI still running behind the gate");
+      assert.deepEqual(observed.map((event) => event.kind), ["session", "message"], "events streamed during execution, before unit exit");
+      const runArgv = prodCalls.find((argv) => argv[0] === "systemd-run");
+      assert.ok(runArgv.includes("--wait") && runArgv.includes("--pipe"), `argv: ${runArgv.join(" ")}`);
+      assert.ok(runArgv.includes(`WorkingDirectory=${prodWorkspace}`), `systemd argv must carry the adapter cwd as WorkingDirectory: ${runArgv.join(" ")}`);
+      assert.ok(runArgv.includes("--setenv=LEXICON_ACTOR=owner-deck-1:job-prod-1"));
+      assert.equal(prodCommandTail[0], "claude");
+    } finally {
+      releaseProdGate();
+    }
+    const prodOutcome = await prodRun;
+    assert.equal(prodOutcome.status, "completed");
+    assert.equal(prodOutcome.sessionId, "session-prod-1");
+    assert.equal(bareCalls, 0, "contained launch only; the bare adapter spawn never ran");
+    assert.equal(prodBudget.has("job-prod-1"), false);
+    assert.equal(prodOutcome.unitReleased, true);
+    assert.equal(prodOutcome.grantFileRemoved, true);
+    assert.equal(existsSync(join(root, "no-working-directory", "result.json")), false, "CLI ran in the unit WorkingDirectory, not a fallback cwd");
+    assert.deepEqual(JSON.parse(readFileSync(join(prodWorkspace, "result.json"), "utf8")), {
+      ok: true,
+      actor: "owner-deck-1:job-prod-1",
+      grantRef: "grant-ref-deck-edit-1",
+      skillGrantRef: "grant-ref-deck-edit-1",
+      workingDirectory: prodWorkspace,
+    });
+    const prodReplay = await d.readEvents({ principal: OWNER, jobId: "job-prod-1", afterSeq: 0 });
+    assert.deepEqual(validateEventSequence(prodReplay.events), { ok: true, errors: [] });
+    assert.equal(prodReplay.events.filter((event) => event.kind === "terminal").length, 1);
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-prod-1" })).status, "completed");
+    // The production spawn runner (the one bin wires into the launcher)
+    // streams chunks through its callbacks before settling — driven here
+    // with node itself as the double executable, no live systemd. When
+    // a stream callback is supplied the chunk is delivered incrementally
+    // and not retained in the settled result; without callbacks the
+    // legacy buffered { code, stdout, stderr } shape is preserved.
+    const { createSpawnRunner } = await import("../src/linux-budget.js");
+    assert.equal(typeof createSpawnRunner, "function", "production spawn runner is exported for bin wiring");
+    const spawnRunner = createSpawnRunner();
+    const streamedChunks = [];
+    let spawnSettled = false;
+    let firstChunkBeforeSettle = false;
+    const streamedResult = await spawnRunner(
+      [process.execPath, "-e", "process.stdout.write('one\\n'); setTimeout(() => process.stdout.write('two\\n'), 30);"],
+      {
+        onStdout: (chunk) => {
+          if (!spawnSettled && streamedChunks.length === 0) firstChunkBeforeSettle = true;
+          streamedChunks.push(String(chunk));
+        },
+      },
+    ).then((result) => { spawnSettled = true; return result; });
+    assert.equal(firstChunkBeforeSettle, true, "first chunk delivered before the runner settled, not buffered until exit");
+    assert.equal(streamedChunks.join(""), "one\ntwo\n");
+    assert.deepEqual(streamedResult, { code: 0, stdout: "", stderr: "" });
+    assert.deepEqual(
+      await spawnRunner([process.execPath, "-e", "process.stdout.write('x\\n')"]),
+      { code: 0, stdout: "x\n", stderr: "" },
+      "no callbacks: buffered result, legacy runner shape",
+    );
+
+    // Bin production wiring through its injectable runner seam: with
+    // --db + the enrolled credential, `node run-one` consumes the queued
+    // claim already in the file, and --systemd-runner substitutes a
+    // double executable for systemctl/systemd-run — deterministic, and
+    // the real systemd is never invoked. The double logs every argv it
+    // receives, writes the CLI result into the unit WorkingDirectory,
+    // and streams the CLI lines back on stdout.
     const dbFile = join(root, "dispatcher.sqlite");
     {
       const seed = createJobDispatcher({ path: dbFile, now: () => NOW });
       try {
         await seed.submit({
           principal: OWNER,
-          job: makeJob("job-prod-1", "idem-prod-1", cliWorkspace),
+          job: makeJob("job-prod-bin-1", "idem-prod-bin-1", cliWorkspace),
           grant: structuredClone(GOLDEN_VECTORS.deckEditGrant),
         });
       } finally {
         seed.close();
       }
     }
-    const prodRun = spawnSync(
+    const fakeSystemdPath = join(root, "fake-systemd");
+    const fakeSystemdLog = join(root, "systemd-calls.jsonl");
+    writeFileSync(fakeSystemdPath, `#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const NL = String.fromCharCode(10);
+const args = process.argv.slice(2);
+if (process.env.AGENT_RUNNER_FAKE_SYSTEMD_LOG) appendFileSync(process.env.AGENT_RUNNER_FAKE_SYSTEMD_LOG, JSON.stringify(args) + NL);
+if (args.includes("show")) { process.stdout.write(["LoadState=loaded", "CPUWeight=10", "MemoryMax=4G"].join(NL) + NL); process.exit(0); }
+if (args.some((arg) => arg.startsWith("--unit="))) {
+  const props = {};
+  const setenv = {};
+  args.forEach((arg, i) => { if (arg === "-p") { const eq = args[i + 1].indexOf("="); props[args[i + 1].slice(0, eq)] = args[i + 1].slice(eq + 1); } });
+  for (const arg of args) { if (!arg.startsWith("--setenv=")) continue; const kv = arg.slice(9); setenv[kv.slice(0, kv.indexOf("="))] = kv.slice(kv.indexOf("=") + 1); }
+  const workDir = props.WorkingDirectory ?? process.cwd();
+  const tail = args.slice(args.indexOf("--") + 1);
+  const mcpArg = tail.find((arg) => arg.startsWith("--mcp-config="));
+  let skillGrantRef = null;
+  if (mcpArg) { try { skillGrantRef = JSON.parse(mcpArg.slice("--mcp-config=".length)).mcpServers?.["agent-deck"]?.env?.AGENT_RUN_GRANT_REF ?? null; } catch {} }
+  writeFileSync(join(workDir, "result.json"), JSON.stringify({ ok: true, actor: setenv.LEXICON_ACTOR ?? null, grantRef: setenv.AGENT_RUN_GRANT_REF ?? null, skillGrantRef, workingDirectory: props.WorkingDirectory ?? null }) + NL);
+  const sessionId = "session-prod-bin-1";
+  process.stdout.write('{"type":"system","subtype":"init","session_id":"' + sessionId + '"}' + NL);
+  process.stdout.write('{"type":"assistant","message":{"content":[{"type":"text","text":"Working."}]},"session_id":"' + sessionId + '"}' + NL);
+  process.stdout.write('{"type":"result","subtype":"success","result":"Done.","session_id":"' + sessionId + '"}' + NL);
+  process.exit(0);
+}
+if (args.includes("stop")) process.exit(0);
+process.exit(1);
+`);
+    chmodSync(fakeSystemdPath, 0o755);
+    const prodBin = spawnSync(
       process.execPath,
-      [BIN, "node", "run-one", "--db", dbFile, "--node", "node-cli-1", "--credential", enrolled.credential, "--workspace", cliWorkspace],
-      { encoding: "utf8", timeout: 30_000 },
+      [BIN, "node", "run-one", "--db", dbFile, "--node", "node-cli-1", "--credential", enrolled.credential, "--workspace", cliWorkspace, "--systemd-runner", fakeSystemdPath],
+      {
+        encoding: "utf8",
+        timeout: 10_000,
+        env: {
+          ...process.env,
+          AGENT_DECK_URL: "https://deck.example.test",
+          AGENT_DECK_MCP_COMMAND: "deck-mcp",
+          AGENT_RUNNER_GRANT_REFERENCE: "grant-ref-deck-edit-1",
+          AGENT_RUNNER_FAKE_SYSTEMD_LOG: fakeSystemdLog,
+        },
+      },
     );
-    const prodOutcome = JSON.parse(prodRun.stdout.trim().split("\n")[0]);
-    assert.equal(prodOutcome.jobId, "job-prod-1", "production run-one claimed the queued production job");
+    assert.equal(prodBin.status, 0, prodBin.stderr);
+    const prodBinOutcome = JSON.parse(prodBin.stdout.trim().split("\n")[0]);
+    assert.equal(prodBinOutcome.jobId, "job-prod-bin-1", "production run-one claimed the queued production job");
+    assert.equal(prodBinOutcome.status, "completed");
+    assert.equal(prodBinOutcome.sessionId, "session-prod-bin-1");
+    assert.deepEqual(JSON.parse(readFileSync(join(cliWorkspace, "result.json"), "utf8")), {
+      ok: true,
+      actor: "owner-deck-1:job-prod-bin-1",
+      grantRef: "grant-ref-deck-edit-1",
+      skillGrantRef: "grant-ref-deck-edit-1",
+      workingDirectory: cliWorkspace,
+    });
+    const binCalls = readFileSync(fakeSystemdLog, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    const binRunArgv = binCalls.find((argv) => argv.includes("--unit=agent-deck-worker-job-prod-bin-1.service"));
+    assert.ok(binRunArgv, "double received the systemd-run argv");
+    assert.ok(binRunArgv.includes("--wait") && binRunArgv.includes("--pipe"), `argv: ${binRunArgv.join(" ")}`);
+    assert.ok(binRunArgv.includes(`WorkingDirectory=${cliWorkspace}`), `bin systemd argv must carry WorkingDirectory: ${binRunArgv.join(" ")}`);
     {
       const verify = createJobDispatcher({ path: dbFile });
       try {
-        assert.notEqual((await verify.status({ principal: OWNER, jobId: "job-prod-1" })).status, "queued");
+        assert.equal((await verify.status({ principal: OWNER, jobId: "job-prod-bin-1" })).status, "completed");
       } finally {
         verify.close();
       }
