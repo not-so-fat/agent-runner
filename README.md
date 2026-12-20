@@ -333,7 +333,11 @@ Leaders (`leader: true`, `role: "leader"`, or a `role=leader` label) rank
 first — a specific non-leader pull claim yields to a fitting leader — and
 when Dealer work is queued (`constraints.dealer`/`source: "dealer"`), a
 non-Dealer job cannot take a node's last eligible slot
-(`dealerReserveWeight`, default 1).
+(`dealerReserveWeight`, default 1). That hold is per node: only a waiting
+Dealer job that actually fits the node (known account with quota left,
+affinity, capabilities, health, CPU/memory, slots and weight — and, once
+checked, a grant Deck has not denied) holds its last slot there, so an
+ineligible Dealer job blocks no admissible work anywhere.
 
 Account quota is a manual cap input until live probes land: a static
 `manualCaps`/`accounts` map (keyed `client:account`, account, or client;
@@ -368,11 +372,15 @@ Deck client as `deckGrants` — and the legacy claim path is unchanged
 without it. When enabled, `claimNext` checks Deck grants only for jobs
 that already fit the claiming node, then re-evaluates inside the
 serialized claim transaction: placement fit, the running transition and
-the node's weight decrement commit atomically, so with two contending
-claims only fitting work starts. The reservation and the tracked grant
+the node's weight and free-slot decrements commit atomically (the job
+row durably marks its reserved slot), so with two contending claims only
+fitting work starts — a node with one free slot admits exactly one claim
+however much weight it has. The reservation and the tracked grant
 (`grantId`, lease bounds) are recorded after the commit. Every terminal
-commit (complete, cancel, lost sweeps, node removal) frees node weight and
-the placement reservation in its transaction, then revokes the job's Deck
+commit (complete, cancel, lost sweeps, node removal) frees node weight,
+the reserved slot and the placement reservation in its transaction — a
+heartbeat snapshot cannot resurrect a slot a running job still holds,
+and reconciles fully once none does — then revokes the job's Deck
 grant after the commit — an outage leaves a pending revoke in the
 SQLite `pending_grant_revokes` table (reloaded on reopen, so the retry is
 durable) while capacity is already free. `dispatcher.capacity(...)` runs
@@ -382,7 +390,9 @@ check when a job is named.
 
 Focused evidence: `node --test test/placement.test.mjs` (three
 deterministic cases on doubles and virtual time) — contending claims with
-every filter, leader preference and the Dealer slot; capped-zero versus
+every filter, leader preference, the Dealer slot (including slot-limited
+contention and ineligible/denied/other-node Dealer jobs holding nothing);
+capped-zero versus
 distinct unknown; and grant outage/denial, the half-TTL boundary, and
 durable revoke retry across a dispatcher restart freeing capacity on
 completed and lost alike.

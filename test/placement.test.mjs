@@ -4,7 +4,11 @@
 //   (1) two contending claims — only fitting weighted work starts; node
 //       filters (health, signed-in CLI + account, labels, CPU, memory,
 //       affinity, free weight/slots), leader preference and the reserved
-//       Dealer slot all hold on the atomic claim reservation,
+//       Dealer slot all hold on the atomic claim reservation. Slots alone
+//       admit one claim (weight ample), terminal/heartbeat reconcile the
+//       slot, and only a Dealer job eligible for that node holds its
+//       last slot — unknown-account, capability-mismatched, or
+//       other-node-affinity Dealer jobs reserve nothing there,
 //   (2) a capped account yields zero across nodes, while an unknown
 //       account / unknown probe snapshot is reported distinctly (never
 //       a silent zero),
@@ -248,6 +252,153 @@ test("contending claims reserve atomically: only fitting work starts; filters, l
       assert.equal((await d.status({ principal: OWNER, jobId: "job-a-normal-2" })).status, "queued");
     } finally { d.close(); }
   }
+
+  // Phase D — slots, not weight, are limiting: one free slot with ample
+  // weight admits exactly one of the contending claims. The claim
+  // reserves the slot atomically (a stale heartbeat snapshot cannot
+  // resurrect it while the job runs); the terminal commit releases it.
+  {
+    const { dispatcher: d } = makeDispatcher();
+    try {
+      await addNode(d, "node-one-slot", { availableWeight: 10, totalWeight: 10, freeSlots: 1 });
+      for (const id of ["job-slot-1", "job-slot-2", "job-slot-3"]) {
+        await d.submit({ principal: OWNER, job: makeJob(id, { weight: 1 }) });
+      }
+      const [first, second] = await Promise.all([
+        d.claimNext({ nodeId: "node-one-slot" }),
+        d.claimNext({ nodeId: "node-one-slot" }),
+      ]);
+      const claims = [first, second].filter(Boolean);
+      assert.equal(claims.length, 1);
+      assert.equal(claims[0].jobId, "job-slot-1");
+      let node = await d.getNode({ nodeId: "node-one-slot" });
+      assert.equal(node.freeSlots, 0);
+      assert.equal(node.capacity.availableWeight, 9);
+      assert.equal((await d.status({ principal: OWNER, jobId: "job-slot-2" })).status, "queued");
+      // A heartbeat still reporting the pre-claim snapshot must not
+      // resurrect the reserved slot for a second claim.
+      await d.heartbeatNode({ nodeId: "node-one-slot", freeSlots: 1 });
+      assert.equal((await d.getNode({ nodeId: "node-one-slot" })).freeSlots, 0);
+      assert.equal(await d.claimNext({ nodeId: "node-one-slot" }), null);
+      // Terminal completion releases the slot (and the weight).
+      await d.complete({
+        jobId: "job-slot-1", nodeId: "node-one-slot",
+        attemptId: claims[0].attemptId, fencingToken: claims[0].fencingToken,
+        status: "completed", exitCode: 0,
+      });
+      node = await d.getNode({ nodeId: "node-one-slot" });
+      assert.equal(node.freeSlots, 1);
+      assert.equal(node.capacity.availableWeight, 10);
+      const secondClaim = await d.claimNext({ nodeId: "node-one-slot" });
+      assert.equal(secondClaim.jobId, "job-slot-2");
+      assert.equal((await d.getNode({ nodeId: "node-one-slot" })).freeSlots, 0);
+      await d.complete({
+        jobId: "job-slot-2", nodeId: "node-one-slot",
+        attemptId: secondClaim.attemptId, fencingToken: secondClaim.fencingToken,
+        status: "completed", exitCode: 0,
+      });
+      // With nothing running, a heartbeat snapshot fully reconciles.
+      await d.heartbeatNode({ nodeId: "node-one-slot", freeSlots: 2 });
+      assert.equal((await d.getNode({ nodeId: "node-one-slot" })).freeSlots, 2);
+      assert.equal((await d.claimNext({ nodeId: "node-one-slot" })).jobId, "job-slot-3");
+    } finally { d.close(); }
+  }
+
+  // Phase E — an ineligible waiting Dealer job reserves nothing: an
+  // unknown-account Dealer job (CLI-signed-in on its own node, but no
+  // known account quota) and a capability-mismatched Dealer job both
+  // leave the last slot to otherwise admissible normal work.
+  {
+    const { dispatcher: d } = makeDispatcher();
+    try {
+      await addNode(d, "node-e1-a", { freeSlots: 1, cliAccount: ACCOUNT });
+      await addNode(d, "node-e1-b", { freeSlots: 1, cliAccount: "acct-unknown" });
+      await d.submit({
+        principal: OWNER,
+        job: makeJob("job-a-dealer-unknown", {
+          weight: 1, accountId: "acct-unknown", constraints: { dealer: true },
+        }),
+      });
+      const normal = makeJob("job-b-normal-e1", { weight: 1 });
+      await d.submit({ principal: OWNER, job: normal });
+      const evaluation = await d.capacity({ job: normal });
+      assert.ok(!nodeEval(evaluation, "node-e1-a").reasons.includes("dealer_reserve"));
+      assert.ok(!nodeEval(evaluation, "node-e1-b").reasons.includes("dealer_reserve"));
+      assert.equal((await d.claimNext({ nodeId: "node-e1-a" })).jobId, "job-b-normal-e1");
+    } finally { d.close(); }
+  }
+  {
+    const { dispatcher: d } = makeDispatcher();
+    try {
+      await addNode(d, "node-e2", { freeSlots: 1 });
+      await d.submit({
+        principal: OWNER,
+        job: makeJob("job-a-dealer-cap", {
+          weight: 1, constraints: { dealer: true, capabilities: ["admin"] },
+        }),
+      });
+      const normal = makeJob("job-b-normal-e2", { weight: 1 });
+      await d.submit({ principal: OWNER, job: normal });
+      const evaluation = await d.capacity({ job: normal });
+      assert.ok(!nodeEval(evaluation, "node-e2").reasons.includes("dealer_reserve"));
+      assert.equal((await d.claimNext({ nodeId: "node-e2" })).jobId, "job-b-normal-e2");
+      assert.equal((await d.status({ principal: OWNER, jobId: "job-a-dealer-cap" })).status, "queued");
+    } finally { d.close(); }
+  }
+
+  // Phase F — the Dealer hold is node-specific: a Dealer job pinned by
+  // affinity to node-b holds only node-b's last slot. Normal work takes
+  // node-a's last slot unblocked; the Dealer job then claims node-b.
+  {
+    const { dispatcher: d } = makeDispatcher();
+    try {
+      await addNode(d, "node-f-a", { freeSlots: 1 });
+      await addNode(d, "node-f-b", { freeSlots: 1 });
+      await d.submit({
+        principal: OWNER,
+        job: makeJob("job-a-dealer-affinity", {
+          weight: 1, constraints: { dealer: true, affinityNodeId: "node-f-b" },
+        }),
+      });
+      const normal = makeJob("job-b-normal-f", { weight: 1 });
+      await d.submit({ principal: OWNER, job: normal });
+      const evaluation = await d.capacity({ job: normal });
+      assert.ok(!nodeEval(evaluation, "node-f-a").reasons.includes("dealer_reserve"));
+      assert.ok(nodeEval(evaluation, "node-f-b").reasons.includes("dealer_reserve"));
+      assert.equal(evaluation.chosenNodeId, "node-f-a");
+      assert.equal((await d.claimNext({ nodeId: "node-f-a" })).jobId, "job-b-normal-f");
+      assert.equal((await d.claimNext({ nodeId: "node-f-b" })).jobId, "job-a-dealer-affinity");
+    } finally { d.close(); }
+  }
+
+  // Phase G — a Dealer job whose grant Deck explicitly denies can never
+  // take the held slot, so it reserves nothing: admissible normal work
+  // claims the last slot while the denied Dealer job stays queued.
+  {
+    const deck = {
+      async check({ grantId }) {
+        return grantId === "grant-dealer-deny" ? { status: "denied" } : { status: "allowed", grant: null };
+      },
+      async renew(grant) { return grant; },
+      async revoke() { return { revoked: true }; },
+    };
+    const { dispatcher: d } = makeDispatcher({ deck });
+    try {
+      await addNode(d, "node-g", { freeSlots: 1 });
+      await d.submit({
+        principal: OWNER,
+        job: makeJob("job-a-dealer-grant", {
+          weight: 1, grantId: "grant-dealer-deny", constraints: { dealer: true },
+        }),
+      });
+      const normal = makeJob("job-b-normal-g", { weight: 1, grantId: "grant-normal-ok" });
+      await d.submit({ principal: OWNER, job: normal });
+      const evaluation = await d.capacity({ job: normal });
+      assert.ok(!nodeEval(evaluation, "node-g").reasons.includes("dealer_reserve"));
+      assert.equal((await d.claimNext({ nodeId: "node-g" })).jobId, "job-b-normal-g");
+      assert.equal((await d.status({ principal: OWNER, jobId: "job-a-dealer-grant" })).status, "queued");
+    } finally { d.close(); }
+  }
 });
 
 test("a capped account yields zero across nodes; unknown account and unknown probes are reported distinctly", async () => {
@@ -358,6 +509,27 @@ test("a capped account yields zero across nodes; unknown account and unknown pro
     // Cap 5 with 3 reserved: another weight-3 piece exceeds the quota.
     assert.equal(placement.capacity(CLIENT, ACCOUNT, 3, {}).status, "capped");
     assert.equal(placement.capacity(CLIENT, ACCOUNT, 3, {}).availableWeight, 0);
+
+    // Slots alone limit here: one free slot admits one reservation even
+    // with ample weight and quota; releasing it admits the next.
+    const slotPlacement = createPlacement({
+      now: clock.now,
+      manualCaps: { [`${CLIENT}:${ACCOUNT}`]: 100 },
+    });
+    slotPlacement.setNodes([{
+      nodeId: "node-slot-solo", state: "active", labels: { host: "vps" },
+      capabilities: ["read", "write"],
+      capacity: { totalWeight: 10, availableWeight: 10 },
+      freeCpu: 4, freeRamMb: 4096, freeSlots: 1,
+      cliLogin: "runner", cliAccount: ACCOUNT, heartbeatAt: NOW,
+    }]);
+    slotPlacement.reserve(makeJob("job-slot-solo-a", { weight: 1 }));
+    assert.throws(
+      () => slotPlacement.reserve(makeJob("job-slot-solo-b", { weight: 1 })),
+      /placement refused/,
+    );
+    slotPlacement.release("job-slot-solo-a");
+    assert.equal(slotPlacement.reserve(makeJob("job-slot-solo-b", { weight: 1 })).jobId, "job-slot-solo-b");
   }
 });
 
@@ -454,6 +626,9 @@ test("Deck grants: outage queues, denial fails closed, half-TTL renewal needs a 
       assert.deepEqual(swept.map((r) => r.jobId), ["job-lost-grant"]);
       assert.equal((await d.status({ principal: OWNER, jobId: "job-lost-grant" })).status, "lost");
       assert.equal((await d.getNode({ nodeId: "node-lost" })).capacity.availableWeight, 4);
+      // The lost commit released the claimed slot too (3 free at enrol,
+      // the claim took one, the sweep gave it back).
+      assert.equal((await d.getNode({ nodeId: "node-lost" })).freeSlots, 3);
       assert.equal(d.placement.reservationFor("job-lost-grant"), null);
       assert.equal(d.grantManager.pendingRevokes().length, 1);
       assert.equal(d.grantManager.pendingRevokes()[0].terminalStatus, "lost");

@@ -8,7 +8,9 @@
 // capabilities, label affinity (default `host:vps`), resume affinity, CPU,
 // memory, a free slot, free weight, and the account's remaining quota.
 // Leaders are preferred, and when Dealer work is waiting one eligible slot
-// is held back from non-Dealer work. Account caps are manual inputs (a
+// is held back from non-Dealer work — per node: only a waiting Dealer
+// job that actually fits that node holds its last slot there. Account
+// caps are manual inputs (a
 // static map or a provider function) until live probes land; a missing or
 // unknown account/probe is reported as `unknown` — distinctly from a known
 // zero (a capped account yields 0 across every node) and from `no_fit`.
@@ -168,9 +170,14 @@ export function normalizePlacementQuery(...args) {
   if (raw.nodes !== undefined && !Array.isArray(raw.nodes)) {
     throw new TypeError("nodes must be an array when present");
   }
+  if (raw.waitingDealerJobs !== undefined && !Array.isArray(raw.waitingDealerJobs)) {
+    throw new TypeError("waitingDealerJobs must be an array when present");
+  }
+  query.waitingDealerJobs = raw.waitingDealerJobs;
   query.waitingDealer = raw.waitingDealer === true || raw.hasWaitingDealer === true
     || (isFiniteNumber(raw.waitingDealerCount) && raw.waitingDealerCount > 0)
-    || (isFiniteNumber(raw.waitingDealerWeight) && raw.waitingDealerWeight > 0);
+    || (isFiniteNumber(raw.waitingDealerWeight) && raw.waitingDealerWeight > 0)
+    || (Array.isArray(raw.waitingDealerJobs) && raw.waitingDealerJobs.length > 0);
   query.dealer = raw.dealer === true || isDealerWork(job ?? raw);
   return query;
 }
@@ -300,7 +307,7 @@ function requiredRamMb(query) {
   return isFiniteNumber(value) && value > 0 ? value : null;
 }
 
-function evaluateNode(node, query, config, nowValue, reservedByNode) {
+function evaluateNode(node, query, config, nowValue, reservedByNode, reservedSlotsByNode, dealerEligibleNodeIds) {
   const reasons = [];
   const unknownReasons = [];
   const hard = (reason) => { if (HARD_REASONS.has(reason)) reasons.push(reason); };
@@ -365,7 +372,14 @@ function evaluateNode(node, query, config, nowValue, reservedByNode) {
     if (!isFiniteNumber(nodeRamMb)) unknown("memory_unknown");
     else if (nodeRamMb < needRam) hard("insufficient_memory");
   }
-  const freeSlots = node?.freeSlots ?? node?.slotsFree ?? null;
+  const snapshotFreeSlots = node?.freeSlots ?? node?.slotsFree ?? null;
+  // Recorded reservations hold a slot each (standalone Placement ledger;
+  // the durable dispatcher instead decrements the stored column in its
+  // claim transaction and passes no slot overlay).
+  const reservedSlots = reservedSlotsByNode?.get(nodeId) ?? 0;
+  const freeSlots = isFiniteNumber(snapshotFreeSlots)
+    ? Math.max(0, snapshotFreeSlots - reservedSlots)
+    : null;
   if (!isFiniteNumber(freeSlots)) unknown("slot_unknown");
   else if (freeSlots < 1) hard("insufficient_slots");
   const maxLoad = query.maxLoad ?? null;
@@ -378,8 +392,16 @@ function evaluateNode(node, query, config, nowValue, reservedByNode) {
   if (availableWeight === null) unknown("weight_unknown");
   else if (availableWeight < query.weight) hard("insufficient_weight");
 
-  // Hold one eligible slot back for waiting Dealer work.
-  if (config.reserveForDealer !== false && query.waitingDealer && !query.dealer) {
+  // Hold one eligible slot back for waiting Dealer work. When the caller
+  // supplied the waiting Dealer jobs themselves, the hold is per node:
+  // only a Dealer job that actually fits this node (account, affinity,
+  // capabilities, health, slots/weight, ...) reserves its last slot. An
+  // ineligible Dealer job blocks nothing. Without a job list, a bare
+  // waitingDealer flag keeps the legacy global hold.
+  const dealerWaitsForNode = dealerEligibleNodeIds
+    ? dealerEligibleNodeIds.has(nodeId)
+    : query.waitingDealer;
+  if (config.reserveForDealer !== false && dealerWaitsForNode && !query.dealer) {
     const reserveWeight = config.dealerReserveWeight ?? DEFAULT_DEALER_RESERVE_WEIGHT;
     if (isFiniteNumber(freeSlots) && freeSlots < 2) hard("dealer_reserve");
     else if (availableWeight !== null && availableWeight - query.weight < reserveWeight) hard("dealer_reserve");
@@ -422,6 +444,56 @@ function normalizeGrantStatus(value) {
 
 // -- whole-query evaluation --------------------------------------------------
 
+/**
+ * Node ids for which at least one waiting Dealer job actually fits.
+ * Returns null when no job list was supplied (legacy global flag), else a
+ * Set — possibly empty, meaning no Dealer job may use any node right now
+ * (unknown/capped account, or affinity/capability/health/slot/weight
+ * mismatch everywhere), so no node holds its last slot for Dealer work.
+ * Dealer eligibility is the same fit check a claim on that node runs,
+ * minus the Dealer hold itself and the async grant check.
+ */
+function dealerEligibleNodeIdsFor(query, config, nowValue, overlay, rawNodes, reservedByNode, reservedSlotsByNode) {
+  if (!Array.isArray(query.waitingDealerJobs)) return null;
+  const defaults = config.defaultLabels ?? DEFAULT_PLACEMENT_LABELS;
+  const eligibleNodeIds = new Set();
+  for (const entry of query.waitingDealerJobs) {
+    let dealerQuery;
+    try {
+      dealerQuery = normalizePlacementQuery(
+        isObject(entry) && isObject(entry.job) ? entry : { job: entry },
+      );
+    } catch {
+      continue; // a malformed waiting job fits nowhere
+    }
+    if (!dealerQuery.dealer) continue;
+    if (dealerQuery.jobId && query.jobId && dealerQuery.jobId === query.jobId) continue;
+    // The Dealer job's own account must be known and have quota left;
+    // an unknown/capped Dealer account reserves nothing on any node.
+    const accountInfo = resolveAccount(config, dealerQuery.clientId, dealerQuery.accountId);
+    if (accountInfo.status !== "active") continue;
+    let usedWeight = lookupUsage(query.accountUsage, dealerQuery.clientId, dealerQuery.accountId);
+    if (overlay?.accountUsageByKey) {
+      usedWeight += lookupUsage(overlay.accountUsageByKey, dealerQuery.clientId, dealerQuery.accountId);
+    } else if (overlay?.ledgerUsageWeight !== undefined
+      && dealerQuery.clientId === query.clientId && dealerQuery.accountId === query.accountId) {
+      usedWeight += overlay.ledgerUsageWeight;
+    }
+    if (accountInfo.capWeight !== null && accountInfo.capWeight - usedWeight < dealerQuery.weight) continue;
+    dealerQuery.waitingDealer = false;
+    dealerQuery.waitingDealerJobs = undefined;
+    dealerQuery.dealer = true;
+    if (dealerQuery.now === undefined) dealerQuery.now = query.now ?? config.now;
+    dealerQuery.effectiveLabels = { ...defaults, ...dealerQuery.labels };
+    for (const node of rawNodes) {
+      if (evaluateNode(node, dealerQuery, config, nowValue, reservedByNode, reservedSlotsByNode, null).eligible) {
+        eligibleNodeIds.add(nodeIdOf(node));
+      }
+    }
+  }
+  return eligibleNodeIds;
+}
+
 function buildEvaluation(query, config, overlay) {
   const nowValue = resolveNowValue(query.now) ?? resolveNowValue(config.now);
   const defaults = config.defaultLabels ?? DEFAULT_PLACEMENT_LABELS;
@@ -430,7 +502,14 @@ function buildEvaluation(query, config, overlay) {
   query.effectiveLabels = effectiveLabels;
 
   const reservedByNode = overlay?.reservedByNode ?? new Map();
-  const nodes = (query.nodes ?? []).map((node) => evaluateNode(node, query, config, nowValue, reservedByNode));
+  const reservedSlotsByNode = overlay?.reservedSlotsByNode ?? new Map();
+  const rawNodes = query.nodes ?? [];
+  const dealerEligibleNodeIds = dealerEligibleNodeIdsFor(
+    query, config, nowValue, overlay, rawNodes, reservedByNode, reservedSlotsByNode,
+  );
+  const nodes = rawNodes.map((node) => evaluateNode(
+    node, query, config, nowValue, reservedByNode, reservedSlotsByNode, dealerEligibleNodeIds,
+  ));
 
   // Leader preference: a specific non-leader claim node yields to a fitting
   // leader; an unpinned placement simply ranks leaders first.
@@ -653,15 +732,23 @@ export class Placement {
   #overlayFor(query, useReservations) {
     if (!useReservations) return null;
     const reservedByNode = new Map();
+    const reservedSlotsByNode = new Map();
+    const accountUsageByKey = {};
     let ledgerUsageWeight = 0;
     for (const reservation of this.#reservations.values()) {
       if (query.jobId && reservation.jobId === query.jobId) continue;
       reservedByNode.set(reservation.nodeId, (reservedByNode.get(reservation.nodeId) ?? 0) + reservation.weight);
+      // Each recorded reservation also holds one of the node's slots, so
+      // a snapshot with one free slot admits exactly one reservation.
+      reservedSlotsByNode.set(reservation.nodeId, (reservedSlotsByNode.get(reservation.nodeId) ?? 0) + 1);
+      const usageKey = reservation.clientId && reservation.accountId
+        ? `${reservation.clientId}:${reservation.accountId}` : (reservation.accountId ?? reservation.clientId);
+      if (usageKey) accountUsageByKey[usageKey] = (accountUsageByKey[usageKey] ?? 0) + reservation.weight;
       if (reservation.clientId === query.clientId && reservation.accountId === query.accountId) {
         ledgerUsageWeight += reservation.weight;
       }
     }
-    return { reservedByNode, ledgerUsageWeight };
+    return { reservedByNode, reservedSlotsByNode, accountUsageByKey, ledgerUsageWeight };
   }
 
   /**
