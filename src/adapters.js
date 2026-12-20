@@ -654,11 +654,12 @@ const ARGS_FOR = { claude: argsForClaude, codex: argsForCodex, cursor: argsForCu
  * Claude/Codex encode it in argv; Cursor materializes it to `.cursor/mcp.json`
  * under `workspaceRoot` (`mcpConfigPath` — never the spawn `cwd` override,
  * which Cursor does not launch) and Muse applies it with
- * `muse mcp add-json --project` from `workspaceRoot` (`mcpCommands`) when
- * the real spawner runs. That spawner snapshots the touched project files
- * before registering and restores them afterwards, so launch-scoped
- * MCP setup (run token included) never persists in the repository — not on
- * success, not on spawn failure, not on registration failure. Restoration
+ * `muse mcp add-json --project` from `workspaceRoot` (`mcpCommands`).
+ * The adapter run wraps EVERY spawner (real, contained, or double) in
+ * that setup: it snapshots the touched project files before registering
+ * and restores them afterwards, so launch-scoped MCP setup (run token
+ * included) never persists in the repository — not on success, not on
+ * spawn failure, not on registration failure. Restoration
  * is verified against the snapshot; a restoration failure (e.g. an
  * edit-capable child changed permissions or replaced a touched config
  * path) rejects with a redacted `MCP_RESTORE_FAILED` error instead of
@@ -1309,22 +1310,8 @@ function abortError() {
 }
 
 function defaultSpawn(plan, { parser, emit, signal, abortGraceMs }) {
-  const run = async () => {
-    // Snapshot before registering launch MCP servers and restore after
-    // the run: the merged config (run token included) is visible to the
-    // child during the run only. Restoration is verified against the
-    // snapshot; if it fails (e.g. an edit-capable child changed
-    // permissions or replaced a touched config path) the launch rejects
-    // with a redacted MCP_RESTORE_FAILED error instead of returning
-    // success with the token left in the repository. A primary launch
-    // failure is preserved as `cause` in that case.
-    const restore = snapshotLaunchMcp(plan);
-    let result;
-    let primaryError = null;
-    try {
-      await materializeMcp(plan);
-      const redactValues = [...secretEnvValues(plan.env), ...collectStringValues(plan.mcpConfig)];
-      result = await new Promise((resolvePromise, rejectPromise) => {
+  const redactValues = [...secretEnvValues(plan.env), ...collectStringValues(plan.mcpConfig)];
+  return new Promise((resolvePromise, rejectPromise) => {
         // `detached` puts the child in its own process group so an abort
         // can terminate the whole tree (negative pid), not just the child.
         const child = spawn(plan.command, plan.argv.slice(1), {
@@ -1380,35 +1367,7 @@ function defaultSpawn(plan, { parser, emit, signal, abortGraceMs }) {
           flushParser();
           resolvePromise({ exitCode: signal?.aborted ? 130 : (code ?? 1) });
         });
-      });
-    } catch (error) {
-      primaryError = error;
-    }
-    let restoreError = null;
-    try {
-      restore();
-    } catch (error) {
-      restoreError = error;
-    }
-    if (restoreError) {
-      // Restore errors carry paths/errno only (never file contents), so
-      // redacting the secret-shaped env values (run token, grant ref)
-      // is sufficient and keeps the message diagnosable.
-      const values = secretEnvValues(plan.env);
-      const clean = new LaunchAdapterError(
-        redactSecrets(
-          `MCP config restoration failed; launch-scoped configuration may still contain the run token (${restoreError.message})`,
-          values,
-        ),
-        "MCP_RESTORE_FAILED",
-      );
-      if (primaryError) clean.cause = redactError(primaryError, values);
-      throw clean;
-    }
-    if (primaryError) throw primaryError;
-    return result;
-  };
-  return withWorkspaceLock(workspaceLockKey(plan), run);
+  });
 }
 
 async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv, signal, abortGraceMs }) {
@@ -1435,18 +1394,18 @@ async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv, signal, abo
   const helpers = { parser, emit, push: feed, flush: () => parser.flush().forEach(emit), signal, abortGraceMs };
   // With a signal, an abort must not settle the run while the spawner is
   // still finishing: the real spawner terminates the process group
-  // (SIGTERM, then SIGKILL after the grace window), flushes the parser
-  // and restores launch MCP config before its promise settles, and
-  // cooperative spawners receive `helpers.signal` to stop their own work.
-  // So on abort we signal and then AWAIT the spawned promise — cleanup in
-  // callers (scratch/grant removal, completion) always happens after the
-  // tree is actually down and every event has been emitted.
-  let produced;
-  if (signal) {
+  // (SIGTERM, then SIGKILL after the grace window) and flushes the parser
+  // before its promise settles, and cooperative spawners receive
+  // `helpers.signal` to stop their own work. So on abort we signal and
+  // then AWAIT the spawned promise — cleanup in callers (scratch/grant
+  // removal, completion) always happens after the tree is actually down
+  // and every event has been emitted.
+  const invokeSpawner = async () => {
+    if (!signal) return spawnImpl(plan, helpers);
     const spawned = Promise.resolve().then(() => spawnImpl(plan, helpers));
     spawned.catch(() => {}); // settlement is awaited below on every path
     const abortedResult = { exitCode: 130, aborted: true };
-    produced = await new Promise((resolvePromise, rejectPromise) => {
+    return new Promise((resolvePromise, rejectPromise) => {
       let settled = false;
       const finish = (fn, value) => {
         if (settled) return;
@@ -1473,9 +1432,53 @@ async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv, signal, abo
       if (signal.aborted || error?.name === "AbortError") return abortedResult;
       throw error;
     });
-  } else {
-    produced = await spawnImpl(plan, helpers);
-  }
+  };
+  // Launch MCP setup wraps EVERY spawner — the real child spawner, a
+  // contained unit launch, or a double: snapshot before registering,
+  // restore (verified) after the spawner settles, serialized per
+  // workspace. Cursor reads the materialized `.cursor/mcp.json` and
+  // Muse the registered project settings, so setup must land on disk
+  // before any contained process starts and be rolled back afterwards
+  // (run token included); a spawner that only inspects `plan.mcpConfig`
+  // would mask exactly that production failure. Restoration failure
+  // rejects with a redacted MCP_RESTORE_FAILED (primary failure kept as
+  // `cause`) instead of returning success with launch-scoped config —
+  // and its token — left in the repository.
+  const runSpawn = async () => {
+    const restore = snapshotLaunchMcp(plan);
+    let produced;
+    let primaryError = null;
+    try {
+      await materializeMcp(plan);
+      produced = await invokeSpawner();
+    } catch (error) {
+      primaryError = error;
+    }
+    let restoreError = null;
+    try {
+      restore();
+    } catch (error) {
+      restoreError = error;
+    }
+    if (restoreError) {
+      // Restore errors carry paths/errno only (never file contents), so
+      // redacting the secret-shaped env values (run token, grant ref)
+      // is sufficient and keeps the message diagnosable.
+      const values = secretEnvValues(plan.env);
+      const clean = new LaunchAdapterError(
+        redactSecrets(
+          `MCP config restoration failed; launch-scoped configuration may still contain the run token (${restoreError.message})`,
+          values,
+        ),
+        "MCP_RESTORE_FAILED",
+      );
+      if (primaryError) clean.cause = redactError(primaryError, values);
+      throw clean;
+    }
+    if (primaryError) throw primaryError;
+    return produced;
+  };
+  const produced = await withWorkspaceLock(workspaceLockKey(plan), runSpawn);
 
   let exitCode = 0;
   const consume = async (value) => {

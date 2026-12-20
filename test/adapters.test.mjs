@@ -344,7 +344,11 @@ test("run and send execute through spawn doubles behind the registry interface",
   }
   const muse = createLaunchAdapter("muse", { parentEnv: PARENT_ENV });
   const museResult = await muse.run(
-    baseSpec({ runtime: "muse", mode: "edit", resumeId: undefined, pins: {} }),
+    // No MCP servers here: this case exercises chunk iteration through a
+    // spawn double. Launch MCP setup wraps every spawner (covered with
+    // the real spawner below), so a double run with servers would first
+    // shell out to `muse mcp add-json` against the fixture workspace.
+    baseSpec({ runtime: "muse", mode: "edit", resumeId: undefined, pins: {}, extraMcpServers: [] }),
     { spawnFn: () => museChunks() },
   );
   assert.deepEqual(museResult.events.map((e) => e.kind), ["session", "message", "result"]);
