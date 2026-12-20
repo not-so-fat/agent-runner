@@ -474,14 +474,23 @@ export class FixtureTransport {
           return this.#fail(request, "invalid_job", "newOwnerId must differ from the current owner", { jobId: payload.jobId });
         }
         // Re-key idempotency under the new owner; a collision with a
-        // different record held for that scope conflicts the transfer.
+        // different record conflicts the transfer. The collision boundary
+        // is the target owner + idempotency key only (as in the durable
+        // dispatcher): the target's existing job may sit under the
+        // target's own grant, so a scope keyed by this job's old grant
+        // would miss it.
         const oldScope = idempotencyScope(record.job);
         const newScope = idempotencyScope({
           ...record.job,
           owner: { ...record.job.owner, id: payload.newOwnerId },
         });
-        const collision = newScope ? this.#byIdempotencyKey.get(newScope) : undefined;
-        if (collision && collision !== record) {
+        const collision = isNonEmptyString(record.job.idempotencyKey)
+          ? [...this.#records.values()].find((other) =>
+              other !== record &&
+              other.job.owner?.id === payload.newOwnerId &&
+              other.job.idempotencyKey === record.job.idempotencyKey)
+          : undefined;
+        if (collision) {
           return this.#fail(request, "owner_conflict", "new owner already holds a job for this idempotency key", {
             jobId: payload.jobId,
           });

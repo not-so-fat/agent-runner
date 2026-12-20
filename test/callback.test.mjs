@@ -520,6 +520,28 @@ test("transfer during pending delivery retargets the retry; old owner loses acce
   });
   assert.equal(mcpConflict.result.isError, true);
   assert.equal(JSON.parse(mcpConflict.result.content[0].text).error.code, "owner_conflict");
+
+  // Cross-grant idempotency collision: owner-other already holds the same
+  // key under its own grant, so transferring A's job with that key to
+  // owner-other conflicts (the production boundary is owner+key, grant
+  // aside) and A keeps the job and its wake target.
+  const collideJobA = {
+    ...clone(GOLDEN_VECTORS.deckEditJob),
+    id: "job-cb-collide-a", idempotencyKey: "idem-cb-collide",
+  };
+  const collideJobB = {
+    ...clone(GOLDEN_VECTORS.deckEditJob),
+    id: "job-cb-collide-b", idempotencyKey: "idem-cb-collide",
+    owner: { kind: "deck", id: "owner-other" }, grantId: "grant-other-1",
+  };
+  await clientA.submit(collideJobA, { wakeTarget: "wake-collide-a" });
+  await clientB.submit(collideJobB, { wakeTarget: "wake-collide-b" });
+  await assert.rejects(
+    clientA.transfer(collideJobA.id, { newOwnerId: "owner-other" }),
+    (error) => error instanceof OwnerConflictError && error.code === "owner_conflict",
+  );
+  assert.equal((await clientA.status(collideJobA.id)).wakeTarget, "wake-collide-a");
+  assert.equal((await clientB.status(collideJobB.id)).wakeTarget, "wake-collide-b");
   clientA.close();
   clientB.close();
   await fx.close();
