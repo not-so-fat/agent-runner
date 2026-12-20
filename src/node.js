@@ -3,7 +3,13 @@
 // Creating a node starts nothing. `start()` only opts into an optional
 // unref'd heartbeat timer when `intervalMs > 0`; `stop()` clears it.
 
-import { createMessage, MESSAGE_TYPES, PROTOCOL_ID } from "./protocol.js";
+import {
+  createHeartbeatMessage,
+  createMessage,
+  createNodeHeartbeat,
+  MESSAGE_TYPES,
+  PROTOCOL_ID,
+} from "./protocol.js";
 
 export class Node {
   #now;
@@ -48,17 +54,32 @@ export class Node {
   }
 
   heartbeat() {
-    const payload = { nodeId: this.id, ts: this.#now() };
     // With a Linux budget attached, advertise the residual fit (protocol
-    // capacity plus which weights still fit) and the reserved jobs.
+    // capacity plus which weights still fit) and the reserved jobs. The
+    // payload is built through the frozen v1 heartbeat contract, so it
+    // carries `contractVersion` and every required field a v1 consumer
+    // validates — a bare generic payload would be rejected there.
     if (this.#budget) {
-      payload.capacity = this.#budget.capacitySnapshot();
-      payload.runningJobIds = this.#budget.runningJobIds();
+      const ts = this.#now();
+      const payload = createNodeHeartbeat(
+        {
+          nodeId: this.id,
+          ts,
+          capacity: this.#budget.capacitySnapshot(),
+          runningJobIds: this.#budget.runningJobIds(),
+        },
+        { now: () => ts },
+      );
+      return createHeartbeatMessage(payload, {
+        now: () => ts,
+        idGenerator: this.#idGenerator,
+      });
     }
-    return createMessage(MESSAGE_TYPES.NODE_HEARTBEAT, payload, {
-      now: this.#now,
-      idGenerator: this.#idGenerator,
-    });
+    return createMessage(
+      MESSAGE_TYPES.NODE_HEARTBEAT,
+      { nodeId: this.id, ts: this.#now() },
+      { now: this.#now, idGenerator: this.#idGenerator },
+    );
   }
 
   start({ intervalMs = 0, onHeartbeat } = {}) {

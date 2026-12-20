@@ -475,9 +475,14 @@ async function runOnce(runner, argv) {
  *   3. `systemd-run` the command in the slice, then capture the unit's
  *      properties with `systemctl show`.
  *
- * Any failure releases the reservation and throws. There is deliberately no
- * bare-process fallback: the command is only ever invoked as the payload of
- * `systemd-run`.
+ * A pre-start failure (refused claim, failed preflight, failed
+ * `systemd-run`) releases the reservation and throws. A post-start failure
+ * (the unit started, but capturing its properties failed) first stops the
+ * unit and only then releases the reservation; if the stop also fails, the
+ * reservation is retained together with a recoverable handle (see
+ * `getHandle`) so the unit keeps accounting against the budget until a
+ * later `stop()` succeeds. There is deliberately no bare-process fallback:
+ * the command is only ever invoked as the payload of `systemd-run`.
  */
 export class LinuxUnitLauncher {
   #budget;
@@ -501,6 +506,16 @@ export class LinuxUnitLauncher {
 
   hasHandle(jobId) {
     return this.#handles.has(jobId);
+  }
+
+  /**
+   * The live handle for `jobId`, or null. After a post-start launch failure
+   * whose cleanup stop also failed, this returns the retained recoverable
+   * handle: its `stop()` retries stopping the unit and frees the
+   * reservation only once the stop succeeds.
+   */
+  getHandle(jobId) {
+    return this.#handles.get(jobId) ?? null;
   }
 
   /** Prove the slice is loaded with the configured ceiling and CPU weight. */
@@ -549,14 +564,21 @@ export class LinuxUnitLauncher {
     const properties = workerUnitProperties({ budget: this.#budget, jobId, weight });
     const argv = systemdRunArgv({ unitName: properties.Unit, properties, command });
     const reservation = this.#budget.reserve({ jobId, weight });
+    // True only once `systemd-run` has succeeded and the unit is running.
+    // From that point the reservation must not be released while the unit
+    // is still up: a replacement claim could then spend the same units and
+    // CPU a second time.
+    let started = false;
+    let sliceProperties = null;
     try {
-      const sliceProperties = await this.preflight();
+      sliceProperties = await this.preflight();
       const outcome = await runOnce(this.#runner, argv);
       if (outcome.code !== 0) {
         throw new TypeError(
           `failed to start transient unit ${properties.Unit}: systemd-run exited ${outcome.code}${outcome.stderr ? `: ${outcome.stderr.trim()}` : ""}`,
         );
       }
+      started = true;
       const captured = await this.#captureUnit(properties.Unit);
       const handle = Object.freeze({
         jobId,
@@ -573,9 +595,40 @@ export class LinuxUnitLauncher {
       this.#handles.set(jobId, handle);
       return handle;
     } catch (error) {
-      // Roll back only this claim. Never retry the command bare.
-      this.#budget.release(jobId);
-      throw error;
+      if (!started) {
+        // Nothing is running: roll back only this claim. Never retry bare.
+        this.#budget.release(jobId);
+        throw error;
+      }
+      // Post-start failure: the unit is running but the launch did not
+      // complete. Stop the unit first; release only once it is down.
+      const stopFailure = await this.#tryStopUnit(properties.Unit);
+      if (stopFailure === null) {
+        this.#budget.release(jobId);
+        throw error;
+      }
+      // The unit is still up, so its reservation stays on the books. Retain
+      // a recoverable handle whose stop() retries the stop and frees the
+      // reservation only on success. The thrown error carries the handle.
+      const handle = Object.freeze({
+        jobId,
+        unitName: properties.Unit,
+        weight: properties.Weight,
+        units: properties.Units,
+        memoryBytes: properties.MemoryMaxBytes,
+        cpuMilliCores: properties.cpuMilliCores,
+        reservation,
+        properties: Object.freeze({ ...properties }),
+        sliceProperties,
+        stop: () => this.#stop(jobId),
+      });
+      this.#handles.set(jobId, handle);
+      const retained = new TypeError(
+        `${error.message}; additionally failed to stop ${properties.Unit} (${stopFailure}); reservation retained and recoverable via getHandle(${JSON.stringify(jobId)}).stop()`,
+        { cause: error },
+      );
+      retained.handle = handle;
+      throw retained;
     }
   }
 
@@ -588,6 +641,26 @@ export class LinuxUnitLauncher {
     const freed = this.#budget.freeForOom(jobId);
     if (freed) this.#handles.delete(jobId);
     return freed;
+  }
+
+  /**
+   * Best-effort stop used to clean up a started unit whose launch then
+   * failed. Returns null when the unit stopped, otherwise a failure
+   * description (nonzero exit or a throwing runner).
+   */
+  async #tryStopUnit(unitName) {
+    try {
+      const outcome = await runOnce(this.#runner, [
+        "systemctl",
+        "--user",
+        "stop",
+        unitName,
+      ]);
+      if (outcome.code === 0) return null;
+      return `systemctl stop exited ${outcome.code}${outcome.stderr ? `: ${outcome.stderr.trim()}` : ""}`;
+    } catch (stopError) {
+      return `systemctl stop threw: ${stopError?.message ?? String(stopError)}`;
+    }
   }
 
   async #captureUnit(unitName) {

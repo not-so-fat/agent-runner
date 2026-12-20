@@ -5,7 +5,9 @@
 // MemorySwapMax=0, OOMPolicy=kill, low slice CPUWeight and the 4 GiB
 // aggregate ceiling, (2) a fifth unit or insufficient CPU refuses a claim
 // while residual fit is advertised, (3) a failed isolation preflight never
-// starts a bare process and OOM frees only the affected reservation.
+// starts a bare process, a post-start capture failure stops the unit before
+// releasing (or retains the reservation with a recoverable handle), and OOM
+// frees only the affected reservation.
 //
 // The fake runner simulates `systemctl --user show` / `systemd-run --user`:
 // it records every argv, stores the properties from `-p` flags, and reports
@@ -32,13 +34,17 @@ const {
   unitsForWeight,
   createNode,
   validateCapacity,
+  validateNodeHeartbeat,
 } = api;
 
 const lines = (props) => Object.entries(props).map(([k, v]) => `${k}=${v}`).join("\n") + "\n";
 
-function fakeSystemd({ sliceProps, failRun = false } = {}) {
+function fakeSystemd({ sliceProps, failRun = false, failCapture = false, failStop = false } = {}) {
   const calls = [];
   const units = new Map();
+  // Mutable so a test can flip a failure off mid-scenario (e.g. let a retry
+  // stop succeed after the cleanup stop failed).
+  const flags = { failRun, failCapture, failStop };
   const slice = sliceProps ?? {
     LoadState: "loaded",
     CPUWeight: "10",
@@ -52,7 +58,7 @@ function fakeSystemd({ sliceProps, failRun = false } = {}) {
       return { code: 0, stdout: lines(slice), stderr: "" };
     }
     if (argv[0] === "systemd-run") {
-      if (failRun) return { code: 1, stdout: "", stderr: "unit failed" };
+      if (flags.failRun) return { code: 1, stdout: "", stderr: "unit failed" };
       const unit = argv.find((a) => a.startsWith("--unit=")).slice("--unit=".length);
       const props = { Slice: argv.find((a) => a.startsWith("--slice=")).slice("--slice=".length) };
       argv.forEach((arg, i) => {
@@ -65,15 +71,17 @@ function fakeSystemd({ sliceProps, failRun = false } = {}) {
       return { code: 0, stdout: `Running as unit: ${unit}\n`, stderr: "" };
     }
     if (argv[0] === "systemctl" && argv[2] === "show" && units.has(argv[3])) {
+      if (flags.failCapture) return { code: 1, stdout: "", stderr: "capture failed" };
       return { code: 0, stdout: lines(units.get(argv[3])), stderr: "" };
     }
     if (argv[0] === "systemctl" && argv[2] === "stop") {
+      if (flags.failStop) return { code: 1, stdout: "", stderr: "stop failed" };
       units.delete(argv[3]);
       return { code: 0, stdout: "", stderr: "" };
     }
     return { code: 1, stdout: "", stderr: `unexpected argv: ${argv.join(" ")}` };
   };
-  return { runner, calls, units };
+  return { runner, calls, units, flags };
 }
 
 test("captured unit properties show per-weight ceilings, no swap, OOM kill, low slice CPUWeight, 4 GiB aggregate", async () => {
@@ -194,6 +202,12 @@ test("a fifth unit or insufficient CPU refuses a claim; residual fit is advertis
   assert.deepEqual(heartbeat.payload.capacity.fits, { light: false, standard: false, heavy: false });
   assert.deepEqual(heartbeat.payload.runningJobIds, ["cpu-a", "cpu-b"]);
   assert.equal(node.heartbeat().ts, NOW);
+
+  // The budget-attached heartbeat payload is a valid frozen v1 contract
+  // object: a v1 consumer must not reject the advertised residual fit.
+  assert.equal(heartbeat.payload.contractVersion, "1.0.0");
+  assert.equal(heartbeat.payload.ts, NOW);
+  assert.deepEqual(validateNodeHeartbeat(heartbeat.payload), { ok: true, errors: [] });
 });
 
 test("failed preflight never starts a bare process; OOM frees only the affected reservation", async () => {
@@ -225,6 +239,56 @@ test("failed preflight never starts a bare process; OOM frees only the affected 
   );
   assert.ok(!failing.calls.some((argv) => argv[0] === command[0]), "command never ran bare");
   assert.equal(failingBudget.residual().reservedUnits, 0);
+
+  // Post-start failure: systemd-run succeeds (unit is running) but capturing
+  // its properties fails. The unit must be stopped before the reservation is
+  // released, so no replacement claim can spend units the still-running
+  // worker holds.
+  const capFail = fakeSystemd({ failCapture: true });
+  const capBudget = createLinuxBudget();
+  const capLauncher = createLinuxUnitLauncher({ budget: capBudget, runner: capFail.runner });
+  await assert.rejects(
+    capLauncher.launch({ jobId: "job-cap", weight: "light", command }),
+    /failed to capture properties.*systemctl exited 1/,
+  );
+  assert.ok(capFail.calls.some((argv) => argv[0] === "systemd-run"), "unit did start");
+  assert.ok(
+    capFail.calls.some((argv) => argv[0] === "systemctl" && argv[2] === "stop"),
+    "cleanup stopped the started unit",
+  );
+  assert.equal(capFail.units.size, 0, "started unit is down");
+  assert.equal(capBudget.residual().reservedUnits, 0, "released only after the stop");
+  assert.equal(capLauncher.hasHandle("job-cap"), false);
+  assert.equal(capLauncher.getHandle("job-cap"), null);
+
+  // Post-start failure where the cleanup stop also fails: the reservation is
+  // retained (the unit still counts against the budget) with a recoverable
+  // handle whose stop() frees it once a stop finally succeeds.
+  const stuck = fakeSystemd({ failCapture: true, failStop: true });
+  const stuckBudget = createLinuxBudget();
+  const stuckLauncher = createLinuxUnitLauncher({ budget: stuckBudget, runner: stuck.runner });
+  const stuckError = await stuckLauncher
+    .launch({ jobId: "job-stuck", weight: "standard", command })
+    .then(
+      () => null,
+      (error) => error,
+    );
+  assert.ok(stuckError, "launch rejected");
+  assert.match(stuckError.message, /failed to capture properties/);
+  assert.match(stuckError.message, /reservation retained/);
+  assert.equal(stuck.units.size, 1, "unit is still running");
+  assert.equal(stuckBudget.residual().reservedUnits, 2, "reservation retained, not released");
+  assert.equal(stuckBudget.check("heavy").ok, false, "retained units still bound claims");
+  assert.equal(stuckLauncher.hasHandle("job-stuck"), true);
+  const retained = stuckLauncher.getHandle("job-stuck");
+  assert.equal(retained, stuckError.handle, "error and launcher expose the same handle");
+  assert.equal(retained.unitName, "agent-deck-worker-job-stuck.service");
+
+  stuck.flags.failStop = false;
+  assert.equal(await retained.stop(), true, "retry stop succeeds");
+  assert.equal(stuck.units.size, 0);
+  assert.equal(stuckBudget.residual().reservedUnits, 0, "freed only after the stop");
+  assert.equal(stuckLauncher.hasHandle("job-stuck"), false);
 
   // OOM frees only the affected reservation; siblings keep theirs.
   const good = fakeSystemd();
