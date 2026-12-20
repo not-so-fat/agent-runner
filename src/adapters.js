@@ -12,8 +12,8 @@
 // unsupported combination, so a bad spec can never reach a child process.
 
 import { spawn, execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { JOB_MODES } from "./protocol.js";
 
 export class AdapterRegistry {
@@ -655,7 +655,12 @@ const ARGS_FOR = { claude: argsForClaude, codex: argsForCodex, cursor: argsForCu
  * the real spawner runs. That spawner snapshots the touched project files
  * before registering and restores them in a finally path, so launch-scoped
  * MCP setup (run token included) never persists in the repository — not on
- * success, not on spawn failure, not on registration failure.
+ * success, not on spawn failure, not on registration failure. Concurrent
+ * launches that touch the same workspace's files are serialized for the
+ * whole snapshot/materialize/run/restore region, so one run can never
+ * snapshot (and later restore) another run's merged config. Registration
+ * failures are redacted before propagation: `execFile` errors embed the
+ * full command line, whose `add-json` argument carries the run token.
  */
 export function buildLaunchPlan(spec, { parentEnv = process.env } = {}) {
   const n = normalizeSpec(spec, parentEnv);
@@ -911,9 +916,49 @@ export function createEventParser(runtime, { redactValues = [] } = {}) {
 
 // -- running a plan ------------------------------------------------------------
 
-function execFileAsync(command, args, options) {
-  return new Promise((resolve, reject) => {
-    execFile(command, args, options, (error) => (error ? reject(error) : resolve()));
+function collectStringValues(value, out = []) {
+  if (typeof value === "string") {
+    if (value) out.push(value);
+  } else if (Array.isArray(value)) {
+    value.forEach((item) => collectStringValues(item, out));
+  } else if (value && typeof value === "object") {
+    Object.values(value).forEach((item) => collectStringValues(item, out));
+  }
+  return out;
+}
+
+/**
+ * Rebuild a child-process failure with every secret value redacted from
+ * its message and output fields. `execFile` failures embed the full
+ * command line (including arguments), and Muse's `mcp add-json` argument
+ * carries the run token, so the raw error must never propagate to a
+ * caller that may log it.
+ */
+function redactError(error, redactValues) {
+  const values = [...new Set((redactValues ?? []).filter(isNonEmptyString))];
+  const clean = new Error(redactSecrets(error?.message ?? String(error), values));
+  clean.name = error?.name ?? "Error";
+  for (const key of ["code", "signal", "killed"]) {
+    if (error && key in error) clean[key] = error[key];
+  }
+  if (error && "stdout" in error) clean.stdout = redactSecrets(error.stdout ?? "", values);
+  if (error && "stderr" in error) clean.stderr = redactSecrets(error.stderr ?? "", values);
+  if (error && "cmd" in error) clean.cmd = redactSecrets(error.cmd ?? "", values);
+  return clean;
+}
+
+function secretEnvValues(env) {
+  return Object.entries(env ?? {})
+    .filter(([key]) => DENIED_ENV_RE.test(key) || RESERVED_ENV_KEYS.has(key))
+    .map(([, value]) => value);
+}
+
+function execFileAsync(command, args, options, redactValues = []) {
+  const values = [...secretEnvValues(options?.env), ...redactValues];
+  return new Promise((resolvePromise, rejectPromise) => {
+    execFile(command, args, options, (error) =>
+      error ? rejectPromise(redactError(error, values)) : resolvePromise(),
+    );
   });
 }
 
@@ -1074,19 +1119,66 @@ async function materializeMcp(plan) {
     // Muse registers project MCP servers in settings via `mcp add-json`.
     // --project scopes to the cwd project, so register from the launched
     // workspace, not the spawn cwd override.
-    await execFileAsync(command[0], command.slice(1), { cwd: plan.workspaceRoot ?? plan.cwd, env: plan.env });
+    await execFileAsync(
+      command[0],
+      command.slice(1),
+      { cwd: plan.workspaceRoot ?? plan.cwd, env: plan.env },
+      collectStringValues(plan.mcpConfig),
+    );
+  }
+}
+
+// Per-workspace serialization for launches that materialize MCP config
+// into shared project files (Cursor `.cursor/mcp.json`, Muse `.muse`
+// settings). Snapshot/materialize/run/restore must be atomic per
+// workspace: without it, concurrent run B would snapshot run A's merged
+// config (run token included) and restore that snapshot last, permanently
+// contaminating the repository config even though both restores ran.
+const workspaceLocks = new Map();
+
+function workspaceLockKey(plan) {
+  let root = null;
+  if (plan.mcpConfigPath) root = dirname(dirname(plan.mcpConfigPath));
+  else if (plan.runtime === "muse" && plan.mcpCommands?.length) root = plan.workspaceRoot ?? plan.cwd;
+  if (!root) return null;
+  try {
+    return realpathSync(root);
+  } catch {
+    return resolve(root);
+  }
+}
+
+async function withWorkspaceLock(key, fn) {
+  if (!key) return fn();
+  const previous = workspaceLocks.get(key) ?? Promise.resolve();
+  let release;
+  const current = new Promise((resolvePromise) => {
+    release = resolvePromise;
+  });
+  const tail = previous.then(
+    () => current,
+    () => current,
+  );
+  workspaceLocks.set(key, tail);
+  await previous.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (workspaceLocks.get(key) === tail) workspaceLocks.delete(key);
   }
 }
 
 /** Real spawner: the only path that starts a child process. */
 function defaultSpawn(plan, { parser, emit }) {
-  return (async () => {
+  const run = async () => {
     // Snapshot before registering launch MCP servers and restore in a
     // finally path: the merged config (run token included) is visible to
     // the child during the run only, never left behind in the repository.
     const restore = snapshotLaunchMcp(plan);
     try {
       await materializeMcp(plan);
+      const redactValues = [...secretEnvValues(plan.env), ...collectStringValues(plan.mcpConfig)];
       return await new Promise((resolvePromise, rejectPromise) => {
         const child = spawn(plan.command, plan.argv.slice(1), {
           cwd: plan.cwd,
@@ -1095,7 +1187,7 @@ function defaultSpawn(plan, { parser, emit }) {
         });
         child.stdout.on("data", (chunk) => parser.push(chunk).forEach(emit));
         child.stderr.on("data", (chunk) => parser.push(chunk, { stream: "stderr" }).forEach(emit));
-        child.on("error", rejectPromise);
+        child.on("error", (error) => rejectPromise(redactError(error, redactValues)));
         child.on("close", (code) => {
           parser.flush().forEach(emit);
           resolvePromise({ exitCode: code ?? 1 });
@@ -1104,7 +1196,8 @@ function defaultSpawn(plan, { parser, emit }) {
     } finally {
       restore();
     }
-  })();
+  };
+  return withWorkspaceLock(workspaceLockKey(plan), run);
 }
 
 async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv }) {

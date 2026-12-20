@@ -496,6 +496,8 @@ test("boundaries: secrets stay out and unsupported combinations fail before spaw
       "if (process.env.CAPTURE_PATH) {",
       '  try { writeFileSync(process.env.CAPTURE_PATH, readFileSync(join(wsDir, ".cursor", "mcp.json"), "utf8")); } catch {}',
       "}",
+      'const delayMs = Number(process.env.FAKE_DELAY_MS ?? 0);',
+      "if (delayMs > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs);",
       'console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "chat-fake-1" }));',
       'console.log(JSON.stringify({ type: "result", subtype: "success", result: "Done.", session_id: "chat-fake-1" }));',
       'process.exit(process.env.FAKE_FAIL === "1" ? 1 : 0);',
@@ -580,10 +582,20 @@ test("boundaries: secrets stay out and unsupported combinations fail before spaw
     assert.equal(readFileSync(join(ws, ".muse", "settings.json"), "utf8"), priorMuseSettings, "prior muse settings restored");
     assert.ok(!existsSync(join(cwdOverride, ".muse")), "nothing written under the spawn cwd override");
 
-    await assert.rejects(
-      museAdapter.run(baseSpec({ runtime: "muse", workspaceRoot: ws, binary: museFake, resumeId: undefined, pins: {}, env: { FAKE_FAIL_MCP: "1" } })),
-      /exit|failed/i,
-    );
+    let museRegisterError = null;
+    try {
+      await museAdapter.run(baseSpec({ runtime: "muse", workspaceRoot: ws, binary: museFake, resumeId: undefined, pins: {}, env: { FAKE_FAIL_MCP: "1" } }));
+    } catch (error) {
+      museRegisterError = error;
+    }
+    assert.ok(museRegisterError instanceof Error, "muse registration failure rejects");
+    assert.match(museRegisterError.message, /exit|failed/i);
+    // execFile embeds the full command line (add-json carries the run
+    // token): the rejected error must be redacted before propagation.
+    assert.ok(!museRegisterError.message.includes(DECK.runToken), "run token absent from registration error message");
+    assert.ok(!String(museRegisterError.cmd ?? "").includes(DECK.runToken), "run token absent from registration error cmd");
+    assert.ok(!String(museRegisterError.stdout ?? "").includes(DECK.runToken), "run token absent from registration error stdout");
+    assert.ok(!String(museRegisterError.stderr ?? "").includes(DECK.runToken), "run token absent from registration error stderr");
     assert.equal(readFileSync(join(ws, ".muse", "settings.json"), "utf8"), priorMuseSettings, "muse settings restored when registration fails");
 
     rmSync(join(ws, ".muse"), { recursive: true, force: true });
@@ -593,6 +605,42 @@ test("boundaries: secrets stay out and unsupported combinations fail before spaw
     assert.equal(museFail.exitCode, 1);
     assert.equal(JSON.parse(readFileSync(museCapture, "utf8")).mcpServers["agent-deck"].env.AGENT_DECK_RUN_TOKEN, DECK.runToken);
     assert.ok(!existsSync(join(ws, ".muse")), "created .muse dir removed after failed readonly run");
+
+    // Concurrent launches for one workspace are serialized across the
+    // whole snapshot/materialize/run/restore region: run B must never
+    // snapshot run A's merged config (token A) and restore it last.
+    // A finishes first (shorter delay); without serialization B would
+    // restore its snapshot containing token A, permanently contaminating
+    // the prior config below.
+    mkdirSync(join(ws, ".cursor"), { recursive: true });
+    writeFileSync(join(ws, ".cursor", "mcp.json"), priorCursorConfig);
+    const cursorCaptureA = join(tmp, "cursor-capture-a.json");
+    const cursorCaptureB = join(tmp, "cursor-capture-b.json");
+    const [cursorRunA, cursorRunB] = await Promise.all([
+      cursorAdapter.run(
+        baseSpec({
+          runtime: "cursor",
+          workspaceRoot: ws,
+          binary: cursorFake,
+          deck: { ...DECK, runToken: "run-token-A" },
+          env: { CAPTURE_PATH: cursorCaptureA, FAKE_DELAY_MS: "40" },
+        }),
+      ),
+      cursorAdapter.run(
+        baseSpec({
+          runtime: "cursor",
+          workspaceRoot: ws,
+          binary: cursorFake,
+          deck: { ...DECK, runToken: "run-token-B" },
+          env: { CAPTURE_PATH: cursorCaptureB, FAKE_DELAY_MS: "120" },
+        }),
+      ),
+    ]);
+    assert.equal(cursorRunA.exitCode, 0);
+    assert.equal(cursorRunB.exitCode, 0);
+    assert.equal(JSON.parse(readFileSync(cursorCaptureA, "utf8")).mcpServers["agent-deck"].env.AGENT_DECK_RUN_TOKEN, "run-token-A", "run A saw its own token");
+    assert.equal(JSON.parse(readFileSync(cursorCaptureB, "utf8")).mcpServers["agent-deck"].env.AGENT_DECK_RUN_TOKEN, "run-token-B", "run B saw its own token");
+    assert.equal(readFileSync(join(ws, ".cursor", "mcp.json"), "utf8"), priorCursorConfig, "concurrent launches restore prior config byte-for-byte (no token contamination)");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
