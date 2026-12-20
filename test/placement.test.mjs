@@ -5,8 +5,9 @@
 //       filters (health, signed-in CLI + account, labels, CPU, memory,
 //       affinity, free weight/slots), leader preference and the reserved
 //       Dealer slot all hold on the atomic claim reservation. Slots alone
-//       admit one claim (weight ample), terminal/heartbeat reconcile the
-//       slot, and only a Dealer job eligible for that node holds its
+//       admit one claim (weight ample) and weight alone admits one claim
+//       (slots ample); terminal/heartbeat reconcile both against stale
+//       snapshots, and only a Dealer job eligible for that node holds its
 //       last slot — unknown-account, capability-mismatched, or
 //       other-node-affinity Dealer jobs reserve nothing there,
 //   (2) a capped account yields zero across nodes, while an unknown
@@ -397,6 +398,97 @@ test("contending claims reserve atomically: only fitting work starts; filters, l
       assert.ok(!nodeEval(evaluation, "node-g").reasons.includes("dealer_reserve"));
       assert.equal((await d.claimNext({ nodeId: "node-g" })).jobId, "job-b-normal-g");
       assert.equal((await d.status({ principal: OWNER, jobId: "job-a-dealer-grant" })).status, "queued");
+    } finally { d.close(); }
+  }
+
+  // Phase H — weight, not slots, is limiting (ample free slots): a
+  // stale heartbeat still reporting the pre-claim availableWeight must
+  // not resurrect weight a running placed job holds. The heartbeat can
+  // only lower the count while the job runs; the terminal commit frees
+  // the reservation, and with nothing running a heartbeat snapshot
+  // fully reconciles again.
+  {
+    const { dispatcher: d } = makeDispatcher();
+    try {
+      await addNode(d, "node-h", { totalWeight: 10, availableWeight: 10, freeSlots: 3 });
+      await d.submit({ principal: OWNER, job: makeJob("job-h-a-weight-6", { weight: 6 }) });
+      await d.submit({ principal: OWNER, job: makeJob("job-h-b-weight-5", { weight: 5 }) });
+      const claimed = await d.claimNext({ nodeId: "node-h" });
+      assert.equal(claimed.jobId, "job-h-a-weight-6");
+      assert.equal((await d.getNode({ nodeId: "node-h" })).capacity.availableWeight, 4);
+      // Weight 5 does not fit the remaining 4: correctly rejected.
+      assert.equal(await d.claimNext({ nodeId: "node-h" }), null);
+
+      // The pre-claim snapshot (10 free) arriving late must not erase
+      // the running job's weight-6 reservation (10 - 6 = 4 stays).
+      const stale = await d.heartbeatNode({
+        nodeId: "node-h", capacity: { totalWeight: 10, availableWeight: 10 },
+      });
+      assert.equal(stale.capacity.availableWeight, 4);
+      assert.equal((await d.getNode({ nodeId: "node-h" })).capacity.availableWeight, 4);
+      assert.equal(await d.claimNext({ nodeId: "node-h" }), null);
+      assert.equal((await d.status({ principal: OWNER, jobId: "job-h-b-weight-5" })).status, "queued");
+
+      // A heartbeat can still lower the count while the job runs.
+      await d.heartbeatNode({
+        nodeId: "node-h", capacity: { totalWeight: 10, availableWeight: 2 },
+      });
+      assert.equal((await d.getNode({ nodeId: "node-h" })).capacity.availableWeight, 2);
+      assert.equal(await d.claimNext({ nodeId: "node-h" }), null);
+
+      // Terminal completion releases the reservation (2 + 6 restored);
+      // the weight-5 job now fits and starts — 6 + 5 never ran together
+      // on capacity 10.
+      await d.complete({
+        jobId: "job-h-a-weight-6", nodeId: "node-h",
+        attemptId: claimed.attemptId, fencingToken: claimed.fencingToken,
+        status: "completed", exitCode: 0,
+      });
+      assert.equal((await d.getNode({ nodeId: "node-h" })).capacity.availableWeight, 8);
+      const secondClaim = await d.claimNext({ nodeId: "node-h" });
+      assert.equal(secondClaim.jobId, "job-h-b-weight-5");
+      assert.equal((await d.getNode({ nodeId: "node-h" })).capacity.availableWeight, 3);
+      await d.complete({
+        jobId: "job-h-b-weight-5", nodeId: "node-h",
+        attemptId: secondClaim.attemptId, fencingToken: secondClaim.fencingToken,
+        status: "completed", exitCode: 0,
+      });
+
+      // With nothing running, a heartbeat snapshot fully reconciles.
+      const reconciled = await d.heartbeatNode({
+        nodeId: "node-h", capacity: { totalWeight: 10, availableWeight: 10 },
+      });
+      assert.equal(reconciled.capacity.availableWeight, 10);
+      assert.equal((await d.getNode({ nodeId: "node-h" })).capacity.availableWeight, 10);
+    } finally { d.close(); }
+  }
+
+  // Phase I — the reconcile also caps at total minus running placed
+  // weight: a heartbeat shrinking total to the running job's weight
+  // leaves zero available, never a stale positive count.
+  {
+    const { dispatcher: d } = makeDispatcher();
+    try {
+      await addNode(d, "node-i", { totalWeight: 10, availableWeight: 10, freeSlots: 3 });
+      await d.submit({ principal: OWNER, job: makeJob("job-i-a-weight-6", { weight: 6 }) });
+      await d.submit({ principal: OWNER, job: makeJob("job-i-b-weight-5", { weight: 5 }) });
+      const claimed = await d.claimNext({ nodeId: "node-i" });
+      assert.equal(claimed.jobId, "job-i-a-weight-6");
+      const shrunk = await d.heartbeatNode({
+        nodeId: "node-i", capacity: { totalWeight: 6, availableWeight: 6 },
+      });
+      assert.equal(shrunk.capacity.availableWeight, 0);
+      assert.equal(await d.claimNext({ nodeId: "node-i" }), null);
+      await d.complete({
+        jobId: "job-i-a-weight-6", nodeId: "node-i",
+        attemptId: claimed.attemptId, fencingToken: claimed.fencingToken,
+        status: "completed", exitCode: 0,
+      });
+      assert.equal((await d.getNode({ nodeId: "node-i" })).capacity.availableWeight, 6);
+      const restored = await d.heartbeatNode({
+        nodeId: "node-i", capacity: { totalWeight: 10, availableWeight: 10 },
+      });
+      assert.equal(restored.capacity.availableWeight, 10);
     } finally { d.close(); }
   }
 });

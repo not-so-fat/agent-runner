@@ -1634,9 +1634,32 @@ export class JobDispatcher {
       this.#checkNodeCredential(row, credential);
       const state = this.#isDraining(row) ? "draining" : "active";
       const available = state === "draining" ? 0 : 1;
+      // Weight reconcile: a placed claim decremented available weight
+      // locally, so a heartbeat snapshot cannot resurrect that weight
+      // while the job is still running here — it can only lower the
+      // count (and never above total minus the running placed weight).
+      // With no placed weight outstanding (or without placement), the
+      // reported count is stored verbatim and fully reconciles the node.
+      const reportedTotalWeight = capacity?.totalWeight ?? null;
+      let effectiveAvailableWeight = capacity?.availableWeight ?? null;
+      if (this.#placement && (effectiveAvailableWeight !== null || reportedTotalWeight !== null)) {
+        const reservedWeight = this.#db.prepare(
+          "SELECT job_json FROM jobs WHERE status = 'running' AND current_node_id = ? AND slot_reserved = 1",
+        ).all(nodeId).reduce((sum, r) => sum + (JSON.parse(r.job_json).weight ?? 0), 0);
+        if (reservedWeight > 0) {
+          const newTotalWeight = reportedTotalWeight ?? row.total_weight;
+          const caps = [];
+          if (effectiveAvailableWeight !== null) caps.push(effectiveAvailableWeight);
+          if (row.available_weight !== null) caps.push(row.available_weight);
+          if (newTotalWeight !== null && newTotalWeight !== undefined) {
+            caps.push(Math.max(0, newTotalWeight - reservedWeight));
+          }
+          effectiveAvailableWeight = Math.max(0, Math.min(...caps));
+        }
+      }
       const sets = ["state = ?", "available = ?", "heartbeat_at = ?",
         "total_weight = COALESCE(?, total_weight)", "available_weight = COALESCE(?, available_weight)"];
-      const params = [state, available, at, capacity?.totalWeight ?? null, capacity?.availableWeight ?? null];
+      const params = [state, available, at, reportedTotalWeight, effectiveAvailableWeight];
       const put = (column, value) => {
         if (value !== undefined) { sets.push(`${column} = ?`); params.push(value); }
       };
