@@ -2717,11 +2717,25 @@ export class JobDispatcher {
    *   GET  /fleet/health-events     deduplicated fleet health events (query: cursor? | afterSeq?)
    * Returns `{ status, body }`; JobError codes map to HTTP-ish statuses and
    * `node_unavailable` is returned in the body, not thrown past the handler.
+   *
+   * Peer identity for peer-bound (tailnet) nodes comes only from
+   * `verifiedPeerId`, a top-level trusted-transport context value the
+   * hosting server derives from the verified Tailscale peer of the
+   * connection. A `peerId` in the request body is caller-claimed and is
+   * never trusted here: tailnet enrolment and peer-bound node RPCs on
+   * this generic surface require `verifiedPeerId` and fail closed
+   * without it (they belong on the fenced tailnet transport, whose
+   * handler attests the peer itself). Local unbound nodes are
+   * unaffected — their credential check ignores peer identity.
    */
-  async handle({ method = "GET", path = "/", query = {}, body = {}, principal } = {}) {
+  async handle({ method = "GET", path = "/", query = {}, body = {}, principal, verifiedPeerId } = {}) {
+    const trustedPeerId = verifiedPeerId ?? null;
     const verb = String(method).toUpperCase();
     const segments = String(path).split("/").filter(Boolean).map((s) => decodeURIComponent(s));
     try {
+      if (trustedPeerId !== null && (typeof trustedPeerId !== "string" || trustedPeerId.length === 0)) {
+        fail("validation", "verifiedPeerId (trusted transport peer context) must be a non-empty string when present");
+      }
       if (verb === "POST" && segments.length === 1 && segments[0] === "jobs") {
         const out = await this.submit({ principal, job: body.job, grant: body.grant, wakeTarget: body.wakeTarget });
         return { status: out.deduplicated ? 200 : 201, body: out };
@@ -2774,12 +2788,23 @@ export class JobDispatcher {
       }
       if (verb === "POST" && segments.length === 1 && segments[0] === "enrolments") {
         // Token issuance is the trust root for node enrolment: an
-        // unauthenticated caller must never mint one here.
+        // unauthenticated caller must never mint one here. Any peer
+        // binding comes from the trusted transport context
+        // (`verifiedPeerId`), never from the request body.
         requirePrincipal(principal);
-        return { status: 201, body: await this.createEnrolmentToken({ principal, nodeId: body.nodeId, ttlMs: body.ttlMs, peerId: body.peerId ?? body.expectedPeerId }) };
+        return { status: 201, body: await this.createEnrolmentToken({ principal, nodeId: body.nodeId, ttlMs: body.ttlMs, ...(trustedPeerId !== null ? { peerId: trustedPeerId } : {}) }) };
       }
       if (verb === "POST" && segments.length === 2 && segments[0] === "nodes" && segments[1] === "enrol") {
-        return { status: 201, body: await this.enrolNodeWithToken(body) };
+        // Tailnet enrolment is served only where the peer identity is
+        // attested by trusted transport context (the fenced tailnet
+        // handler, or this handler with `verifiedPeerId`); a body-claimed
+        // `peerId` is stripped and never reaches the dispatcher. Local
+        // enrolment is unchanged.
+        const { peerId: _claimedPeerId, ...enrolBody } = body ?? {};
+        if (enrolBody.kind === TAILNET_NODE_KIND && trustedPeerId === null) {
+          fail("unauthorized", "tailnet enrolment on the generic surface requires trusted transport peer context (verifiedPeerId); a caller-claimed body peerId is not accepted");
+        }
+        return { status: 201, body: await this.enrolNodeWithToken({ ...enrolBody, ...(trustedPeerId !== null ? { peerId: trustedPeerId } : {}) }) };
       }
       if (verb === "GET" && segments.length === 1 && segments[0] === "capacity") {
         let labels = {};
@@ -2820,20 +2845,21 @@ export class JobDispatcher {
         return { status: 200, body: await this.getNode({ nodeId: segments[1] }) };
       }
       if (verb === "POST" && segments.length === 3 && segments[0] === "nodes" && segments[2] === "claim") {
-        const out = await this.claimNext({ nodeId: segments[1], credential: body.credential, peerId: body.peerId });
+        const out = await this.claimNext({ nodeId: segments[1], credential: body.credential, ...(trustedPeerId !== null ? { peerId: trustedPeerId } : {}) });
         return { status: out ? 200 : 204, body: out };
       }
       if (verb === "POST" && segments.length === 3 && segments[0] === "nodes" && segments[2] === "heartbeat") {
-        return { status: 200, body: await this.heartbeatNode({ ...body, nodeId: segments[1] }) };
+        const { peerId: _claimedPeerId, ...heartbeatBody } = body ?? {};
+        return { status: 200, body: await this.heartbeatNode({ ...heartbeatBody, nodeId: segments[1], ...(trustedPeerId !== null ? { peerId: trustedPeerId } : {}) }) };
       }
       if (verb === "POST" && segments.length === 3 && segments[0] === "nodes" && segments[2] === "drain") {
-        return { status: 200, body: await this.drainNode({ nodeId: segments[1], credential: body.credential, peerId: body.peerId }) };
+        return { status: 200, body: await this.drainNode({ nodeId: segments[1], credential: body.credential, ...(trustedPeerId !== null ? { peerId: trustedPeerId } : {}) }) };
       }
       if (verb === "POST" && segments.length === 3 && segments[0] === "nodes" && segments[2] === "undrain") {
-        return { status: 200, body: await this.undrainNode({ nodeId: segments[1], credential: body.credential, peerId: body.peerId }) };
+        return { status: 200, body: await this.undrainNode({ nodeId: segments[1], credential: body.credential, ...(trustedPeerId !== null ? { peerId: trustedPeerId } : {}) }) };
       }
       if (verb === "POST" && segments.length === 3 && segments[0] === "nodes" && segments[2] === "remove") {
-        return { status: 200, body: await this.removeNode({ nodeId: segments[1], credential: body.credential, peerId: body.peerId }) };
+        return { status: 200, body: await this.removeNode({ nodeId: segments[1], credential: body.credential, ...(trustedPeerId !== null ? { peerId: trustedPeerId } : {}) }) };
       }
       return { status: 404, body: { error: "not_found", message: `no route for ${verb} ${path}` } };
     } catch (error) {
