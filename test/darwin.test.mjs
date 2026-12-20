@@ -10,7 +10,9 @@
 // production `memory_pressure` sampler and the bin wiring that
 // awaits/publishes the first sample before claiming; (3) the shared
 // fake caffeinate handle exists only while leases are live and is
-// released after completion, crash, and cancel, and stop() escalates
+// released after completion, crash, and cancel, respawns when the
+// caffeinate process exits unexpectedly while a lease is live (but
+// not on its deliberate last-lease termination), and stop() escalates
 // SIGTERM→SIGKILL within bounded grace waits, failing retained
 // (never fake-success) when the tree survives both.
 
@@ -127,11 +129,19 @@ function fakeTimeoutScheduler() {
 function fakeCaffeinate() {
   const spawned = [];
   const spawnCaffeinate = (command) => {
+    const closeListeners = [];
     const fake = {
       pid: 4242 + spawned.length,
       command: [...command],
       signals: [],
+      closed: false,
       kill(signal) { this.signals.push(signal); },
+      onClose(listener) { closeListeners.push(listener); },
+      simulateClose() {
+        if (fake.closed) return;
+        fake.closed = true;
+        for (const listener of closeListeners) listener();
+      },
     };
     spawned.push(fake);
     return fake;
@@ -619,6 +629,34 @@ test("fake caffeinate handle exists only while leases are live; bounded stop esc
   assert.equal(keepAwake.handle, null);
   assert.equal(spawned.length, 4, "refused claim spawned no caffeinate handle");
   freePercent = 60;
+
+  // Unexpected caffeinate exit: while a lease is live the handle is
+  // respawned (the job keeps its keep-awake cover); the deliberate
+  // termination on last-lease release does not respawn.
+  {
+    const awake = await launcher.launch({ jobId: "job-awake", weight: "light", command: ["worker", "awake"] });
+    assert.equal(spawned.length, 5);
+    assert.equal(keepAwake.hasHandle(), true);
+    assert.equal(keepAwake.handle.pid, spawned[4].pid);
+    spawned[4].simulateClose();
+    assert.equal(awake.lease.released, false, "lease survives the caffeinate exit");
+    assert.equal(keepAwake.leaseCount, 1);
+    assert.equal(spawned.length, 6, "unexpected close respawns the caffeinate handle while leases remain");
+    assert.equal(keepAwake.hasHandle(), true, "live lease keeps a keep-awake handle after unexpected exit");
+    assert.equal(keepAwake.handle.pid, spawned[5].pid, "respawned handle replaces the exited one");
+    assert.notEqual(spawned[5].pid, spawned[4].pid);
+    assert.deepEqual(spawned[4].signals, [], "exited handle was not signalled by the manager");
+    children.byPid.get(awake.pid).close(0);
+    await awake.done;
+    assert.equal(awake.lease.released, true);
+    assert.equal(keepAwake.handle, null, "last lease releases the respawned handle");
+    assert.deepEqual(spawned[5].signals, ["SIGTERM"], "deliberate termination signals the respawned handle");
+    spawned[5].simulateClose();
+    assert.equal(spawned.length, 6, "deliberate last-lease termination does not respawn");
+    assert.equal(keepAwake.hasHandle(), false);
+    assert.equal(await awake.stop(), true);
+    assert.equal(budget.has("job-awake"), false);
+  }
 
   // Bounded stop: SIGTERM → grace → SIGKILL escalation on virtual
   // timers. A tree that survives both graces fails the stop and

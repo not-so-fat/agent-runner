@@ -912,7 +912,8 @@ function terminateHandle(raw, signal = "SIGTERM") {
 function defaultSpawnCaffeinate(command) {
   const child = defaultSpawn(command[0], command.slice(1), { stdio: "ignore" });
   // A missing/failing caffeinate must not crash the host process with an
-  // unhandled spawn error; `close` still fires and drops the handle.
+  // unhandled spawn error; `close` still fires so the manager can
+  // respawn while leases remain.
   child.on("error", () => {});
   return {
     pid: child.pid ?? null,
@@ -928,8 +929,10 @@ function defaultSpawnCaffeinate(command) {
  * `acquire()` spawns it, the last lease `release()` terminates it.
  * Release is idempotent per lease, so completion, crash and cancel
  * paths racing each other release exactly once. If the caffeinate
- * process itself exits early, the handle is dropped; the next acquire
- * respawns it.
+ * process itself exits early while leases are live, it is respawned
+ * so live jobs keep their keep-awake cover; the deliberate
+ * termination on last-lease release (which clears the handle before
+ * signalling it) never respawns.
  */
 export class KeepAwakeLeaseManager {
   #spawnCaffeinate;
@@ -980,7 +983,19 @@ export class KeepAwakeLeaseManager {
     };
     this.#handle = Object.freeze(handle);
     const onClose = () => {
-      if (this.#handle === handle) this.#handle = null;
+      // Identity check distinguishes an unexpected exit (this handle
+      // is still the live one) from the deliberate last-lease
+      // termination in #release, which clears #handle before
+      // signalling — a late close for that handle must not respawn.
+      if (this.#handle !== handle) return;
+      this.#handle = null;
+      if (this.#leases.size === 0) return;
+      try {
+        this.#ensureHandle();
+      } catch {
+        // Respawn failed: the handle stays dropped and the next
+        // acquire retries; live leases are unaffected either way.
+      }
     };
     if (typeof raw.onClose === "function") raw.onClose(onClose);
     else if (typeof raw.once === "function") raw.once("close", onClose);
