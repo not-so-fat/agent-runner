@@ -21,6 +21,7 @@ import {
   TERMINAL_JOB_STATUSES,
 } from "./protocol.js";
 import { WEIGHT_UNITS, unitNameForJobId, unitsForWeight } from "./linux-budget.js";
+import { WorkspaceError } from "./workspace.js";
 
 /** Default heartbeat cadence for worker nodes (15s). */
 export const HEARTBEAT_INTERVAL_MS = 15_000;
@@ -165,7 +166,11 @@ export function createNode(options) {
 // A run claims outbound work through a PullNode (identity-bound heartbeat
 // and claim), resolves the job workspace (an authorized local root —
 // canonicalized so symlinks cannot escape it — else an isolated per-run
-// scratch directory), writes a per-run grant file beside the scratch dir,
+// scratch directory) — or, with a `workspacePreparer`, a disposable
+// GitHub checkout prepared with a per-run repository credential (see
+// src/workspace.js; preparation failure completes the job with the
+// named workspace error and never falls back to a local workspace or
+// an owner credential) — writes a per-run grant file beside the scratch dir,
 // reserves containment, and launches through a launch adapter with a
 // per-run LEXICON_ACTOR env identity. With a unit launcher the adapter's
 // single spawn runs inside the transient unit (the launcher's `done`
@@ -289,6 +294,7 @@ export class LocalWorker {
   #budget;
   #launcher;
   #workspaces;
+  #workspacePreparer;
   #scratchRoot;
   #deck;
   #skillServers;
@@ -304,7 +310,7 @@ export class LocalWorker {
 
   constructor({
     pullNode, adapter, dispatcher = null, budget = null, launcher = null,
-    workspaces = [], scratchRoot = tmpdir(), deck, skillServers = [],
+    workspaces = [], workspacePreparer = null, scratchRoot = tmpdir(), deck, skillServers = [],
     grantReferences = {}, grantRef, actorForJob: actorFn,
     setIntervalFn = setInterval, clearIntervalFn = clearInterval,
     cancelPollMs = 1_000, resultFileName = "result.json",
@@ -323,6 +329,9 @@ export class LocalWorker {
     if (launcher !== null && typeof launcher.launch !== "function") {
       throw new TypeError("launcher must provide launch({ jobId, weight, command })");
     }
+    if (workspacePreparer !== null && typeof workspacePreparer?.prepare !== "function") {
+      throw new TypeError("workspacePreparer must provide prepare(job, options) (see createWorkspacePreparer)");
+    }
     this.#pull = pullNode;
     this.#adapter = adapter;
     this.#dispatcher = dispatcher;
@@ -335,6 +344,7 @@ export class LocalWorker {
         try { return canonicalPath(root); } catch { return null; }
       })
       .filter((root) => root !== null);
+    this.#workspacePreparer = workspacePreparer;
     this.#scratchRoot = scratchRoot;
     this.#deck = deck;
     this.#skillServers = [...skillServers];
@@ -466,6 +476,13 @@ export class LocalWorker {
       actor,
       workspaceRoot: null,
       isolatedWorkspace: true,
+      workspaceKind: null,
+      repository: null,
+      ref: null,
+      checkoutSha: null,
+      pushedSha: null,
+      workspaceError: null,
+      workspaceDisposed: false,
       scratchDir: null,
       grantFile: null,
       grantFileRemoved: false,
@@ -496,6 +513,8 @@ export class LocalWorker {
     let grantFile = null;
     let workspaceRoot = null;
     let authorized = false;
+    let prepared = null;
+    const earlyEvents = [];
 
     // Scratch creation and workspace authorization sit INSIDE the
     // guarded setup/cleanup flow: the claim is already in `#active`, so
@@ -522,6 +541,47 @@ export class LocalWorker {
     outcome.isolatedWorkspace = !authorized;
     outcome.scratchDir = runDir;
     outcome.grantFile = grantFile;
+
+    // Disposable GitHub workspaces: only a job naming a repository
+    // engages the preparer (non-code work requests no Git credential
+    // and keeps the local/scratch resolution above). A preparation
+    // failure is terminal for the run — the named error completes the
+    // job as failed/canceled below with no launch and NO fallback to
+    // a local workspace or any owner credential.
+    if (reason === null && this.#workspacePreparer && job?.workspace?.repository) {
+      try {
+        prepared = await this.#workspacePreparer.prepare(job, {
+          signal: controller.signal,
+          onEvent: (event) => earlyEvents.push(event),
+        });
+        if (!prepared?.path) {
+          throw new WorkspaceError(
+            "workspace_invalid_request",
+            "repository workspace preparation returned no checkout path; refusing any local fallback",
+          );
+        }
+        workspaceRoot = prepared.path;
+        authorized = true;
+        outcome.workspaceRoot = workspaceRoot;
+        outcome.isolatedWorkspace = false;
+        outcome.workspaceKind = prepared.kind ?? "github";
+        outcome.repository = prepared.repository ?? null;
+        outcome.ref = prepared.ref ?? null;
+        outcome.checkoutSha = prepared.sha ?? prepared.checkoutSha ?? null;
+      } catch (error) {
+        const code = error?.code ?? "workspace_failed";
+        const message = error?.message ?? String(error);
+        outcome.workspaceError = { code, message };
+        outcome.workspaceKind = "github";
+        outcome.repository = job.workspace?.repository ?? null;
+        reason = `${code}: ${message}`;
+        if (code === "workspace_aborted") {
+          status = "canceled";
+          exitCode = 130;
+        }
+        prepared = null;
+      }
+    }
 
     try {
       if (authorized) mkdirSync(workspaceRoot, { recursive: true });
@@ -602,6 +662,10 @@ export class LocalWorker {
         });
         return eventChain;
       };
+
+      // Workspace-preparation events (token-free by construction)
+      // join the sequenced stream ahead of adapter output.
+      for (const event of earlyEvents) queueEvent(event);
 
       // Dispatcher-cancel propagation: poll the fenced job's status and
       // abort the launch once the dispatcher commits a terminal state.
@@ -741,6 +805,27 @@ export class LocalWorker {
           }
         }
       }
+
+      // Authorized branch push: a successful edit run on a push-scoped
+      // credential publishes HEAD to the authorized branch through the
+      // job-scoped transport (never the agent process env). A push
+      // failure fails the run with the named workspace error.
+      if (
+        status === "completed" &&
+        prepared &&
+        prepared.canPush === true &&
+        (job.mode ?? "readonly") === "edit" &&
+        typeof prepared.push === "function"
+      ) {
+        try {
+          const pushed = await prepared.push({ signal: controller.signal });
+          outcome.pushedSha = pushed?.sha ?? outcome.checkoutSha;
+        } catch (error) {
+          status = "failed";
+          exitCode = 1;
+          reason = `${error?.code ?? "workspace_push_failed"}: ${error?.message ?? String(error)}`;
+        }
+      }
     }
 
     outcome.sessionId = sessionId;
@@ -801,6 +886,18 @@ export class LocalWorker {
       outcome.cleanupErrors.push({ code: error?.code ?? "error", message: error?.message ?? String(error) });
     }
     outcome.grantFileRemoved = grantFile ? !existsSync(grantFile) : true;
+    // Disposable checkout disposal (removes its scratch tree and the
+    // in-memory per-run credential) lands before completion, exactly
+    // like grant-file/scratch removal.
+    if (prepared && typeof prepared.dispose === "function") {
+      try {
+        await prepared.dispose();
+        outcome.workspaceDisposed = true;
+      } catch (error) {
+        outcome.cleanupErrors.push({ code: error?.code ?? "error", message: error?.message ?? String(error) });
+      }
+      prepared = null;
+    }
     try {
       if (runDir) rmSync(runDir, { recursive: true, force: true });
     } catch (error) {
