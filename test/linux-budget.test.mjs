@@ -39,12 +39,15 @@ const {
 
 const lines = (props) => Object.entries(props).map(([k, v]) => `${k}=${v}`).join("\n") + "\n";
 
-function fakeSystemd({ sliceProps, failRun = false, failCapture = false, failStop = false, nullStopCode = false, nullRunCode = false, captureProps = null } = {}) {
+function fakeSystemd(options = {}) {
+  const { sliceProps, failRun = false, failCapture = false, failStop = false, nullStopCode = false, nullRunCode = false, captureProps = null } = options;
   const calls = [];
   const units = new Map();
   // Mutable so a test can flip a failure off mid-scenario (e.g. let a retry
-  // stop succeed after the cleanup stop failed).
+  // stop succeed after the cleanup stop failed). `stopCode` is only present
+  // when explicitly passed, so indeterminate values (undefined, NaN) work.
   const flags = { failRun, failCapture, failStop, nullStopCode, nullRunCode, captureProps };
+  if ("stopCode" in options) flags.stopCode = options.stopCode;
   const slice = sliceProps ?? {
     LoadState: "loaded",
     CPUWeight: "10",
@@ -77,6 +80,10 @@ function fakeSystemd({ sliceProps, failRun = false, failCapture = false, failSto
       return { code: 0, stdout: lines(units.get(argv[3])), stderr: "" };
     }
     if (argv[0] === "systemctl" && argv[2] === "stop") {
+      if ("stopCode" in flags) {
+        if (flags.stopCode === 0) units.delete(argv[3]);
+        return { code: flags.stopCode, stdout: "", stderr: "" };
+      }
       if (flags.nullStopCode) return { code: null, stdout: "", stderr: "" };
       if (flags.failStop) return { code: 1, stdout: "", stderr: "stop failed" };
       units.delete(argv[3]);
@@ -357,6 +364,29 @@ test("failed preflight never starts a bare process; OOM frees only the affected 
   assert.equal(indeterminate.units.size, 0);
   assert.equal(indBudget.residual().reservedUnits, 0, "freed only after a determinate successful stop");
 
+  // Same fail-closed rule for every other indeterminate stop code shape:
+  // missing (undefined) and NaN codes are invalid runner results, never a
+  // successful stop, so the reservation and handle are retained until a
+  // determinate stop succeeds.
+  for (const badCode of [undefined, NaN]) {
+    const variant = fakeSystemd({ failCapture: true, stopCode: badCode });
+    const variantBudget = createLinuxBudget();
+    const variantLauncher = createLinuxUnitLauncher({ budget: variantBudget, runner: variant.runner });
+    const variantError = await variantLauncher.launch({ jobId: "job-ind-var", weight: "light", command }).then(
+      () => null,
+      (error) => error,
+    );
+    assert.ok(variantError, `launch rejected for stop code ${String(badCode)}`);
+    assert.match(variantError.message, /reservation retained/);
+    assert.equal(variant.units.size, 1, "unit still running");
+    assert.equal(variantBudget.residual().reservedUnits, 1, "reservation retained, not released");
+    assert.equal(variantLauncher.hasHandle("job-ind-var"), true, "recoverable handle retained");
+    variant.flags.stopCode = 0;
+    assert.equal(await variantLauncher.getHandle("job-ind-var").stop(), true, "retry stop succeeds once code is 0");
+    assert.equal(variant.units.size, 0);
+    assert.equal(variantBudget.residual().reservedUnits, 0, "freed only after a determinate successful stop");
+  }
+
   // Indeterminate code at preflight also fails closed: no unit, no bare
   // process, reservation rolled back.
   const indPreflight = fakeSystemd();
@@ -436,6 +466,38 @@ test("failed preflight never starts a bare process; OOM frees only the affected 
   assert.equal(unisolated.units.size, 0, "unisolated unit is down");
   assert.equal(unisolatedBudget.residual().reservedUnits, 0, "released only after the stop");
   assert.equal(unisolatedLauncher.hasHandle("job-uniso"), false);
+
+  // Unisolated capture whose cleanup stop is itself indeterminate: the
+  // mismatch routes through the same retention path as a capture failure —
+  // the unit is still up, so all four heavy units stay reserved behind a
+  // recoverable handle until a determinate stop succeeds.
+  const unisoStuck = fakeSystemd({
+    captureProps: {
+      Slice: "app.slice",
+      MemoryMax: "infinity",
+      MemorySwapMax: "infinity",
+      OOMPolicy: "continue",
+      CPUWeight: "100",
+      CPUQuotaPerSecUSec: "infinity",
+    },
+    stopCode: null,
+  });
+  const unisoStuckBudget = createLinuxBudget();
+  const unisoStuckLauncher = createLinuxUnitLauncher({ budget: unisoStuckBudget, runner: unisoStuck.runner });
+  const unisoStuckError = await unisoStuckLauncher.launch({ jobId: "job-uniso-stuck", weight: "heavy", command }).then(
+    () => null,
+    (error) => error,
+  );
+  assert.ok(unisoStuckError, "launch rejected");
+  assert.match(unisoStuckError.message, /captured properties of .* do not match/);
+  assert.match(unisoStuckError.message, /reservation retained/);
+  assert.equal(unisoStuck.units.size, 1, "unisolated unit still running");
+  assert.equal(unisoStuckBudget.residual().reservedUnits, 4, "all four units retained, not released");
+  assert.equal(unisoStuckLauncher.hasHandle("job-uniso-stuck"), true, "recoverable handle retained");
+  unisoStuck.flags.stopCode = 0;
+  assert.equal(await unisoStuckLauncher.getHandle("job-uniso-stuck").stop(), true, "retry stop succeeds");
+  assert.equal(unisoStuck.units.size, 0);
+  assert.equal(unisoStuckBudget.residual().reservedUnits, 0, "freed only after the stop");
 
   // OOM frees only the affected reservation; siblings keep theirs.
   const good = fakeSystemd();
