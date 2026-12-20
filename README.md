@@ -2,7 +2,10 @@
 
 Standalone Node scheduler and worker runtime, published as the private,
 versioned npm package `@not-so-fat/agent-runner` (currently `0.1.0`).
-The package has zero dependencies and requires Node >= 20.
+The package has zero dependencies and requires Node >= 22.5.0 (the
+`jobs` subpath uses `node:sqlite`, added in Node 22.5.0; it is loaded
+lazily at dispatcher construction, so importing the package root never
+requires SQLite).
 
 ## Entry points
 
@@ -77,9 +80,12 @@ plus direct async methods: `submit`, `status`, `list`, `wait`, `cancel`,
 - **Resumable stream** — events are sequenced per job; `wait`/`readEvents`
   with a cursor (`afterSeq` or encoded cursor) deliver just the later events.
 - **Fencing** — claims bump the fencing token (executor selection is
-  serialized on a promise chain inside `BEGIN IMMEDIATE` transactions).
-  Cancel bumps the fence and commits the single terminal record, so a late
-  worker write fails; it never creates a second terminal.
+  serialized on a promise chain inside `BEGIN IMMEDIATE` transactions) and
+  persist the lease bounds. Worker writes must present the current token,
+  node and attempt under an unexpired lease; an expired or incomplete fence
+  fails `stale_fence`. Cancel bumps the fence and commits the single
+  terminal record, so a late worker write fails; it never creates a second
+  terminal.
 - **Resume affinity** — the first claim records `originalNodeId`; `resume`
   targets only that node, or fails `node_unavailable` without assigning
   elsewhere.
