@@ -39,12 +39,12 @@ const {
 
 const lines = (props) => Object.entries(props).map(([k, v]) => `${k}=${v}`).join("\n") + "\n";
 
-function fakeSystemd({ sliceProps, failRun = false, failCapture = false, failStop = false, nullStopCode = false } = {}) {
+function fakeSystemd({ sliceProps, failRun = false, failCapture = false, failStop = false, nullStopCode = false, nullRunCode = false, captureProps = null } = {}) {
   const calls = [];
   const units = new Map();
   // Mutable so a test can flip a failure off mid-scenario (e.g. let a retry
   // stop succeed after the cleanup stop failed).
-  const flags = { failRun, failCapture, failStop, nullStopCode };
+  const flags = { failRun, failCapture, failStop, nullStopCode, nullRunCode, captureProps };
   const slice = sliceProps ?? {
     LoadState: "loaded",
     CPUWeight: "10",
@@ -68,10 +68,12 @@ function fakeSystemd({ sliceProps, failRun = false, failCapture = false, failSto
         }
       });
       units.set(unit, props);
+      if (flags.nullRunCode) return { code: null, stdout: "", stderr: "" };
       return { code: 0, stdout: `Running as unit: ${unit}\n`, stderr: "" };
     }
     if (argv[0] === "systemctl" && argv[2] === "show" && units.has(argv[3])) {
       if (flags.failCapture) return { code: 1, stdout: "", stderr: "capture failed" };
+      if (flags.captureProps) return { code: 0, stdout: lines(flags.captureProps), stderr: "" };
       return { code: 0, stdout: lines(units.get(argv[3])), stderr: "" };
     }
     if (argv[0] === "systemctl" && argv[2] === "stop") {
@@ -370,6 +372,70 @@ test("failed preflight never starts a bare process; OOM frees only the affected 
   );
   assert.ok(!indPreflight.calls.some((argv) => argv[0] === "systemd-run"), "no unit started");
   assert.equal(indPreBudget.residual().reservedUnits, 0, "reservation rolled back");
+
+  // Indeterminate systemd-run outcome ({code: null}) after the unit was
+  // created: the unit may be live, so the launcher must stop it before
+  // releasing — never release the reservation under a potentially live unit.
+  const indRun = fakeSystemd({ nullRunCode: true });
+  const indRunBudget = createLinuxBudget();
+  const indRunLauncher = createLinuxUnitLauncher({ budget: indRunBudget, runner: indRun.runner });
+  await assert.rejects(
+    indRunLauncher.launch({ jobId: "job-ind-run", weight: "light", command }),
+    /invalid runner result.*exit code must be a finite number/,
+  );
+  assert.ok(
+    indRun.calls.some((argv) => argv[0] === "systemctl" && argv[2] === "stop"),
+    "cleanup stopped the potentially started unit",
+  );
+  assert.equal(indRun.units.size, 0, "potentially started unit is down");
+  assert.equal(indRunBudget.residual().reservedUnits, 0, "released only after the stop");
+  assert.equal(indRunLauncher.hasHandle("job-ind-run"), false);
+
+  // Same indeterminate start with a failing cleanup stop: reservation and
+  // recoverable handle are retained until a stop succeeds.
+  const indStuck = fakeSystemd({ nullRunCode: true, failStop: true });
+  const indStuckBudget = createLinuxBudget();
+  const indStuckLauncher = createLinuxUnitLauncher({ budget: indStuckBudget, runner: indStuck.runner });
+  const indStuckError = await indStuckLauncher.launch({ jobId: "job-ind-stuck", weight: "light", command }).then(
+    () => null,
+    (error) => error,
+  );
+  assert.ok(indStuckError, "launch rejected");
+  assert.match(indStuckError.message, /reservation retained/);
+  assert.equal(indStuck.units.size, 1, "unit still running");
+  assert.equal(indStuckBudget.residual().reservedUnits, 1, "reservation retained, not released");
+  assert.equal(indStuckLauncher.hasHandle("job-ind-stuck"), true, "recoverable handle retained");
+  indStuck.flags.failStop = false;
+  assert.equal(await indStuckLauncher.getHandle("job-ind-stuck").stop(), true, "retry stop succeeds");
+  assert.equal(indStuck.units.size, 0);
+  assert.equal(indStuckBudget.residual().reservedUnits, 0, "freed only after the stop");
+
+  // Successful capture with unisolated properties (unbounded memory/swap,
+  // OOM continue, wrong slice/quota) must be rejected like a capture
+  // failure: stop the unit, then release — never return a live handle.
+  const unisolated = fakeSystemd({
+    captureProps: {
+      Slice: "app.slice",
+      MemoryMax: "infinity",
+      MemorySwapMax: "infinity",
+      OOMPolicy: "continue",
+      CPUWeight: "100",
+      CPUQuotaPerSecUSec: "infinity",
+    },
+  });
+  const unisolatedBudget = createLinuxBudget();
+  const unisolatedLauncher = createLinuxUnitLauncher({ budget: unisolatedBudget, runner: unisolated.runner });
+  await assert.rejects(
+    unisolatedLauncher.launch({ jobId: "job-uniso", weight: "heavy", command }),
+    /captured properties of .* do not match/,
+  );
+  assert.ok(
+    unisolated.calls.some((argv) => argv[0] === "systemctl" && argv[2] === "stop"),
+    "cleanup stopped the unisolated unit",
+  );
+  assert.equal(unisolated.units.size, 0, "unisolated unit is down");
+  assert.equal(unisolatedBudget.residual().reservedUnits, 0, "released only after the stop");
+  assert.equal(unisolatedLauncher.hasHandle("job-uniso"), false);
 
   // OOM frees only the affected reservation; siblings keep theirs.
   const good = fakeSystemd();

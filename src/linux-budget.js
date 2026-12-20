@@ -82,6 +82,71 @@ export function parseSystemdMemoryBytes(value) {
   return Number(match[1]) * 1024 ** power;
 }
 
+/** Parse a `CPUQuotaPerSecUSec` value ("1000000", "1s", "infinity") to µs. */
+function parseCpuQuotaUsec(value) {
+  if (typeof value !== "string") return NaN;
+  const trimmed = value.trim();
+  if (trimmed === "infinity") return Infinity;
+  const match = /^(\d+(?:\.\d+)?)(us|ms|s)?$/.exec(trimmed);
+  if (!match) return NaN;
+  const amount = Number(match[1]);
+  return match[2] === "s" ? amount * 1_000_000 : match[2] === "ms" ? amount * 1_000 : amount;
+}
+
+/** Parse a `CPUQuota` percent value ("100%") to a number. */
+function parseCpuQuotaPercent(value) {
+  if (typeof value !== "string") return NaN;
+  const match = /^(\d+(?:\.\d+)?)%$/.exec(value.trim());
+  return match ? Number(match[1]) : NaN;
+}
+
+/**
+ * Errors where captured unit properties do not prove the requested worker
+ * isolation: bounded memory, no swap, OOM kill, the workers slice at its low
+ * CPU weight, and the per-weight CPU quota. Missing or unparsable values are
+ * mismatches — unproven isolation is failed isolation.
+ */
+function capturedPropertyErrors(captured, expected) {
+  const errors = [];
+  if (parseSystemdMemoryBytes(captured.MemoryMax) !== expected.MemoryMaxBytes) {
+    errors.push(
+      `MemoryMax is ${JSON.stringify(captured.MemoryMax ?? null)}, expected ${formatMemoryBytes(expected.MemoryMaxBytes)}`,
+    );
+  }
+  if (parseSystemdMemoryBytes(captured.MemorySwapMax) !== MEMORY_SWAP_MAX) {
+    errors.push(
+      `MemorySwapMax is ${JSON.stringify(captured.MemorySwapMax ?? null)}, expected ${MEMORY_SWAP_MAX}`,
+    );
+  }
+  if (captured.OOMPolicy !== OOM_POLICY) {
+    errors.push(`OOMPolicy is ${JSON.stringify(captured.OOMPolicy ?? null)}, expected ${JSON.stringify(OOM_POLICY)}`);
+  }
+  if (captured.Slice !== expected.Slice) {
+    errors.push(`Slice is ${JSON.stringify(captured.Slice ?? null)}, expected ${JSON.stringify(expected.Slice)}`);
+  }
+  if (Number(captured.CPUWeight) !== expected.CPUWeight) {
+    errors.push(
+      `CPUWeight is ${JSON.stringify(captured.CPUWeight ?? null)}, expected ${expected.CPUWeight}`,
+    );
+  }
+  if (captured.CPUQuotaPerSecUSec !== undefined) {
+    if (parseCpuQuotaUsec(captured.CPUQuotaPerSecUSec) !== expected.cpuMilliCores * 1000) {
+      errors.push(
+        `CPUQuotaPerSecUSec is ${JSON.stringify(captured.CPUQuotaPerSecUSec)}, expected ${expected.cpuMilliCores * 1000} for ${expected.cpuMilliCores}m CPU`,
+      );
+    }
+  } else if (captured.CPUQuota !== undefined) {
+    if (parseCpuQuotaPercent(captured.CPUQuota) !== expected.CPUQuotaPercent) {
+      errors.push(
+        `CPUQuota is ${JSON.stringify(captured.CPUQuota)}, expected ${JSON.stringify(expected.CPUQuota)}`,
+      );
+    }
+  } else {
+    errors.push("CPU quota is missing, expected a captured CPUQuotaPerSecUSec or CPUQuota");
+  }
+  return errors;
+}
+
 /** Parse `systemctl show` output ("Key=value" lines) into a plain object. */
 export function parseSystemdProperties(stdout) {
   const properties = {};
@@ -494,7 +559,9 @@ async function runOnce(runner, argv) {
  *
  * A pre-start failure (refused claim, failed preflight, failed
  * `systemd-run`) releases the reservation and throws. A post-start failure
- * (the unit started, but capturing its properties failed) first stops the
+ * (the unit started — or an indeterminate `systemd-run` outcome means it
+ * may have — but capturing its properties failed, or the captured
+ * properties do not match the requested isolation) first stops the
  * unit and only then releases the reservation; if the stop also fails, the
  * reservation is retained together with a recoverable handle (see
  * `getHandle`) so the unit keeps accounting against the budget until a
@@ -589,14 +656,24 @@ export class LinuxUnitLauncher {
     let sliceProperties = null;
     try {
       sliceProperties = await this.preflight();
-      const outcome = await runOnce(this.#runner, argv);
+      let outcome;
+      try {
+        outcome = await runOnce(this.#runner, argv);
+      } catch (error) {
+        // An indeterminate systemd-run outcome (no finite exit code, or a
+        // throwing runner) may still have created the unit. Treat it as
+        // potentially started so the cleanup below stops it — or retains
+        // the reservation — instead of releasing under a live unit.
+        started = true;
+        throw error;
+      }
       if (outcome.code !== 0) {
         throw new TypeError(
           `failed to start transient unit ${properties.Unit}: systemd-run exited ${outcome.code}${outcome.stderr ? `: ${outcome.stderr.trim()}` : ""}`,
         );
       }
       started = true;
-      const captured = await this.#captureUnit(properties.Unit);
+      const captured = await this.#captureUnit(properties);
       const handle = Object.freeze({
         jobId,
         unitName: properties.Unit,
@@ -680,7 +757,8 @@ export class LinuxUnitLauncher {
     }
   }
 
-  async #captureUnit(unitName) {
+  async #captureUnit(expected) {
+    const unitName = expected.Unit;
     const argv = [
       "systemctl",
       "--user",
@@ -694,7 +772,14 @@ export class LinuxUnitLauncher {
         `failed to capture properties of ${unitName}: systemctl exited ${outcome.code}${outcome.stderr ? `: ${outcome.stderr.trim()}` : ""}`,
       );
     }
-    return Object.freeze(parseSystemdProperties(outcome.stdout));
+    const captured = parseSystemdProperties(outcome.stdout);
+    const errors = capturedPropertyErrors(captured, expected);
+    if (errors.length > 0) {
+      throw new TypeError(
+        `captured properties of ${unitName} do not match the requested worker properties: ${errors.join("; ")}`,
+      );
+    }
+    return Object.freeze(captured);
   }
 
   async #stop(jobId) {
