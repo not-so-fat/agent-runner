@@ -8,8 +8,10 @@
 //     survives another restart without redelivery;
 // (2) a transfer during pending delivery retargets the retry to the new
 //     wake target, the old owner loses status/cancel, a conflicting
-//     (stale expected-owner) transfer fails — at the dispatcher and via
-//     the typed client + MCP tools over the fixture;
+//     (stale expected-owner) transfer fails — at the dispatcher (including
+//     a transfer landing while the hook is in flight, whose late exit 0
+//     must not ack the retargeted delivery) and via the typed client + MCP
+//     tools over the fixture;
 // (3) every terminal state (completed, canceled, lost via lease-expiry
 //     sweep) commits exactly one outbox delivery transactionally, no hook
 //     configured means nothing is invoked, and deduped/late terminal
@@ -46,6 +48,39 @@ function fakeHook(exitCodes = []) {
     return child;
   };
   return { calls, spawn };
+}
+
+// Spawn double whose hook stays in flight until released: an invocation
+// parks (no close event) until `release(code)`; `queueNext(code)` makes the
+// next invocation exit immediately with that code.
+function deferredHook() {
+  const calls = [];
+  let parked = null;
+  let queuedCode = null;
+  const spawn = (cmd, argv, opts) => {
+    calls.push({ cmd, argv: [...argv], shell: opts?.shell });
+    const child = new EventEmitter();
+    child.kill = () => queueMicrotask(() => child.emit("close", null, "SIGKILL"));
+    if (queuedCode !== null) {
+      const code = queuedCode;
+      queuedCode = null;
+      queueMicrotask(() => child.emit("close", code, null));
+    } else {
+      parked = child;
+    }
+    return child;
+  };
+  return {
+    calls,
+    spawn,
+    isParked: () => parked !== null,
+    release(code) {
+      const child = parked;
+      parked = null;
+      queueMicrotask(() => child.emit("close", code, null));
+    },
+    queueNext(code) { queuedCode = code; },
+  };
 }
 
 // Dispatcher rig sharing one virtual clock and id counter across restarts
@@ -266,6 +301,86 @@ test("transfer during pending delivery retargets the retry; old owner loses acce
     assert.deepEqual(events.events.map((e) => e.seq), [1, 2, 3]);
   } finally {
     d.close();
+  }
+
+  // In-flight boundary: a transfer that lands while the hook is running
+  // retargets the pending delivery; the old target's late exit 0 must not
+  // acknowledge it — the new owner still receives the delivery.
+  const r2 = rig(":memory:");
+  const deferred = deferredHook();
+  const d2 = r2.open({ hook: deferred });
+  const jobInflight = makeJob("job-cb-inflight", "idem-cb-inflight", "owner-a");
+  try {
+    await submitClaimComplete(d2, r2, { job: jobInflight, wakeTarget: "wake-old", owner: ownerA });
+    const inflight = d2.dispatchCallbacks();
+    // Pump microtasks until the hook is parked in flight (deterministic:
+    // the dispatch chain and spawn double use no timers or real clock).
+    for (let i = 0; i < 100 && !deferred.isParked(); i += 1) await Promise.resolve();
+    assert.equal(deferred.isParked(), true, "hook invocation is in flight");
+    assert.deepEqual(deferred.calls, [
+      { cmd: "/hooks/wake", argv: ["wake-old", "job-cb-inflight"], shell: false },
+    ]);
+    const movedInflight = await d2.transferOwnership({
+      principal: ownerA, jobId: jobInflight.id,
+      newOwnerId: "owner-b", expectedOwnerId: "owner-a", wakeTarget: "wake-new",
+    });
+    assert.equal(movedInflight.retargeted, 1);
+    await assert.rejects(d2.status({ principal: ownerA, jobId: jobInflight.id }), isCode("forbidden"));
+    deferred.release(0);
+    const firstInflight = await inflight;
+    assert.equal(firstInflight.length, 1);
+    assert.equal(firstInflight[0].exitCode, 0);
+    assert.equal(
+      firstInflight[0].acked, false,
+      "old-target exit 0 must not ack the retargeted delivery",
+    );
+    assert.equal(firstInflight[0].wakeTarget, "wake-old");
+    const stillPending = await d2.listCallbacks({ principal: ownerB, jobId: jobInflight.id });
+    assert.equal(stillPending.length, 1);
+    assert.equal(stillPending[0].status, "pending");
+    assert.equal(stillPending[0].wakeTarget, "wake-new");
+    assert.equal(stillPending[0].attempts, 0);
+    assert.equal(stillPending[0].lastExitCode, null);
+    // The next dispatch delivers to the new target and acknowledges.
+    deferred.queueNext(0);
+    const secondInflight = await d2.dispatchCallbacks();
+    assert.equal(secondInflight.length, 1);
+    assert.equal(secondInflight[0].acked, true);
+    assert.equal(secondInflight[0].wakeTarget, "wake-new");
+    assert.deepEqual(deferred.calls[1].argv, ["wake-new", "job-cb-inflight"]);
+    const ackedInflight = await d2.listCallbacks({ principal: ownerB, jobId: jobInflight.id });
+    assert.equal(ackedInflight[0].status, "acked");
+    assert.equal(ackedInflight[0].attempts, 1);
+
+    // Same boundary on the failure path: a late exit 75 to the old target
+    // must not count against (or back off) the retargeted delivery.
+    const jobInflightFail = makeJob("job-cb-inflight-fail", "idem-cb-inflight-fail", "owner-b");
+    await submitClaimComplete(d2, r2, { job: jobInflightFail, wakeTarget: "wake-old", owner: ownerB });
+    const inflightFail = d2.dispatchCallbacks();
+    for (let i = 0; i < 100 && !deferred.isParked(); i += 1) await Promise.resolve();
+    assert.equal(deferred.isParked(), true, "hook invocation is in flight");
+    assert.deepEqual(deferred.calls[2].argv, ["wake-old", "job-cb-inflight-fail"]);
+    await d2.retargetCallback({ principal: ownerB, jobId: jobInflightFail.id, wakeTarget: "wake-new" });
+    deferred.release(75);
+    const firstFail = await inflightFail;
+    assert.equal(firstFail.length, 1);
+    assert.equal(firstFail[0].exitCode, 75);
+    assert.equal(firstFail[0].acked, false);
+    const pendingFail = await d2.listCallbacks({ principal: ownerB, jobId: jobInflightFail.id });
+    assert.equal(pendingFail[0].status, "pending");
+    assert.equal(pendingFail[0].wakeTarget, "wake-new");
+    assert.equal(pendingFail[0].attempts, 0);
+    assert.equal(pendingFail[0].lastExitCode, null);
+    deferred.queueNext(0);
+    const secondFail = await d2.dispatchCallbacks();
+    assert.equal(secondFail.length, 1);
+    assert.equal(secondFail[0].acked, true);
+    assert.deepEqual(deferred.calls[3].argv, ["wake-new", "job-cb-inflight-fail"]);
+    const ackedFail = await d2.listCallbacks({ principal: ownerB, jobId: jobInflightFail.id });
+    assert.equal(ackedFail[0].status, "acked");
+    assert.equal(ackedFail[0].attempts, 1);
+  } finally {
+    d2.close();
   }
 
   // The same boundaries through the typed client (and MCP) over the fixture.

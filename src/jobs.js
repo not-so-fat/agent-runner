@@ -1129,8 +1129,12 @@ export class JobDispatcher {
    * its current wake target and run id as separate argv entries; exit 0
    * acknowledges (persisted — never redelivered, including across
    * restarts), every other outcome stays pending with exponential backoff
-   * on the injected clock. With no hook configured this is a no-op
-   * returning `[]` and rows remain pending. Returns one outcome per
+   * on the injected clock. Acknowledgement (and the retry bookkeeping) is
+   * a compare-and-swap on the wake target read before invocation: a
+   * transfer/retarget landing while the hook runs leaves the delivery
+   * pending for the new target, even on a late exit 0, and the voided
+   * attempt is not counted against it. With no hook configured this is a
+   * no-op returning `[]` and rows remain pending. Returns one outcome per
    * attempted delivery; hook failures are outcomes, never thrown.
    */
   async dispatchCallbacks({ limit } = {}) {
@@ -1160,6 +1164,7 @@ export class JobDispatcher {
       ).get(this.#now(), ...attemptedIds);
       if (!row) break;
       attempted.add(row.delivery_id);
+      const attemptedWakeTargetJson = row.wake_target_json;
       const delivery = this.#deliveryRecord(row);
       // eslint-disable-next-line no-await-in-loop
       const outcome = await invokeCallbackHook({
@@ -1169,30 +1174,48 @@ export class JobDispatcher {
         runId: delivery.runId,
         timeoutMs: this.#callbackTimeoutMs,
       });
-      const acked = outcome.exitCode === 0;
+      const hookAcked = outcome.exitCode === 0;
       const attempts = delivery.attempts + 1;
       const settledAt = this.#now();
-      const nextAttemptAt = acked
+      const nextAttemptAt = hookAcked
         ? settledAt
         : settledAt + computeCallbackBackoffMs(attempts, { baseMs: this.#callbackBaseMs, maxMs: this.#callbackMaxMs });
+      let applied = false;
+      let persistedAttempts = delivery.attempts;
+      let persistedNextAttemptAt = delivery.nextAttemptAt;
       this.#tx(() => {
-        // Only the delivery-state fields move here: a transfer/retarget
-        // that landed while the hook ran has already updated
-        // wake_target_json and must not be clobbered by this attempt.
-        this.#db.prepare(
+        // Compare-and-swap on the wake target attempted above: if a
+        // transfer/retarget landed while the hook ran, wake_target_json no
+        // longer matches and this UPDATE applies nothing — the delivery
+        // stays pending for the new target (the attempt neither
+        // acknowledges it nor counts against the new target). Only the
+        // delivery-state fields move here; wake_target_json itself is
+        // never rewritten by an attempt.
+        const info = this.#db.prepare(
           `UPDATE callback_outbox SET status = ?, attempts = ?, next_attempt_at = ?,
              last_exit_code = ?, last_error = ?, acked_at = ?, updated_at = ?
-           WHERE delivery_id = ? AND status = 'pending'`,
+           WHERE delivery_id = ? AND status = 'pending' AND wake_target_json = ?`,
         ).run(
-          acked ? "acked" : "pending",
+          hookAcked ? "acked" : "pending",
           attempts,
           nextAttemptAt,
           outcome.exitCode,
           outcome.error ?? (outcome.timedOut ? "callback hook timed out" : null),
-          acked ? settledAt : null,
+          hookAcked ? settledAt : null,
           settledAt,
           delivery.deliveryId,
+          attemptedWakeTargetJson,
         );
+        applied = Number(info.changes ?? 0) > 0;
+        if (!applied) {
+          const current = this.#db.prepare(
+            "SELECT attempts, next_attempt_at FROM callback_outbox WHERE delivery_id = ?",
+          ).get(delivery.deliveryId);
+          if (current) {
+            persistedAttempts = current.attempts;
+            persistedNextAttemptAt = current.next_attempt_at;
+          }
+        }
       });
       outcomes.push({
         deliveryId: delivery.deliveryId,
@@ -1202,9 +1225,9 @@ export class JobDispatcher {
         exitCode: outcome.exitCode,
         signal: outcome.signal,
         timedOut: outcome.timedOut,
-        acked,
-        attempts,
-        nextAttemptAt,
+        acked: hookAcked && applied,
+        attempts: applied ? attempts : persistedAttempts,
+        nextAttemptAt: applied ? nextAttemptAt : persistedNextAttemptAt,
       });
     }
     return outcomes;
