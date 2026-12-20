@@ -15,8 +15,11 @@
     "./node": "./src/node.js",
     "./adapters": "./src/adapters.js",
     "./client": "./src/client.js",
+    "./fixture": "./src/fixture.js",
+    "./mcp": "./src/mcp.js",
     "./jobs": "./src/jobs.js",
     "./leases": "./src/leases.js",
+    "./linux-budget": "./src/linux-budget.js",
     "./package.json": "./package.json"
   },
   "bin": {
@@ -30,7 +33,7 @@
     "node": ">=22.5.0"
   },
   "scripts": {
-    "test": "node --test test/package.test.mjs test/protocol.test.mjs test/jobs.test.mjs test/leases.test.mjs test/adapters.test.mjs"
+    "test": "node --test test/package.test.mjs test/protocol.test.mjs test/jobs.test.mjs test/leases.test.mjs test/adapters.test.mjs test/client.test.mjs test/linux-budget.test.mjs"
   },
   "keywords": [
     "agent",

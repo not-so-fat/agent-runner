@@ -91,7 +91,24 @@ export {
   createEventParser,
   createLaunchAdapter,
 } from "./adapters.js";
-export { Client, createClient } from "./client.js";
+export {
+  Client,
+  createClient,
+  SubmitClient,
+  createSubmitClient,
+  SubmitError,
+  OwnerAuthError,
+  ResumeUnavailableError,
+  JobNotFoundError,
+  SUBMIT_TYPES,
+} from "./client.js";
+export { FixtureTransport, createFixtureTransport } from "./fixture.js";
+export {
+  MCP_PROTOCOL_VERSION,
+  MCP_TOOLS,
+  createMcpHandler,
+  serveMcpStdio,
+} from "./mcp.js";
 export {
   JobDispatcher,
   JobError,
@@ -104,3 +121,29 @@ export {
   ENROLMENT_TOKEN_TTL_MS,
 } from "./jobs.js";
 export { PullNode, createPullNode } from "./leases.js";
+export {
+  WORKERS_SLICE,
+  UNIT_MEMORY_BYTES,
+  DEFAULT_TOTAL_UNITS,
+  DEFAULT_AGGREGATE_MEMORY_BYTES,
+  WEIGHT_UNITS,
+  DEFAULT_SLICE_CPU_WEIGHT,
+  DEFAULT_CPU_WEIGHT,
+  DEFAULT_CPU_MILLICORES_PER_UNIT,
+  OOM_POLICY,
+  MEMORY_SWAP_MAX,
+  unitsForWeight,
+  formatMemoryBytes,
+  parseSystemdMemoryBytes,
+  parseSystemdProperties,
+  unitNameForJobId,
+  resolveLinuxBudgetConfig,
+  validateLinuxBudgetConfig,
+  sliceUnitProperties,
+  workerUnitProperties,
+  systemdRunArgv,
+  LinuxBudget,
+  createLinuxBudget,
+  LinuxUnitLauncher,
+  createLinuxUnitLauncher,
+} from "./linux-budget.js";

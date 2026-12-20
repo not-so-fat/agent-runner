@@ -16,9 +16,12 @@ requires SQLite).
 | `@not-so-fat/agent-runner/dispatcher` | In-memory job dispatcher with an injectable clock. |
 | `@not-so-fat/agent-runner/node` | Worker node descriptor, hello/heartbeat messages, explicit start/stop. |
 | `@not-so-fat/agent-runner/adapters` | Adapter registry, an in-memory adapter double, and the unified Claude/Codex/Cursor/Muse launch adapters. |
-| `@not-so-fat/agent-runner/client` | Request/response client over an injected transport. |
+| `@not-so-fat/agent-runner/client` | Generic request/response client plus the typed submit client (`createSubmitClient`) over an injected transport. |
+| `@not-so-fat/agent-runner/fixture` | Deterministic in-memory v1 fixture transport built from the golden vectors. |
+| `@not-so-fat/agent-runner/mcp` | Leader MCP tools (including Dealer stream/completion) over a typed submit client. |
 | `@not-so-fat/agent-runner/jobs` | Durable SQLite job queue / loopback dispatcher: authenticated submit/status/list/wait/cancel/resume, idempotent by owner/key, fenced claim/terminal hooks. |
 | `@not-so-fat/agent-runner/leases` | Pull-node client: single-use enrol, identity-bound credential, outbound claim, 15s heartbeat snapshot, 60s fenced lease. |
+| `@not-so-fat/agent-runner/linux-budget` | Per-job and aggregate Linux worker budgets: reservation ledger, systemd slice/unit properties, fail-closed transient-unit launcher over an injected runner. |
 
 The package also installs an `agent-runner` binary:
 
@@ -67,6 +70,49 @@ accepted, any other major fails validation):
 Golden Deck (readonly/edit) and Dealer (submit/completion, enrol, heartbeat,
 claim, sequenced events) vectors ship as `GOLDEN_VECTORS` from the protocol
 entry point and round-trip in `test/protocol.test.mjs`.
+
+## Typed submit client, CLI and MCP tools
+
+`createSubmitClient` (from `client`, and re-exported by the main entry)
+exposes typed operations over one injected transport, authenticated for one
+owner at construction — pass a v1 `grant` object, or `grantId` +
+`authReference` for an opaque credential. The credential travels only in
+the request envelope and never appears in results or errors. `wakeTarget`
+is an opaque caller-owned handle passed through untouched.
+
+- `submit(job, { wakeTarget })` — queued acknowledgement with run ID,
+  queued reason and cursor; idempotent by `idempotencyKey`, scoped per
+  owner and grant.
+- `status(jobId)`, `list()` — status snapshots (queued carries its reason).
+- `wait(jobId, { cursor, onEvent, signal })` — blocks on streamed events
+  until the terminal event; it subscribes and issues one replay request,
+  never polling status.
+- `cancel(jobId)` — resolves with the terminal result actually reached.
+- `resume(jobId, { cursor, wakeTarget })` — events after the cursor plus
+  the next cursor; rejects with `ResumeUnavailableError`
+  (`resume_node_unavailable`) when the resume node is unavailable, and
+  `OwnerAuthError` (`owner_unauthorized`) on owner/grant failures.
+- `capacity()`, `drain({ nodeId })` — capacity snapshots.
+- Dealer primitives: `stream(jobId, { cursor, onEvent })` (replay then
+  live sequenced events to terminal) and `completeAttempt(completion,
+  { submit, lease })`.
+
+The same client backs the CLI submit commands and the leader MCP tools, so
+both submit the same fixture to one job:
+
+```sh
+agent-runner submit --fixture            # runId, queued reason, cursor
+agent-runner resume <runId> --cursor <cursor> --fixture
+agent-runner wait <runId> --fixture      # streams events to terminal
+agent-runner mcp --fixture               # MCP tools over stdio JSON-RPC
+```
+
+`--fixture` selects the in-memory v1 fixture transport
+(`createFixtureTransport`, golden vectors, virtual time, no service). MCP
+tools mirror the typed operations: `submit_job`, `job_status`, `list_jobs`,
+`wait_job`, `cancel_job`, `resume_job`, `job_capacity`, `drain_jobs`, plus
+`dealer_stream` and `dealer_complete`. Focused evidence lives in
+`test/client.test.mjs`.
 
 ## Durable job queue (`@not-so-fat/agent-runner/jobs`)
 
@@ -180,6 +226,26 @@ is canonical (`{ mcpServers }`) on the plan for every runtime: Claude takes
 the touched project files before registering and restores them afterwards
 (success or failure alike), so launch MCP setup — run token included — never
 persists in the repository and a readonly run leaves the tree untouched.
+## Linux worker budgets
+
+Workers run as transient `systemd-run --user` units under
+`agent-deck-workers.slice`. One budget unit is 1 GiB by default;
+`light`/`standard`/`heavy` map to 1/2/4 units, and the default budget is
+4 units (a 4 GiB aggregate `MemoryMax` ceiling on the slice). Each unit gets
+a per-weight `MemoryMax`, `MemorySwapMax=0`, `OOMPolicy=kill` and a
+`CPUQuota` from its reservation; the slice carries the aggregate ceiling and
+a low `CPUWeight` (10) so workers yield CPU to control services. The CPU
+budget comes from host config (`hostCpus` minus `controlReserveMilliCores`,
+or an explicit `cpuBudgetMilliCores`), at 1000m per unit by default.
+
+`createLinuxBudget` keeps the sum of reservations within those budgets and
+advertises the residual fit (`capacitySnapshot()`, also carried by a
+budget-attached node's heartbeat). `createLinuxUnitLauncher` reserves,
+preflights the slice via `systemctl --user show`, and only then starts the
+unit — a failed preflight or launch releases the reservation and never falls
+back to a bare process. `handleOom(jobId)` frees only the affected job's
+reservation. See `test/linux-budget.test.mjs` for the captured-properties
+fixture.
 
 ## Local development
 
@@ -189,9 +255,11 @@ No install step is needed (zero dependencies); the committed
 ```sh
 node --test test/package.test.mjs   # focused packaging checks
 node --test test/protocol.test.mjs  # v1 contract / golden-vector checks
+node --test test/client.test.mjs    # typed submit client / CLI / MCP checks
 node --test test/jobs.test.mjs      # durable fenced job queue checks
 node --test test/leases.test.mjs    # pull-node enrol/drain/lease-expiry checks
 node --test test/adapters.test.mjs  # launch-adapter snapshot / boundary checks
+node --test test/linux-budget.test.mjs  # Linux budget / transient-unit checks
 ```
 
 ## Pack and install locally (offline)

@@ -8,7 +8,13 @@
 // CPU/RAM/slots, load, CLI login/account, capacity, running jobs) for
 // whichever fields were configured; unset fields are omitted.
 
-import { createMessage, MESSAGE_TYPES, PROTOCOL_ID } from "./protocol.js";
+import {
+  createHeartbeatMessage,
+  createMessage,
+  createNodeHeartbeat,
+  MESSAGE_TYPES,
+  PROTOCOL_ID,
+} from "./protocol.js";
 
 /** Default heartbeat cadence for worker nodes (15s). */
 export const HEARTBEAT_INTERVAL_MS = 15_000;
@@ -16,15 +22,24 @@ export const HEARTBEAT_INTERVAL_MS = 15_000;
 export class Node {
   #now;
   #idGenerator;
+  #budget = null;
   #timer = null;
 
   constructor({
     id = "node-1", capabilities = [], now = Date.now, idGenerator,
     os, labels, capacity, freeCpu, freeRamMb, freeSlots, load,
-    cliLogin, cliAccount, runningJobIds = [],
+    cliLogin, cliAccount, runningJobIds = [], budget,
   } = {}) {
     if (typeof id !== "string" || id.length === 0) {
       throw new TypeError("node id must be a non-empty string");
+    }
+    if (
+      budget !== undefined &&
+      (budget === null ||
+        typeof budget.capacitySnapshot !== "function" ||
+        typeof budget.runningJobIds !== "function")
+    ) {
+      throw new TypeError("budget must be a LinuxBudget (capacitySnapshot/runningJobIds)");
     }
     this.id = id;
     this.capabilities = [...capabilities];
@@ -41,6 +56,7 @@ export class Node {
     this.runningJobIds = [...runningJobIds];
     this.#now = now;
     this.#idGenerator = idGenerator;
+    this.#budget = budget ?? null;
   }
 
   describe() {
@@ -84,6 +100,27 @@ export class Node {
   }
 
   heartbeat() {
+    // With a Linux budget attached, advertise the residual fit (protocol
+    // capacity plus which weights still fit) and the reserved jobs. The
+    // payload is built through the frozen v1 heartbeat contract, so it
+    // carries `contractVersion` and every required field a v1 consumer
+    // validates — a bare generic payload would be rejected there.
+    if (this.#budget) {
+      const ts = this.#now();
+      const payload = createNodeHeartbeat(
+        {
+          nodeId: this.id,
+          ts,
+          capacity: this.#budget.capacitySnapshot(),
+          runningJobIds: this.#budget.runningJobIds(),
+        },
+        { now: () => ts },
+      );
+      return createHeartbeatMessage(payload, {
+        now: () => ts,
+        idGenerator: this.#idGenerator,
+      });
+    }
     return createMessage(
       MESSAGE_TYPES.NODE_HEARTBEAT,
       this.heartbeatPayload(),
