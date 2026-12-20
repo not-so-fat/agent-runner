@@ -1,0 +1,357 @@
+// Authenticated tailnet transport for remote (Mac) pull nodes.
+//
+// The dispatcher bind is explicit: `resolveTailnetConfig` requires a
+// concrete host:port bind, a dispatcher `serverId` and `allowRemote:
+// true`, and fails closed on anything missing or wildcarded — before
+// any listener factory is touched. `startTailnetListener` hands the
+// resolved bind to an injected `listen` factory (production wiring
+// owns the real socket; tests pass a recording double), so importing
+// this module opens nothing.
+//
+// The worker side is outbound-only: `createTailnetNodeClient` exposes
+// the dispatcher node surface PullNode needs (enrol, heartbeat, claim,
+// sequenced writes, complete, drain) over an injected `send(request)`
+// duplex, and has no listener at all — a worker never accepts inbound
+// connections. Enrol and claim additionally require explicit remote
+// opt-in (`remoteOptIn: true`) and a configured worker MCP endpoint,
+// checked before anything is sent.
+//
+// Authentication is layered and every layer fails closed:
+//   - the server handler authenticates the requested server identity
+//     (`serverId` must equal the configured dispatcher identity), so a
+//     node talking to the wrong server is refused before dispatch;
+//   - the peer identity is whatever the injected `verifyPeer` attests
+//     for the connection (the production verifier reads the verified
+//     Tailscale peer of the socket), never a client-claimed id — the
+//     handler overwrites any payload peer with the verified one;
+//   - the dispatcher binds that verified peer to the single-use
+//     enrolment and to the issued credential (see src/jobs.js), so a
+//     replayed token or credential from another peer is refused;
+//   - the client authenticates the server in every response
+//     (`serverId` must equal `expectedServerId`) and discards the
+//     result otherwise, so an enrolment credential is never adopted
+//     from a wrong server.
+// Node RPCs are fenced from submit/admin traffic by an allowlist: the
+// handler serves only node enrol/heartbeat/claim, fenced worker writes
+// and node drain/undrain. Job submit, enrolment issuance, node removal
+// and fleet reads over this transport are refused before dispatch.
+// Revocation is dispatcher-side (`removeNode` revokes the credential
+// and unbinds the peer); a revoked node's later RPCs fail there.
+
+import { TAILNET_NODE_KIND } from "./protocol.js";
+
+export { TAILNET_NODE_KIND };
+
+export class TailnetError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = "TailnetError";
+    this.code = code;
+  }
+}
+
+function fail(code, message) {
+  throw new TailnetError(code, message);
+}
+
+const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+const isNonEmptyString = (v) => typeof v === "string" && v.length > 0;
+
+/** Node RPCs the tailnet handler serves; everything else is fenced off. */
+export const NODE_RPC_ALLOWLIST = Object.freeze([
+  "node.enrol",
+  "node.heartbeat",
+  "node.claim",
+  "job.appendLog",
+  "job.appendArtifact",
+  "job.complete",
+  "node.drain",
+  "node.undrain",
+]);
+const NODE_RPC_SET = new Set(NODE_RPC_ALLOWLIST);
+
+const WILDCARD_HOSTS = new Set(["0.0.0.0", "::", "*", "[::]"]);
+
+/**
+ * Parse a tailnet bind (`"host:port"` or `{ host, port }`) into
+ * `{ host, port }`. The host must be an explicit, non-wildcard tailnet
+ * host (a tailnet IP or advertised tailnet hostname); a missing bind,
+ * a wildcard host or a bad port fails closed.
+ */
+export function parseTailnetBind(bind) {
+  if (bind === undefined || bind === null || bind === "") {
+    fail("tailnet_not_configured", "tailnet listener config is missing: an explicit bind (host:port) is required");
+  }
+  let host;
+  let port;
+  if (typeof bind === "string") {
+    const trimmed = bind.trim();
+    const sep = trimmed.lastIndexOf(":");
+    if (sep <= 0) fail("validation", `tailnet bind must be host:port, got ${JSON.stringify(bind)}`);
+    host = trimmed.slice(0, sep);
+    port = Number(trimmed.slice(sep + 1));
+  } else if (isObject(bind)) {
+    host = bind.host;
+    port = bind.port;
+  } else {
+    fail("validation", "tailnet bind must be a host:port string or a { host, port } object");
+  }
+  if (typeof host === "string" && host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+  }
+  if (!isNonEmptyString(host) || /[\s/@]/.test(host) || host.includes("://")) {
+    fail("validation", "tailnet bind host must be an explicit tailnet host name or address");
+  }
+  if (WILDCARD_HOSTS.has(host)) {
+    fail("validation", `tailnet bind host ${JSON.stringify(host)} is a wildcard; bind an explicit tailnet host`);
+  }
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+    fail("validation", "tailnet bind port must be an integer in 1..65535");
+  }
+  return Object.freeze({ host, port });
+}
+
+/**
+ * Resolve and validate the explicit tailnet dispatcher config
+ * (`{ bind, serverId, allowRemote }`, or `{ tailnet: { ... } }`).
+ * Remote access exists only with `allowRemote: true`; anything partial
+ * throws `tailnet_not_configured`/`validation` before any socket opens.
+ */
+export function resolveTailnetConfig(config) {
+  const cfg = isObject(config?.tailnet) && config.bind === undefined ? config.tailnet : config;
+  if (!isObject(cfg)) {
+    fail("tailnet_not_configured", "tailnet listener config is missing: pass { bind, serverId, allowRemote: true }");
+  }
+  if (cfg.allowRemote !== true) {
+    fail("tailnet_not_configured", "tailnet remote access requires explicit opt-in (allowRemote: true)");
+  }
+  if (!isNonEmptyString(cfg.serverId)) {
+    fail("tailnet_not_configured", "tailnet listener config is missing: serverId (the authenticated dispatcher identity) is required");
+  }
+  const { host, port } = parseTailnetBind(cfg.bind);
+  return Object.freeze({
+    host,
+    port,
+    bind: `${host}:${port}`,
+    serverId: cfg.serverId,
+    allowRemote: true,
+  });
+}
+
+/**
+ * The peer id of a peer claim (`"peer-id"` or `{ peerId }` / `{ id }`),
+ * or null when the claim carries none. This reads a claim only;
+ * trusting it is the verifier's — and ultimately the dispatcher's
+ * bound-peer comparison's — job.
+ */
+export function peerIdOf(peer) {
+  if (isNonEmptyString(peer)) return peer;
+  if (isObject(peer)) {
+    if (isNonEmptyString(peer.peerId)) return peer.peerId;
+    if (isNonEmptyString(peer.id)) return peer.id;
+  }
+  return null;
+}
+
+/** Normalized verified-peer shape, or null when no peer id is present. */
+export function normalizePeerIdentity(peer) {
+  const peerId = peerIdOf(peer);
+  return peerId === null ? null : Object.freeze({ peerId });
+}
+
+// -- dispatcher side -----------------------------------------------------------
+
+const DISPATCHER_METHODS = [
+  "enrolNodeWithToken", "heartbeatNode", "claimNext",
+  "appendLog", "appendArtifact", "complete", "drainNode", "undrainNode",
+];
+
+/**
+ * Create the tailnet dispatcher handler over a JobDispatcher-shaped
+ * `dispatcher`. The bind config is resolved eagerly (missing listener
+ * config throws here, before any listener exists) and `verifyPeer` —
+ * `(peer) => verifiedPeer | null`, sync or async — is required: only
+ * peer identities it attests reach the dispatcher, bound-peer checks
+ * included. `handle({ rpc, peer, serverId, nodeId, credential,
+ * payload })` resolves to `{ ok: true, serverId, result }`; wrong
+ * server, unverified peer and non-node RPCs throw TailnetError before
+ * dispatch, and dispatcher JobErrors propagate unchanged.
+ */
+export function createTailnetDispatcher({ dispatcher, tailnet, bind, serverId, allowRemote, verifyPeer } = {}) {
+  const config = resolveTailnetConfig(tailnet ?? { bind, serverId, allowRemote });
+  if (!dispatcher || DISPATCHER_METHODS.some((m) => typeof dispatcher[m] !== "function")) {
+    fail("tailnet_not_configured", `tailnet dispatcher requires a dispatcher with ${DISPATCHER_METHODS.join(", ")}`);
+  }
+  if (typeof verifyPeer !== "function") {
+    fail("tailnet_not_configured", "tailnet dispatcher requires a verifyPeer attesting the verified Tailscale peer of each connection");
+  }
+
+  async function handle(request = {}) {
+    if (!isObject(request)) fail("validation", "tailnet request must be an object");
+    const { rpc } = request;
+    const payload = isObject(request.payload) ? request.payload : {};
+    if (typeof rpc !== "string" || !NODE_RPC_SET.has(rpc)) {
+      fail(
+        "forbidden",
+        `tailnet node RPC fence: ${JSON.stringify(rpc ?? null)} is not a node RPC and is refused on the tailnet transport`,
+      );
+    }
+    if (request.serverId !== config.serverId) {
+      fail("wrong_server", `tailnet server identity mismatch: expected dispatcher ${config.serverId}`);
+    }
+    let verifiedPeerId = null;
+    try {
+      verifiedPeerId = peerIdOf(await verifyPeer(request.peer));
+    } catch {
+      verifiedPeerId = null;
+    }
+    if (verifiedPeerId === null) {
+      fail("unauthorized", "unverified tailnet peer: the connection peer could not be attested");
+    }
+    const nodeId = request.nodeId ?? payload.nodeId;
+    const credential = request.credential ?? payload.credential;
+    let result;
+    switch (rpc) {
+      case "node.enrol":
+        result = await dispatcher.enrolNodeWithToken({
+          ...payload, nodeId: payload.nodeId ?? nodeId, peerId: verifiedPeerId,
+        });
+        break;
+      case "node.heartbeat":
+        result = await dispatcher.heartbeatNode({ ...payload, nodeId, credential, peerId: verifiedPeerId });
+        break;
+      case "node.claim":
+        result = await dispatcher.claimNext({ nodeId, credential, peerId: verifiedPeerId });
+        break;
+      case "job.appendLog":
+        result = await dispatcher.appendLog({ ...payload, nodeId, credential, peerId: verifiedPeerId });
+        break;
+      case "job.appendArtifact":
+        result = await dispatcher.appendArtifact({ ...payload, nodeId, credential, peerId: verifiedPeerId });
+        break;
+      case "job.complete":
+        result = await dispatcher.complete({ ...payload, nodeId, credential, peerId: verifiedPeerId });
+        break;
+      case "node.drain":
+        result = await dispatcher.drainNode({ nodeId, credential, peerId: verifiedPeerId });
+        break;
+      case "node.undrain":
+        result = await dispatcher.undrainNode({ nodeId, credential, peerId: verifiedPeerId });
+        break;
+      default:
+        fail("forbidden", `tailnet node RPC fence: ${rpc} is refused`);
+    }
+    return { ok: true, serverId: config.serverId, result };
+  }
+
+  return Object.freeze({
+    config,
+    allowlist: NODE_RPC_ALLOWLIST,
+    handle,
+  });
+}
+
+/**
+ * Start the dispatcher listener on the explicit tailnet bind through
+ * an injected `listen({ host, port, bind, serverId, allowRemote,
+ * handler })` factory, which owns the real socket and returns its
+ * server handle. Config is validated first: with a missing/invalid
+ * listener config this throws and `listen` is never called, so no
+ * socket opens.
+ */
+export function startTailnetListener(options = {}) {
+  const { handler, listen } = options;
+  const config = resolveTailnetConfig(options);
+  if (!handler || typeof handler.handle !== "function") {
+    fail("tailnet_not_configured", "tailnet listener requires a handler from createTailnetDispatcher");
+  }
+  if (typeof listen !== "function") {
+    fail("tailnet_not_configured", "tailnet listener requires an injected listen factory owning the socket");
+  }
+  return listen({ ...config, handler });
+}
+
+// -- node (worker) side: outbound only ----------------------------------------
+
+/**
+ * Create the outbound-only tailnet node client: the dispatcher-shaped
+ * surface `PullNode` uses (`enrolNodeWithToken`, `heartbeatNode`,
+ * `claimNext`, `appendLog`, `appendArtifact`, `complete`, `drainNode`,
+ * `undrainNode`) over an injected `send(request)` duplex. The client
+ * holds no listener and opens no inbound socket; it only sends.
+ *
+ * Fail-closed configuration: every RPC requires a peer identity and an
+ * `expectedServerId`; enrol and claim additionally require
+ * `remoteOptIn: true` and a non-empty `workerMcpEndpoint`. Violations
+ * throw before `send` is called. Every response must carry
+ * `serverId === expectedServerId`; a mismatch (or a malformed
+ * response) throws `wrong_server` and the result is discarded, so a
+ * credential from a wrong server is never adopted.
+ */
+export function createTailnetNodeClient({
+  send, peer, expectedServerId, workerMcpEndpoint, remoteOptIn = false, nodeId,
+} = {}) {
+  const peerId = peerIdOf(peer);
+
+  async function call(rpc, args = {}, { requireRemote = false } = {}) {
+    if (peerId === null) {
+      fail("unauthorized", "tailnet node client requires a verified peer identity");
+    }
+    if (!isNonEmptyString(expectedServerId)) {
+      fail("wrong_server", "tailnet node client requires an expected server identity (expectedServerId)");
+    }
+    if (requireRemote) {
+      if (remoteOptIn !== true) {
+        fail("remote_not_opted_in", "remote tailnet work requires explicit opt-in (remoteOptIn: true)");
+      }
+      if (!isNonEmptyString(workerMcpEndpoint)) {
+        fail("mcp_not_configured", "remote tailnet work requires a configured worker MCP endpoint (workerMcpEndpoint)");
+      }
+    }
+    if (typeof send !== "function") {
+      fail("tailnet_not_configured", "tailnet node client requires an injected send(request) transport");
+    }
+    const payload = { ...(isObject(args) ? args : {}) };
+    delete payload.peerId;
+    delete payload.credential;
+    if (rpc === "node.enrol" && payload.mcpEndpoint === undefined) {
+      payload.mcpEndpoint = workerMcpEndpoint;
+    }
+    const requestNodeId = (isObject(args) ? args.nodeId : undefined) ?? nodeId;
+    const response = await send({
+      rpc,
+      peer: { peerId },
+      serverId: expectedServerId,
+      nodeId: requestNodeId,
+      credential: isObject(args) ? args.credential : undefined,
+      payload,
+    });
+    if (!isObject(response) || response.serverId !== expectedServerId) {
+      fail(
+        "wrong_server",
+        `tailnet server identity mismatch: expected dispatcher ${expectedServerId}, got ${JSON.stringify(response?.serverId ?? null)}; response discarded`,
+      );
+    }
+    if (response.ok === false) {
+      fail("validation", `tailnet RPC ${rpc} refused by the dispatcher`);
+    }
+    return response.result;
+  }
+
+  return {
+    get peerId() { return peerId; },
+    get expectedServerId() { return expectedServerId; },
+    get workerMcpEndpoint() { return workerMcpEndpoint; },
+    get remoteOptIn() { return remoteOptIn; },
+    enrolNodeWithToken: (args) => call("node.enrol", args, { requireRemote: true }),
+    heartbeatNode: (args) => call("node.heartbeat", args),
+    claimNext: (args) => call("node.claim", args, { requireRemote: true }),
+    appendLog: (args) => call("job.appendLog", args),
+    appendArtifact: (args) => call("job.appendArtifact", args),
+    complete: (args) => call("job.complete", args),
+    drainNode: (args) => call("node.drain", args),
+    undrainNode: (args) => call("node.undrain", args),
+  };
+}
+
+export default createTailnetDispatcher;

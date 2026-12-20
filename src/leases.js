@@ -1,5 +1,12 @@
 // Pull-node lease client: outbound claim + 15s heartbeat over a dispatcher.
 //
+// A tailnet (remote Mac) pull node additionally carries its verified
+// peer identity (`peerId`) and configured worker MCP endpoint: both
+// are presented at enrolment (binding the issued credential to the
+// peer) and the peer rides every later call, so the dispatcher refuses
+// a replayed credential from any other identity. Local VPS nodes omit
+// both and keep the credential-only behaviour.
+//
 // A pull node never receives pushed work. It enrols once with a
 // single-use enrolment token, keeps the issued identity-bound credential,
 // claims work outbound (`claimNext`), and heartbeats every
@@ -43,6 +50,8 @@ export class PullNode {
   #enrolmentToken;
   #enrolFields;
   #snapshot;
+  #peerId;
+  #mcpEndpoint;
   #heartbeatIntervalMs;
   #setIntervalFn;
   #clearIntervalFn;
@@ -50,7 +59,7 @@ export class PullNode {
   #running = new Set();
 
   constructor({
-    dispatcher, nodeId, credential, enrolmentToken, enrol, snapshot,
+    dispatcher, nodeId, credential, enrolmentToken, enrol, snapshot, peerId, mcpEndpoint,
     heartbeatIntervalMs = HEARTBEAT_INTERVAL_MS,
     setIntervalFn = setInterval, clearIntervalFn = clearInterval,
   } = {}) {
@@ -70,6 +79,8 @@ export class PullNode {
     this.#enrolmentToken = enrolmentToken;
     this.#enrolFields = enrol ?? {};
     this.#snapshot = snapshot;
+    this.#peerId = peerId;
+    this.#mcpEndpoint = mcpEndpoint;
     this.#heartbeatIntervalMs = heartbeatIntervalMs;
     this.#setIntervalFn = setIntervalFn;
     this.#clearIntervalFn = clearIntervalFn;
@@ -80,6 +91,8 @@ export class PullNode {
   get nodeId() { return this.#nodeId; }
   get credential() { return this.#credential; }
   get heartbeatIntervalMs() { return this.#heartbeatIntervalMs; }
+  get peerId() { return this.#peerId; }
+  get mcpEndpoint() { return this.#mcpEndpoint; }
   get runningJobIds() { return [...this.#running]; }
 
   #resolveSnapshot() {
@@ -113,6 +126,8 @@ export class PullNode {
       load: this.#enrolFields.load ?? snap.load,
       cliLogin: this.#enrolFields.cliLogin ?? snap.cliLogin,
       cliAccount: this.#enrolFields.cliAccount ?? snap.cliAccount,
+      peerId: this.#peerId ?? this.#enrolFields.peerId,
+      mcpEndpoint: this.#mcpEndpoint ?? this.#enrolFields.mcpEndpoint,
     });
     if (record && typeof record.credential === "string") this.#credential = record.credential;
     return record;
@@ -128,6 +143,7 @@ export class PullNode {
     const record = await this.#dispatcher.heartbeatNode({
       nodeId: this.#nodeId,
       credential: this.#credential,
+      peerId: this.#peerId,
       ...snap,
       runningJobIds,
     });
@@ -140,6 +156,7 @@ export class PullNode {
     const claim = await this.#dispatcher.claimNext({
       nodeId: this.#nodeId,
       credential: this.#credential,
+      peerId: this.#peerId,
     });
     if (claim && claim.jobId) this.#running.add(claim.jobId);
     return claim;
@@ -150,25 +167,25 @@ export class PullNode {
 
   /** Drain this node at the dispatcher: no new claims, current fence finishes. */
   async drain() {
-    return this.#dispatcher.drainNode({ nodeId: this.#nodeId, credential: this.#credential });
+    return this.#dispatcher.drainNode({ nodeId: this.#nodeId, credential: this.#credential, peerId: this.#peerId });
   }
 
   /** Clear a dispatcher drain on this node. */
   async undrain() {
-    return this.#dispatcher.undrainNode({ nodeId: this.#nodeId, credential: this.#credential });
+    return this.#dispatcher.undrainNode({ nodeId: this.#nodeId, credential: this.#credential, peerId: this.#peerId });
   }
 
   /** Append a sequenced log event under the claimed job's fence. */
   async appendLog({ jobId, attemptId, fencingToken, stream, text } = {}) {
     return this.#dispatcher.appendLog({
-      jobId, nodeId: this.#nodeId, credential: this.#credential, attemptId, fencingToken, stream, text,
+      jobId, nodeId: this.#nodeId, credential: this.#credential, peerId: this.#peerId, attemptId, fencingToken, stream, text,
     });
   }
 
   /** Append a sequenced artifact event under the claimed job's fence. */
   async appendArtifact({ jobId, attemptId, fencingToken, artifactRef, mediaType, sizeBytes } = {}) {
     return this.#dispatcher.appendArtifact({
-      jobId, nodeId: this.#nodeId, credential: this.#credential, attemptId, fencingToken, artifactRef, mediaType, sizeBytes,
+      jobId, nodeId: this.#nodeId, credential: this.#credential, peerId: this.#peerId, attemptId, fencingToken, artifactRef, mediaType, sizeBytes,
     });
   }
 
@@ -183,6 +200,7 @@ export class PullNode {
       ...completion,
       nodeId: this.#nodeId,
       credential: this.#credential,
+      peerId: completion.peerId ?? this.#peerId,
     });
     if (completion.jobId) this.#running.delete(completion.jobId);
     return record;
