@@ -124,6 +124,72 @@ tools mirror the typed operations: `submit_job`, `job_status`, `list_jobs`,
 `fleet_health_events`, plus `dealer_stream` and `dealer_complete`.
 Focused evidence lives in `test/client.test.mjs`.
 
+### Leader grants (scoped per-leader Runner grants)
+
+A leader submits as its own owner — `leader:<name>` — under a distinct
+grant provisioned for that leader alone. The exact contract a consumer
+(such as agent-box) builds against is:
+
+| Field | Value |
+| --- | --- |
+| Owner id | `leader:<name>`; job `owner: { kind: "leader", id: "leader:<name>" }` |
+| Grant id (`job.grantId`) | `grant-leader-<name>-edit-1` |
+| Grant subject | `{ kind: "leader", id: "leader:<name>" }` |
+| Grant scopes | exactly `["job.edit"]` — the existing edit capability, no broader scopes, no wildcard |
+| Grant deck binding | grant `deckId` = the leader's provisioned deck (trusted configuration, see below); the grant authorizes only jobs for that deck |
+| Job | `mode: "edit"`, `requiredScopes: ["job.edit"]`, and `deckId` equal to the grant's bound deck — any other deck is rejected and queues no job |
+| Grant reference | an opaque, per-leader provisioned value (see below) |
+
+**Provisioning.** The operator explicitly configures each leader name
+together with that leader's deck, and creates one grant per leader with
+`createLeaderGrant(name, { reference, deckId, expiresAt })` (from the
+protocol entry point, also re-exported by the main entry;
+`leaderOwnerId(name)` / `leaderGrantId(name)` derive the owner and grant
+ids). Both the `reference` and the `deckId` binding are required trusted
+configuration: the `reference` is a provisioned secret held by the Runner
+and presented by the client — it is never derived from the leader name and
+never appears in this README, results, or errors — and `deckId` is the
+leader's provisioned deck, never copied from a submitted job;
+provisioning without a `deckId` fails closed. Provisioning only builds
+the grant record; registering it with the Runner is a separate operator
+step (for the fixture transport, seeding `additionalGrants` in
+`createFixtureTransport`). Grants are never minted from caller-supplied
+names at submit time: an unconfigured `leader:<name>` has no grant, and
+presenting another leader's valid grant under a different owner fails the
+Runner's subject check with `owner_unauthorized` and queues no job. The
+same valid grant aimed at any other deck likewise fails — `owner_unauthorized`
+at the Runner authentication path, job validation at the typed client and
+the dispatcher — and queues no job. In `--fixture` mode only, references
+are public test doubles (`grant-ref-leader-<name>-edit-1`, like the golden
+grant references) unless `AGENT_RUNNER_GRANT_REFERENCE` supplies the
+provisioned value.
+
+**Selection.** A submit client is constructed with the leader's own grant
+— `createSubmitClient({ transport, grant })` defaults the owner to the
+grant subject — or with the opaque pair `{ ownerId: "leader:<name>",
+grantId: "grant-leader-<name>-edit-1", authReference }` (the Runner then
+enforces the deck binding server-side). The CLI selects the same way from
+configuration: `--owner leader:<name>` (or
+`AGENT_RUNNER_OWNER_ID=leader:<name>`) plus
+`AGENT_RUNNER_LEADERS=<name>:<deckId>,…` picks that leader's deck-bound
+grant, with `AGENT_RUNNER_GRANT_REFERENCE` presenting its reference; an
+entry without its `<deckId>` fails closed — there is no fallback to a deck
+taken from the submitted job. There is no deck-owner fallback either: a
+leader owner never submits under the deck grant, and the accepted job
+retains the leader identity in its stored `owner`.
+
+**Revocation.** Each leader grant is independently revocable: replace the
+Runner's record with `revokeGrant(grant, { now })` (or remove it from the
+Runner's grant store / the configured leader list). A revoked or removed
+grant then fails `owner_unauthorized` on every operation while other
+leaders' grants are unaffected; rotation is registering a replacement
+record with a fresh reference, which supersedes the old reference.
+Focused evidence: `node --test --test-name-pattern="leader grant"
+test/client.test.mjs` — the configured leader submits successfully through
+the Runner as itself to its bound deck, the same valid grant presented by
+an unknown leader fails `owner_unauthorized` and queues no job, and the
+same grant aimed at any other deck is rejected and queues no job.
+
 ## Durable job queue (`@not-so-fat/agent-runner/jobs`)
 
 `JobDispatcher` persists v1 jobs and their sequenced events in SQLite

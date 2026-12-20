@@ -12,7 +12,14 @@
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { GOLDEN_VECTORS, PROTOCOL_ID, PROTOCOL_VERSION } from "../src/protocol.js";
+import {
+  GOLDEN_VECTORS,
+  LEADER_OWNER_PREFIX,
+  PROTOCOL_ID,
+  PROTOCOL_VERSION,
+  createLeaderGrant,
+  leaderOwnerId,
+} from "../src/protocol.js";
 import { createSubmitClient } from "../src/client.js";
 import { createFixtureTransport } from "../src/fixture.js";
 import { serveMcpStdio } from "../src/mcp.js";
@@ -72,7 +79,8 @@ Submit options:
   --job <path|->                Job JSON file (default: golden edit fixture)
   --cursor <cursor>             Resume event reading from this cursor
   --wake-target <ref>           Opaque wake handle, passed through untouched
-  --owner <id>                  Authenticated owner id (env AGENT_RUNNER_OWNER_ID)
+  --owner <id>                  Authenticated owner id (env AGENT_RUNNER_OWNER_ID;
+                                  leader:<name> selects a configured leader grant)
   --node <id>                   Node to drain / run (default node-vps-1 for node run-one)
   --to <ownerId>                New owner for transfer
   --expected-owner <ownerId>    Expected current owner for transfer CAS
@@ -85,7 +93,12 @@ Submit options:
   --events                      (fleet) print health events after --cursor
 
 Owner credential: AGENT_RUNNER_GRANT_REFERENCE selects the grant reference
-for fixture authentication. It is never printed.`;
+for fixture authentication. It is never printed.
+Configured leaders: AGENT_RUNNER_LEADERS lists <name>:<deckId> entries
+(comma-separated, trusted provisioning configuration), each provisioned a
+deck-bound grant (grant-leader-<name>-edit-1 for leader:<name>, authorized
+only for <deckId>); --owner leader:<name> selects that leader's grant, and
+an unconfigured leader fails owner_unauthorized.`;
 
 class CliError extends Error {
   constructor(message, code = "invalid_argument") {
@@ -124,20 +137,77 @@ function parseArgs(argv) {
   return { positionals, flags };
 }
 
+// Leaders the operator has configured for this process
+// (AGENT_RUNNER_LEADERS, comma-separated `<name>:<deckId>` entries). Only
+// these get a provisioned leader grant, bound to the deckId from this
+// trusted configuration — never to a deck taken from a caller-supplied
+// job. A caller-supplied `--owner leader:<name>` that is not configured
+// here never mints a grant and fails closed, and an entry without its
+// deck binding fails closed rather than falling back to any deck.
+function configuredLeaders() {
+  const raw = process.env.AGENT_RUNNER_LEADERS;
+  if (!raw) return [];
+  const leaders = [];
+  for (const part of raw.split(",")) {
+    const entry = part.trim();
+    if (!entry) throw new CliError("AGENT_RUNNER_LEADERS must list <name>:<deckId> entries separated by commas");
+    const separator = entry.indexOf(":");
+    const name = separator > 0 ? entry.slice(0, separator).trim() : "";
+    const deckId = separator > 0 ? entry.slice(separator + 1).trim() : "";
+    if (!name || !deckId) {
+      throw new CliError(`AGENT_RUNNER_LEADERS entry must be <name>:<deckId> with the leader's provisioned deck: ${entry}`);
+    }
+    try {
+      leaderOwnerId(name);
+    } catch {
+      throw new CliError(`invalid leader name in AGENT_RUNNER_LEADERS: ${name}`);
+    }
+    if (leaders.some((leader) => leader.name === name)) {
+      throw new CliError(`duplicate leader in AGENT_RUNNER_LEADERS: ${name}`);
+    }
+    leaders.push({ name, deckId });
+  }
+  return leaders;
+}
+
 function fixtureClient({ flags }) {
   const now = () => FIXTURE_NOW;
+  const ownerId = flags.owner ?? process.env.AGENT_RUNNER_OWNER_ID ?? undefined;
+  const envReference = process.env.AGENT_RUNNER_GRANT_REFERENCE;
+  // Provision one distinct, edit-scoped, deck-bound grant per configured
+  // leader and seed them into the fixture Runner, which recognizes each
+  // through the same subject/reference/scope/deck check as the golden
+  // deck grants. The
+  // fixture reference is a public test double (like the golden grant
+  // references); the selected grant's reference is overridden by
+  // AGENT_RUNNER_GRANT_REFERENCE on both sides when it is set.
+  const leaderGrants = configuredLeaders().map(({ name, deckId }) => structuredClone(createLeaderGrant(name, {
+    reference: `grant-ref-leader-${name}-edit-1`,
+    deckId,
+    issuedAt: FIXTURE_NOW,
+    expiresAt: FIXTURE_NOW + 3_600_000,
+    now,
+  })));
+  let grant;
+  if (ownerId !== undefined && ownerId.startsWith(LEADER_OWNER_PREFIX)) {
+    const selected = leaderGrants.find((candidate) => candidate.subject?.id === ownerId);
+    if (!selected) throw new CliError("owner authentication failed", "owner_unauthorized");
+    grant = selected;
+    if (envReference) grant.reference = envReference;
+  } else {
+    grant = structuredClone(GOLDEN_VECTORS.deckEditGrant);
+    if (envReference) grant.reference = envReference;
+  }
   const transport = createFixtureTransport({
     now,
     availableResumeNodes: flags.fixtureResumeUnavailable ? [] : undefined,
+    additionalGrants: leaderGrants,
   });
-  const grant = structuredClone(GOLDEN_VECTORS.deckEditGrant);
-  const envReference = process.env.AGENT_RUNNER_GRANT_REFERENCE;
-  if (envReference) grant.reference = envReference;
   return createSubmitClient({
     transport,
     now,
     grant,
-    ownerId: flags.owner ?? process.env.AGENT_RUNNER_OWNER_ID ?? undefined,
+    ownerId,
   });
 }
 
