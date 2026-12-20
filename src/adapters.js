@@ -12,7 +12,7 @@
 // unsupported combination, so a bad spec can never reach a child process.
 
 import { spawn, execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { JOB_MODES } from "./protocol.js";
 
@@ -653,9 +653,13 @@ const ARGS_FOR = { claude: argsForClaude, codex: argsForCodex, cursor: argsForCu
  * which Cursor does not launch) and Muse applies it with
  * `muse mcp add-json --project` from `workspaceRoot` (`mcpCommands`) when
  * the real spawner runs. That spawner snapshots the touched project files
- * before registering and restores them in a finally path, so launch-scoped
+ * before registering and restores them afterwards, so launch-scoped
  * MCP setup (run token included) never persists in the repository — not on
- * success, not on spawn failure, not on registration failure. Concurrent
+ * success, not on spawn failure, not on registration failure. Restoration
+ * is verified against the snapshot; a restoration failure (e.g. an
+ * edit-capable child changed permissions or replaced a touched config
+ * path) rejects with a redacted `MCP_RESTORE_FAILED` error instead of
+ * returning success with launch-scoped config left behind. Concurrent
  * launches that touch the same workspace's files are serialized for the
  * whole snapshot/materialize/run/restore region, so one run can never
  * snapshot (and later restore) another run's merged config. Registration
@@ -974,17 +978,65 @@ function snapshotFile(path) {
   return { path, bytes: readBytesOrNull(path) };
 }
 
+function lstatOrNull(path) {
+  try {
+    return lstatSync(path);
+  } catch {
+    return null;
+  }
+}
+
+/** Remove whatever sits at `path` (file, symlink or directory tree). */
+function removePath(path) {
+  const st = lstatOrNull(path);
+  if (!st) return;
+  if (st.isSymbolicLink() || !st.isDirectory()) unlinkSync(path);
+  else rmSync(path, { recursive: true, force: true });
+}
+
+/** Ensure `path` is a real directory, replacing a child-planted obstruction. */
+function ensureDir(path) {
+  const st = lstatOrNull(path);
+  if (st && !st.isDirectory()) removePath(path);
+  mkdirSync(path, { recursive: true });
+}
+
+/**
+ * Restore one snapshotted file and verify the result against the snapshot.
+ * A child may have replaced the path (file ↔ directory, symlink) while
+ * running, so obstructions are removed first. Any failure — including a
+ * post-restore mismatch — throws instead of being swallowed: returning
+ * success with launch-scoped config (run token included) left behind
+ * would silently leak the token into the repository.
+ */
 function restoreFile(snapshot) {
+  let failure = null;
   try {
     if (snapshot.bytes === null) {
-      rmSync(snapshot.path, { force: true });
+      removePath(snapshot.path);
     } else {
-      mkdirSync(dirname(snapshot.path), { recursive: true });
+      ensureDir(dirname(snapshot.path));
+      const st = lstatOrNull(snapshot.path);
+      if (st && (st.isDirectory() || st.isSymbolicLink())) removePath(snapshot.path);
       writeFileSync(snapshot.path, snapshot.bytes);
     }
-  } catch {
-    // Best effort: restoring must never mask the launch result.
+  } catch (error) {
+    failure = error;
   }
+  if (!failure) {
+    const st = lstatOrNull(snapshot.path);
+    if (snapshot.bytes === null) {
+      if (st !== null) failure = new Error(`restored path still exists: ${snapshot.path}`);
+    } else if (!st?.isFile()) {
+      failure = new Error(`restored content does not match snapshot for ${snapshot.path}`);
+    } else {
+      const now = readBytesOrNull(snapshot.path);
+      if (now === null || !now.equals(snapshot.bytes)) {
+        failure = new Error(`restored content does not match snapshot for ${snapshot.path}`);
+      }
+    }
+  }
+  if (failure) throw failure;
 }
 
 // Recursive listing of a config tree (regular files and dirs; links skipped).
@@ -1022,49 +1074,103 @@ function snapshotTree(root) {
   return { root, rootExisted: existsSync(root), files: bytes, dirs: new Set(dirs) };
 }
 
+function verifyTreeRestored(snap) {
+  const failVerify = () => {
+    throw new Error(`restored tree does not match snapshot for ${snap.root}`);
+  };
+  const st = lstatOrNull(snap.root);
+  if (!snap.rootExisted) {
+    if (st !== null) failVerify();
+    return;
+  }
+  if (!st?.isDirectory()) failVerify();
+  const current = listTree(snap.root);
+  for (const rel of current.files.keys()) {
+    if (!snap.files.has(rel)) failVerify();
+  }
+  for (const dir of current.dirs) {
+    if (!snap.dirs.has(dir)) failVerify();
+  }
+  for (const dir of snap.dirs) {
+    if (!current.dirs.includes(dir)) failVerify();
+  }
+  for (const [rel, bytes] of snap.files) {
+    const path = current.files.get(rel);
+    if (!path) failVerify();
+    const now = readBytesOrNull(path);
+    if (now === null || !now.equals(bytes)) failVerify();
+  }
+}
+
+/**
+ * Restore a snapshotted tree and verify it against the snapshot. Every
+ * operation failure is collected and thrown (paths/errno only, never file
+ * contents): silently continuing could leave launch-scoped config — run
+ * token included — behind in the repository.
+ */
 function restoreTree(snap) {
-  try {
+  const failures = [];
+  const attempt = (fn) => {
+    try {
+      fn();
+    } catch (error) {
+      failures.push(error);
+    }
+  };
+  attempt(() => {
     const current = listTree(snap.root);
     for (const rel of current.files.keys()) {
-      if (!snap.files.has(rel)) {
-        try {
-          rmSync(join(snap.root, rel), { force: true });
-        } catch {}
-      }
+      if (!snap.files.has(rel)) attempt(() => removePath(join(snap.root, rel)));
     }
     const addedDirs = current.dirs
       .filter((dir) => !snap.dirs.has(dir))
       .sort((a, b) => b.length - a.length);
     for (const dir of addedDirs) {
-      try {
-        rmdirSync(join(snap.root, dir));
-      } catch {}
+      attempt(() => {
+        const path = join(snap.root, dir);
+        const st = lstatOrNull(path);
+        if (!st) return;
+        if (st.isDirectory()) rmdirSync(path);
+        else removePath(path);
+      });
     }
     for (const [rel, bytes] of snap.files) {
-      try {
-        mkdirSync(dirname(join(snap.root, rel)), { recursive: true });
-        writeFileSync(join(snap.root, rel), bytes);
-      } catch {}
+      attempt(() => {
+        const path = join(snap.root, rel);
+        ensureDir(dirname(path));
+        const st = lstatOrNull(path);
+        if (st && (st.isDirectory() || st.isSymbolicLink())) removePath(path);
+        writeFileSync(path, bytes);
+      });
     }
     if (snap.rootExisted) {
+      attempt(() => ensureDir(snap.root));
       for (const dir of snap.dirs) {
-        try {
-          mkdirSync(join(snap.root, dir), { recursive: true });
-        } catch {}
+        attempt(() => ensureDir(join(snap.root, dir)));
       }
     } else {
-      try {
-        rmdirSync(snap.root);
-      } catch {}
+      attempt(() => {
+        const st = lstatOrNull(snap.root);
+        if (!st) return;
+        if (st.isDirectory()) rmdirSync(snap.root);
+        else removePath(snap.root);
+      });
     }
-  } catch {}
+  });
+  attempt(() => verifyTreeRestored(snap));
+  if (failures.length > 0) {
+    throw new Error(failures.map((f) => f?.message ?? String(f)).join("; "));
+  }
 }
 
 /**
  * Capture every project file launch MCP setup may touch, returning a
- * best-effort restore function. Cursor touches `.cursor/mcp.json` under
- * the workspace; Muse project registration touches the workspace `.muse`
+ * restore function. Cursor touches `.cursor/mcp.json` under the
+ * workspace; Muse project registration touches the workspace `.muse`
  * settings tree (plus root `muse.json` / `.muse.json` when present).
+ * The restore function throws an aggregate error (paths/errno only) if
+ * any part fails verification — callers must not report success while
+ * launch-scoped config may still be on disk.
  */
 function snapshotLaunchMcp(plan) {
   const restores = [];
@@ -1075,9 +1181,11 @@ function snapshotLaunchMcp(plan) {
     restores.push(() => {
       restoreFile(file);
       if (!dirExisted) {
-        try {
-          rmdirSync(dir);
-        } catch {}
+        const st = lstatOrNull(dir);
+        if (st) {
+          if (st.isDirectory()) rmdirSync(dir);
+          else removePath(dir);
+        }
       }
     });
   }
@@ -1086,15 +1194,35 @@ function snapshotLaunchMcp(plan) {
     const tree = snapshotTree(join(root, ".muse"));
     const rootFiles = [join(root, "muse.json"), join(root, ".muse.json")].map(snapshotFile);
     restores.push(() => {
-      restoreTree(tree);
-      rootFiles.forEach(restoreFile);
+      const failures = [];
+      try {
+        restoreTree(tree);
+      } catch (error) {
+        failures.push(error);
+      }
+      for (const file of rootFiles) {
+        try {
+          restoreFile(file);
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+      if (failures.length > 0) {
+        throw new Error(failures.map((f) => f?.message ?? String(f)).join("; "));
+      }
     });
   }
   return () => {
+    const failures = [];
     for (const restore of restores) {
       try {
         restore();
-      } catch {}
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    if (failures.length > 0) {
+      throw new Error(failures.map((f) => f?.message ?? String(f)).join("; "));
     }
   };
 }
@@ -1172,14 +1300,21 @@ async function withWorkspaceLock(key, fn) {
 /** Real spawner: the only path that starts a child process. */
 function defaultSpawn(plan, { parser, emit }) {
   const run = async () => {
-    // Snapshot before registering launch MCP servers and restore in a
-    // finally path: the merged config (run token included) is visible to
-    // the child during the run only, never left behind in the repository.
+    // Snapshot before registering launch MCP servers and restore after
+    // the run: the merged config (run token included) is visible to the
+    // child during the run only. Restoration is verified against the
+    // snapshot; if it fails (e.g. an edit-capable child changed
+    // permissions or replaced a touched config path) the launch rejects
+    // with a redacted MCP_RESTORE_FAILED error instead of returning
+    // success with the token left in the repository. A primary launch
+    // failure is preserved as `cause` in that case.
     const restore = snapshotLaunchMcp(plan);
+    let result;
+    let primaryError = null;
     try {
       await materializeMcp(plan);
       const redactValues = [...secretEnvValues(plan.env), ...collectStringValues(plan.mcpConfig)];
-      return await new Promise((resolvePromise, rejectPromise) => {
+      result = await new Promise((resolvePromise, rejectPromise) => {
         const child = spawn(plan.command, plan.argv.slice(1), {
           cwd: plan.cwd,
           env: plan.env,
@@ -1193,9 +1328,32 @@ function defaultSpawn(plan, { parser, emit }) {
           resolvePromise({ exitCode: code ?? 1 });
         });
       });
-    } finally {
-      restore();
+    } catch (error) {
+      primaryError = error;
     }
+    let restoreError = null;
+    try {
+      restore();
+    } catch (error) {
+      restoreError = error;
+    }
+    if (restoreError) {
+      // Restore errors carry paths/errno only (never file contents), so
+      // redacting the secret-shaped env values (run token, grant ref)
+      // is sufficient and keeps the message diagnosable.
+      const values = secretEnvValues(plan.env);
+      const clean = new LaunchAdapterError(
+        redactSecrets(
+          `MCP config restoration failed; launch-scoped configuration may still contain the run token (${restoreError.message})`,
+          values,
+        ),
+        "MCP_RESTORE_FAILED",
+      );
+      if (primaryError) clean.cause = redactError(primaryError, values);
+      throw clean;
+    }
+    if (primaryError) throw primaryError;
+    return result;
   };
   return withWorkspaceLock(workspaceLockKey(plan), run);
 }

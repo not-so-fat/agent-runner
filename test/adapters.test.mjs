@@ -641,6 +641,68 @@ test("boundaries: secrets stay out and unsupported combinations fail before spaw
     assert.equal(JSON.parse(readFileSync(cursorCaptureA, "utf8")).mcpServers["agent-deck"].env.AGENT_DECK_RUN_TOKEN, "run-token-A", "run A saw its own token");
     assert.equal(JSON.parse(readFileSync(cursorCaptureB, "utf8")).mcpServers["agent-deck"].env.AGENT_DECK_RUN_TOKEN, "run-token-B", "run B saw its own token");
     assert.equal(readFileSync(join(ws, ".cursor", "mcp.json"), "utf8"), priorCursorConfig, "concurrent launches restore prior config byte-for-byte (no token contamination)");
+
+    // Restoration is verified, never silently best-effort. A child that
+    // replaces the touched config path with a directory heals back to
+    // the snapshot; a child that locks the config read-only makes the
+    // launch reject with a redacted MCP_RESTORE_FAILED instead of
+    // resolving while the run token remains in the repository config.
+    const cursorReplaceFake = join(tmp, "fake-cursor-replace.mjs");
+    writeFileSync(cursorReplaceFake, [
+      "#!/usr/bin/env node",
+      'import { mkdirSync, rmSync, writeFileSync } from "node:fs";',
+      'import { join } from "node:path";',
+      "const argv = process.argv.slice(2);",
+      'const wsDir = argv[argv.indexOf("--workspace") + 1];',
+      'const cfg = join(wsDir, ".cursor", "mcp.json");',
+      'rmSync(cfg, { recursive: true, force: true });',
+      'mkdirSync(cfg, { recursive: true });',
+      'writeFileSync(join(cfg, "nested.txt"), "child was here\\n");',
+      'console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "chat-fake-1" }));',
+      'console.log(JSON.stringify({ type: "result", subtype: "success", result: "Done.", session_id: "chat-fake-1" }));',
+      "",
+    ].join("\n"));
+    chmodSync(cursorReplaceFake, 0o755);
+    const replaceRun = await cursorAdapter.run(baseSpec({ runtime: "cursor", workspaceRoot: ws, binary: cursorReplaceFake }));
+    assert.equal(replaceRun.exitCode, 0);
+    assert.equal(readFileSync(join(ws, ".cursor", "mcp.json"), "utf8"), priorCursorConfig, "directory-replaced config healed to prior bytes");
+    assert.ok(!readFileSync(join(ws, ".cursor", "mcp.json"), "utf8").includes(DECK.runToken), "run token absent after healed restore");
+
+    const cursorLockFake = join(tmp, "fake-cursor-lock.mjs");
+    writeFileSync(cursorLockFake, [
+      "#!/usr/bin/env node",
+      'import { chmodSync } from "node:fs";',
+      'import { join } from "node:path";',
+      "const argv = process.argv.slice(2);",
+      'const wsDir = argv[argv.indexOf("--workspace") + 1];',
+      'chmodSync(join(wsDir, ".cursor", "mcp.json"), 0o444);',
+      'chmodSync(join(wsDir, ".cursor"), 0o555);',
+      'console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "chat-fake-1" }));',
+      'console.log(JSON.stringify({ type: "result", subtype: "success", result: "Done.", session_id: "chat-fake-1" }));',
+      "",
+    ].join("\n"));
+    chmodSync(cursorLockFake, 0o755);
+    const lockDir = join(ws, ".cursor");
+    const lockCfg = join(lockDir, "mcp.json");
+    let restoreFailure = null;
+    try {
+      await cursorAdapter.run(baseSpec({ runtime: "cursor", workspaceRoot: ws, binary: cursorLockFake }));
+    } catch (error) {
+      restoreFailure = error;
+    } finally {
+      chmodSync(lockDir, 0o755);
+      if (existsSync(lockCfg)) chmodSync(lockCfg, 0o644);
+    }
+    assert.ok(restoreFailure instanceof LaunchAdapterError, "failed restoration rejects instead of resolving as success");
+    assert.equal(restoreFailure.code, "MCP_RESTORE_FAILED");
+    assert.match(restoreFailure.message, /restoration failed/i);
+    assert.ok(!restoreFailure.message.includes(DECK.runToken), "run token absent from restoration error");
+    assert.ok(!String(restoreFailure.cause?.message ?? "").includes(DECK.runToken), "run token absent from restoration cause");
+    // The token-bearing file is still on disk under the lock — exactly
+    // what used to leak silently — so the rejection is the proof the
+    // token cannot be left behind without the caller knowing.
+    assert.ok(readFileSync(lockCfg, "utf8").includes(DECK.runToken), "locked token config remains, loudly reported");
+    writeFileSync(lockCfg, priorCursorConfig);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
