@@ -14,6 +14,8 @@ export {
   CONTRACT_VERSION,
   CONTRACT_MAJOR,
   CONTRACT_ID,
+  NODE_KINDS,
+  DEFAULT_NODE_KIND,
   SCOPES,
   GRANT_SCOPES,
   JOB_MODES,
@@ -86,4 +88,9 @@ export {
   createJobDispatcher,
   createLoopbackDispatcher,
   principalOwnerId,
+  HEARTBEAT_INTERVAL_MS,
+  STALE_AFTER_MS,
+  LEASE_MS,
+  ENROLMENT_TOKEN_TTL_MS,
 } from "./jobs.js";
+export { PullNode, createPullNode } from "./leases.js";
