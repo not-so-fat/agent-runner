@@ -143,7 +143,11 @@ environment never appear in the child env, argv, MCP config, events or logs;
 event text is scrubbed of denied parent values and the run token. MCP config
 is canonical (`{ mcpServers }`) on the plan for every runtime: Claude takes
 `--mcp-config`, Codex takes `-c mcp_servers.*` overrides, Cursor materializes
-`.cursor/mcp.json`, and Muse applies `muse mcp add-json --project`.
+`.cursor/mcp.json` under the launched workspace, and Muse applies
+`muse mcp add-json --project` from the workspace. The real spawner snapshots
+the touched project files before registering and restores them afterwards
+(success or failure alike), so launch MCP setup — run token included — never
+persists in the repository and a readonly run leaves the tree untouched.
 
 ## Local development
 

@@ -10,6 +10,9 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import * as api from "../src/index.js";
 import * as adaptersModule from "../src/adapters.js";
@@ -469,4 +472,128 @@ test("boundaries: secrets stay out and unsupported combinations fail before spaw
     ok: true,
     errors: [],
   });
+
+  // Launch-scoped MCP setup must not permanently mutate project config:
+  // the Cursor path anchors to workspaceRoot (not the spawn cwd override),
+  // both runtimes see merged config only during the run, prior project
+  // config is restored byte-for-byte afterwards — including on spawn or
+  // materialize failure — and newly created files/dirs are removed.
+  const tmp = mkdtempSync(join(tmpdir(), "agent-runner-adapters-"));
+  try {
+    const ws = join(tmp, "workspace");
+    const cwdOverride = join(tmp, "launcher-cwd");
+    mkdirSync(ws, { recursive: true });
+    mkdirSync(cwdOverride, { recursive: true });
+
+    const cursorFake = join(tmp, "fake-cursor.mjs");
+    writeFileSync(cursorFake, [
+      "#!/usr/bin/env node",
+      'import { readFileSync, writeFileSync } from "node:fs";',
+      'import { join } from "node:path";',
+      "const argv = process.argv.slice(2);",
+      'const wi = argv.indexOf("--workspace");',
+      "const wsDir = wi >= 0 ? argv[wi + 1] : process.cwd();",
+      "if (process.env.CAPTURE_PATH) {",
+      '  try { writeFileSync(process.env.CAPTURE_PATH, readFileSync(join(wsDir, ".cursor", "mcp.json"), "utf8")); } catch {}',
+      "}",
+      'console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "chat-fake-1" }));',
+      'console.log(JSON.stringify({ type: "result", subtype: "success", result: "Done.", session_id: "chat-fake-1" }));',
+      'process.exit(process.env.FAKE_FAIL === "1" ? 1 : 0);',
+      "",
+    ].join("\n"));
+    chmodSync(cursorFake, 0o755);
+
+    const museFake = join(tmp, "fake-muse.mjs");
+    writeFileSync(museFake, [
+      "#!/usr/bin/env node",
+      'import { mkdirSync, readFileSync, writeFileSync } from "node:fs";',
+      'import { dirname, join } from "node:path";',
+      "const argv = process.argv.slice(2);",
+      'const wi = argv.indexOf("--workspace");',
+      "const wsDir = wi >= 0 ? argv[wi + 1] : process.cwd();",
+      'const settingsPath = join(wsDir, ".muse", "settings.json");',
+      "function load() { try { return JSON.parse(readFileSync(settingsPath, \"utf8\")); } catch { return {}; } }",
+      'if (argv[0] === "mcp" && argv[1] === "add-json") {',
+      "  const cfg = JSON.parse(argv[3]);",
+      "  const settings = load();",
+      "  settings.mcpServers = { ...(settings.mcpServers ?? {}), [argv[2]]: cfg };",
+      "  mkdirSync(dirname(settingsPath), { recursive: true });",
+      '  writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\\n");',
+      '  process.exit(process.env.FAKE_FAIL_MCP === "1" ? 1 : 0);',
+      "}",
+      "if (process.env.CAPTURE_PATH) {",
+      '  try { writeFileSync(process.env.CAPTURE_PATH, readFileSync(settingsPath, "utf8")); } catch {}',
+      "}",
+      'console.log(JSON.stringify({ type: "session", session_id: "' + MUSE_SESSION + '" }));',
+      'console.log(JSON.stringify({ type: "message", role: "assistant", content: "Working.", session_id: "' + MUSE_SESSION + '" }));',
+      'console.log(JSON.stringify({ type: "result", result: "Done.", session_id: "' + MUSE_SESSION + '" }));',
+      'process.exit(process.env.FAKE_FAIL === "1" ? 1 : 0);',
+      "",
+    ].join("\n"));
+    chmodSync(museFake, 0o755);
+
+    const cursorPlan = buildLaunchPlan(
+      baseSpec({ runtime: "cursor", workspaceRoot: ws, cwd: cwdOverride, binary: cursorFake }),
+      { parentEnv: PARENT_ENV },
+    );
+    assert.equal(cursorPlan.mcpConfigPath, join(ws, ".cursor", "mcp.json"), "cursor MCP path anchors to workspaceRoot");
+    assert.equal(cursorPlan.workspaceRoot, ws);
+    assert.equal(cursorPlan.cwd, cwdOverride, "spawn cwd override is preserved");
+    assert.equal(cursorPlan.argv[cursorPlan.argv.indexOf("--workspace") + 1], ws);
+
+    const cursorCapture = join(tmp, "cursor-capture.json");
+    const priorCursorConfig = `${JSON.stringify({ mcpServers: { keep: { url: "https://keep.example.test/" } } }, null, 2)}\n`;
+    mkdirSync(join(ws, ".cursor"), { recursive: true });
+    writeFileSync(join(ws, ".cursor", "mcp.json"), priorCursorConfig);
+    const cursorAdapter = createLaunchAdapter("cursor", { parentEnv: PARENT_ENV });
+    const cursorRun = await cursorAdapter.run(
+      baseSpec({ runtime: "cursor", workspaceRoot: ws, cwd: cwdOverride, binary: cursorFake, env: { CAPTURE_PATH: cursorCapture } }),
+    );
+    assert.equal(cursorRun.exitCode, 0);
+    const duringCursor = JSON.parse(readFileSync(cursorCapture, "utf8"));
+    assert.equal(duringCursor.mcpServers["agent-deck"].env.AGENT_DECK_RUN_TOKEN, DECK.runToken, "merged config visible during run");
+    assert.deepEqual(duringCursor.mcpServers.keep, { url: "https://keep.example.test/" });
+    assert.equal(readFileSync(join(ws, ".cursor", "mcp.json"), "utf8"), priorCursorConfig, "prior cursor config restored");
+    assert.ok(!existsSync(join(cwdOverride, ".cursor")), "nothing written under the spawn cwd override");
+
+    rmSync(join(ws, ".cursor"), { recursive: true, force: true });
+    const cursorFail = await cursorAdapter.run(
+      baseSpec({ runtime: "cursor", workspaceRoot: ws, binary: cursorFake, env: { CAPTURE_PATH: cursorCapture, FAKE_FAIL: "1" } }),
+    );
+    assert.equal(cursorFail.exitCode, 1);
+    assert.equal(JSON.parse(readFileSync(cursorCapture, "utf8")).mcpServers["agent-deck"].env.AGENT_DECK_RUN_TOKEN, DECK.runToken);
+    assert.ok(!existsSync(join(ws, ".cursor", "mcp.json")), "created cursor config removed after failed run");
+    assert.ok(!existsSync(join(ws, ".cursor")), "created .cursor dir removed after failed run");
+
+    const museCapture = join(tmp, "muse-capture.json");
+    const priorMuseSettings = `${JSON.stringify({ mcpServers: { keep: { url: "https://keep.example.test/" } } }, null, 2)}\n`;
+    mkdirSync(join(ws, ".muse"), { recursive: true });
+    writeFileSync(join(ws, ".muse", "settings.json"), priorMuseSettings);
+    const museAdapter = createLaunchAdapter("muse", { parentEnv: PARENT_ENV });
+    const museRun = await museAdapter.run(
+      baseSpec({ runtime: "muse", workspaceRoot: ws, cwd: cwdOverride, binary: museFake, resumeId: undefined, pins: {}, env: { CAPTURE_PATH: museCapture } }),
+    );
+    assert.equal(museRun.exitCode, 0);
+    const duringMuse = JSON.parse(readFileSync(museCapture, "utf8"));
+    assert.equal(duringMuse.mcpServers["agent-deck"].env.AGENT_DECK_RUN_TOKEN, DECK.runToken, "muse servers registered in workspace during run");
+    assert.deepEqual(duringMuse.mcpServers.keep, { url: "https://keep.example.test/" });
+    assert.equal(readFileSync(join(ws, ".muse", "settings.json"), "utf8"), priorMuseSettings, "prior muse settings restored");
+    assert.ok(!existsSync(join(cwdOverride, ".muse")), "nothing written under the spawn cwd override");
+
+    await assert.rejects(
+      museAdapter.run(baseSpec({ runtime: "muse", workspaceRoot: ws, binary: museFake, resumeId: undefined, pins: {}, env: { FAKE_FAIL_MCP: "1" } })),
+      /exit|failed/i,
+    );
+    assert.equal(readFileSync(join(ws, ".muse", "settings.json"), "utf8"), priorMuseSettings, "muse settings restored when registration fails");
+
+    rmSync(join(ws, ".muse"), { recursive: true, force: true });
+    const museFail = await museAdapter.run(
+      baseSpec({ runtime: "muse", mode: "readonly", workspaceRoot: ws, binary: museFake, resumeId: undefined, pins: {}, env: { CAPTURE_PATH: museCapture, FAKE_FAIL: "1" } }),
+    );
+    assert.equal(museFail.exitCode, 1);
+    assert.equal(JSON.parse(readFileSync(museCapture, "utf8")).mcpServers["agent-deck"].env.AGENT_DECK_RUN_TOKEN, DECK.runToken);
+    assert.ok(!existsSync(join(ws, ".muse")), "created .muse dir removed after failed readonly run");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

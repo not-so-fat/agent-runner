@@ -12,8 +12,8 @@
 // unsupported combination, so a bad spec can never reach a child process.
 
 import { spawn, execFile } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { JOB_MODES } from "./protocol.js";
 
 export class AdapterRegistry {
@@ -649,8 +649,13 @@ const ARGS_FOR = { claude: argsForClaude, codex: argsForCodex, cursor: argsForCu
  *
  * `mcpConfig` is the canonical `{ mcpServers }` shape for every runtime.
  * Claude/Codex encode it in argv; Cursor materializes it to `.cursor/mcp.json`
- * (`mcpConfigPath`) and Muse applies it with `muse mcp add-json --project`
- * (`mcpCommands`) when the real spawner runs.
+ * under `workspaceRoot` (`mcpConfigPath` — never the spawn `cwd` override,
+ * which Cursor does not launch) and Muse applies it with
+ * `muse mcp add-json --project` from `workspaceRoot` (`mcpCommands`) when
+ * the real spawner runs. That spawner snapshots the touched project files
+ * before registering and restores them in a finally path, so launch-scoped
+ * MCP setup (run token included) never persists in the repository — not on
+ * success, not on spawn failure, not on registration failure.
  */
 export function buildLaunchPlan(spec, { parentEnv = process.env } = {}) {
   const n = normalizeSpec(spec, parentEnv);
@@ -664,11 +669,14 @@ export function buildLaunchPlan(spec, { parentEnv = process.env } = {}) {
     command: n.binary,
     argv: [n.binary, ...args],
     cwd: n.cwd,
+    workspaceRoot: n.workspaceRoot,
     env: buildChildEnv(n.runtime, n, parentEnv),
     mcpConfig: mcpConfigOf(n.extraMcpServers),
   };
   if (n.extraMcpServers.length && n.runtime === "cursor") {
-    plan.mcpConfigPath = join(n.cwd, ".cursor", "mcp.json");
+    // Cursor launches --workspace workspaceRoot, so its MCP config must live
+    // there too; the spawn cwd override must not relocate it.
+    plan.mcpConfigPath = join(n.workspaceRoot, ".cursor", "mcp.json");
   }
   if (n.extraMcpServers.length && n.runtime === "muse") {
     plan.mcpCommands = n.extraMcpServers.map((s) => [
@@ -909,9 +917,146 @@ function execFileAsync(command, args, options) {
   });
 }
 
+function readBytesOrNull(path) {
+  try {
+    return readFileSync(path);
+  } catch {
+    return null;
+  }
+}
+
+function snapshotFile(path) {
+  return { path, bytes: readBytesOrNull(path) };
+}
+
+function restoreFile(snapshot) {
+  try {
+    if (snapshot.bytes === null) {
+      rmSync(snapshot.path, { force: true });
+    } else {
+      mkdirSync(dirname(snapshot.path), { recursive: true });
+      writeFileSync(snapshot.path, snapshot.bytes);
+    }
+  } catch {
+    // Best effort: restoring must never mask the launch result.
+  }
+}
+
+// Recursive listing of a config tree (regular files and dirs; links skipped).
+function listTree(root) {
+  const files = new Map();
+  const dirs = [];
+  const walk = (dir, rel) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        dirs.push(childRel);
+        walk(join(dir, entry.name), childRel);
+      } else if (entry.isFile()) {
+        files.set(childRel, join(dir, entry.name));
+      }
+    }
+  };
+  walk(root, "");
+  return { files, dirs };
+}
+
+function snapshotTree(root) {
+  const { files, dirs } = listTree(root);
+  const bytes = new Map();
+  for (const [rel, path] of files) {
+    const content = readBytesOrNull(path);
+    if (content !== null) bytes.set(rel, content);
+  }
+  return { root, rootExisted: existsSync(root), files: bytes, dirs: new Set(dirs) };
+}
+
+function restoreTree(snap) {
+  try {
+    const current = listTree(snap.root);
+    for (const rel of current.files.keys()) {
+      if (!snap.files.has(rel)) {
+        try {
+          rmSync(join(snap.root, rel), { force: true });
+        } catch {}
+      }
+    }
+    const addedDirs = current.dirs
+      .filter((dir) => !snap.dirs.has(dir))
+      .sort((a, b) => b.length - a.length);
+    for (const dir of addedDirs) {
+      try {
+        rmdirSync(join(snap.root, dir));
+      } catch {}
+    }
+    for (const [rel, bytes] of snap.files) {
+      try {
+        mkdirSync(dirname(join(snap.root, rel)), { recursive: true });
+        writeFileSync(join(snap.root, rel), bytes);
+      } catch {}
+    }
+    if (snap.rootExisted) {
+      for (const dir of snap.dirs) {
+        try {
+          mkdirSync(join(snap.root, dir), { recursive: true });
+        } catch {}
+      }
+    } else {
+      try {
+        rmdirSync(snap.root);
+      } catch {}
+    }
+  } catch {}
+}
+
+/**
+ * Capture every project file launch MCP setup may touch, returning a
+ * best-effort restore function. Cursor touches `.cursor/mcp.json` under
+ * the workspace; Muse project registration touches the workspace `.muse`
+ * settings tree (plus root `muse.json` / `.muse.json` when present).
+ */
+function snapshotLaunchMcp(plan) {
+  const restores = [];
+  if (plan.mcpConfigPath) {
+    const dir = dirname(plan.mcpConfigPath);
+    const dirExisted = existsSync(dir);
+    const file = snapshotFile(plan.mcpConfigPath);
+    restores.push(() => {
+      restoreFile(file);
+      if (!dirExisted) {
+        try {
+          rmdirSync(dir);
+        } catch {}
+      }
+    });
+  }
+  if (plan.runtime === "muse" && plan.mcpCommands?.length) {
+    const root = plan.workspaceRoot ?? plan.cwd;
+    const tree = snapshotTree(join(root, ".muse"));
+    const rootFiles = [join(root, "muse.json"), join(root, ".muse.json")].map(snapshotFile);
+    restores.push(() => {
+      restoreTree(tree);
+      rootFiles.forEach(restoreFile);
+    });
+  }
+  return () => {
+    for (const restore of restores) {
+      try {
+        restore();
+      } catch {}
+    }
+  };
+}
+
 async function materializeMcp(plan) {
   if (plan.mcpConfigPath && plan.mcpConfig) {
-    // Cursor reads MCP servers from .cursor/mcp.json in the workspace.
+    // Cursor reads MCP servers from .cursor/mcp.json in the launched workspace.
     let existing = {};
     try {
       existing = JSON.parse(readFileSync(plan.mcpConfigPath, "utf8"));
@@ -922,33 +1067,43 @@ async function materializeMcp(plan) {
       ...existing,
       mcpServers: { ...(existing.mcpServers ?? {}), ...plan.mcpConfig.mcpServers },
     };
-    mkdirSync(join(plan.cwd, ".cursor"), { recursive: true });
+    mkdirSync(dirname(plan.mcpConfigPath), { recursive: true });
     writeFileSync(plan.mcpConfigPath, `${JSON.stringify(merged, null, 2)}\n`);
   }
   for (const command of plan.mcpCommands ?? []) {
     // Muse registers project MCP servers in settings via `mcp add-json`.
-    await execFileAsync(command[0], command.slice(1), { cwd: plan.cwd, env: plan.env });
+    // --project scopes to the cwd project, so register from the launched
+    // workspace, not the spawn cwd override.
+    await execFileAsync(command[0], command.slice(1), { cwd: plan.workspaceRoot ?? plan.cwd, env: plan.env });
   }
 }
 
 /** Real spawner: the only path that starts a child process. */
 function defaultSpawn(plan, { parser, emit }) {
   return (async () => {
-    await materializeMcp(plan);
-    return await new Promise((resolvePromise, rejectPromise) => {
-      const child = spawn(plan.command, plan.argv.slice(1), {
-        cwd: plan.cwd,
-        env: plan.env,
-        stdio: ["ignore", "pipe", "pipe"],
+    // Snapshot before registering launch MCP servers and restore in a
+    // finally path: the merged config (run token included) is visible to
+    // the child during the run only, never left behind in the repository.
+    const restore = snapshotLaunchMcp(plan);
+    try {
+      await materializeMcp(plan);
+      return await new Promise((resolvePromise, rejectPromise) => {
+        const child = spawn(plan.command, plan.argv.slice(1), {
+          cwd: plan.cwd,
+          env: plan.env,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        child.stdout.on("data", (chunk) => parser.push(chunk).forEach(emit));
+        child.stderr.on("data", (chunk) => parser.push(chunk, { stream: "stderr" }).forEach(emit));
+        child.on("error", rejectPromise);
+        child.on("close", (code) => {
+          parser.flush().forEach(emit);
+          resolvePromise({ exitCode: code ?? 1 });
+        });
       });
-      child.stdout.on("data", (chunk) => parser.push(chunk).forEach(emit));
-      child.stderr.on("data", (chunk) => parser.push(chunk, { stream: "stderr" }).forEach(emit));
-      child.on("error", rejectPromise);
-      child.on("close", (code) => {
-        parser.flush().forEach(emit);
-        resolvePromise({ exitCode: code ?? 1 });
-      });
-    });
+    } finally {
+      restore();
+    }
   })();
 }
 
