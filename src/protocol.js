@@ -592,6 +592,58 @@ export function validateCapacity(capacity) {
   return result(errors);
 }
 
+/**
+ * Node kinds supported by this build. Only local VPS pull nodes are
+ * enrolled initially; any other kind fails validation.
+ */
+export const NODE_KINDS = Object.freeze(["local-vps"]);
+export const DEFAULT_NODE_KIND = "local-vps";
+
+function checkLabels(labels, errors) {
+  if (labels === undefined) return;
+  if (!isObject(labels)) {
+    errors.push("labels must be an object");
+    return;
+  }
+  for (const [key, value] of Object.entries(labels)) {
+    if (!isNonEmptyString(key) || typeof value !== "string") {
+      errors.push("labels values must be strings");
+      return;
+    }
+  }
+}
+
+/**
+ * Optional pull-node snapshot fields shared by enrol and heartbeat:
+ * OS, labels, free CPU/RAM/slots, load and CLI login/account. Each field
+ * is validated only when present, so pre-existing enrol/heartbeat
+ * payloads without them stay valid.
+ */
+function checkNodeSnapshotFields(obj, errors) {
+  if (obj.os !== undefined && !isNonEmptyString(obj.os)) {
+    errors.push("os must be a non-empty string when present");
+  }
+  checkLabels(obj.labels, errors);
+  if (obj.freeCpu !== undefined && (!isFiniteNumber(obj.freeCpu) || obj.freeCpu < 0)) {
+    errors.push("freeCpu must be a non-negative finite number when present");
+  }
+  if (obj.freeRamMb !== undefined && (!isFiniteNumber(obj.freeRamMb) || obj.freeRamMb < 0)) {
+    errors.push("freeRamMb must be a non-negative finite number when present");
+  }
+  if (obj.freeSlots !== undefined && (!Number.isInteger(obj.freeSlots) || obj.freeSlots < 0)) {
+    errors.push("freeSlots must be a non-negative integer when present");
+  }
+  if (obj.load !== undefined && (!isFiniteNumber(obj.load) || obj.load < 0)) {
+    errors.push("load must be a non-negative finite number when present");
+  }
+  if (obj.cliLogin !== undefined && !isNonEmptyString(obj.cliLogin)) {
+    errors.push("cliLogin must be a non-empty string when present");
+  }
+  if (obj.cliAccount !== undefined && !isNonEmptyString(obj.cliAccount)) {
+    errors.push("cliAccount must be a non-empty string when present");
+  }
+}
+
 export function validateNodeEnrol(enrol) {
   if (!isObject(enrol)) return result(["enrol must be an object"]);
   const errors = [];
@@ -602,6 +654,10 @@ export function validateNodeEnrol(enrol) {
   errors.push(...validateCapacity(enrol.capacity).errors);
   if (!isObject(enrol.labels)) errors.push("labels must be an object");
   if (!isFiniteNumber(enrol.enrolledAt)) errors.push("enrolledAt must be a finite number");
+  if (enrol.kind !== undefined && !NODE_KINDS.includes(enrol.kind)) {
+    errors.push(`kind must be one of ${NODE_KINDS.join(", ")} (only local VPS pull nodes are supported initially)`);
+  }
+  checkNodeSnapshotFields(enrol, errors);
   return result(errors);
 }
 
@@ -632,6 +688,7 @@ export function validateNodeHeartbeat(heartbeat) {
   if (!isFiniteNumber(heartbeat.ts)) errors.push("ts must be a finite number");
   errors.push(...validateCapacity(heartbeat.capacity).errors);
   checkStringArray(heartbeat.runningJobIds, "runningJobIds", errors);
+  checkNodeSnapshotFields(heartbeat, errors);
   return result(errors);
 }
 

@@ -1,0 +1,187 @@
+// Pull-node lease client: outbound claim + 15s heartbeat over a dispatcher.
+//
+// A pull node never receives pushed work. It enrols once with a
+// single-use enrolment token, keeps the issued identity-bound credential,
+// claims work outbound (`claimNext`), and heartbeats every
+// HEARTBEAT_INTERVAL_MS (15s) with a capacity snapshot — OS, labels, free
+// CPU/RAM/slots, load and CLI login/account — which renews the 60s fenced
+// leases of the jobs it reports running. The dispatcher marks the node
+// offline and those jobs `lost` after STALE_AFTER_MS (60s) of silence;
+// see `expireStaleNodes` in src/jobs.js. Only local VPS nodes are
+// supported initially.
+//
+// This module opens no sockets and starts no timer until `start()` is
+// called; the scheduler is injectable so tests run on virtual time.
+
+import {
+  ENROLMENT_TOKEN_TTL_MS,
+  HEARTBEAT_INTERVAL_MS,
+  LEASE_MS,
+  STALE_AFTER_MS,
+} from "./jobs.js";
+
+export { ENROLMENT_TOKEN_TTL_MS, HEARTBEAT_INTERVAL_MS, LEASE_MS, STALE_AFTER_MS };
+
+const SNAPSHOT_FIELDS = [
+  "capacity", "os", "labels", "freeCpu", "freeRamMb", "freeSlots",
+  "load", "cliLogin", "cliAccount",
+];
+
+function pickSnapshot(source) {
+  const out = {};
+  if (!source || typeof source !== "object") return out;
+  for (const field of SNAPSHOT_FIELDS) {
+    if (source[field] !== undefined) out[field] = source[field];
+  }
+  return out;
+}
+
+export class PullNode {
+  #dispatcher;
+  #nodeId;
+  #credential;
+  #enrolmentToken;
+  #enrolFields;
+  #snapshot;
+  #heartbeatIntervalMs;
+  #setIntervalFn;
+  #clearIntervalFn;
+  #timer = null;
+  #running = new Set();
+
+  constructor({
+    dispatcher, nodeId, credential, enrolmentToken, enrol, snapshot,
+    heartbeatIntervalMs = HEARTBEAT_INTERVAL_MS,
+    setIntervalFn = setInterval, clearIntervalFn = clearInterval,
+  } = {}) {
+    if (!dispatcher || typeof dispatcher.heartbeatNode !== "function"
+      || typeof dispatcher.claimNext !== "function") {
+      throw new TypeError("PullNode requires a dispatcher with heartbeatNode and claimNext");
+    }
+    if (typeof nodeId !== "string" || nodeId.length === 0) {
+      throw new TypeError("nodeId must be a non-empty string");
+    }
+    if (!Number.isFinite(heartbeatIntervalMs) || heartbeatIntervalMs <= 0) {
+      throw new TypeError("heartbeatIntervalMs must be a positive finite number");
+    }
+    this.#dispatcher = dispatcher;
+    this.#nodeId = nodeId;
+    this.#credential = credential;
+    this.#enrolmentToken = enrolmentToken;
+    this.#enrolFields = enrol ?? {};
+    this.#snapshot = snapshot;
+    this.#heartbeatIntervalMs = heartbeatIntervalMs;
+    this.#setIntervalFn = setIntervalFn;
+    this.#clearIntervalFn = clearIntervalFn;
+    this.running = false;
+    this.lastHeartbeatError = null;
+  }
+
+  get nodeId() { return this.#nodeId; }
+  get credential() { return this.#credential; }
+  get heartbeatIntervalMs() { return this.#heartbeatIntervalMs; }
+  get runningJobIds() { return [...this.#running]; }
+
+  #resolveSnapshot() {
+    const fromFn = typeof this.#snapshot === "function" ? this.#snapshot() : this.#snapshot;
+    return pickSnapshot(fromFn);
+  }
+
+  /**
+   * Enrol with the single-use enrolment token and adopt the issued
+   * identity-bound credential. Reusing the token fails in the dispatcher.
+   */
+  async enrol() {
+    if (typeof this.#enrolmentToken !== "string" || this.#enrolmentToken.length === 0) {
+      throw new TypeError("enrol() requires an enrolmentToken");
+    }
+    if (typeof this.#dispatcher.enrolNodeWithToken !== "function") {
+      throw new TypeError("dispatcher does not support enrolNodeWithToken");
+    }
+    const snap = this.#resolveSnapshot();
+    const record = await this.#dispatcher.enrolNodeWithToken({
+      enrolmentToken: this.#enrolmentToken,
+      nodeId: this.#nodeId,
+      capabilities: this.#enrolFields.capabilities ?? snap.capabilities ?? [],
+      capacity: this.#enrolFields.capacity ?? snap.capacity,
+      labels: this.#enrolFields.labels ?? snap.labels ?? {},
+      kind: this.#enrolFields.kind,
+      os: this.#enrolFields.os ?? snap.os,
+      freeCpu: this.#enrolFields.freeCpu ?? snap.freeCpu,
+      freeRamMb: this.#enrolFields.freeRamMb ?? snap.freeRamMb,
+      freeSlots: this.#enrolFields.freeSlots ?? snap.freeSlots,
+      load: this.#enrolFields.load ?? snap.load,
+      cliLogin: this.#enrolFields.cliLogin ?? snap.cliLogin,
+      cliAccount: this.#enrolFields.cliAccount ?? snap.cliAccount,
+    });
+    if (record && typeof record.credential === "string") this.#credential = record.credential;
+    return record;
+  }
+
+  /** Send one heartbeat snapshot; renews leases of reported running jobs. */
+  async heartbeatNow() {
+    const raw = typeof this.#snapshot === "function" ? this.#snapshot() : this.#snapshot;
+    const snap = pickSnapshot(raw);
+    const runningJobIds = raw && raw.runningJobIds !== undefined
+      ? [...raw.runningJobIds]
+      : [...this.#running];
+    const record = await this.#dispatcher.heartbeatNode({
+      nodeId: this.#nodeId,
+      credential: this.#credential,
+      ...snap,
+      runningJobIds,
+    });
+    this.lastHeartbeatError = null;
+    return record;
+  }
+
+  /** Outbound pull claim. Tracks the claimed job for heartbeat renewal. */
+  async claimNext() {
+    const claim = await this.#dispatcher.claimNext({
+      nodeId: this.#nodeId,
+      credential: this.#credential,
+    });
+    if (claim && claim.jobId) this.#running.add(claim.jobId);
+    return claim;
+  }
+
+  /** Alias for claimNext. */
+  async claim() { return this.claimNext(); }
+
+  /** Complete a claimed job under its fence; stops heartbeat renewal. */
+  async complete(completion = {}) {
+    const record = await this.#dispatcher.complete({
+      ...completion,
+      nodeId: this.#nodeId,
+      credential: this.#credential,
+    });
+    if (completion.jobId) this.#running.delete(completion.jobId);
+    return record;
+  }
+
+  /** Start the heartbeat loop (unref'd by default scheduler). */
+  start() {
+    if (this.running) return this;
+    this.running = true;
+    this.#timer = this.#setIntervalFn(() => {
+      this.heartbeatNow().catch((error) => { this.lastHeartbeatError = error; });
+    }, this.#heartbeatIntervalMs);
+    this.#timer?.unref?.();
+    return this;
+  }
+
+  stop() {
+    this.running = false;
+    if (this.#timer !== null) {
+      this.#clearIntervalFn(this.#timer);
+      this.#timer = null;
+    }
+    return this;
+  }
+}
+
+export function createPullNode(options) {
+  return new PullNode(options);
+}
+
+export default PullNode;
