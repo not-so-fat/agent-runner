@@ -444,10 +444,11 @@ sequenced artifact event) before cleanup removes the scratch dir.
 Uploads are untrusted: staging never follows a final-component symlink,
 rejects sources canonicalizing under forbidden roots (ledger trees,
 leader trees — never read or mounted) or inside the briefs destination,
-outside configured `allowedSourceRoots`, over a size cap, or bound to
-another leader or a wrong/expired fence, and a declared length/hash
-mismatch stages inspectably with `integrityOk: false` instead of
-publishing.
+outside configured `allowedSourceRoots`, multiply-linked files (a
+hardlink alias can hide a forbidden inode behind an allowed pathname),
+over a size cap, or bound to another leader or a wrong/expired fence,
+and a declared length/hash mismatch stages inspectably with
+`integrityOk: false` instead of publishing.
 
 Publication is the dispatcher's pre-terminal hook:
 `createJobDispatcher({ preTerminalHook: createOutboxPreTerminalHook(outbox), recoverDeferredPublication: createOutboxPublicationRecoverer(outbox) })`
@@ -470,10 +471,14 @@ without a terminal record. The terminal commit's callback row starts
 activates to `pending` only after the rename succeeds, so the success
 callback can never dispatch ahead of a missing bundle: a
 deferred-commit failure (e.g. the destination swapped after
-preparation) surfaces from `complete()` with the callback still held,
-and a crash between rename and activation is recovered from the
-descriptor after restart (`recoverHeldCallbacks`, also run at the
-head of every dispatch). Every untrusted read — staging, staged
+preparation) surfaces from `complete()` with the callback still held.
+The failed commits are retained in-process and retried by the next
+recovery once the destination is repaired (prepared handles re-prepare
+a fresh temp bundle on retry), and a crash between rename and
+activation is recovered from the descriptor after restart — both via
+`recoverHeldCallbacks`, also run at the head of every dispatch, and
+both activate the callback only after the bundle is durable. Every
+untrusted read — staging, staged
 revalidation, manifests — opens the pathname once with `O_NOFOLLOW`
 and validates/reads that same descriptor (type, inode identity,
 canonical authorization, capped read, final hash), so swapping the
@@ -497,9 +502,11 @@ terminal until lease loss with inspectable partials, plus transfer /
 cancel / lease-expiry races landing between bundle preparation and
 the terminal commit publishing nothing stale, a deferred-commit
 failure after the terminal commit leaving the callback `held` until
-descriptor recovery across a restart publishes and activates it; and
-boundary rejections for traversal, symlink (including deterministic
-check-then-open swap races), other leader, wrong fence, ledger
+descriptor recovery across a restart publishes and activates it, and
+the same failure recovered in-process by retained-commit retry on the
+next dispatch with no recoverer configured; and boundary rejections
+for traversal, symlink (including deterministic check-then-open swap
+races and hardlink aliases), other leader, wrong fence, ledger
 destinations and integrity.
 
 ## Disposable GitHub workspaces

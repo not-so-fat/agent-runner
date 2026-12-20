@@ -87,10 +87,12 @@
 // transaction; only a successful commit run activates it to `pending`.
 // A deferred-commit failure therefore surfaces from `complete()` with
 // the job terminal but no dispatchable callback — never a success
-// callback ahead of a missing bundle — and a crash between the
-// filesystem publication and activation is recovered from the durable
-// descriptors by the configured `recoverDeferredPublication` recoverer
-// (`recoverHeldCallbacks`, also run at the head of every dispatch).
+// callback ahead of a missing bundle. The failed commits are retained
+// in-process and retried by the next recovery (`recoverHeldCallbacks`,
+// also run at the head of every dispatch) once the destination is
+// repaired; a crash between the filesystem publication and activation
+// is recovered from the durable descriptors by the configured
+// `recoverDeferredPublication` recoverer.
 // Owner cancel and the lease-expiry `lost` sweep do not run the hook —
 // they are not worker successes, and their staged partials stay
 // inspectable in the outbox.
@@ -377,6 +379,12 @@ export class JobDispatcher {
   #grantManager = null;
   #preTerminalHook = null;
   #recoverDeferredPublication = null;
+  // Deferred publications whose commit failed after the terminal
+  // commit (callback held), retained in-process so the next dispatch
+  // recovery retries the exact commits once the destination is
+  // repaired — even without a configured recoverer or a durable
+  // descriptor. Restart recovery uses the persisted descriptors.
+  #heldDeferred = new Map();
 
   constructor({
     path = ":memory:",
@@ -1051,6 +1059,7 @@ export class JobDispatcher {
   // ever called after every deferred publication for the job is durable
   // at its destination (in-process commit, or verified recovery).
   #activateHeld(jobId) {
+    this.#heldDeferred.delete(jobId);
     this.#tx(() => {
       const at = this.#now();
       this.#db.prepare(
@@ -2565,9 +2574,10 @@ export class JobDispatcher {
     // publication failure can never produce a dispatchable success
     // callback without its bundle: the error surfaces (after the usual
     // post-commit notifications) with the delivery still held and
-    // inspectable, recoverable later from its durable descriptors. A
-    // failure part-way aborts the not-yet-committed bundles; bundles
-    // already renamed stay (recovery verifies them at the destination).
+    // inspectable, recoverable later by retrying the retained commits
+    // in-process or from its durable descriptors after a restart.
+    // Bundles already renamed stay (recovery verifies them at the
+    // destination).
     let deferredError = null;
     if (gated) {
       let failedAt = -1;
@@ -2581,10 +2591,16 @@ export class JobDispatcher {
         this.#activateHeld(jobId);
       } catch (error) {
         deferredError = error;
+        // Retain the not-yet-committed entries (from the failed one
+        // onward; empty when only activation failed) for in-process
+        // recovery retry instead of aborting them: their temp bundles
+        // stay committable, and #recoverHeld retries the exact commits
+        // before activating. Bundles already renamed stay published;
+        // recovery verifies them at the destination.
+        this.#heldDeferred.set(jobId, {
+          remaining: failedAt >= 0 ? deferred.slice(failedAt) : [],
+        });
         this.#recordHeldError(jobId, error?.message ?? String(error));
-        if (failedAt >= 0) {
-          await this.#abortDeferred(deferred.slice(failedAt + 1));
-        }
       }
     }
     // Terminal commits free quota: observe so a capped account rearms.
@@ -2765,8 +2781,11 @@ export class JobDispatcher {
    * row to `pending` only when every descriptor verifies durable at
    * its destination. Recoverers must be idempotent — a descriptor whose
    * bundle already renamed verifies true, one whose publication never
-   * landed is completed now. Rows without a recoverer or a durable
-   * descriptor stay held (inspectable, never dispatched). Runs at the
+   * landed is completed now. In-process, a failed deferred commit is
+   * retained and retried directly (idempotent commit handles
+   * re-validate and re-rename) before the descriptor path is consulted,
+   * so recovery also works without a recoverer or descriptor. Rows
+   * with none of these stay held (inspectable, never dispatched). Runs at the
    * head of every dispatchCallbacks call; this method runs it on
    * demand (e.g. right after a restart). Returns one outcome per held
    * row; per-job failures are outcomes (recorded on the row), never
@@ -2785,6 +2804,27 @@ export class JobDispatcher {
     ).all();
     const results = [];
     for (const { job_id: jobId } of held) {
+      // In-process retry first: a deferred commit that failed after
+      // the terminal commit is retained with its exact commit handles,
+      // so once the destination is repaired the next recovery retries
+      // those commits (idempotent handles re-validate and re-rename)
+      // and only then activates — no recoverer or descriptor needed.
+      const retained = this.#heldDeferred.get(jobId);
+      if (retained) {
+        try {
+          for (const entry of retained.remaining) {
+            // eslint-disable-next-line no-await-in-loop
+            await entry.commit();
+          }
+          this.#activateHeld(jobId);
+          results.push({ jobId, recovered: true, error: null });
+        } catch (error) {
+          const message = error?.message ?? String(error);
+          this.#recordHeldError(jobId, message);
+          results.push({ jobId, recovered: false, error: message });
+        }
+        continue;
+      }
       const descRow = this.#db.prepare(
         "SELECT descriptors_json FROM deferred_publications WHERE job_id = ?",
       ).get(jobId);

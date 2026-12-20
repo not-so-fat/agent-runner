@@ -18,7 +18,9 @@
 // asserts no stale bundle survives, then fails the deferred rename
 // after the terminal commit (destination swapped) and asserts the
 // callback stays held — never dispatched — until descriptor recovery
-// across a restart publishes the bundle and activates it; (3) direct
+// across a restart publishes the bundle and activates it, and the
+// same failure recovered in-process by retrying the retained deferred
+// commit on the next dispatch (no recoverer configured); (3) direct
 // boundary assertions: traversal, symlink (source, intermediate, and
 // destination components, plus deterministic check-then-open swap
 // races against the no-follow descriptor reads), other-leader,
@@ -31,7 +33,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
 import {
-  existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
+  existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
   readFileSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -631,6 +633,73 @@ test("required missing result surfaces failure; hook rejection withholds termina
     assert.equal(heldHook.calls.length, 1, "callback fired exactly once, after recovery");
     assert.equal(heldHook.calls[0].resultExists, true, "bundle in place before the recovered callback ran");
     dF.close();
+
+    // Part G: the same deferred-commit failure recovered in-process.
+    // This dispatcher has NO recoverDeferredPublication configured, so
+    // only the retained deferred commit can recover it: after the
+    // destination swap is removed, the next dispatch retries the exact
+    // commit (its handle re-prepares a fresh temp bundle), publishes,
+    // and only then activates and fires the callback exactly once.
+    t += 5_000;
+    const destG = join(briefsRoot, LEADER, "job-outbox-held-retry");
+    const retryHook = callbackDouble(() => ({
+      resultExists: existsSync(join(destG, "result.json")),
+    }));
+    let sabotageDestG = false;
+    const dG = createJobDispatcher({
+      now,
+      idGenerator: () => `id-${++n}`,
+      callbackHook: "/hooks/wake",
+      callbackSpawn: retryHook.spawn,
+      preTerminalHook: async (ctx) => {
+        const result = await innerHook(ctx);
+        if (sabotageDestG && result && ctx.jobId === "job-outbox-held-retry") {
+          symlinkSync(join(root, "ledger"), destG, "dir");
+        }
+        return result;
+      },
+      // Deliberately no recoverDeferredPublication: retained-commit
+      // retry is the only recovery path in this part.
+    });
+    try {
+      const intervalsG = intervalCapture();
+      const { pull: pullG } = await setupWorker({
+        dispatcher: dG, intervals: intervalsG, cli: fakeCli({}), budget: createLinuxBudget(), outbox, root,
+      });
+      await dG.submit({ principal: OWNER, job: makeJob("job-outbox-held-retry", "idem-outbox-held-retry", workspace) });
+      const claimG = await pullG.claimNext();
+      assert.equal(claimG.jobId, "job-outbox-held-retry");
+      const fenceG = {
+        jobId: "job-outbox-held-retry", nodeId: "node-vps-1", attemptId: claimG.attemptId,
+        fencingToken: claimG.fencingToken, leaseExpiresAt: claimG.leaseExpiresAt,
+      };
+      outbox.stage({ jobId: "job-outbox-held-retry", leaderId: LEADER, fence: fenceG, kind: RESULT_KIND, sourcePath: raceResultSrc });
+      outbox.stage({ jobId: "job-outbox-held-retry", leaderId: LEADER, fence: fenceG, kind: TRANSCRIPT_KIND, sourcePath: raceTranscriptSrc });
+      sabotageDestG = true;
+      await assert.rejects(
+        pullG.complete({
+          jobId: "job-outbox-held-retry", attemptId: claimG.attemptId,
+          fencingToken: claimG.fencingToken, status: "completed", exitCode: 0, artifactRefs: [],
+        }),
+        isOutboxCode("symlink_rejected"),
+      );
+      sabotageDestG = false;
+      assert.equal((await dG.listCallbacks({ principal: OWNER, jobId: "job-outbox-held-retry", status: "held" })).length, 1,
+        "callback held after the deferred-commit failure");
+      assert.deepEqual(await dG.dispatchCallbacks(), [], "held callback never dispatches while sabotaged (no recoverer configured)");
+      assert.equal(retryHook.calls.length, 0, "callback hook never invoked ahead of its bundle");
+      rmSync(destG);
+      const dispatchedG = await dG.dispatchCallbacks();
+      assert.equal(dispatchedG.length, 1, "retained-commit retry recovered on the next dispatch");
+      assert.equal(dispatchedG[0].acked, true);
+      assert.equal(retryHook.calls.length, 1, "callback fired exactly once, after retry publication");
+      assert.equal(retryHook.calls[0].resultExists, true, "bundle in place before the retried callback ran");
+      assert.equal(readFileSync(join(destG, "result.json"), "utf8"), RACE_RESULT_BYTES);
+      assert.equal((await dG.listCallbacks({ principal: OWNER, jobId: "job-outbox-held-retry", status: "held" })).length, 0,
+        "no callback remains held after retry activation");
+    } finally {
+      dG.close();
+    }
   } finally {
     d.close();
     rmSync(root, { recursive: true, force: true });
@@ -703,6 +772,16 @@ test("boundary rejections: traversal, symlink, other leader, wrong fence, ledger
       jobId: "job-sym-2", leaderId: "leader-a", fence: fence("job-sym-2"), kind: RESULT_KIND,
       sourcePath: join(workspace, "linkdir", "ledger.txt"),
     }), "forbidden_destination");
+    // A hardlink inside the allowed workspace aliasing a forbidden
+    // file: canonical path checks see only the allowed name, so the
+    // multiply-linked inode itself is refused and never read.
+    linkSync(join(ledgerRoot, "ledger.txt"), join(workspace, "hardlink.json"));
+    throwsCode(() => outbox.stage({
+      jobId: "job-sym-hardlink", leaderId: "leader-a", fence: fence("job-sym-hardlink"), kind: RESULT_KIND,
+      sourcePath: join(workspace, "hardlink.json"),
+    }), "forbidden_destination");
+    assert.equal(outbox.inspect({ jobId: "job-sym-hardlink" }), null, "hardlink alias staged nothing");
+    assert.equal(readFileSync(join(ledgerRoot, "ledger.txt"), "utf8"), LEDGER_BYTES);
     symlinkSync(ledgerRoot, join(briefsRoot, "leader-link"), "dir");
     outbox.stage({
       jobId: "job-sym-3", leaderId: "leader-link", fence: fence("job-sym-3"), kind: RESULT_KIND, sourcePath: goodSrc,

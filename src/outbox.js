@@ -15,10 +15,11 @@
 // destination, and binds the upload to one leader and one fence. Every
 // untrusted read (source staging, staged revalidation at publish,
 // manifests) opens the pathname once with O_NOFOLLOW and validates and
-// reads that same descriptor — regular-file type, inode identity
-// against the pre-open check, canonical authorization, and a capped
-// read whose length/hash must match — so a producer swapping the
-// pathname mid-check cannot redirect the read to a forbidden or
+// reads that same descriptor — regular-file type, single-link inode
+// identity against the pre-open check, canonical authorization, and
+// a capped read whose length/hash must match — so a producer swapping
+// the pathname mid-check (or hardlinking a forbidden inode behind an
+// allowed pathname) cannot redirect the read to a forbidden or
 // oversized target.
 //
 // *Publish* re-validates every staged file (symlink, length, hash)
@@ -465,6 +466,15 @@ export class FencedOutbox {
       this.#afterFileOpen?.(fd, path, purpose);
       const stat = fstatSync(fd);
       if (!stat.isFile()) fail("validation", `not a regular file: ${path}`);
+      // A multiply-linked inode can be reached through a pathname
+      // outside every authorized boundary (e.g. hardlinked into an
+      // allowed source root from a forbidden tree): canonical-path
+      // checks cannot see the other names, so fail closed on nlink > 1.
+      // Files the outbox itself writes (staged copies, manifests,
+      // published bundles) always have exactly one link.
+      if (stat.nlink > 1) {
+        fail("forbidden_destination", `refusing to read a multiply-linked file (possible hardlink alias of a forbidden path): ${path}`);
+      }
       if (stat.size > cap) {
         fail(capCode, `${path} is ${stat.size} bytes, over the ${cap}-byte limit`);
       }
@@ -934,7 +944,15 @@ export class FencedOutbox {
    * rename happens only after the terminal transaction commits.
    */
   preparePublish(args = {}) {
-    const prepared = this.#prepareBundle(this.#publishContext(args));
+    let prepared = this.#prepareBundle(this.#publishContext(args));
+    // Context for re-preparing a fresh temp bundle if a commit attempt
+    // fails after its temp bundle was aborted: the handle stays
+    // committable so the dispatcher's held-callback recovery can retry
+    // the rename once the destination is repaired.
+    const publishCtx = {
+      jobId: prepared.jobId, leaderId: prepared.leaderId,
+      manifest: prepared.manifest, leaderDir: prepared.leaderDir, destDir: prepared.destDir,
+    };
     let settled = null;
     let aborted = false;
     // Durable recovery descriptor: persisted by the dispatcher in the
@@ -972,6 +990,12 @@ export class FencedOutbox {
         if (settled) return settled;
         if (aborted) {
           fail("validation", `prepared bundle for job ${prepared.jobId} was already aborted; prepare a new publish`);
+        }
+        // A previous commit attempt that failed in #finalizeBundle
+        // aborted its temp bundle; re-prepare a fresh one (re-validating
+        // staged files and destination) before retrying the rename.
+        if (!prepared.deduplicated && prepared.bundleDir && !existsSync(prepared.bundleDir)) {
+          prepared = this.#prepareBundle(publishCtx);
         }
         settled = this.#finalizeBundle(prepared);
         return settled;
