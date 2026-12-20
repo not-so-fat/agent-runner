@@ -739,6 +739,95 @@ test("boundary rejections: traversal, symlink, other leader, wrong fence, ledger
     assert.equal(existsSync(join(briefsRoot, "leader-a", "job-swap")), false);
     assert.equal(readFileSync(join(ledgerRoot, "ledger.txt"), "utf8"), LEDGER_BYTES);
 
+    // Swap races: the pathname is replaced inside the check-then-read
+    // window via the outbox open seams. Reads are bound to the opened
+    // descriptor (no-follow open, inode + canonical identity, capped
+    // read, final hash), so a swap before open is rejected and a swap
+    // after open still yields the checked bytes — never the sentinel.
+    const race = { before: null, after: null };
+    const racyOutbox = createFencedOutbox({
+      root: join(root, "outbox-node-racy"),
+      briefsRoot,
+      forbiddenRoots: [ledgerRoot],
+      allowedSourceRoots: [workspace],
+      now: () => t,
+      beforeFileOpen: (path, purpose) => race.before?.(path, purpose),
+      afterFileOpen: (fd, path, purpose) => race.after?.(fd, path, purpose),
+    });
+    const raceSrc = join(workspace, "race.json");
+    const RACE_BYTES = '{"race":"original"}\n';
+    writeFileSync(raceSrc, RACE_BYTES);
+    // (a) Source swapped to a symlink after the check, before open.
+    race.before = (path, purpose) => {
+      if (purpose !== "source" || path !== raceSrc) return;
+      race.before = null;
+      rmSync(raceSrc);
+      symlinkSync(join(ledgerRoot, "ledger.txt"), raceSrc);
+    };
+    throwsCode(() => racyOutbox.stage({
+      jobId: "job-race-src", leaderId: "leader-a", fence: fence("job-race-src"), kind: RESULT_KIND, sourcePath: raceSrc,
+    }), "symlink_rejected");
+    assert.equal(racyOutbox.inspect({ jobId: "job-race-src" }), null, "raced source staged nothing");
+    assert.equal(readFileSync(join(ledgerRoot, "ledger.txt"), "utf8"), LEDGER_BYTES);
+    rmSync(raceSrc);
+    writeFileSync(raceSrc, RACE_BYTES);
+    // (b) Source swapped to a symlink after open: the descriptor still
+    // yields the original authorized bytes.
+    race.after = (fd, path, purpose) => {
+      if (purpose !== "source" || path !== raceSrc) return;
+      race.after = null;
+      rmSync(raceSrc);
+      symlinkSync(join(ledgerRoot, "ledger.txt"), raceSrc);
+    };
+    racyOutbox.stage({
+      jobId: "job-race-src2", leaderId: "leader-a", fence: fence("job-race-src2"), kind: RESULT_KIND, sourcePath: raceSrc,
+    });
+    const racedEntry = racyOutbox.inspect({ jobId: "job-race-src2" }).artifacts[0];
+    assert.equal(readFileSync(racedEntry.stagedPath, "utf8"), RACE_BYTES,
+      "post-open swap cannot substitute staged bytes");
+    assert.equal(readFileSync(join(ledgerRoot, "ledger.txt"), "utf8"), LEDGER_BYTES);
+    rmSync(raceSrc);
+    writeFileSync(raceSrc, RACE_BYTES);
+    // (c) Staged file swapped to a symlink after open, during publish:
+    // the published bundle still carries the staged originals.
+    racyOutbox.stage({
+      jobId: "job-race-pub", leaderId: "leader-a", fence: fence("job-race-pub"), kind: RESULT_KIND, sourcePath: raceSrc,
+    });
+    const stagedRacePath = racyOutbox.inspect({ jobId: "job-race-pub" }).artifacts[0].stagedPath;
+    race.after = (fd, path, purpose) => {
+      if (purpose !== "staged" || path !== stagedRacePath) return;
+      race.after = null;
+      rmSync(stagedRacePath);
+      symlinkSync(join(ledgerRoot, "ledger.txt"), stagedRacePath);
+    };
+    const racePublished = racyOutbox.publish({
+      jobId: "job-race-pub", leaderId: "leader-a", fence: fence("job-race-pub"),
+    });
+    assert.equal(racePublished.status, "published");
+    assert.equal(readFileSync(join(racePublished.destination, "result.json"), "utf8"), RACE_BYTES);
+    assert.equal(readFileSync(join(ledgerRoot, "ledger.txt"), "utf8"), LEDGER_BYTES);
+    // (d) Staged file replaced with different regular bytes before
+    // open: publication is rejected (inode change, or — should the
+    // filesystem reuse the inode — the recorded-hash mismatch).
+    racyOutbox.stage({
+      jobId: "job-race-ino", leaderId: "leader-a", fence: fence("job-race-ino"), kind: RESULT_KIND, sourcePath: raceSrc,
+    });
+    const inoStagedPath = racyOutbox.inspect({ jobId: "job-race-ino" }).artifacts[0].stagedPath;
+    race.before = (path, purpose) => {
+      if (purpose !== "staged" || path !== inoStagedPath) return;
+      race.before = null;
+      rmSync(inoStagedPath);
+      writeFileSync(inoStagedPath, '{"race":"substituted"}\n');
+    };
+    assert.throws(
+      () => racyOutbox.publish({
+        jobId: "job-race-ino", leaderId: "leader-a", fence: fence("job-race-ino"),
+      }),
+      (error) => error instanceof OutboxError
+        && (error.code === "validation" || error.code === "integrity_mismatch"),
+    );
+    assert.equal(existsSync(join(briefsRoot, "leader-a", "job-race-ino")), false);
+
     const confSrc = join(workspace, "conf.json");
     writeFileSync(confSrc, '{"v":1}\n');
     outbox.stage({

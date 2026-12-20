@@ -12,7 +12,14 @@
 // sequenced artifact kind (`result`, `transcript`). Staging never
 // follows a final-component symlink, never reads a source under a
 // forbidden root (ledger trees, leader trees) or inside the briefs
-// destination, and binds the upload to one leader and one fence.
+// destination, and binds the upload to one leader and one fence. Every
+// untrusted read (source staging, staged revalidation at publish,
+// manifests) opens the pathname once with O_NOFOLLOW and validates and
+// reads that same descriptor — regular-file type, inode identity
+// against the pre-open check, canonical authorization, and a capped
+// read whose length/hash must match — so a producer swapping the
+// pathname mid-check cannot redirect the read to a forbidden or
+// oversized target.
 //
 // *Publish* re-validates every staged file (symlink, length, hash)
 // before writing the bundle to a temporary directory inside the
@@ -49,10 +56,14 @@
 
 import { createHash } from "node:crypto";
 import {
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
-  readFileSync,
+  openSync,
+  readSync,
   readlinkSync,
   realpathSync,
   renameSync,
@@ -76,6 +87,34 @@ const KIND_NAMES = new Set(Object.keys(OUTBOX_ARTIFACT_KINDS));
 const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const MAX_SYMLINK_HOPS = 40;
 let tmpCounter = 0;
+
+// No-follow open flags for untrusted reads: O_NOFOLLOW makes the final
+// component fail ELOOP when it is a symlink at open time, so the bytes
+// read always come from the inode the descriptor names — a producer
+// swapping the pathname afterwards cannot redirect the read. Where
+// O_NOFOLLOW is unavailable the descriptor-identity checks below still
+// bind the read to the checked file.
+const OPEN_FLAGS = constants.O_RDONLY
+  | (constants.O_NOFOLLOW ?? 0)
+  | (constants.O_NONBLOCK ?? 0);
+const FD_DELETED_SUFFIX = " (deleted)";
+
+// Canonical location of an open descriptor via /proc/self/fd (Linux):
+// the kernel reports the opened dentry's true path, so a pathname swap
+// after open (including unlink, which appends " (deleted)") cannot
+// change where the descriptor's bytes live. Null where /proc is absent.
+function fdCanonicalPath(fd) {
+  let target = null;
+  try {
+    target = readlinkSync(`/proc/self/fd/${fd}`);
+  } catch {
+    try { target = realpathSync(`/proc/self/fd/${fd}`); } catch { target = null; }
+  }
+  if (target === null) return null;
+  return target.endsWith(FD_DELETED_SUFFIX)
+    ? target.slice(0, -FD_DELETED_SUFFIX.length)
+    : target;
+}
 
 export class OutboxError extends Error {
   constructor(code, message) {
@@ -174,6 +213,8 @@ export class FencedOutbox {
   #allowedSourceRoots;
   #now;
   #maxBytes;
+  #beforeFileOpen;
+  #afterFileOpen;
 
   /**
    * @param {object} options
@@ -186,14 +227,28 @@ export class FencedOutbox {
    *   sources must canonicalize under one of these roots.
    * @param {() => number} [options.now] Clock (virtual in tests).
    * @param {number} [options.maxBytes] Per-artifact size cap (untrusted input).
+   * @param {(path: string, purpose: string) => void} [options.beforeFileOpen]
+   *   Test seam invoked immediately before each no-follow open (purpose is
+   *   "source", "staged", or "manifest"); production wiring omits it. It
+   *   exists so tests can swap a pathname deterministically inside the
+   *   check-then-open window and prove the descriptor pins the read.
+   * @param {(fd: number, path: string, purpose: string) => void} [options.afterFileOpen]
+   *   Test seam invoked right after open, before any byte is read.
    */
   constructor({
     root, briefsRoot, forbiddenRoots = [], allowedSourceRoots = [],
     now = Date.now, maxBytes = 32 * 1024 * 1024,
+    beforeFileOpen = null, afterFileOpen = null,
   } = {}) {
     if (typeof now !== "function") throw new TypeError("now must be a function");
     if (!Number.isInteger(maxBytes) || maxBytes < 1) {
       throw new TypeError("maxBytes must be a positive integer");
+    }
+    if (beforeFileOpen !== null && typeof beforeFileOpen !== "function") {
+      throw new TypeError("beforeFileOpen must be a function or null");
+    }
+    if (afterFileOpen !== null && typeof afterFileOpen !== "function") {
+      throw new TypeError("afterFileOpen must be a function or null");
     }
     if (!Array.isArray(forbiddenRoots) || !Array.isArray(allowedSourceRoots)) {
       throw new TypeError("forbiddenRoots and allowedSourceRoots must be arrays of paths");
@@ -211,6 +266,8 @@ export class FencedOutbox {
       .filter((p) => p !== null);
     this.#now = now;
     this.#maxBytes = maxBytes;
+    this.#beforeFileOpen = beforeFileOpen;
+    this.#afterFileOpen = afterFileOpen;
   }
 
   get root() { return this.#root; }
@@ -283,8 +340,26 @@ export class FencedOutbox {
     if (stat.isSymbolicLink() || !stat.isFile()) {
       fail("symlink_rejected", `staging manifest for job ${jobId} is not a regular file`);
     }
+    const canonical = canonicalPath(path);
+    const stagingCanonical = canonicalPath(this.#stagingDir(jobId));
+    if (
+      canonical === null || stagingCanonical === null
+      || !isUnder(stagingCanonical, canonical)
+    ) {
+      fail("symlink_rejected", `staging manifest for job ${jobId} resolves outside the outbox staging directory`);
+    }
+    let bytes;
     try {
-      return JSON.parse(readFileSync(path, "utf8"));
+      bytes = this.#readNoFollow(path, {
+        cap: this.#maxBytes, capCode: "validation",
+        expectedCanonical: canonical, expectedStat: stat, purpose: "manifest",
+      });
+    } catch (error) {
+      if (error instanceof OutboxError) throw error;
+      fail("validation", `staging manifest for job ${jobId} is unreadable`);
+    }
+    try {
+      return JSON.parse(bytes.toString("utf8"));
     } catch {
       fail("validation", `staging manifest for job ${jobId} is unreadable`);
     }
@@ -357,10 +432,82 @@ export class FencedOutbox {
     return view;
   }
 
-  // Validate an untrusted source path without reading it: regular file,
-  // no final symlink, size under cap, canonical location inside every
+  // Open `path` once with no-follow semantics and read every byte from
+  // that same descriptor after binding it to the caller's checks: the
+  // descriptor must name a regular file, must be the same inode as the
+  // pre-open `expectedStat` (a swap before open is rejected, a swap
+  // after open cannot change the bytes), and its canonical location
+  // must equal `expectedCanonical` (the location the caller authorized
+  // — forbidden/briefs/allowed/staging boundaries are the caller's,
+  // checked against that same canonical form). Reads are capped:
+  // growth past `cap` fails `capCode` instead of returning oversized
+  // bytes. Raw ENOENT from open propagates for the caller to map.
+  #readNoFollow(path, { cap, capCode, expectedCanonical, expectedStat, purpose }) {
+    this.#beforeFileOpen?.(path, purpose);
+    let fd;
+    try {
+      fd = openSync(path, OPEN_FLAGS);
+    } catch (error) {
+      if (error?.code === "ELOOP") {
+        fail("symlink_rejected", `refusing to follow a symlink: ${path}`);
+      }
+      throw error;
+    }
+    try {
+      this.#afterFileOpen?.(fd, path, purpose);
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) fail("validation", `not a regular file: ${path}`);
+      if (stat.size > cap) {
+        fail(capCode, `${path} is ${stat.size} bytes, over the ${cap}-byte limit`);
+      }
+      if (expectedStat && (stat.dev !== expectedStat.dev || stat.ino !== expectedStat.ino)) {
+        fail("validation", `file changed while being read (inode changed): ${path}`);
+      }
+      const fdCanonical = fdCanonicalPath(fd);
+      if (fdCanonical !== null) {
+        if (fdCanonical !== expectedCanonical) {
+          fail("forbidden_destination",
+            `opened file resolves to ${fdCanonical}, not the authorized ${expectedCanonical}: ${path}`);
+        }
+      } else {
+        // No /proc (non-Linux): bind by inode identity instead — the
+        // pathname must still name the opened inode, never a symlink.
+        let named = null;
+        try { named = lstatSync(path); } catch { named = null; }
+        if (named?.isSymbolicLink()) {
+          fail("symlink_rejected", `refusing to follow a symlink: ${path}`);
+        }
+        if (!named || named.dev !== stat.dev || named.ino !== stat.ino) {
+          fail("validation", `file changed while being read: ${path}`);
+        }
+      }
+      const chunks = [];
+      const scratch = Buffer.alloc(64 * 1024);
+      let total = 0;
+      for (;;) {
+        // eslint-disable-next-line no-await-in-loop
+        const count = readSync(fd, scratch, 0, scratch.length, null);
+        if (count === 0) break;
+        total += count;
+        if (total > cap) {
+          fail(capCode, `${path} exceeds the ${cap}-byte limit`);
+        }
+        chunks.push(Buffer.from(scratch.subarray(0, count)));
+      }
+      return Buffer.concat(chunks, total);
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  // Validate an untrusted source path, then read it through a
+  // no-follow descriptor bound to that validation: regular file, no
+  // final symlink, size under cap, canonical location inside every
   // boundary (never a forbidden root, never the briefs tree, inside an
-  // allowed source root when configured). Returns the raw bytes.
+  // allowed source root when configured). The pre-open lstat only
+  // selects the error code; the descriptor checks in #readNoFollow are
+  // authoritative, so a producer swapping the pathname at any point
+  // cannot redirect the read outside the authorized location.
   #readSource(sourcePath) {
     if (typeof sourcePath !== "string" || sourcePath.length === 0) {
       fail("validation", "sourcePath must be a non-empty string");
@@ -392,7 +539,15 @@ export class FencedOutbox {
     if (this.#allowedSourceRoots.length > 0 && !this.#allowedSourceRoots.some((root) => isUnder(root, canonical))) {
       fail("forbidden_destination", `source outside every allowed source root: ${sourcePath}`);
     }
-    return readFileSync(canonical);
+    try {
+      return this.#readNoFollow(sourcePath, {
+        cap: this.#maxBytes, capCode: "artifact_too_large",
+        expectedCanonical: canonical, expectedStat: stat, purpose: "source",
+      });
+    } catch (error) {
+      if (error?.code === "ENOENT") fail("source_missing", `source not found: ${sourcePath}`);
+      throw error;
+    }
   }
 
   /**
@@ -498,8 +653,22 @@ export class FencedOutbox {
     if (stat.isSymbolicLink() || !stat.isFile()) {
       fail("symlink_rejected", `published manifest is not a regular file: ${path}`);
     }
+    const canonical = canonicalPath(path);
+    if (canonical === null || !isUnder(this.#briefsRoot, canonical)) {
+      fail("forbidden_destination", `published manifest escapes the authorized briefs root: ${path}`);
+    }
+    let bytes;
     try {
-      return JSON.parse(readFileSync(path, "utf8"));
+      bytes = this.#readNoFollow(path, {
+        cap: this.#maxBytes, capCode: "validation",
+        expectedCanonical: canonical, expectedStat: stat, purpose: "manifest",
+      });
+    } catch (error) {
+      if (error instanceof OutboxError) throw error;
+      fail("validation", `published manifest is unreadable: ${path}`);
+    }
+    try {
+      return JSON.parse(bytes.toString("utf8"));
     } catch {
       fail("validation", `published manifest is unreadable: ${path}`);
     }
@@ -585,7 +754,12 @@ export class FencedOutbox {
     }
 
     // Re-validate every staged file before writing anything anywhere.
+    // Each file is read through a no-follow descriptor bound to its
+    // recorded length/hash and to the staging directory, so a staged
+    // pathname swapped for a symlink (or another file) — before or
+    // after the check — can never substitute unvalidated bytes.
     const stagedDir = this.#stagingDir(jobId);
+    const stagingCanonical = canonicalPath(stagedDir);
     const entries = Object.values(manifest.artifacts).sort((a, b) => a.seq - b.seq);
     const buffers = new Map();
     for (const entry of entries) {
@@ -598,7 +772,25 @@ export class FencedOutbox {
       }
       if (stat.isSymbolicLink()) fail("symlink_rejected", `staged ${entry.kind} for job ${jobId} was replaced by a symlink`);
       if (!stat.isFile()) fail("validation", `staged ${entry.kind} for job ${jobId} is not a regular file`);
-      const bytes = readFileSync(stagedPath);
+      const expectedCanonical = canonicalPath(stagedPath);
+      if (
+        expectedCanonical === null || stagingCanonical === null
+        || !isUnder(stagingCanonical, expectedCanonical)
+      ) {
+        fail("symlink_rejected", `staged ${entry.kind} for job ${jobId} resolves outside the outbox staging directory`);
+      }
+      let bytes;
+      try {
+        bytes = this.#readNoFollow(stagedPath, {
+          cap: entry.sizeBytes, capCode: "integrity_mismatch",
+          expectedCanonical, expectedStat: stat, purpose: "staged",
+        });
+      } catch (error) {
+        if (error?.code === "ENOENT") {
+          fail("artifact_missing", `staged ${entry.kind} for job ${jobId} is missing from the outbox`);
+        }
+        throw error;
+      }
       if (bytes.length !== entry.sizeBytes || sha256Hex(bytes) !== entry.sha256) {
         fail("integrity_mismatch", `staged ${entry.kind} for job ${jobId} no longer matches its recorded length/hash`);
       }
