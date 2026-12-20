@@ -1298,7 +1298,14 @@ async function withWorkspaceLock(key, fn) {
 }
 
 /** Real spawner: the only path that starts a child process. */
-function defaultSpawn(plan, { parser, emit }) {
+function abortError() {
+  const error = new Error("launch aborted");
+  error.name = "AbortError";
+  error.code = "aborted";
+  return error;
+}
+
+function defaultSpawn(plan, { parser, emit, signal }) {
   const run = async () => {
     // Snapshot before registering launch MCP servers and restore after
     // the run: the merged config (run token included) is visible to the
@@ -1315,17 +1322,45 @@ function defaultSpawn(plan, { parser, emit }) {
       await materializeMcp(plan);
       const redactValues = [...secretEnvValues(plan.env), ...collectStringValues(plan.mcpConfig)];
       result = await new Promise((resolvePromise, rejectPromise) => {
+        // `detached` puts the child in its own process group so an abort
+        // can terminate the whole tree (negative pid), not just the child.
         const child = spawn(plan.command, plan.argv.slice(1), {
           cwd: plan.cwd,
           env: plan.env,
           stdio: ["ignore", "pipe", "pipe"],
+          detached: true,
         });
+        let flushed = false;
+        const flushParser = () => {
+          if (flushed) return;
+          flushed = true;
+          parser.flush().forEach(emit);
+        };
+        const onAbort = () => {
+          try {
+            if (Number.isInteger(child.pid)) process.kill(-child.pid, "SIGTERM");
+            else child.kill?.("SIGTERM");
+          } catch {
+            try { child.kill?.("SIGTERM"); } catch { /* close/error still settles */ }
+          }
+        };
+        if (signal) {
+          if (signal.aborted) onAbort();
+          else signal.addEventListener?.("abort", onAbort, { once: true });
+        }
         child.stdout.on("data", (chunk) => parser.push(chunk).forEach(emit));
         child.stderr.on("data", (chunk) => parser.push(chunk, { stream: "stderr" }).forEach(emit));
-        child.on("error", (error) => rejectPromise(redactError(error, redactValues)));
+        child.on("error", (error) => {
+          signal?.removeEventListener?.("abort", onAbort);
+          flushParser();
+          rejectPromise(redactError(error, redactValues));
+        });
         child.on("close", (code) => {
-          parser.flush().forEach(emit);
-          resolvePromise({ exitCode: code ?? 1 });
+          signal?.removeEventListener?.("abort", onAbort);
+          // Flush buffered lines before settling so a caller awaiting the
+          // run observes every event the child produced.
+          flushParser();
+          resolvePromise({ exitCode: signal?.aborted ? 130 : (code ?? 1) });
         });
       });
     } catch (error) {
@@ -1358,7 +1393,7 @@ function defaultSpawn(plan, { parser, emit }) {
   return withWorkspaceLock(workspaceLockKey(plan), run);
 }
 
-async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv }) {
+async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv, signal }) {
   if (!isObject(spec)) fail(["launch spec must be an object"]);
   if (spec.runtime !== undefined && spec.runtime !== runtime) {
     fail([`launch spec runtime ${JSON.stringify(spec.runtime)} does not match adapter runtime ${runtime}`]);
@@ -1379,8 +1414,27 @@ async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv }) {
   const feed = (chunk, options) => parser.push(chunk, options).forEach(emit);
 
   const spawnImpl = spawnFn ?? ((p, helpers) => defaultSpawn(p, helpers));
-  const helpers = { parser, emit, push: feed, flush: () => parser.flush().forEach(emit) };
-  const produced = await spawnImpl(plan, helpers);
+  const helpers = { parser, emit, push: feed, flush: () => parser.flush().forEach(emit), signal };
+  // With a signal, an abort settles the run promptly even when a spawner
+  // double never resolves on its own; cooperative spawners also receive
+  // `helpers.signal` and can stop their own work. The spawned promise is
+  // raced (not just abandoned), so a late rejection stays handled.
+  let produced;
+  if (signal) {
+    const spawned = Promise.resolve().then(() => spawnImpl(plan, helpers));
+    produced = await Promise.race([
+      spawned,
+      new Promise((_, rejectPromise) => {
+        if (signal.aborted) rejectPromise(abortError());
+        else signal.addEventListener?.("abort", () => rejectPromise(abortError()), { once: true });
+      }),
+    ]).catch((error) => {
+      if (signal.aborted || error?.name === "AbortError") return { exitCode: 130, aborted: true };
+      throw error;
+    });
+  } else {
+    produced = await spawnImpl(plan, helpers);
+  }
 
   let exitCode = 0;
   const consume = async (value) => {
@@ -1390,7 +1444,10 @@ async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv }) {
       return;
     }
     if (typeof value[Symbol.asyncIterator] === "function") {
-      for await (const chunk of value) feed(chunk);
+      for await (const chunk of value) {
+        if (signal?.aborted) break;
+        feed(chunk);
+      }
       return;
     }
     if (Array.isArray(value)) {
@@ -1411,6 +1468,7 @@ async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv }) {
     plan,
     events,
     exitCode,
+    aborted: Boolean(signal?.aborted),
     ...(sessionEvent ? { sessionId: sessionEvent.sessionId } : {}),
   };
 }
@@ -1444,13 +1502,15 @@ function specFromMessage(message) {
  *             defaults to the real child-process spawner. Tests pass doubles.
  *   parentEnv environment to build the explicit child env from (default process.env)
  *   onEvent   called with every parsed event during run()/send()
+ *   signal    optional AbortSignal: aborting terminates the child process
+ *             tree (real spawner) and settles the run as aborted
  *
  * The adapter satisfies the AdapterRegistry contract via `send(message)`,
  * which maps a protocol-shaped payload (prompt/mode/model/workspace/…)
  * to a launch spec and runs it. `buildLaunch` and `parseLine` expose the
  * pure pieces without spawning.
  */
-export function createLaunchAdapter(runtime, { spawnFn, parentEnv = process.env, onEvent } = {}) {
+export function createLaunchAdapter(runtime, { spawnFn, parentEnv = process.env, onEvent, signal } = {}) {
   if (!RUNTIME_INFO[runtime]) {
     fail([`unsupported runtime: ${JSON.stringify(runtime ?? null)} (expected one of ${LAUNCH_RUNTIMES.join(", ")})`]);
   }
@@ -1479,10 +1539,11 @@ export function createLaunchAdapter(runtime, { spawnFn, parentEnv = process.env,
         spawnFn: options.spawnFn ?? spawnFn,
         onEvent: options.onEvent ?? onEvent,
         parentEnv: options.parentEnv ?? parentEnv,
+        signal: options.signal ?? signal,
       });
     },
-    async send(message) {
-      return adapter.run(specFromMessage(message));
+    async send(message, options = {}) {
+      return adapter.run(specFromMessage(message), options);
     },
   };
   return adapter;
