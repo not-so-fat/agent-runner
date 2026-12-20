@@ -1,0 +1,490 @@
+// Focused checks for authenticated remote (tailnet Mac) pulls (NOT-1288).
+//
+// Three deterministic cases, doubles and virtual time only, no live
+// service calls and no real sockets:
+//   (1) replay with another identity, a revoked node, the wrong
+//       server and missing listener config all fail closed — before
+//       any send/listen — and the worker client opens no inbound
+//       socket; node RPCs are fenced from submit/admin traffic.
+//   (2) a healthy labelled Mac gets only matching opt-in work:
+//       default and host:vps jobs stay on the VPS, a host:mac job
+//       without the remote flag fits nowhere remote.
+//   (3) lease renewal survives a reconnect (fresh client + pull
+//       node, same verified peer and credential) without a second
+//       claim of the running job.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+import { GOLDEN_VECTORS } from "../src/protocol.js";
+import { createJobDispatcher, JobError } from "../src/jobs.js";
+import { createPullNode } from "../src/leases.js";
+import {
+  TailnetError,
+  createTailnetDispatcher,
+  createTailnetNodeClient,
+  resolveTailnetConfig,
+  startTailnetListener,
+} from "../src/tailnet.js";
+
+const NOW = 1_700_000_000_000;
+const OWNER = { ownerId: "owner-a", sessionId: "s1" };
+const CLIENT = "client-deck-1";
+const ACCOUNT = "acct-deck-1";
+const PEER_MAC = "peer-mac-1";
+const PEER_OTHER = "peer-mac-2";
+const SERVER_ID = "dispatcher-vps-1";
+const BIND = "100.64.1.2:8443";
+const MCP_ENDPOINT = "https://mac-1.tailnet.example.test/mcp";
+const MAC_SNAPSHOT = {
+  os: "darwin/arm64",
+  freeCpu: 4,
+  freeRamMb: 8192,
+  freeSlots: 2,
+  load: 0.1,
+  cliLogin: "mac-user",
+  cliAccount: ACCOUNT,
+};
+
+function harness({ placement = false } = {}) {
+  let t = NOW;
+  let n = 0;
+  const dispatcher = createJobDispatcher({
+    now: () => t,
+    idGenerator: () => `id-${++n}`,
+    tailnet: { bind: BIND, serverId: SERVER_ID, allowRemote: true },
+    ...(placement ? { placement: { manualCaps: { [`${CLIENT}:${ACCOUNT}`]: 100 } } } : {}),
+  });
+  return {
+    dispatcher,
+    tick(ms = 1_000) { t += ms; return t; },
+    now: () => t,
+  };
+}
+
+// Verified-peer double: attests the two known tailnet peers and nobody
+// else (the production verifier attests the socket's Tailscale peer).
+const verifyPeer = (peer) => {
+  const id = peer?.peerId;
+  return id === PEER_MAC || id === PEER_OTHER ? { peerId: id } : null;
+};
+
+function makeJob(id, { weight = 1, constraints = {} } = {}) {
+  const job = structuredClone(GOLDEN_VECTORS.deckEditJob);
+  job.id = id;
+  job.idempotencyKey = `idem-${id}`;
+  job.owner = { kind: "deck", id: "owner-a" };
+  job.clientId = CLIENT;
+  job.accountId = ACCOUNT;
+  job.grantId = "grant-1";
+  job.weight = weight;
+  job.constraints = { capabilities: ["read", "write"], ...constraints };
+  job.createdAt = NOW;
+  return job;
+}
+
+const isJobCode = (code) => (error) => error instanceof JobError && error.code === code;
+const isTailnetCode = (code) => (error) => error instanceof TailnetError && error.code === code;
+const nodeEval = (evaluation, nodeId) => evaluation.nodes.find((n) => n.nodeId === nodeId);
+
+async function enrolMacDirect(d, { nodeId = "node-mac-1", peerId = PEER_MAC, token } = {}) {
+  const issued = token ?? await d.createEnrolmentToken({ nodeId, peerId });
+  return d.enrolNodeWithToken({
+    enrolmentToken: issued.enrolmentToken,
+    nodeId,
+    kind: "tailnet-mac",
+    peerId,
+    mcpEndpoint: MCP_ENDPOINT,
+    capabilities: ["read", "write"],
+    capacity: { totalWeight: 10, availableWeight: 10 },
+    labels: { host: "mac" },
+    ...MAC_SNAPSHOT,
+  });
+}
+
+async function enrolVpsDirect(d, nodeId = "node-vps-1") {
+  const token = await d.createEnrolmentToken({ nodeId });
+  return d.enrolNodeWithToken({
+    enrolmentToken: token.enrolmentToken,
+    nodeId,
+    kind: "local-vps",
+    capabilities: ["read", "write"],
+    capacity: { totalWeight: 10, availableWeight: 10 },
+    labels: { host: "vps" },
+    os: "linux/x64",
+    freeCpu: 8,
+    freeRamMb: 16384,
+    freeSlots: 3,
+    load: 0.1,
+    cliLogin: "runner",
+    cliAccount: ACCOUNT,
+  });
+}
+
+// In-memory duplex double: client send -> tailnet handler, recording sends.
+function tailnetStack(d, { peerId = PEER_MAC } = {}) {
+  const handler = createTailnetDispatcher({
+    dispatcher: d,
+    tailnet: { bind: BIND, serverId: SERVER_ID, allowRemote: true },
+    verifyPeer,
+  });
+  const sends = [];
+  const send = async (request) => {
+    sends.push(request);
+    return handler.handle(request);
+  };
+  const client = createTailnetNodeClient({
+    send,
+    peer: { peerId },
+    expectedServerId: SERVER_ID,
+    workerMcpEndpoint: MCP_ENDPOINT,
+    remoteOptIn: true,
+    nodeId: "node-mac-1",
+  });
+  return { handler, client, sends, send };
+}
+
+function macPullNode(client, enrolmentToken, { credential, snapshot } = {}) {
+  return createPullNode({
+    dispatcher: client,
+    nodeId: "node-mac-1",
+    credential,
+    enrolmentToken,
+    peerId: PEER_MAC,
+    mcpEndpoint: MCP_ENDPOINT,
+    enrol: {
+      kind: "tailnet-mac",
+      capabilities: ["read", "write"],
+      capacity: { totalWeight: 10, availableWeight: 10 },
+      labels: { host: "mac" },
+      ...MAC_SNAPSHOT,
+    },
+    snapshot: snapshot ?? (() => ({
+      capacity: { totalWeight: 10, availableWeight: 10 },
+      freeSlots: 2,
+      cliLogin: "mac-user",
+      cliAccount: ACCOUNT,
+    })),
+  });
+}
+
+test("replay, revoked node, wrong server and missing listener config fail closed; no worker socket opens", async () => {
+  const { dispatcher: d } = harness();
+  try {
+    const { handler, client, sends } = tailnetStack(d);
+
+    // Missing listener config fails before any listen factory runs.
+    assert.throws(
+      () => resolveTailnetConfig({ serverId: SERVER_ID, allowRemote: true }),
+      isTailnetCode("tailnet_not_configured"),
+    );
+    assert.throws(
+      () => resolveTailnetConfig({ bind: BIND, serverId: SERVER_ID }),
+      isTailnetCode("tailnet_not_configured"),
+    );
+    assert.throws(
+      () => resolveTailnetConfig({ bind: "0.0.0.0:8443", serverId: SERVER_ID, allowRemote: true }),
+      isTailnetCode("validation"),
+    );
+    assert.throws(() => createJobDispatcher({ tailnet: { bind: BIND } }), TailnetError);
+    assert.throws(
+      () => createTailnetDispatcher({ dispatcher: d, verifyPeer }),
+      isTailnetCode("tailnet_not_configured"),
+    );
+    const listenCalls = [];
+    const fakeListen = (cfg) => { listenCalls.push(cfg); return { close() {} }; };
+    assert.throws(
+      () => startTailnetListener({ handler, listen: fakeListen, serverId: SERVER_ID, allowRemote: true }),
+      isTailnetCode("tailnet_not_configured"),
+    );
+    assert.equal(listenCalls.length, 0);
+    const listener = startTailnetListener({
+      handler, listen: fakeListen, bind: BIND, serverId: SERVER_ID, allowRemote: true,
+    });
+    assert.equal(listenCalls.length, 1);
+    assert.equal(listenCalls[0].host, "100.64.1.2");
+    assert.equal(listenCalls[0].port, 8443);
+    assert.equal(listenCalls[0].serverId, SERVER_ID);
+    listener.close();
+
+    // Enrolment tokens bind the verified peer: a replay presenting the
+    // token from another identity is refused and does not consume it.
+    const token = await d.createEnrolmentToken({ nodeId: "node-mac-1", peerId: PEER_MAC });
+    await assert.rejects(
+      enrolMacDirect(d, { peerId: PEER_OTHER, token }),
+      isJobCode("enrolment_invalid"),
+    );
+    const enrolled = await enrolMacDirect(d, { token });
+    const credential = enrolled.credential;
+    assert.equal(typeof credential, "string");
+    assert.equal(enrolled.peerId, PEER_MAC);
+    assert.equal(enrolled.peerBound, true);
+    assert.equal(enrolled.mcpEndpoint, MCP_ENDPOINT);
+    assert.ok(!JSON.stringify(await d.getNode({ nodeId: "node-mac-1" })).includes(credential));
+    // The token is single-use even for the bound peer.
+    await assert.rejects(enrolMacDirect(d, { token }), isJobCode("enrolment_reused"));
+    // A tailnet enrolment without a worker MCP endpoint fails closed.
+    const tokenNoMcp = await d.createEnrolmentToken({ nodeId: "node-mac-2", peerId: PEER_MAC });
+    await assert.rejects(
+      d.enrolNodeWithToken({
+        enrolmentToken: tokenNoMcp.enrolmentToken, nodeId: "node-mac-2", kind: "tailnet-mac",
+        peerId: PEER_MAC, capabilities: ["read"], capacity: { totalWeight: 1, availableWeight: 1 },
+        labels: { host: "mac" },
+      }),
+      isJobCode("validation"),
+    );
+
+    await d.submit({
+      principal: OWNER,
+      job: makeJob("job-tailnet-1", { constraints: { remote: true, labels: { host: "mac" } } }),
+    });
+
+    // Replay with the right credential from another verified identity —
+    // and from an unverified peer — fails before any state changes.
+    const heartbeatAt = (await d.getNode({ nodeId: "node-mac-1" })).heartbeatAt;
+    await assert.rejects(
+      handler.handle({
+        rpc: "node.heartbeat", peer: { peerId: PEER_OTHER }, serverId: SERVER_ID,
+        nodeId: "node-mac-1", credential, payload: {},
+      }),
+      isJobCode("unauthorized"),
+    );
+    await assert.rejects(
+      handler.handle({
+        rpc: "node.heartbeat", peer: { peerId: "peer-attacker" }, serverId: SERVER_ID,
+        nodeId: "node-mac-1", credential, payload: {},
+      }),
+      isTailnetCode("unauthorized"),
+    );
+    await assert.rejects(
+      handler.handle({
+        rpc: "node.claim", peer: { peerId: PEER_MAC }, serverId: SERVER_ID,
+        nodeId: "node-mac-1", payload: {},
+      }),
+      isJobCode("unauthorized"),
+    );
+    // Wrong server identity is refused at the handler before dispatch.
+    await assert.rejects(
+      handler.handle({
+        rpc: "node.heartbeat", peer: { peerId: PEER_MAC }, serverId: "dispatcher-evil",
+        nodeId: "node-mac-1", credential, payload: {},
+      }),
+      isTailnetCode("wrong_server"),
+    );
+    assert.equal((await d.getNode({ nodeId: "node-mac-1" })).heartbeatAt, heartbeatAt);
+
+    // The bound peer claims normally through the outbound-only client,
+    // which exposes no listener of its own.
+    assert.equal(client.listen, undefined);
+    const claimed = await client.claimNext({ nodeId: "node-mac-1", credential });
+    assert.equal(claimed.jobId, "job-tailnet-1");
+    assert.equal(claimed.nodeId, "node-mac-1");
+
+    // Wrong server at the client: the response is discarded wholesale,
+    // so its credential is never adopted and nothing is enrolled.
+    const rogueClient = createTailnetNodeClient({
+      send: async () => ({ ok: true, serverId: "dispatcher-evil", result: { credential: "leaked" } }),
+      peer: { peerId: PEER_MAC },
+      expectedServerId: SERVER_ID,
+      workerMcpEndpoint: MCP_ENDPOINT,
+      remoteOptIn: true,
+      nodeId: "node-mac-9",
+    });
+    const token9 = await d.createEnrolmentToken({ nodeId: "node-mac-9", peerId: PEER_MAC });
+    await assert.rejects(
+      rogueClient.enrolNodeWithToken({
+        enrolmentToken: token9.enrolmentToken, nodeId: "node-mac-9", kind: "tailnet-mac",
+        capabilities: ["read"], capacity: { totalWeight: 1, availableWeight: 1 },
+      }),
+      isTailnetCode("wrong_server"),
+    );
+    await assert.rejects(d.getNode({ nodeId: "node-mac-9" }), isJobCode("not_found"));
+
+    // Client-side opt-in/MCP gates fire before anything is sent.
+    let gateSends = 0;
+    const countingSend = async () => { gateSends += 1; return { ok: true, serverId: SERVER_ID, result: null }; };
+    const noMcpClient = createTailnetNodeClient({
+      send: countingSend, peer: { peerId: PEER_MAC }, expectedServerId: SERVER_ID,
+      remoteOptIn: true, nodeId: "node-mac-1",
+    });
+    await assert.rejects(
+      noMcpClient.claimNext({ nodeId: "node-mac-1", credential }),
+      isTailnetCode("mcp_not_configured"),
+    );
+    const noOptInClient = createTailnetNodeClient({
+      send: countingSend, peer: { peerId: PEER_MAC }, expectedServerId: SERVER_ID,
+      workerMcpEndpoint: MCP_ENDPOINT, remoteOptIn: false, nodeId: "node-mac-1",
+    });
+    await assert.rejects(
+      noOptInClient.claimNext({ nodeId: "node-mac-1", credential }),
+      isTailnetCode("remote_not_opted_in"),
+    );
+    assert.equal(gateSends, 0);
+
+    // Node RPCs are fenced from submit/admin traffic on this transport.
+    for (const rpc of ["job.submit", "enrolment.issue", "node.remove", "fleet.snapshot"]) {
+      await assert.rejects(
+        handler.handle({ rpc, peer: { peerId: PEER_MAC }, serverId: SERVER_ID, payload: {} }),
+        isTailnetCode("forbidden"),
+      );
+    }
+    assert.equal((await d.list({ principal: OWNER })).length, 1);
+    assert.ok(sends.length > 0);
+
+    // Revocation: removal revokes credential + peer binding together;
+    // later RPCs fail even with the formerly bound identity.
+    const removed = await d.removeNode({ nodeId: "node-mac-1", credential, peerId: PEER_MAC });
+    assert.equal(removed.state, "removed");
+    assert.deepEqual(removed.lostJobIds, ["job-tailnet-1"]);
+    await assert.rejects(
+      handler.handle({
+        rpc: "node.heartbeat", peer: { peerId: PEER_MAC }, serverId: SERVER_ID,
+        nodeId: "node-mac-1", credential, payload: {},
+      }),
+      isJobCode("unauthorized"),
+    );
+    await assert.rejects(
+      client.claimNext({ nodeId: "node-mac-1", credential }),
+      isJobCode("unauthorized"),
+    );
+  } finally {
+    d.close();
+  }
+});
+
+test("a healthy labelled Mac gets only matching opt-in work; default and host:vps stay on the VPS", async () => {
+  const { dispatcher: d } = harness({ placement: true });
+  try {
+    const vps = await enrolVpsDirect(d);
+    const { client } = tailnetStack(d);
+    const macToken = await d.createEnrolmentToken({ nodeId: "node-mac-1", peerId: PEER_MAC });
+    const macPull = macPullNode(client, macToken.enrolmentToken);
+    await macPull.enrol();
+    assert.equal(macPull.credential !== undefined, true);
+    const vpsPull = createPullNode({ dispatcher: d, nodeId: "node-vps-1", credential: vps.credential });
+
+    const jobDefault = makeJob("job-default-1");
+    const jobVps = makeJob("job-vps-1", { constraints: { labels: { host: "vps" } } });
+    const jobMac = makeJob("job-mac-1", { constraints: { remote: true, labels: { host: "mac" } } });
+    const jobMacNoOpt = makeJob("job-mac-noopt-1", { constraints: { labels: { host: "mac" } } });
+    for (const job of [jobDefault, jobVps, jobMac, jobMacNoOpt]) {
+      await d.submit({ principal: OWNER, job });
+    }
+
+    // Boundary: placement chooses by explicit opt-in + labels.
+    const evalDefault = await d.capacity({ job: jobDefault });
+    assert.equal(evalDefault.remote, false);
+    assert.equal(evalDefault.chosenNodeId, "node-vps-1");
+    assert.ok(nodeEval(evalDefault, "node-mac-1").reasons.includes("remote_not_opted_in"));
+    assert.ok(nodeEval(evalDefault, "node-mac-1").reasons.includes("label_mismatch"));
+
+    const evalVps = await d.capacity({ job: jobVps });
+    assert.equal(evalVps.chosenNodeId, "node-vps-1");
+    assert.equal(nodeEval(evalVps, "node-mac-1").eligible, false);
+
+    const evalMac = await d.capacity({ job: jobMac });
+    assert.equal(evalMac.remote, true);
+    assert.equal(evalMac.chosenNodeId, "node-mac-1");
+    assert.ok(nodeEval(evalMac, "node-vps-1").reasons.includes("label_mismatch"));
+
+    const evalNoOpt = await d.capacity({ job: jobMacNoOpt });
+    assert.equal(evalNoOpt.admissible, false);
+    assert.ok(nodeEval(evalNoOpt, "node-mac-1").reasons.includes("remote_not_opted_in"));
+
+    // Claims through the real pull paths obey the same boundary.
+    const macClaim = await macPull.claimNext();
+    assert.equal(macClaim.jobId, "job-mac-1");
+    assert.equal(await macPull.claimNext(), null);
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-mac-noopt-1" })).status, "queued");
+
+    assert.equal((await vpsPull.claimNext()).jobId, "job-default-1");
+    assert.equal((await vpsPull.claimNext()).jobId, "job-vps-1");
+    assert.equal(await vpsPull.claimNext(), null);
+
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-mac-1" })).currentNodeId, "node-mac-1");
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-default-1" })).currentNodeId, "node-vps-1");
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-vps-1" })).currentNodeId, "node-vps-1");
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-mac-noopt-1" })).status, "queued");
+  } finally {
+    d.close();
+  }
+});
+
+test("lease renewal survives reconnect without a second claim", async () => {
+  const { dispatcher: d, tick } = harness({ placement: true });
+  try {
+    const { client, send } = tailnetStack(d);
+    const macToken = await d.createEnrolmentToken({ nodeId: "node-mac-1", peerId: PEER_MAC });
+    const pull1 = macPullNode(client, macToken.enrolmentToken);
+    await pull1.enrol();
+    const credential = pull1.credential;
+    assert.equal(typeof credential, "string");
+
+    await d.submit({
+      principal: OWNER,
+      job: makeJob("job-mac-live-1", { constraints: { remote: true, labels: { host: "mac" } } }),
+    });
+    await d.submit({
+      principal: OWNER,
+      job: makeJob("job-mac-live-2", { constraints: { remote: true, labels: { host: "mac" } } }),
+    });
+
+    const claimed = await pull1.claimNext();
+    assert.equal(claimed.jobId, "job-mac-live-1");
+    const eventsBefore = (await d.readEvents({ principal: OWNER, jobId: "job-mac-live-1" })).events.length;
+
+    // Reconnect: a fresh client + pull node presenting the same verified
+    // peer and credential renews the running job's lease in place.
+    tick(15_000);
+    const reconnectClient = createTailnetNodeClient({
+      send, peer: { peerId: PEER_MAC }, expectedServerId: SERVER_ID,
+      workerMcpEndpoint: MCP_ENDPOINT, remoteOptIn: true, nodeId: "node-mac-1",
+    });
+    const pull2 = macPullNode(reconnectClient, undefined, {
+      credential,
+      snapshot: () => ({
+        capacity: { totalWeight: 10, availableWeight: 9 },
+        freeSlots: 1,
+        cliLogin: "mac-user",
+        cliAccount: ACCOUNT,
+        runningJobIds: ["job-mac-live-1"],
+      }),
+    });
+    const beaten = await pull2.heartbeatNow();
+    assert.deepEqual(beaten.renewedJobIds, ["job-mac-live-1"]);
+    const held = await d.status({ principal: OWNER, jobId: "job-mac-live-1" });
+    assert.equal(held.leaseExpiresAt, claimed.lease.expiresAt + 15_000);
+    assert.equal(held.attemptId, claimed.attemptId);
+    assert.equal(held.fencingToken, claimed.fencingToken);
+    assert.equal(held.status, "running");
+    // Renewal is not a claim: no new event for the running job.
+    assert.equal(
+      (await d.readEvents({ principal: OWNER, jobId: "job-mac-live-1" })).events.length,
+      eventsBefore,
+    );
+
+    // A reconnect presenting another peer cannot renew the lease.
+    tick(15_000);
+    const wrongClient = createTailnetNodeClient({
+      send, peer: { peerId: PEER_OTHER }, expectedServerId: SERVER_ID,
+      workerMcpEndpoint: MCP_ENDPOINT, remoteOptIn: true, nodeId: "node-mac-1",
+    });
+    const wrongPull = macPullNode(wrongClient, undefined, {
+      credential,
+      snapshot: () => ({ runningJobIds: ["job-mac-live-1"] }),
+    });
+    await assert.rejects(wrongPull.heartbeatNow(), isJobCode("unauthorized"));
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-mac-live-1" })).leaseExpiresAt, held.leaseExpiresAt);
+
+    // The reconnected pull's next claim is the next job — never a
+    // second claim of the still-running first job.
+    const second = await pull2.claimNext();
+    assert.equal(second.jobId, "job-mac-live-2");
+    const firstAfter = await d.status({ principal: OWNER, jobId: "job-mac-live-1" });
+    assert.equal(firstAfter.status, "running");
+    assert.equal(firstAfter.attemptId, claimed.attemptId);
+    assert.equal(firstAfter.fencingToken, claimed.fencingToken);
+  } finally {
+    d.close();
+  }
+});

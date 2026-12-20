@@ -25,6 +25,7 @@ requires SQLite).
 | `@not-so-fat/agent-runner/linux-budget` | Per-job and aggregate Linux worker budgets: reservation ledger, systemd slice/unit properties, fail-closed transient-unit launcher over an injected runner. |
 | `@not-so-fat/agent-runner/placement` | Weighted placement: `capacity(client, account, weight, labels)`, account quota (manual caps until probes land), atomic reservation, leader/Dealer-slot preference, and Deck grant admission/renewal/revoke over an injected grant client. |
 | `@not-so-fat/agent-runner/fleet` | Fleet snapshot projection (healthy/drained nodes, running jobs, queue reasons, per-account quota counted once) and the deduplicated health-event log (`node_lost` / `login_expired` / `account_capped`) with cursor replay. |
+| `@not-so-fat/agent-runner/tailnet` | Authenticated tailnet transport for remote Mac pull nodes: explicit dispatcher bind, verified-peer-bound enrolment/credentials, server authentication, the node-RPC fence, and the outbound-only worker client. |
 
 The package also installs an `agent-runner` binary:
 
@@ -60,7 +61,9 @@ accepted, any other major fails validation):
   lease fence (`fencingToken`) a claim is bound to; stale fences fail.
   Enrol/heartbeat also carry optional pull-node snapshot fields — `os`,
   `labels`, `freeCpu`, `freeRamMb`, `freeSlots`, `load`, `cliLogin`,
-  `cliAccount` — and `kind`, where only `local-vps` is supported initially.
+  `cliAccount` — and `kind` (`local-vps` by default; `tailnet-mac` for
+  remote Mac pull nodes, admitted only through the authenticated
+  tailnet transport and only for explicitly remote-opted-in work).
 - **Events** — sequenced log/artifact/status/terminal events per job with
   cursor encoding and replay (`createCursor`, `replayEvents`). Statuses are
   `queued` (reason required), `running`, `completed`, `failed`, `canceled`
@@ -429,6 +432,41 @@ after cleanup; cancel terminates the launch, releases the unit, and
 leaves no grant file; drain holds new work while the current run
 finishes in isolated scratch.
 
+## Remote tailnet pulls
+
+Remote Mac pull nodes (`kind: "tailnet-mac"`) run over the authenticated
+tailnet transport (`src/tailnet.js`) and stay opt-in at every layer.
+The dispatcher bind is explicit: the dispatcher is constructed with
+`tailnet: { bind, serverId, allowRemote: true }` (a concrete,
+non-wildcard `host:port`; partial config fails construction before any
+socket), and `startTailnetListener` hands that resolved bind to an
+injected `listen` factory that owns the real socket. Enrolment tokens
+may bind the expected verified Tailscale peer identity
+(`createEnrolmentToken({ peerId })`); a Mac enrolment must present that
+peer plus a configured worker MCP endpoint, and both are stored on the
+node row. Every later call (heartbeat, claim, fenced log/artifact/
+complete, drain) must present the same verified peer — a credential
+replayed from another identity fails `unauthorized`, and `removeNode`
+revokes credential and peer binding together. The worker client
+(`createTailnetNodeClient`, usable directly as the `PullNode`
+dispatcher) is outbound-only: it opens no inbound socket, requires
+explicit `remoteOptIn` plus a worker MCP endpoint before it will enrol
+or claim, authenticates the dispatcher `serverId` in every response
+(a wrong server's enrolment credential is discarded, never adopted),
+and talks only to the fenced node-RPC allowlist — submit, enrolment
+issuance, node removal and fleet traffic are refused on this transport
+before dispatch. Placement completes the boundary: a `tailnet-mac`
+node fits only work with `constraints.remote`/`allowRemote` whose
+labels match (e.g. `host:mac`), so default and `host:vps` work stays
+on the VPS and lease renewal after a reconnect (same peer, same
+credential) extends the running job's lease without a second claim.
+
+Focused evidence: `node --test test/tailnet.test.mjs` (three
+deterministic cases on doubles and virtual time, no live sockets) —
+replay/revoked/wrong-server/missing-config fail-closed with no worker
+listener; the labelled-Mac placement boundary; and reconnect lease
+renewal without a second claim.
+
 ## Fleet snapshots and health events
 
 `JobDispatcher.fleetSnapshot()` projects the enrolled nodes (healthy,
@@ -485,6 +523,7 @@ node --test test/callback.test.mjs      # durable callbacks / owner transfer che
 node --test test/placement.test.mjs     # weighted placement / quota / Deck-grant checks
 node --test test/node.test.mjs          # local pull worker claim→cleanup checks
 node --test test/fleet.test.mjs         # fleet snapshot / health-event checks
+node --test test/tailnet.test.mjs       # remote tailnet pull authentication checks
 ```
 
 ## Pack and install locally (offline)
