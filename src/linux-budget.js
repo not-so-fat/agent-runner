@@ -17,9 +17,15 @@
 // properties, or the transient unit fails to start, the reservation is
 // rolled back and no bare process is ever started as a fallback.
 //
-// This module performs no I/O of its own. All process execution goes through
-// an injected async `runner(argv)` returning `{ code, stdout, stderr }`, so
-// tests run on doubles with no live systemd.
+// The launcher performs no I/O of its own. All process execution goes
+// through an injected async `runner(argv, { onStdout, onStderr })`
+// returning `{ code, stdout, stderr }`, so tests run on doubles with no
+// live systemd. `createSpawnRunner` is the production runner: it spawns
+// the argv (never a shell string) and, when stream callbacks are
+// supplied, delivers stdout/stderr chunks incrementally as they arrive
+// instead of buffering until exit.
+
+import { spawn as defaultSpawn } from "node:child_process";
 
 export const WORKERS_SLICE = "agent-deck-workers.slice";
 export const UNIT_MEMORY_BYTES = 1024 ** 3;
@@ -551,8 +557,8 @@ export function createLinuxBudget(config) {
 
 // -- transient unit launcher -------------------------------------------------
 
-async function runOnce(runner, argv) {
-  const outcome = await runner([...argv]);
+async function runOnce(runner, argv, callbacks) {
+  const outcome = await runner([...argv], callbacks);
   if (!isObject(outcome)) {
     throw new TypeError("runner must return an object like { code, stdout, stderr }");
   }
@@ -565,6 +571,71 @@ async function runOnce(runner, argv) {
     code: outcome.code,
     stdout: String(outcome.stdout ?? ""),
     stderr: String(outcome.stderr ?? ""),
+  };
+}
+
+/**
+ * Production runner for the launcher: spawn the argv (never a shell
+ * string) and resolve with `{ code, stdout, stderr }` when the child
+ * closes, like the doubles in tests. With `onStdout`/`onStderr`
+ * callbacks, each chunk is delivered incrementally as it arrives — a
+ * long contained run streams its events while it runs instead of
+ * buffering until `systemd-run --wait` exits (and there is no fixed
+ * output-buffer ceiling to overflow) — and that stream is not retained
+ * in the settled result. Without a callback for a stream, its output
+ * is accumulated into the result as before. A spawn failure (missing
+ * binary, …) resolves as a nonzero code with the error text, so
+ * preflight fails closed rather than throwing past the launcher's
+ * fail-closed handling. The `spawn` option is the injectable seam
+ * (tests can substitute a double spawner); it defaults to the real
+ * child-process spawn.
+ */
+export function createSpawnRunner({ spawn = defaultSpawn } = {}) {
+  if (typeof spawn !== "function") {
+    throw new TypeError("createSpawnRunner requires a spawn function");
+  }
+  return function spawnRunner(argv, callbacks = {}) {
+    const { onStdout = null, onStderr = null } = callbacks ?? {};
+    return new Promise((resolvePromise) => {
+      let child;
+      try {
+        child = spawn(argv[0], argv.slice(1), { stdio: ["ignore", "pipe", "pipe"] });
+      } catch (error) {
+        resolvePromise({ code: 1, stdout: "", stderr: String(error?.message ?? error) });
+        return;
+      }
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      const settle = (value) => {
+        if (settled) return;
+        settled = true;
+        resolvePromise(value);
+      };
+      child.stdout?.on("data", (chunk) => {
+        const text = String(chunk);
+        if (typeof onStdout === "function") onStdout(text);
+        else stdout += text;
+      });
+      child.stderr?.on("data", (chunk) => {
+        const text = String(chunk);
+        if (typeof onStderr === "function") onStderr(text);
+        else stderr += text;
+      });
+      child.on("error", (error) => {
+        const text = String(error?.message ?? error);
+        if (typeof onStderr === "function") onStderr(text);
+        else stderr += text;
+        settle({
+          code: Number.isInteger(error?.code) ? error.code : 1,
+          stdout,
+          stderr: typeof onStderr === "function" ? "" : stderr,
+        });
+      });
+      child.on("close", (code) => {
+        settle({ code: Number.isInteger(code) ? code : 1, stdout, stderr });
+      });
+    });
   };
 }
 
@@ -677,12 +748,20 @@ export class LinuxUnitLauncher {
    * skipped (the transient unit is already gone by then); `stop()` on an
    * already-finished unit just frees the reservation, while `stop()`
    * during the run stops the unit and `done` settles as it exits.
+   * `cwd` is accepted as an alias for `workingDirectory` (the adapter
+   * plan's spawn cwd) so a contained launch can never silently drop the
+   * working directory by naming it differently; `workingDirectory`
+   * wins when both are given. Optional `onStdout`/`onStderr` callbacks
+   * are forwarded to the runner, so a streaming runner delivers the
+   * unit's output incrementally during the run instead of only in the
+   * settled `done` result.
    */
-  async launch({ jobId, weight, command, wait = false, env = null, workingDirectory = null } = {}) {
+  async launch({ jobId, weight, command, wait = false, env = null, workingDirectory = null, cwd = null, onStdout = null, onStderr = null } = {}) {
     const properties = workerUnitProperties({ budget: this.#budget, jobId, weight });
     const argv = systemdRunArgv({
       unitName: properties.Unit, properties, command,
-      wait: Boolean(wait), pipe: Boolean(wait), env, workingDirectory,
+      wait: Boolean(wait), pipe: Boolean(wait), env,
+      workingDirectory: workingDirectory ?? cwd,
     });
     const reservation = this.#budget.reserve({ jobId, weight });
     // True only once `systemd-run` has succeeded and the unit is running.
@@ -703,7 +782,7 @@ export class LinuxUnitLauncher {
         // stop it first, and only release once it is down (else retain
         // the handle and reject `done` with it attached).
         let handle;
-        const done = runOnce(this.#runner, argv).then(
+        const done = runOnce(this.#runner, argv, { onStdout, onStderr }).then(
           (outcome) => {
             if (this.#handles.has(jobId)) this.#finished.add(jobId);
             return Object.freeze({

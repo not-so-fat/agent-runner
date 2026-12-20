@@ -622,10 +622,22 @@ export class LocalWorker {
       // never to a second, bare launch. Abort stops the unit but still
       // awaits `done`, so cleanup only starts after the tree is down.
       const spawnViaLauncher = async (plan, helpers) => {
+        // `workingDirectory` is the launcher's name for the unit's
+        // WorkingDirectory property (its `cwd` alias is accepted too);
+        // passing only the plan's `cwd` naming would be silently
+        // dropped by a launcher that reads `workingDirectory`, leaving
+        // relative result writes outside the authorized workspace.
+        // Stream callbacks feed the adapter parser incrementally while
+        // the contained process runs, so sequenced dispatcher events
+        // land during execution — not only when `done` settles.
+        let streamedStdout = false;
+        let streamedStderr = false;
         handle = await this.#launcher.launch({
           jobId, weight,
-          command: plan.argv, plan, cwd: plan.cwd, env: plan.env,
+          command: plan.argv, plan, cwd: plan.cwd, workingDirectory: plan.cwd, env: plan.env,
           wait: true, signal: controller.signal, helpers,
+          onStdout: (chunk) => { streamedStdout = true; helpers.push?.(chunk); },
+          onStderr: (chunk) => { streamedStderr = true; helpers.push?.(chunk, { stream: "stderr" }); },
         });
         reservation = handle?.reservation ?? reservation;
         outcome.reservation = reservation;
@@ -645,11 +657,17 @@ export class LocalWorker {
         else controller.signal.addEventListener?.("abort", onAbortStop, { once: true });
         try {
           const res = await donePromise;
-          if (typeof res?.stderr === "string" && res.stderr) {
+          // A stream that was already delivered incrementally must not
+          // be fed again from the settled result (duplicate events);
+          // a buffered launcher that never streamed still feeds its
+          // settled stdout/stderr here, after `done`, as before.
+          if (!streamedStderr && typeof res?.stderr === "string" && res.stderr) {
             helpers.push?.(res.stderr, { stream: "stderr" });
           }
-          const lines = res?.lines
-            ?? (typeof res?.stdout === "string" && res.stdout ? [res.stdout] : undefined);
+          const lines = streamedStdout
+            ? undefined
+            : res?.lines
+              ?? (typeof res?.stdout === "string" && res.stdout ? [res.stdout] : undefined);
           return {
             exitCode: Number.isInteger(res?.exitCode) ? res.exitCode : 1,
             ...(lines !== undefined ? { lines } : {}),

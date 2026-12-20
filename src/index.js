@@ -179,4 +179,5 @@ export {
   createLinuxBudget,
   LinuxUnitLauncher,
   createLinuxUnitLauncher,
+  createSpawnRunner,
 } from "./linux-budget.js";

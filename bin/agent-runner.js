@@ -10,7 +10,6 @@
 // authentication comes from AGENT_RUNNER_GRANT_REFERENCE /
 // AGENT_RUNNER_OWNER_ID (or --owner) and is never printed.
 
-import { execFile } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { GOLDEN_VECTORS, PROTOCOL_ID, PROTOCOL_VERSION } from "../src/protocol.js";
@@ -21,7 +20,7 @@ import { createJobDispatcher } from "../src/jobs.js";
 import { createPullNode } from "../src/leases.js";
 import { createLocalWorker } from "../src/node.js";
 import { createLaunchAdapter } from "../src/adapters.js";
-import { createLinuxBudget, createLinuxUnitLauncher } from "../src/linux-budget.js";
+import { createLinuxBudget, createLinuxUnitLauncher, createSpawnRunner } from "../src/linux-budget.js";
 
 const FIXTURE_NOW = 1_700_000_000_000;
 
@@ -78,6 +77,7 @@ Submit options:
   --runtime <runtime>           Launch runtime for node run-one (default claude)
   --workspace <path>            Authorized workspace for node run-one (default cwd)
   --credential <ref>            Node credential (env AGENT_RUNNER_NODE_CREDENTIAL)
+  --systemd-runner <path>       Test seam: executable substituted for systemctl/systemd-run
 
 Owner credential: AGENT_RUNNER_GRANT_REFERENCE selects the grant reference
 for fixture authentication. It is never printed.`;
@@ -92,7 +92,7 @@ class CliError extends Error {
 function parseArgs(argv) {
   const positionals = [];
   const flags = {};
-  const valueFlags = new Set(["--cursor", "--job", "--wake-target", "--owner", "--node", "--to", "--expected-owner", "--db", "--runtime", "--workspace", "--credential"]);
+  const valueFlags = new Set(["--cursor", "--job", "--wake-target", "--owner", "--node", "--to", "--expected-owner", "--db", "--runtime", "--workspace", "--credential", "--systemd-runner"]);
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (valueFlags.has(arg)) {
@@ -183,17 +183,23 @@ function fixtureFakeCli(plan) {
   };
 }
 
-// Production runner for the unit launcher: execFile argv (never a shell
-// string), resolving the child's exit code/stdout/stderr like the injected
-// runners in tests. A missing/failing binary resolves as a nonzero code
-// with its error text, so preflight fails closed.
-function systemdRunner(argv) {
-  return new Promise((resolvePromise) => {
-    execFile(argv[0], argv.slice(1), { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
-      const code = error ? (Number.isInteger(error.code) ? error.code : 1) : 0;
-      resolvePromise({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
-    });
-  });
+// Production runner for the unit launcher: the streaming spawn runner
+// (argv spawned directly, never a shell string; stdout/stderr delivered
+// incrementally through the callbacks the launcher forwards, while the
+// returned promise still settles with the exit code for cleanup
+// ordering). A missing/failing binary resolves as a nonzero code with
+// its error text, so preflight fails closed. `--systemd-runner <path>`
+// is the injectable test seam: that executable is substituted for
+// systemctl/systemd-run, so deterministic tests can drive the exact
+// production wiring against a double instead of the host's systemd.
+function createSystemdRunner(overrideCommand = null) {
+  const spawnRunner = createSpawnRunner();
+  return (argv, callbacks) => {
+    const command = overrideCommand && (argv[0] === "systemd-run" || argv[0] === "systemctl")
+      ? overrideCommand
+      : argv[0];
+    return spawnRunner([command, ...argv.slice(1)], callbacks);
+  };
 }
 
 async function runNodeCommand(rest, flags) {
@@ -222,7 +228,7 @@ async function runNodeCommand(rest, flags) {
     const dispatcher = createJobDispatcher({ path: flags.db });
     try {
       const budget = createLinuxBudget();
-      const launcher = createLinuxUnitLauncher({ budget, runner: systemdRunner });
+      const launcher = createLinuxUnitLauncher({ budget, runner: createSystemdRunner(flags["systemd-runner"] ?? null) });
       const pull = createPullNode({
         dispatcher,
         nodeId,
