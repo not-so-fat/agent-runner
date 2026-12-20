@@ -80,6 +80,16 @@ export {
   AdapterRegistry,
   createAdapterRegistry,
   createMemoryAdapter,
+  LAUNCH_RUNTIMES,
+  SANDBOX_MODES,
+  LaunchAdapterError,
+  buildChildEnv,
+  redactSecrets,
+  validateLaunchSpec,
+  buildLaunchPlan,
+  parseRuntimeLine,
+  createEventParser,
+  createLaunchAdapter,
 } from "./adapters.js";
 export { Client, createClient } from "./client.js";
 export {
