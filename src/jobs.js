@@ -60,8 +60,26 @@
 // revokes the credential so later heartbeat/claim calls fail. Issuing an
 // enrolment token requires an authenticated principal at the `handle`
 // route (the direct method is a trusted in-process operation that
-// validates a supplied principal when one is given). Only local VPS
-// pull nodes are supported initially.
+// validates a supplied principal when one is given).
+//
+// Remote tailnet Mac pull nodes (`kind: "tailnet-mac"`, see
+// src/tailnet.js) are opt-in: they enrol and claim only when the
+// dispatcher was constructed with an explicit `tailnet` bind config
+// (`{ bind, serverId, allowRemote: true }` — partial config fails
+// construction closed, before any socket). Enrolment tokens may bind
+// an expected verified Tailscale peer identity, and a `tailnet-mac`
+// enrolment must present a peer-bound token (an unbound token is
+// refused for remote enrolment; local enrolment retains unbound
+// tokens) plus that peer and a configured worker MCP endpoint, both
+// stored on the node row. Remote claims enforce explicit opt-in and
+// label matching on both the placed and the legacy claim paths, so a
+// Mac takes only matching opt-in work even without Placement. Every
+// later credential call (heartbeat, claim, fenced writes, drain) must
+// present the same
+// verified peer (`peerId`) as the enrolment — a replay from another
+// identity fails `unauthorized` even with the right credential, and
+// `removeNode` revokes credential and peer binding together. Local
+// VPS nodes keep the legacy credential-only behaviour unchanged.
 //
 // Weighted placement (src/placement.js) is opt-in — pass a `Placement`
 // instance or placement config as `placement`, manual account caps as
@@ -86,6 +104,7 @@ import {
   CONTRACT_VERSION,
   DEFAULT_NODE_KIND,
   NODE_KINDS,
+  TAILNET_NODE_KIND,
   TERMINAL_JOB_STATUSES,
   createArtifactEvent,
   createClaim,
@@ -102,11 +121,14 @@ import {
 } from "./protocol.js";
 import { computeCallbackBackoffMs, invokeCallbackHook } from "./callback.js";
 import {
+  DEFAULT_PLACEMENT_LABELS,
   DeckGrantManager,
   Placement,
   isDealerWork,
+  isRemoteOptInJob,
   normalizePlacementQuery,
 } from "./placement.js";
+import { resolveTailnetConfig } from "./tailnet.js";
 import {
   buildFleetSnapshot as projectFleetSnapshot,
   createFleetCursor,
@@ -139,6 +161,10 @@ const UNASSIGNED_NODE = "unassigned";
 
 function fail(code, message) {
   throw new JobError(code, message);
+}
+
+function isPlainLabelObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 /**
@@ -254,7 +280,9 @@ CREATE TABLE IF NOT EXISTS nodes (
   free_slots INTEGER,
   load REAL,
   cli_login TEXT,
-  cli_account TEXT
+  cli_account TEXT,
+  peer_id TEXT,
+  mcp_endpoint TEXT
 );
 CREATE TABLE IF NOT EXISTS enrolment_tokens (
   token_hash TEXT PRIMARY KEY,
@@ -262,7 +290,8 @@ CREATE TABLE IF NOT EXISTS enrolment_tokens (
   node_id TEXT NOT NULL,
   expires_at INTEGER NOT NULL,
   used_at INTEGER,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  peer_id TEXT
 );
 CREATE TABLE IF NOT EXISTS fleet_health_events (
   seq INTEGER PRIMARY KEY,
@@ -322,6 +351,7 @@ export class JobDispatcher {
   #closed = false;
   #placement = null;
   #grantManager = null;
+  #tailnet = null;
 
   constructor({
     path = ":memory:",
@@ -345,6 +375,7 @@ export class JobDispatcher {
     grantRetryMaxMs,
     revokeStore,
     grantManager: suppliedGrantManager = null,
+    tailnet = null,
   } = {}) {
     if (typeof now !== "function") throw new TypeError("now must be a function");
     if (!Number.isFinite(leaseMs) || leaseMs <= 0) throw new TypeError("leaseMs must be a positive finite number");
@@ -363,6 +394,14 @@ export class JobDispatcher {
     if (!Number.isFinite(callbackTimeoutMs) || callbackTimeoutMs < 0) {
       throw new TypeError("callbackTimeoutMs must be a finite number >= 0");
     }
+    // Remote tailnet access is explicit opt-in: a supplied `tailnet`
+    // config must resolve fully (bind + serverId + allowRemote) or
+    // construction fails here, before the database — let alone any
+    // socket — is touched. Absent config simply keeps remote kinds
+    // refused; local VPS behaviour is unchanged.
+    this.#tailnet = tailnet === null || tailnet === undefined
+      ? null
+      : resolveTailnetConfig(tailnet);
     this.#now = now;
     this.#idGenerator = idGenerator;
     this.#leaseMs = leaseMs;
@@ -452,6 +491,9 @@ export class JobDispatcher {
 
   /** The Deck grant manager, or null when no grant client is configured. */
   get grantManager() { return this.#grantManager ?? this.#placement?.grantManager ?? null; }
+
+  /** Resolved tailnet listener config, or null when remote access is off. */
+  get tailnet() { return this.#tailnet; }
 
   // SQLite-backed pending-revoke store for the DeckGrantManager: a revoke
   // that met a Deck outage is retried after a restart on the same file.
@@ -563,6 +605,8 @@ export class JobDispatcher {
       ["load", "REAL"],
       ["cli_login", "TEXT"],
       ["cli_account", "TEXT"],
+      ["peer_id", "TEXT"],
+      ["mcp_endpoint", "TEXT"],
     ];
     for (const [name, type] of additions) {
       if (!columns.has(name)) this.#db.exec(`ALTER TABLE nodes ADD COLUMN ${name} ${type}`);
@@ -577,9 +621,16 @@ export class JobDispatcher {
          node_id TEXT NOT NULL,
          expires_at INTEGER NOT NULL,
          used_at INTEGER,
-         created_at INTEGER NOT NULL
+         created_at INTEGER NOT NULL,
+         peer_id TEXT
        )`,
     );
+    const tokenColumns = new Set(
+      this.#db.prepare("PRAGMA table_info(enrolment_tokens)").all().map((row) => row.name),
+    );
+    if (!tokenColumns.has("peer_id")) {
+      this.#db.exec("ALTER TABLE enrolment_tokens ADD COLUMN peer_id TEXT");
+    }
   }
 
   close() {
@@ -618,7 +669,10 @@ export class JobDispatcher {
   // here even with its former credential. A bound node requires the exact
   // credential issued for that nodeId; a legacy unbound node (enrolled
   // before credentials existed) only passes with no credential presented.
-  #checkNodeCredential(row, credential) {
+  // A peer-bound (tailnet) node additionally requires the verified peer
+  // identity bound at enrolment: the right credential replayed from any
+  // other identity, or with no verified peer at all, fails here.
+  #checkNodeCredential(row, credential, peerId) {
     if ((row.state ?? "active") === "removed") {
       fail("unauthorized", `node ${row.node_id} has been removed; its credential no longer authorizes any call`);
     }
@@ -626,10 +680,16 @@ export class JobDispatcher {
       if (!this.#secretMatches(credential, row.credential_hash)) {
         fail("unauthorized", `invalid or missing credential for node ${row.node_id}`);
       }
-      return;
-    }
-    if (credential !== undefined) {
+    } else if (credential !== undefined) {
       fail("unauthorized", `node ${row.node_id} has no credential bound; a presented credential is rejected`);
+    }
+    if (row.peer_id != null) {
+      if (typeof peerId !== "string" || peerId.length === 0) {
+        fail("unauthorized", `verified tailnet peer identity is required for node ${row.node_id}`);
+      }
+      if (peerId !== row.peer_id) {
+        fail("unauthorized", `tailnet peer identity mismatch for node ${row.node_id}; the credential is bound to a different verified peer`);
+      }
     }
   }
 
@@ -676,6 +736,9 @@ export class JobDispatcher {
       heartbeatAt: row.heartbeat_at ?? null,
       lastHeartbeatAt: row.heartbeat_at ?? null,
       credentialBound: row.credential_hash != null,
+      peerId: row.peer_id ?? null,
+      peerBound: row.peer_id != null,
+      mcpEndpoint: row.mcp_endpoint ?? null,
     };
   }
 
@@ -700,7 +763,7 @@ export class JobDispatcher {
     bad(fields.cliLogin !== undefined && fields.cliLogin !== null && !(typeof fields.cliLogin === "string" && fields.cliLogin.length > 0), "cliLogin must be a non-empty string or null when present");
     bad(fields.cliAccount !== undefined && fields.cliAccount !== null && !(typeof fields.cliAccount === "string" && fields.cliAccount.length > 0), "cliAccount must be a non-empty string or null when present");
     if (fields.kind !== undefined && !NODE_KINDS.includes(fields.kind)) {
-      errors.push(`kind must be one of ${NODE_KINDS.join(", ")} (only local VPS pull nodes are supported initially)`);
+      errors.push(`kind must be one of ${NODE_KINDS.join(", ")} (local VPS and tailnet Mac pull nodes are supported)`);
     }
     if (errors.length > 0) fail("validation", errors.join("; "));
   }
@@ -717,6 +780,24 @@ export class JobDispatcher {
       cliAccount: fields.cliAccount ?? null,
       kind: fields.kind ?? DEFAULT_NODE_KIND,
     };
+  }
+
+  // Remote enrolment gate: a tailnet-mac node may enrol only on a
+  // dispatcher with an explicit tailnet bind configured, presenting the
+  // verified peer identity that will bind the credential and a
+  // configured worker MCP endpoint. Every missing piece fails closed
+  // before any token is consumed or row written.
+  #requireRemoteEnrolment(kind, peerId, mcpEndpoint) {
+    if (kind !== TAILNET_NODE_KIND) return;
+    if (!this.#tailnet) {
+      fail("node_unavailable", "remote tailnet enrolment requires an explicitly configured tailnet dispatcher bind (allowRemote)");
+    }
+    if (typeof peerId !== "string" || peerId.length === 0) {
+      fail("validation", "tailnet-mac enrolment requires the verified tailnet peer identity (peerId)");
+    }
+    if (typeof mcpEndpoint !== "string" || mcpEndpoint.length === 0) {
+      fail("validation", "tailnet-mac enrolment requires a configured worker MCP endpoint (mcpEndpoint)");
+    }
   }
 
   // Commit the single `lost` terminal record for a running job row inside
@@ -1638,20 +1719,24 @@ export class JobDispatcher {
    * authenticated principal, and a direct in-process caller that supplies
    * a `principal` is validated the same way (`unauthenticated`).
    */
-  async createEnrolmentToken({ principal, nodeId, ttlMs = ENROLMENT_TOKEN_TTL_MS } = {}) {
+  async createEnrolmentToken({ principal, nodeId, ttlMs = ENROLMENT_TOKEN_TTL_MS, peerId, expectedPeerId } = {}) {
     if (principal !== undefined) requirePrincipal(principal);
     if (typeof nodeId !== "string" || nodeId.length === 0) fail("validation", "nodeId must be a non-empty string");
     if (!Number.isFinite(ttlMs) || ttlMs <= 0) fail("validation", "ttlMs must be a positive finite number");
+    const boundPeerId = peerId ?? expectedPeerId ?? null;
+    if (boundPeerId !== null && (typeof boundPeerId !== "string" || boundPeerId.length === 0)) {
+      fail("validation", "expected tailnet peer identity (peerId) must be a non-empty string when present");
+    }
     const at = this.#now();
     const enrolmentToken = this.#generateSecret("enrol-token");
     const tokenId = this.#generateId("enrolment");
     const expiresAt = at + ttlMs;
     this.#tx(() => {
       this.#db.prepare(
-        "INSERT INTO enrolment_tokens (token_hash, token_id, node_id, expires_at, used_at, created_at) VALUES (?, ?, ?, ?, NULL, ?)",
-      ).run(this.#hashSecret(enrolmentToken), tokenId, nodeId, expiresAt, at);
+        "INSERT INTO enrolment_tokens (token_hash, token_id, node_id, expires_at, used_at, created_at, peer_id) VALUES (?, ?, ?, ?, NULL, ?, ?)",
+      ).run(this.#hashSecret(enrolmentToken), tokenId, nodeId, expiresAt, at, boundPeerId);
     });
-    return { tokenId, nodeId, enrolmentToken, expiresAt, createdAt: at };
+    return { tokenId, nodeId, enrolmentToken, expiresAt, createdAt: at, peerId: boundPeerId };
   }
 
   /**
@@ -1664,13 +1749,16 @@ export class JobDispatcher {
    */
   async enrolNodeWithToken({
     enrolmentToken, nodeId, capabilities = [], capacity, labels = {}, os, kind,
-    freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount,
+    freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, peerId, mcpEndpoint,
   } = {}) {
     if (typeof enrolmentToken !== "string" || enrolmentToken.length === 0) {
       fail("validation", "enrolmentToken must be a non-empty string");
     }
     if (typeof nodeId !== "string" || nodeId.length === 0) fail("validation", "nodeId must be a non-empty string");
     this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind });
+    this.#requireRemoteEnrolment(kind, peerId, mcpEndpoint);
+    const boundPeerId = kind === TAILNET_NODE_KIND ? peerId : null;
+    const boundMcpEndpoint = kind === TAILNET_NODE_KIND ? mcpEndpoint : null;
     const at = this.#now();
     const enrolCheck = validateNodeEnrol({
       contractVersion: CONTRACT_VERSION, nodeId, capabilities, capacity, labels, enrolledAt: at,
@@ -1690,6 +1778,16 @@ export class JobDispatcher {
       if (token.node_id !== nodeId) {
         fail("enrolment_invalid", `enrolment token is bound to node ${token.node_id}, not ${nodeId}`);
       }
+      // Remote enrolment requires a peer-bound token: an unbound token
+      // (issued without `peerId`) must never enrol a tailnet-mac node,
+      // or any peer holding it could bind the new credential to itself.
+      // Local enrolment retains unbound tokens.
+      if (kind === TAILNET_NODE_KIND && token.peer_id == null) {
+        fail("enrolment_invalid", "tailnet-mac enrolment requires a peer-bound enrolment token (issued with the verified peer identity); an unbound token is refused");
+      }
+      if (token.peer_id != null && boundPeerId !== token.peer_id) {
+        fail("enrolment_invalid", "enrolment token is bound to a different verified tailnet peer identity; replay from another identity is refused");
+      }
       const existing = this.#nodeRow(nodeId);
       if (existing && (existing.state ?? "active") !== "removed") {
         fail("already_enrolled", `node ${nodeId} is already enrolled; remove it before enrolling again`);
@@ -1702,22 +1800,22 @@ export class JobDispatcher {
         this.#db.prepare(
           `UPDATE nodes SET capabilities_json = ?, labels_json = ?, kind = ?, os = ?,
              free_cpu = ?, free_ram_mb = ?, free_slots = ?, load = ?, cli_login = ?, cli_account = ?,
-             credential_hash = ?, state = 'active', draining = 0, available = 1,
+             credential_hash = ?, peer_id = ?, mcp_endpoint = ?, state = 'active', draining = 0, available = 1,
              total_weight = ?, available_weight = ?, enrolled_at = ?, heartbeat_at = ?
            WHERE node_id = ?`,
         ).run(JSON.stringify(capabilities), snap.labelsJson, snap.kind, snap.os,
           snap.freeCpu, snap.freeRamMb, snap.freeSlots, snap.load, snap.cliLogin, snap.cliAccount,
-          credentialHash, capacity.totalWeight, capacity.availableWeight ?? capacity.totalWeight, at, at, nodeId);
+          credentialHash, boundPeerId, boundMcpEndpoint, capacity.totalWeight, capacity.availableWeight ?? capacity.totalWeight, at, at, nodeId);
       } else {
         this.#db.prepare(
           `INSERT INTO nodes (node_id, capabilities_json, available, total_weight, available_weight,
              enrolled_at, heartbeat_at, credential_hash, state, kind, labels_json, os,
-             free_cpu, free_ram_mb, free_slots, load, cli_login, cli_account)
-           VALUES (?, ?, 1, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             free_cpu, free_ram_mb, free_slots, load, cli_login, cli_account, peer_id, mcp_endpoint)
+           VALUES (?, ?, 1, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(nodeId, JSON.stringify(capabilities), capacity.totalWeight,
           capacity.availableWeight ?? capacity.totalWeight, at, at, credentialHash, snap.kind,
           snap.labelsJson, snap.os, snap.freeCpu, snap.freeRamMb, snap.freeSlots, snap.load,
-          snap.cliLogin, snap.cliAccount);
+          snap.cliLogin, snap.cliAccount, boundPeerId, boundMcpEndpoint);
       }
       return { ...this.#nodeRecord(this.#requireNodeRow(nodeId)), credential };
     });
@@ -1732,9 +1830,10 @@ export class JobDispatcher {
    * single-use token (`unauthorized`). New pull nodes should use
    * `createEnrolmentToken` + `enrolNodeWithToken` instead.
    */
-  async enrollNode({ nodeId, capabilities = [], capacity, labels, os, kind, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount } = {}) {
+  async enrollNode({ nodeId, capabilities = [], capacity, labels, os, kind, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, peerId, mcpEndpoint } = {}) {
     if (typeof nodeId !== "string" || nodeId.length === 0) fail("validation", "nodeId must be a non-empty string");
     this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind });
+    this.#requireRemoteEnrolment(kind, peerId, mcpEndpoint);
     const at = this.#now();
     this.#tx(() => {
       const existing = this.#nodeRow(nodeId);
@@ -1744,19 +1843,22 @@ export class JobDispatcher {
       const snap = this.#snapshotColumns({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind });
       this.#db.prepare(
         `INSERT INTO nodes (node_id, capabilities_json, available, total_weight, available_weight, enrolled_at, heartbeat_at,
-           state, kind, labels_json, os, free_cpu, free_ram_mb, free_slots, load, cli_login, cli_account)
-         VALUES (?, ?, 1, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           state, kind, labels_json, os, free_cpu, free_ram_mb, free_slots, load, cli_login, cli_account, peer_id, mcp_endpoint)
+         VALUES (?, ?, 1, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(node_id) DO UPDATE SET capabilities_json = excluded.capabilities_json,
            available = 1, state = 'active', draining = 0, total_weight = excluded.total_weight,
            available_weight = excluded.available_weight, heartbeat_at = excluded.heartbeat_at,
            kind = excluded.kind, labels_json = excluded.labels_json, os = excluded.os,
            free_cpu = excluded.free_cpu, free_ram_mb = excluded.free_ram_mb,
            free_slots = excluded.free_slots, load = excluded.load,
-           cli_login = excluded.cli_login, cli_account = excluded.cli_account`,
+           cli_login = excluded.cli_login, cli_account = excluded.cli_account,
+           peer_id = excluded.peer_id, mcp_endpoint = excluded.mcp_endpoint`,
       ).run(nodeId, JSON.stringify(capabilities), capacity?.totalWeight ?? null,
         capacity?.availableWeight ?? capacity?.totalWeight ?? null, at, at, snap.kind,
         snap.labelsJson ?? "{}", snap.os, snap.freeCpu, snap.freeRamMb, snap.freeSlots,
-        snap.load, snap.cliLogin, snap.cliAccount);
+        snap.load, snap.cliLogin, snap.cliAccount,
+        kind === TAILNET_NODE_KIND ? peerId : null,
+        kind === TAILNET_NODE_KIND ? mcpEndpoint : null);
       return this.#nodeRecord(this.#requireNodeRow(nodeId));
     });
     // Enrolment is a recovery observation for a returning node.
@@ -1801,10 +1903,10 @@ export class JobDispatcher {
    * neither does the node going offline and heartbeating back: the drain
    * persists until `undrainNode` (or reactivation/removal/re-enrolment).
    */
-  async drainNode({ nodeId, credential } = {}) {
+  async drainNode({ nodeId, credential, peerId } = {}) {
     const out = this.#tx(() => {
       const row = this.#requireNodeRow(nodeId);
-      this.#checkNodeCredential(row, credential);
+      this.#checkNodeCredential(row, credential, peerId);
       this.#db.prepare("UPDATE nodes SET state = 'draining', available = 0, draining = 1 WHERE node_id = ?").run(nodeId);
       return this.#nodeRecord(this.#requireNodeRow(nodeId));
     });
@@ -1818,10 +1920,10 @@ export class JobDispatcher {
    * next heartbeat revives it as active) but accepts claims again once
    * online.
    */
-  async undrainNode({ nodeId, credential } = {}) {
+  async undrainNode({ nodeId, credential, peerId } = {}) {
     const out = this.#tx(() => {
       const row = this.#requireNodeRow(nodeId);
-      this.#checkNodeCredential(row, credential);
+      this.#checkNodeCredential(row, credential, peerId);
       if ((row.state ?? "active") === "draining") {
         this.#db.prepare("UPDATE nodes SET state = 'active', available = 1, draining = 0 WHERE node_id = ?").run(nodeId);
       } else {
@@ -1839,11 +1941,11 @@ export class JobDispatcher {
    * running jobs `lost` exactly once. The node may enrol again later
    * under a fresh single-use token.
    */
-  async removeNode({ nodeId, credential } = {}) {
+  async removeNode({ nodeId, credential, peerId } = {}) {
     const lostJobIds = [];
     const record = this.#tx(() => {
       const row = this.#requireNodeRow(nodeId);
-      this.#checkNodeCredential(row, credential);
+      this.#checkNodeCredential(row, credential, peerId);
       const running = this.#db.prepare(
         "SELECT * FROM jobs WHERE status = 'running' AND current_node_id = ? ORDER BY created_at ASC, job_id ASC",
       ).all(nodeId);
@@ -1852,7 +1954,7 @@ export class JobDispatcher {
         if (this.#markJobLostTx(jobRow, "node removed")) lostJobIds.push(jobRow.job_id);
       }
       this.#db.prepare(
-        "UPDATE nodes SET state = 'removed', available = 0, draining = 0, credential_hash = NULL WHERE node_id = ?",
+        "UPDATE nodes SET state = 'removed', available = 0, draining = 0, credential_hash = NULL, peer_id = NULL, mcp_endpoint = NULL WHERE node_id = ?",
       ).run(nodeId);
       return this.#nodeRecord(this.#requireNodeRow(nodeId));
     });
@@ -1872,7 +1974,7 @@ export class JobDispatcher {
    * drained node that went offline heartbeats back to `draining`.
    */
   async heartbeatNode({
-    nodeId, credential, capacity, runningJobIds = [], os, labels, freeCpu, freeRamMb,
+    nodeId, credential, peerId, capacity, runningJobIds = [], os, labels, freeCpu, freeRamMb,
     freeSlots, load, cliLogin, cliAccount, ts,
   } = {}) {
     if (ts !== undefined && !Number.isFinite(ts)) fail("validation", "ts must be a finite number when present");
@@ -1883,7 +1985,7 @@ export class JobDispatcher {
     const at = this.#now();
     const record = this.#tx(() => {
       const row = this.#requireNodeRow(nodeId);
-      this.#checkNodeCredential(row, credential);
+      this.#checkNodeCredential(row, credential, peerId);
       const state = this.#isDraining(row) ? "draining" : "active";
       const available = state === "draining" ? 0 : 1;
       // Weight reconcile: a placed claim decremented available weight
@@ -2026,11 +2128,11 @@ export class JobDispatcher {
    * Picks the oldest queued job whose required capabilities the node has
    * (and whose weight fits). Records the original node on first claim.
    */
-  async claimNext({ nodeId, credential } = {}) {
+  async claimNext({ nodeId, credential, peerId } = {}) {
     const run = async () => {
       const out = this.#placement
-        ? await this.#claimNextPlaced(nodeId, credential)
-        : this.#claimNextTx(nodeId, credential);
+        ? await this.#claimNextPlaced(nodeId, credential, peerId)
+        : this.#claimNextTx(nodeId, credential, peerId);
       // Starting work can consume the last of an account's quota: observe
       // so a newly capped account publishes exactly one event here.
       if (out) this.#publishFleetHealth();
@@ -2042,10 +2144,18 @@ export class JobDispatcher {
   }
 
   // Authoritative claim-node gate shared by the legacy and placed paths.
-  #requireClaimableNode(nodeId, credential) {
+  #requireClaimableNode(nodeId, credential, peerId) {
     if (typeof nodeId !== "string" || nodeId.length === 0) fail("validation", "nodeId must be a non-empty string");
     const node = this.#requireNodeRow(nodeId);
-    this.#checkNodeCredential(node, credential);
+    this.#checkNodeCredential(node, credential, peerId);
+    if ((node.kind ?? DEFAULT_NODE_KIND) === TAILNET_NODE_KIND) {
+      if (!this.#tailnet) {
+        fail("node_unavailable", `node ${nodeId} is a remote tailnet node but this dispatcher has no tailnet bind configured`);
+      }
+      if (typeof node.mcp_endpoint !== "string" || node.mcp_endpoint.length === 0) {
+        fail("node_unavailable", `node ${nodeId} has no configured worker MCP endpoint; remote claims fail closed`);
+      }
+    }
     if (this.#isDraining(node)) {
       fail("node_unavailable", `node ${nodeId} is draining; it accepts no new claims`);
     }
@@ -2067,10 +2177,10 @@ export class JobDispatcher {
    * outage reports unknown and likewise leaves it queued — one queued
    * job, never lost or duplicated, process alive.
    */
-  async #claimNextPlaced(nodeId, credential) {
+  async #claimNextPlaced(nodeId, credential, peerId) {
     // Pre-check keeps credential/drain/offline error semantics identical
     // to the legacy path (a placed no-fit returns null, a bad node throws).
-    this.#requireClaimableNode(nodeId, credential);
+    this.#requireClaimableNode(nodeId, credential, peerId);
     const manager = this.grantManager;
     const allowed = new Map();
     // Jobs Deck explicitly denied. A denied Dealer job can never take
@@ -2120,7 +2230,7 @@ export class JobDispatcher {
     let planned = null;
     let grantForClaim = null;
     const record = this.#tx(() => {
-      const node = this.#requireClaimableNode(nodeId, credential);
+      const node = this.#requireClaimableNode(nodeId, credential, peerId);
       const capabilities = new Set(JSON.parse(node.capabilities_json));
       const context = this.#placementContext();
       const candidates = this.#db.prepare(
@@ -2217,12 +2327,12 @@ export class JobDispatcher {
   /** Alias for claimNext (outbound pull claim). */
   async claim(options) { return this.claimNext(options); }
 
-  #claimNextTx(nodeId, credential) {
+  #claimNextTx(nodeId, credential, peerId) {
     if (typeof nodeId !== "string" || nodeId.length === 0) fail("validation", "nodeId must be a non-empty string");
     let appended = null;
     let claimOut = null;
     const record = this.#tx(() => {
-      const node = this.#requireClaimableNode(nodeId, credential);
+      const node = this.#requireClaimableNode(nodeId, credential, peerId);
       const capabilities = new Set(JSON.parse(node.capabilities_json));
       const candidates = this.#db.prepare(
         "SELECT * FROM jobs WHERE status = 'queued' ORDER BY created_at ASC, job_id ASC",
@@ -2231,6 +2341,18 @@ export class JobDispatcher {
         const job = JSON.parse(candidate.job_json);
         const required = job.constraints?.capabilities ?? [];
         if (!required.every((cap) => capabilities.has(cap))) continue;
+        if ((node.kind ?? DEFAULT_NODE_KIND) === TAILNET_NODE_KIND) {
+          if (!isRemoteOptInJob(job)) continue;
+          // Placement-disabled remote claims enforce the same label
+          // boundary as placed claims: effective labels (placement
+          // defaults overlaid with the job's) must match the node's
+          // labels, so a Mac never takes default/host:vps work.
+          const nodeLabels = JSON.parse(node.labels_json ?? "{}");
+          const jobLabels = isPlainLabelObject(job.constraints?.labels) ? job.constraints.labels
+            : isPlainLabelObject(job.labels) ? job.labels : {};
+          const effectiveLabels = { ...DEFAULT_PLACEMENT_LABELS, ...jobLabels };
+          if (!Object.entries(effectiveLabels).every(([key, value]) => nodeLabels[key] === value)) continue;
+        }
         if (node.available_weight !== null && job.weight > node.available_weight) continue;
         // Resume affinity: a queued job that already ran is only claimable
         // by its recorded node.
@@ -2266,7 +2388,7 @@ export class JobDispatcher {
           capacity: node.total_weight === null
             ? { totalWeight: 1_000_000, availableWeight: 1_000_000 }
             : { totalWeight: node.total_weight, availableWeight: Math.max(node.available_weight, job.weight) },
-          labels: {}, enrolledAt: node.enrolled_at,
+          labels: JSON.parse(node.labels_json ?? "{}"), enrolledAt: node.enrolled_at,
         };
         claimOut = createClaim({
           claimId: this.#generateId("claim"), nodeId, jobId: row.job_id,
@@ -2283,13 +2405,13 @@ export class JobDispatcher {
 
   // -- worker write hooks (fenced) ----------------------------------------------
 
-  async appendLog({ jobId, nodeId, credential, attemptId, fencingToken, stream, text } = {}) {
-    return this.#appendWorkerEvent(jobId, { nodeId, attemptId, fencingToken }, credential, (row) =>
+  async appendLog({ jobId, nodeId, credential, peerId, attemptId, fencingToken, stream, text } = {}) {
+    return this.#appendWorkerEvent(jobId, { nodeId, attemptId, fencingToken }, credential, peerId, (row) =>
       this.#insertEvent(row, { kind: "log", stream, text, attemptId: row.attempt_id, nodeId: row.current_node_id, fencingToken: row.fencing_token }));
   }
 
-  async appendArtifact({ jobId, nodeId, credential, attemptId, fencingToken, artifactRef, mediaType, sizeBytes } = {}) {
-    return this.#appendWorkerEvent(jobId, { nodeId, attemptId, fencingToken }, credential, (row) =>
+  async appendArtifact({ jobId, nodeId, credential, peerId, attemptId, fencingToken, artifactRef, mediaType, sizeBytes } = {}) {
+    return this.#appendWorkerEvent(jobId, { nodeId, attemptId, fencingToken }, credential, peerId, (row) =>
       this.#insertEvent(row, { kind: "artifact", artifactRef, mediaType, sizeBytes, attemptId: row.attempt_id, nodeId: row.current_node_id, fencingToken: row.fencing_token }));
   }
 
@@ -2297,19 +2419,19 @@ export class JobDispatcher {
   // semantics are unchanged for legacy unbound nodes), then by the
   // identity-bound credential when the holding node has one bound. A
   // draining node that still holds the fence passes both gates.
-  #checkWorkerCredential(row, credential) {
+  #checkWorkerCredential(row, credential, peerId) {
     if (row.current_node_id == null) return;
     const node = this.#nodeRow(row.current_node_id);
     if (!node) return;
-    this.#checkNodeCredential(node, credential);
+    this.#checkNodeCredential(node, credential, peerId);
   }
 
-  #appendWorkerEvent(jobId, fence, credential, insert) {
+  #appendWorkerEvent(jobId, fence, credential, peerId, insert) {
     let event = null;
     const record = this.#tx(() => {
       const row = { ...this.#requireJob(jobId) };
       this.#checkFence(row, fence);
-      this.#checkWorkerCredential(row, credential);
+      this.#checkWorkerCredential(row, credential, peerId);
       event = insert(row);
       this.#persistJob(row);
       return this.#record(row, { event });
@@ -2323,7 +2445,7 @@ export class JobDispatcher {
    * only when the presenter still holds the current fence. After a cancel
    * (or a first completion) a late write fails instead of overwriting.
    */
-  async complete({ jobId, nodeId, credential, attemptId, fencingToken, status, reason, exitCode, artifactRefs = [] } = {}) {
+  async complete({ jobId, nodeId, credential, peerId, attemptId, fencingToken, status, reason, exitCode, artifactRefs = [] } = {}) {
     if (!TERMINAL.has(status)) fail("validation", `completion status must be terminal, got ${status}`);
     if (status === "failed" && !(typeof reason === "string" && reason.length > 0)) {
       fail("validation", "reason is required for a failed completion");
@@ -2332,7 +2454,7 @@ export class JobDispatcher {
     const record = this.#tx(() => {
       const row = { ...this.#requireJob(jobId) };
       this.#checkFence(row, { nodeId, attemptId, fencingToken });
-      this.#checkWorkerCredential(row, credential);
+      this.#checkWorkerCredential(row, credential, peerId);
       event = this.#commitTerminal(row, { status, reason: reason ?? null, exitCode });
       this.#restoreCapacity(row);
       return this.#record(row, { event, artifactRefs });
@@ -2623,11 +2745,25 @@ export class JobDispatcher {
    *   GET  /fleet/health-events     deduplicated fleet health events (query: cursor? | afterSeq?)
    * Returns `{ status, body }`; JobError codes map to HTTP-ish statuses and
    * `node_unavailable` is returned in the body, not thrown past the handler.
+   *
+   * Peer identity for peer-bound (tailnet) nodes comes only from
+   * `verifiedPeerId`, a top-level trusted-transport context value the
+   * hosting server derives from the verified Tailscale peer of the
+   * connection. A `peerId` in the request body is caller-claimed and is
+   * never trusted here: tailnet enrolment and peer-bound node RPCs on
+   * this generic surface require `verifiedPeerId` and fail closed
+   * without it (they belong on the fenced tailnet transport, whose
+   * handler attests the peer itself). Local unbound nodes are
+   * unaffected — their credential check ignores peer identity.
    */
-  async handle({ method = "GET", path = "/", query = {}, body = {}, principal } = {}) {
+  async handle({ method = "GET", path = "/", query = {}, body = {}, principal, verifiedPeerId } = {}) {
+    const trustedPeerId = verifiedPeerId ?? null;
     const verb = String(method).toUpperCase();
     const segments = String(path).split("/").filter(Boolean).map((s) => decodeURIComponent(s));
     try {
+      if (trustedPeerId !== null && (typeof trustedPeerId !== "string" || trustedPeerId.length === 0)) {
+        fail("validation", "verifiedPeerId (trusted transport peer context) must be a non-empty string when present");
+      }
       if (verb === "POST" && segments.length === 1 && segments[0] === "jobs") {
         const out = await this.submit({ principal, job: body.job, grant: body.grant, wakeTarget: body.wakeTarget });
         return { status: out.deduplicated ? 200 : 201, body: out };
@@ -2680,12 +2816,23 @@ export class JobDispatcher {
       }
       if (verb === "POST" && segments.length === 1 && segments[0] === "enrolments") {
         // Token issuance is the trust root for node enrolment: an
-        // unauthenticated caller must never mint one here.
+        // unauthenticated caller must never mint one here. Any peer
+        // binding comes from the trusted transport context
+        // (`verifiedPeerId`), never from the request body.
         requirePrincipal(principal);
-        return { status: 201, body: await this.createEnrolmentToken({ principal, nodeId: body.nodeId, ttlMs: body.ttlMs }) };
+        return { status: 201, body: await this.createEnrolmentToken({ principal, nodeId: body.nodeId, ttlMs: body.ttlMs, ...(trustedPeerId !== null ? { peerId: trustedPeerId } : {}) }) };
       }
       if (verb === "POST" && segments.length === 2 && segments[0] === "nodes" && segments[1] === "enrol") {
-        return { status: 201, body: await this.enrolNodeWithToken(body) };
+        // Tailnet enrolment is served only where the peer identity is
+        // attested by trusted transport context (the fenced tailnet
+        // handler, or this handler with `verifiedPeerId`); a body-claimed
+        // `peerId` is stripped and never reaches the dispatcher. Local
+        // enrolment is unchanged.
+        const { peerId: _claimedPeerId, ...enrolBody } = body ?? {};
+        if (enrolBody.kind === TAILNET_NODE_KIND && trustedPeerId === null) {
+          fail("unauthorized", "tailnet enrolment on the generic surface requires trusted transport peer context (verifiedPeerId); a caller-claimed body peerId is not accepted");
+        }
+        return { status: 201, body: await this.enrolNodeWithToken({ ...enrolBody, ...(trustedPeerId !== null ? { peerId: trustedPeerId } : {}) }) };
       }
       if (verb === "GET" && segments.length === 1 && segments[0] === "capacity") {
         let labels = {};
@@ -2726,20 +2873,21 @@ export class JobDispatcher {
         return { status: 200, body: await this.getNode({ nodeId: segments[1] }) };
       }
       if (verb === "POST" && segments.length === 3 && segments[0] === "nodes" && segments[2] === "claim") {
-        const out = await this.claimNext({ nodeId: segments[1], credential: body.credential });
+        const out = await this.claimNext({ nodeId: segments[1], credential: body.credential, ...(trustedPeerId !== null ? { peerId: trustedPeerId } : {}) });
         return { status: out ? 200 : 204, body: out };
       }
       if (verb === "POST" && segments.length === 3 && segments[0] === "nodes" && segments[2] === "heartbeat") {
-        return { status: 200, body: await this.heartbeatNode({ ...body, nodeId: segments[1] }) };
+        const { peerId: _claimedPeerId, ...heartbeatBody } = body ?? {};
+        return { status: 200, body: await this.heartbeatNode({ ...heartbeatBody, nodeId: segments[1], ...(trustedPeerId !== null ? { peerId: trustedPeerId } : {}) }) };
       }
       if (verb === "POST" && segments.length === 3 && segments[0] === "nodes" && segments[2] === "drain") {
-        return { status: 200, body: await this.drainNode({ nodeId: segments[1], credential: body.credential }) };
+        return { status: 200, body: await this.drainNode({ nodeId: segments[1], credential: body.credential, ...(trustedPeerId !== null ? { peerId: trustedPeerId } : {}) }) };
       }
       if (verb === "POST" && segments.length === 3 && segments[0] === "nodes" && segments[2] === "undrain") {
-        return { status: 200, body: await this.undrainNode({ nodeId: segments[1], credential: body.credential }) };
+        return { status: 200, body: await this.undrainNode({ nodeId: segments[1], credential: body.credential, ...(trustedPeerId !== null ? { peerId: trustedPeerId } : {}) }) };
       }
       if (verb === "POST" && segments.length === 3 && segments[0] === "nodes" && segments[2] === "remove") {
-        return { status: 200, body: await this.removeNode({ nodeId: segments[1], credential: body.credential }) };
+        return { status: 200, body: await this.removeNode({ nodeId: segments[1], credential: body.credential, ...(trustedPeerId !== null ? { peerId: trustedPeerId } : {}) }) };
       }
       return { status: 404, body: { error: "not_found", message: `no route for ${verb} ${path}` } };
     } catch (error) {

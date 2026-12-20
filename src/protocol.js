@@ -593,11 +593,16 @@ export function validateCapacity(capacity) {
 }
 
 /**
- * Node kinds supported by this build. Only local VPS pull nodes are
- * enrolled initially; any other kind fails validation.
+ * Node kinds supported by this build: local VPS pull nodes (the default)
+ * and tailnet Mac pull nodes, which enrol and claim only through the
+ * authenticated tailnet transport (see src/tailnet.js) and only for
+ * explicitly remote-opted-in work (see src/placement.js). Any other kind
+ * fails validation.
  */
-export const NODE_KINDS = Object.freeze(["local-vps"]);
+export const NODE_KINDS = Object.freeze(["local-vps", "tailnet-mac"]);
 export const DEFAULT_NODE_KIND = "local-vps";
+/** Remote Mac pull-node kind admitted only for explicit remote opt-in work. */
+export const TAILNET_NODE_KIND = "tailnet-mac";
 
 function checkLabels(labels, errors) {
   if (labels === undefined) return;
@@ -655,7 +660,7 @@ export function validateNodeEnrol(enrol) {
   if (!isObject(enrol.labels)) errors.push("labels must be an object");
   if (!isFiniteNumber(enrol.enrolledAt)) errors.push("enrolledAt must be a finite number");
   if (enrol.kind !== undefined && !NODE_KINDS.includes(enrol.kind)) {
-    errors.push(`kind must be one of ${NODE_KINDS.join(", ")} (only local VPS pull nodes are supported initially)`);
+    errors.push(`kind must be one of ${NODE_KINDS.join(", ")} (local VPS and tailnet Mac pull nodes are supported)`);
   }
   checkNodeSnapshotFields(enrol, errors);
   return result(errors);

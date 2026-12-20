@@ -25,6 +25,7 @@ requires SQLite).
 | `@not-so-fat/agent-runner/linux-budget` | Per-job and aggregate Linux worker budgets: reservation ledger, systemd slice/unit properties, fail-closed transient-unit launcher over an injected runner. |
 | `@not-so-fat/agent-runner/placement` | Weighted placement: `capacity(client, account, weight, labels)`, account quota (manual caps until probes land), atomic reservation, leader/Dealer-slot preference, and Deck grant admission/renewal/revoke over an injected grant client. |
 | `@not-so-fat/agent-runner/fleet` | Fleet snapshot projection (healthy/drained nodes, running jobs, queue reasons, per-account quota counted once) and the deduplicated health-event log (`node_lost` / `login_expired` / `account_capped`) with cursor replay. |
+| `@not-so-fat/agent-runner/tailnet` | Authenticated tailnet transport for remote Mac pull nodes: explicit dispatcher bind, verified-peer-bound enrolment/credentials, server authentication, the node-RPC fence, and the outbound-only worker client. |
 | `@not-so-fat/agent-runner/workspace` | Disposable GitHub checkouts with per-run credentials: exact repository/ref grant validation, job-scoped git transport, checkout-SHA verification, authorized-branch push, and cleanup on failure/cancel/dispose. |
 
 The package also installs an `agent-runner` binary:
@@ -61,7 +62,9 @@ accepted, any other major fails validation):
   lease fence (`fencingToken`) a claim is bound to; stale fences fail.
   Enrol/heartbeat also carry optional pull-node snapshot fields — `os`,
   `labels`, `freeCpu`, `freeRamMb`, `freeSlots`, `load`, `cliLogin`,
-  `cliAccount` — and `kind`, where only `local-vps` is supported initially.
+  `cliAccount` — and `kind` (`local-vps` by default; `tailnet-mac` for
+  remote Mac pull nodes, admitted only through the authenticated
+  tailnet transport and only for explicitly remote-opted-in work).
 - **Events** — sequenced log/artifact/status/terminal events per job with
   cursor encoding and replay (`createCursor`, `replayEvents`). Statuses are
   `queued` (reason required), `running`, `completed`, `failed`, `canceled`
@@ -430,6 +433,61 @@ after cleanup; cancel terminates the launch, releases the unit, and
 leaves no grant file; drain holds new work while the current run
 finishes in isolated scratch.
 
+## Remote tailnet pulls
+
+Remote Mac pull nodes (`kind: "tailnet-mac"`) run over the authenticated
+tailnet transport (`src/tailnet.js`) and stay opt-in at every layer.
+The dispatcher bind is explicit: the dispatcher is constructed with
+`tailnet: { bind, serverId, allowRemote: true }` (a concrete,
+non-wildcard `host:port`; partial config fails construction before any
+socket), and `startTailnetListener` hands that resolved bind to an
+injected `listen` factory that owns the real socket and calls
+`handler.handle(wireRequest, connection)` with connection metadata
+derived from the socket's verified Tailscale peer. Enrolment tokens
+may bind the expected verified Tailscale peer identity
+(`createEnrolmentToken({ peerId })`); a Mac enrolment must present a
+peer-bound token (an unbound token is refused for remote enrolment;
+local enrolment retains unbound tokens) plus that peer and a
+configured worker MCP endpoint, and both are stored on the node row.
+Peer identity reaches the dispatcher only as that listener-attested
+connection metadata — the node client sends no peer on the wire and
+the handler ignores any wire-claimed peer — so every later call
+(heartbeat, claim, fenced log/artifact/complete, drain) is checked
+against the connection's verified peer: a credential replayed from
+another identity fails `unauthorized`, and `removeNode` revokes
+credential and peer binding together. The worker client
+(`createTailnetNodeClient`, usable directly as the `PullNode`
+dispatcher) is outbound-only: it opens no inbound socket, requires
+explicit `remoteOptIn` plus a worker MCP endpoint before it will enrol
+or claim, and authenticates the dispatcher cryptographically in every
+response — the handler signs each result with its Ed25519
+`serverSigningKey` over a transcript binding the `serverId`, the RPC,
+a fresh per-request client nonce and the result, and the client
+verifies it against its configured `expectedServerPublicKey` before
+adopting anything, so a wrong server merely echoing the public
+`serverId` cannot get its enrolment credential adopted (keypairs via
+`generateTailnetServerKeys()`). Peer identity on the generic
+submit/admin surface (`JobDispatcher.handle`) likewise comes only
+from trusted transport context (`verifiedPeerId`, supplied by the
+hosting server from the verified connection peer): a body-claimed
+`peerId` is stripped there, and tailnet enrolment or peer-bound node
+RPCs without that context fail closed — they belong on the fenced
+tailnet transport, which talks only to the node-RPC allowlist
+(submit, enrolment issuance, node removal and fleet traffic are
+refused there before dispatch). Placement completes the boundary: a `tailnet-mac`
+node fits only work with `constraints.remote`/`allowRemote` whose
+labels match (e.g. `host:mac`) — enforced on the legacy claim path
+too, so the boundary holds without Placement configured — so default
+and `host:vps` work stays on the VPS and lease renewal after a
+reconnect (same peer, same credential) extends the running job's
+lease without a second claim.
+
+Focused evidence: `node --test test/tailnet.test.mjs` (three
+deterministic cases on doubles and virtual time, no live sockets) —
+replay/revoked/wrong-server/missing-config fail-closed with no worker
+listener; the labelled-Mac placement boundary; and reconnect lease
+renewal without a second claim.
+
 ## Disposable GitHub workspaces
 
 `createWorkspacePreparer` (`src/workspace.js`) prepares one disposable
@@ -539,6 +597,7 @@ node --test test/callback.test.mjs      # durable callbacks / owner transfer che
 node --test test/placement.test.mjs     # weighted placement / quota / Deck-grant checks
 node --test test/node.test.mjs          # local pull worker claim→cleanup checks
 node --test test/fleet.test.mjs         # fleet snapshot / health-event checks
+node --test test/tailnet.test.mjs       # remote tailnet pull authentication checks
 node --test test/workspace.test.mjs     # disposable GitHub workspace / per-run credential checks
 ```
 

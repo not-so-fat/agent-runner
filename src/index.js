@@ -16,6 +16,7 @@ export {
   CONTRACT_ID,
   NODE_KINDS,
   DEFAULT_NODE_KIND,
+  TAILNET_NODE_KIND,
   SCOPES,
   GRANT_SCOPES,
   JOB_MODES,
@@ -160,6 +161,7 @@ export {
   DEFAULT_DEALER_RESERVE_WEIGHT,
   PlacementError,
   isDealerWork,
+  isRemoteOptInJob,
   normalizePlacementQuery,
   evaluatePlacement,
   evaluateCapacity,
@@ -170,6 +172,19 @@ export {
   DeckGrantManager,
   createDeckGrantManager,
 } from "./placement.js";
+export {
+  TailnetError,
+  NODE_RPC_ALLOWLIST,
+  parseTailnetBind,
+  resolveTailnetConfig,
+  peerIdOf,
+  normalizePeerIdentity,
+  connectionPeerId,
+  createTailnetDispatcher,
+  startTailnetListener,
+  createTailnetNodeClient,
+  generateTailnetServerKeys,
+} from "./tailnet.js";
 export {
   WORKERS_SLICE,
   UNIT_MEMORY_BYTES,
