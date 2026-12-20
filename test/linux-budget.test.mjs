@@ -39,12 +39,12 @@ const {
 
 const lines = (props) => Object.entries(props).map(([k, v]) => `${k}=${v}`).join("\n") + "\n";
 
-function fakeSystemd({ sliceProps, failRun = false, failCapture = false, failStop = false } = {}) {
+function fakeSystemd({ sliceProps, failRun = false, failCapture = false, failStop = false, nullStopCode = false } = {}) {
   const calls = [];
   const units = new Map();
   // Mutable so a test can flip a failure off mid-scenario (e.g. let a retry
   // stop succeed after the cleanup stop failed).
-  const flags = { failRun, failCapture, failStop };
+  const flags = { failRun, failCapture, failStop, nullStopCode };
   const slice = sliceProps ?? {
     LoadState: "loaded",
     CPUWeight: "10",
@@ -75,6 +75,7 @@ function fakeSystemd({ sliceProps, failRun = false, failCapture = false, failSto
       return { code: 0, stdout: lines(units.get(argv[3])), stderr: "" };
     }
     if (argv[0] === "systemctl" && argv[2] === "stop") {
+      if (flags.nullStopCode) return { code: null, stdout: "", stderr: "" };
       if (flags.failStop) return { code: 1, stdout: "", stderr: "stop failed" };
       units.delete(argv[3]);
       return { code: 0, stdout: "", stderr: "" };
@@ -186,7 +187,11 @@ test("a fifth unit or insufficient CPU refuses a claim; residual fit is advertis
   cpuBudget.reserve({ jobId: "cpu-a", weight: "light" });
   cpuBudget.reserve({ jobId: "cpu-b", weight: "light" });
   const snapshot = cpuBudget.capacitySnapshot();
-  assert.equal(snapshot.availableWeight, 2, "units remain");
+  // Effective residual: units remain but CPU is exhausted, so a v1 consumer
+  // validating claims against availableWeight alone must see 0 — never a
+  // claimable weight this worker would refuse on CPU.
+  assert.equal(snapshot.availableWeight, 0, "effective weight is CPU-bounded, not raw units");
+  assert.equal(cpuBudget.residual().availableUnits, 2, "raw units still remain");
   assert.equal(snapshot.availableCpuMilliCores, 0, "CPU does not");
   assert.deepEqual(snapshot.fits, { light: false, standard: false, heavy: false });
   const refused = cpuBudget.check("light");
@@ -195,13 +200,27 @@ test("a fifth unit or insufficient CPU refuses a claim; residual fit is advertis
   assert.throws(() => cpuBudget.reserve({ jobId: "cpu-c", weight: "light" }), /refused claim.*insufficient CPU/);
   assert.equal(cpuBudget.residual().reservedUnits, 2, "refusal mutated nothing");
 
+  // Partial CPU bounds the advertised weight below raw units: 1500m left
+  // fits exactly one more light unit, so availableWeight is 1 (not 3).
+  const partial = createLinuxBudget({ cpuBudgetMilliCores: 2500 });
+  partial.reserve({ jobId: "part-a", weight: "light" });
+  const partialSnap = partial.capacitySnapshot();
+  assert.equal(partial.residual().availableUnits, 3);
+  assert.equal(partialSnap.availableCpuMilliCores, 1500);
+  assert.equal(partialSnap.availableWeight, 1, "advertised weight is min(units, CPU units)");
+  assert.deepEqual(partialSnap.fits, { light: true, standard: false, heavy: false });
+  assert.ok(partial.canFit("light"));
+  assert.ok(!partial.canFit("standard"));
+  // Unconstrained CPU advertises raw unit residual.
+  assert.equal(createLinuxBudget().capacitySnapshot().availableWeight, 4);
+
   // Residual fit rides the protocol capacity shape and the node heartbeat.
   assert.deepEqual(validateCapacity(snapshot), { ok: true, errors: [] });
   const node = createNode({ id: "node-1", now, budget: cpuBudget });
   const heartbeat = node.heartbeat();
   assert.equal(heartbeat.type, "node.heartbeat");
   assert.deepEqual(validateCapacity(heartbeat.payload.capacity), { ok: true, errors: [] });
-  assert.equal(heartbeat.payload.capacity.availableWeight, 2);
+  assert.equal(heartbeat.payload.capacity.availableWeight, 0);
   assert.equal(heartbeat.payload.capacity.availableCpuMilliCores, 0);
   assert.deepEqual(heartbeat.payload.capacity.fits, { light: false, standard: false, heavy: false });
   assert.deepEqual(heartbeat.payload.runningJobIds, ["cpu-a", "cpu-b"]);
@@ -313,6 +332,44 @@ test("failed preflight never starts a bare process; OOM frees only the affected 
   assert.equal(stuck.units.size, 0);
   assert.equal(stuckBudget.residual().reservedUnits, 0, "freed only after the stop");
   assert.equal(stuckLauncher.hasHandle("job-stuck"), false);
+
+  // Indeterminate runner result on the cleanup stop ({code: null}) must
+  // fail closed like a nonzero stop: the unit is still up, so the
+  // reservation is retained with a recoverable handle — never released
+  // while the unit holds budget. (Regression: missing/non-finite codes
+  // were coerced to 0, releasing the reservation under a live unit.)
+  const indeterminate = fakeSystemd({ failCapture: true, nullStopCode: true });
+  const indBudget = createLinuxBudget();
+  const indLauncher = createLinuxUnitLauncher({ budget: indBudget, runner: indeterminate.runner });
+  const indError = await indLauncher.launch({ jobId: "job-ind", weight: "light", command }).then(
+    () => null,
+    (error) => error,
+  );
+  assert.ok(indError, "launch rejected");
+  assert.match(indError.message, /failed to capture properties/);
+  assert.equal(indeterminate.units.size, 1, "unit still running after indeterminate stop");
+  assert.equal(indBudget.residual().reservedUnits, 1, "reservation retained, not released");
+  assert.equal(indLauncher.hasHandle("job-ind"), true, "recoverable handle retained");
+  indeterminate.flags.nullStopCode = false;
+  assert.equal(await indLauncher.getHandle("job-ind").stop(), true, "retry stop succeeds once code is determinate");
+  assert.equal(indeterminate.units.size, 0);
+  assert.equal(indBudget.residual().reservedUnits, 0, "freed only after a determinate successful stop");
+
+  // Indeterminate code at preflight also fails closed: no unit, no bare
+  // process, reservation rolled back.
+  const indPreflight = fakeSystemd();
+  const indPreRunner = async (argv) =>
+    argv[0] === "systemctl" && argv[2] === "show" && argv[3] === WORKERS_SLICE
+      ? { code: null, stdout: "", stderr: "" }
+      : indPreflight.runner(argv);
+  const indPreBudget = createLinuxBudget();
+  const indPreLauncher = createLinuxUnitLauncher({ budget: indPreBudget, runner: indPreRunner });
+  await assert.rejects(
+    indPreLauncher.launch({ jobId: "job-ind-pre", weight: "light", command }),
+    /invalid runner result.*exit code must be a finite number/,
+  );
+  assert.ok(!indPreflight.calls.some((argv) => argv[0] === "systemd-run"), "no unit started");
+  assert.equal(indPreBudget.residual().reservedUnits, 0, "reservation rolled back");
 
   // OOM frees only the affected reservation; siblings keep theirs.
   const good = fakeSystemd();

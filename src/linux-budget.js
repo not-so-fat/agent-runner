@@ -427,13 +427,25 @@ export class LinuxBudget {
   /**
    * Protocol capacity plus residual fit: `totalWeight`/`availableWeight`
    * satisfy validateCapacity, and `fits` says which named weights could be
-   * claimed right now (CPU-aware, not just unit-aware).
+   * claimed right now (CPU-aware, not just unit-aware). `availableWeight`
+   * is the effective residual weight — bounded by both remaining units and
+   * remaining CPU capacity — so a frozen v1 consumer validating claims
+   * against `availableWeight` alone never accepts a claim this worker
+   * would refuse on CPU.
    */
   capacitySnapshot() {
     const residual = this.residual();
+    const byCpu =
+      residual.availableCpuMilliCores === null
+        ? Infinity
+        : Math.floor(residual.availableCpuMilliCores / this.config.cpuMilliCoresPerUnit);
+    const effectiveAvailableWeight = Math.max(
+      0,
+      Math.min(residual.availableUnits, byCpu),
+    );
     return Object.freeze({
       totalWeight: residual.totalUnits,
-      availableWeight: residual.availableUnits,
+      availableWeight: effectiveAvailableWeight,
       totalMemoryBytes: residual.totalMemoryBytes,
       availableMemoryBytes: residual.availableMemoryBytes,
       cpuBudgetMilliCores: residual.cpuBudgetMilliCores,
@@ -458,8 +470,13 @@ async function runOnce(runner, argv) {
   if (!isObject(outcome)) {
     throw new TypeError("runner must return an object like { code, stdout, stderr }");
   }
+  if (!Number.isFinite(outcome.code)) {
+    throw new TypeError(
+      `invalid runner result for ${JSON.stringify(argv)}: exit code must be a finite number, got ${JSON.stringify(outcome.code ?? null)}`,
+    );
+  }
   return {
-    code: Number.isFinite(outcome.code) ? outcome.code : 0,
+    code: outcome.code,
     stdout: String(outcome.stdout ?? ""),
     stderr: String(outcome.stderr ?? ""),
   };
