@@ -18,6 +18,7 @@
     "./fixture": "./src/fixture.js",
     "./mcp": "./src/mcp.js",
     "./jobs": "./src/jobs.js",
+    "./callback": "./src/callback.js",
     "./linux-budget": "./src/linux-budget.js",
     "./package.json": "./package.json"
   },

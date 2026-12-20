@@ -81,6 +81,34 @@ export const MCP_TOOLS = Object.freeze([
     },
   },
   {
+    name: "transfer_job",
+    description:
+      "Transfer job ownership to a new owner (compare-and-swap on the expected current owner). A supplied wakeTarget retargets any still-pending terminal callback delivery to the new target.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        jobId: jobIdSchema,
+        newOwnerId: { type: "string", minLength: 1, description: "Owner id receiving the job" },
+        expectedOwnerId: { type: "string", minLength: 1, description: "Expected current owner (defaults to the authenticated owner)" },
+        wakeTarget: { description: "Opaque wake handle passed through untouched" },
+      },
+      required: ["jobId", "newOwnerId"],
+    },
+  },
+  {
+    name: "retarget_job_callback",
+    description:
+      "Retarget a job's opaque wake handle so still-pending terminal callback deliveries retry against the new target.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        jobId: jobIdSchema,
+        wakeTarget: { description: "Opaque wake handle passed through untouched" },
+      },
+      required: ["jobId", "wakeTarget"],
+    },
+  },
+  {
     name: "job_capacity",
     description: "Aggregate capacity snapshot across enrolled nodes.",
     inputSchema: { type: "object", properties: {} },
@@ -138,6 +166,14 @@ async function callTool(client, name, args = {}) {
       return client.cancel(args.jobId);
     case "resume_job":
       return client.resume(args.jobId, { cursor: args.cursor, wakeTarget: args.wakeTarget });
+    case "transfer_job":
+      return client.transfer(args.jobId, {
+        newOwnerId: args.newOwnerId,
+        expectedOwnerId: args.expectedOwnerId,
+        wakeTarget: args.wakeTarget,
+      });
+    case "retarget_job_callback":
+      return client.retargetCallback(args.jobId, { wakeTarget: args.wakeTarget });
     case "job_capacity":
       return client.capacity();
     case "drain_jobs":

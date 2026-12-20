@@ -98,6 +98,7 @@ export {
   OwnerAuthError,
   ResumeUnavailableError,
   JobNotFoundError,
+  OwnerConflictError,
   SUBMIT_TYPES,
 } from "./client.js";
 export { FixtureTransport, createFixtureTransport } from "./fixture.js";
@@ -114,6 +115,12 @@ export {
   createLoopbackDispatcher,
   principalOwnerId,
 } from "./jobs.js";
+export {
+  CALLBACK_RETRY_EXIT_CODE,
+  computeCallbackBackoffMs,
+  callbackArgv,
+  invokeCallbackHook,
+} from "./callback.js";
 export {
   WORKERS_SLICE,
   UNIT_MEMORY_BYTES,

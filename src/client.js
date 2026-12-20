@@ -151,9 +151,9 @@ export function createClient(options) {
 }
 
 // ---------------------------------------------------------------------------
-// Typed submit client: submit/status/list/wait/cancel/resume/capacity/drain
-// plus the Dealer stream and completion primitives, all over one injected
-// transport and one authenticated owner.
+// Typed submit client: submit/status/list/wait/cancel/resume/transfer/
+// retarget/capacity/drain plus the Dealer stream and completion
+// primitives, all over one injected transport and one authenticated owner.
 //
 // Owner authentication: the client is constructed with an authenticated
 // `ownerId` and either a v1 `grant` object or an opaque `authReference`
@@ -174,6 +174,8 @@ export const SUBMIT_TYPES = Object.freeze({
   LIST: "job.list",
   CANCEL: "job.cancel",
   RESUME: "job.resume",
+  TRANSFER: "job.transfer",
+  RETARGET_CALLBACK: "job.callback.retarget",
   EVENTS_READ: "events.read",
   CAPACITY: "job.capacity",
   DRAIN: "node.drain",
@@ -209,6 +211,13 @@ export class ResumeUnavailableError extends SubmitError {
 export class JobNotFoundError extends SubmitError {
   constructor(message, { jobId } = {}) {
     super(message, { code: "job_not_found", jobId });
+  }
+}
+
+/** A compare-and-swap owner transfer lost the race (stale expected owner). */
+export class OwnerConflictError extends SubmitError {
+  constructor(message = "owner transfer conflict", { jobId } = {}) {
+    super(message, { code: "owner_conflict", jobId });
   }
 }
 
@@ -347,6 +356,7 @@ export class SubmitClient {
     if (error || code || typeof p.error === "string") {
       const jobId = payload.jobId ?? payload.job?.id ?? payload.completion?.jobId;
       if (code === "owner_unauthorized") throw new OwnerAuthError(undefined, { jobId });
+      if (code === "owner_conflict") throw new OwnerConflictError(undefined, { jobId });
       if (code === "resume_node_unavailable") {
         const affinity = p.resumeAffinity ?? error?.resumeAffinity;
         const resumeAffinity = affinity && !JSON.stringify(affinity).includes(this.#authReference) ? affinity : undefined;
@@ -465,6 +475,73 @@ export class SubmitClient {
       nodeId: p.nodeId ?? nodeId ?? null,
       runningJobIds: p.runningJobIds ?? [],
       capacity: p.capacity,
+    };
+  }
+
+  /**
+   * Transfer job ownership to `newOwnerId` (compare-and-swap). Only the
+   * authenticated current owner may transfer; `expectedOwnerId` (default:
+   * the authenticated owner) must still be the current owner when the
+   * transfer commits, or the request rejects with OwnerConflictError.
+   * A supplied opaque `wakeTarget` retargets any still-pending terminal
+   * callback delivery, so its next retry goes to the new target.
+   * Resolves with `{ jobId, runId, ownerId, previousOwnerId, status,
+   * reason, seq, cursor, wakeTarget?, retargeted }` (`retargeted` counts
+   * pending durable deliveries moved; the in-memory fixture double has
+   * no delivery engine and reports 0).
+   */
+  async transfer(jobId, { newOwnerId, expectedOwnerId, wakeTarget, timeoutMs = 0 } = {}) {
+    if (!isNonEmptyString(jobId)) throw new TypeError("jobId must be a non-empty string");
+    if (!isNonEmptyString(newOwnerId)) throw new TypeError("newOwnerId must be a non-empty string");
+    if (expectedOwnerId !== undefined && !isNonEmptyString(expectedOwnerId)) {
+      throw new TypeError("expectedOwnerId must be a non-empty string when present");
+    }
+    if (wakeTarget !== undefined && !(isNonEmptyString(wakeTarget) || isObject(wakeTarget) || Array.isArray(wakeTarget))) {
+      throw new TypeError("wakeTarget must be a non-empty string or an opaque object when present");
+    }
+    const auth = this.#auth();
+    this.#assertGrantCurrent();
+    const payload = { jobId, newOwnerId, auth };
+    if (expectedOwnerId !== undefined) payload.expectedOwnerId = expectedOwnerId;
+    if (wakeTarget !== undefined) payload.wakeTarget = structuredClone(wakeTarget);
+    const p = await this.#request(SUBMIT_TYPES.TRANSFER, payload, { timeoutMs });
+    const base = p.status
+      ? this.#snapshotResult(p.status)
+      : { jobId, runId: jobId, status: null, reason: null, seq: 0, cursor: cursorFor(jobId, 0) };
+    return {
+      ...base,
+      jobId,
+      runId: jobId,
+      ownerId: p.newOwnerId ?? newOwnerId,
+      previousOwnerId: p.previousOwnerId ?? this.#ownerId,
+      wakeTarget: p.wakeTarget ?? wakeTarget ?? base.wakeTarget,
+      retargeted: Number.isInteger(p.retargeted) ? p.retargeted : 0,
+    };
+  }
+
+  /**
+   * Retarget a job's opaque wake target without changing ownership:
+   * still-pending terminal callback deliveries will retry against the
+   * new target. Acknowledged deliveries are never rewritten. Resolves
+   * with `{ jobId, runId, wakeTarget, retargeted }`.
+   */
+  async retargetCallback(jobId, { wakeTarget, timeoutMs = 0 } = {}) {
+    if (!isNonEmptyString(jobId)) throw new TypeError("jobId must be a non-empty string");
+    if (!(isNonEmptyString(wakeTarget) || isObject(wakeTarget) || Array.isArray(wakeTarget))) {
+      throw new TypeError("wakeTarget must be a non-empty string or an opaque object");
+    }
+    const auth = this.#auth();
+    this.#assertGrantCurrent();
+    const p = await this.#request(
+      SUBMIT_TYPES.RETARGET_CALLBACK,
+      { jobId, wakeTarget: structuredClone(wakeTarget), auth },
+      { timeoutMs },
+    );
+    return {
+      jobId,
+      runId: jobId,
+      wakeTarget: p.wakeTarget ?? wakeTarget,
+      retargeted: Number.isInteger(p.retargeted) ? p.retargeted : 0,
     };
   }
 
