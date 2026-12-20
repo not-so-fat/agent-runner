@@ -379,6 +379,51 @@ test("transfer during pending delivery retargets the retry; old owner loses acce
     const ackedFail = await d2.listCallbacks({ principal: ownerB, jobId: jobInflightFail.id });
     assert.equal(ackedFail[0].status, "acked");
     assert.equal(ackedFail[0].attempts, 1);
+
+    // Same boundary across an A->B->A round trip: the target value at
+    // release time equals the attempted value, but the retargets bumped
+    // target_version, so the late exit 0 still must not ack — the
+    // delivery retries (to the same value, now at the new version).
+    const ownerC = { ownerId: "owner-c", sessionId: "s3" };
+    const jobInflightBack = makeJob("job-cb-inflight-back", "idem-cb-inflight-back", "owner-b");
+    await submitClaimComplete(d2, r2, { job: jobInflightBack, wakeTarget: "wake-old", owner: ownerB });
+    const inflightBack = d2.dispatchCallbacks();
+    for (let i = 0; i < 100 && !deferred.isParked(); i += 1) await Promise.resolve();
+    assert.equal(deferred.isParked(), true, "hook invocation is in flight");
+    assert.deepEqual(deferred.calls[4].argv, ["wake-old", "job-cb-inflight-back"]);
+    const beforeBack = await d2.listCallbacks({ principal: ownerB, jobId: jobInflightBack.id });
+    assert.equal(beforeBack[0].targetVersion, 0);
+    const movedBack1 = await d2.transferOwnership({
+      principal: ownerB, jobId: jobInflightBack.id,
+      newOwnerId: "owner-c", expectedOwnerId: "owner-b", wakeTarget: "wake-new",
+    });
+    assert.equal(movedBack1.retargeted, 1);
+    const movedBack2 = await d2.transferOwnership({
+      principal: ownerC, jobId: jobInflightBack.id,
+      newOwnerId: "owner-b", expectedOwnerId: "owner-c", wakeTarget: "wake-old",
+    });
+    assert.equal(movedBack2.retargeted, 1);
+    deferred.release(0);
+    const firstBack = await inflightBack;
+    assert.equal(firstBack.length, 1);
+    assert.equal(firstBack[0].exitCode, 0);
+    assert.equal(
+      firstBack[0].acked, false,
+      "exit 0 after an A->B->A retarget must not ack (version moved)",
+    );
+    const pendingBack = await d2.listCallbacks({ principal: ownerB, jobId: jobInflightBack.id });
+    assert.equal(pendingBack[0].status, "pending");
+    assert.equal(pendingBack[0].wakeTarget, "wake-old");
+    assert.equal(pendingBack[0].targetVersion, 2);
+    assert.equal(pendingBack[0].attempts, 0);
+    deferred.queueNext(0);
+    const secondBack = await d2.dispatchCallbacks();
+    assert.equal(secondBack.length, 1);
+    assert.equal(secondBack[0].acked, true);
+    assert.deepEqual(deferred.calls[5].argv, ["wake-old", "job-cb-inflight-back"]);
+    const ackedBack = await d2.listCallbacks({ principal: ownerB, jobId: jobInflightBack.id });
+    assert.equal(ackedBack[0].status, "acked");
+    assert.equal(ackedBack[0].attempts, 1);
   } finally {
     d2.close();
   }

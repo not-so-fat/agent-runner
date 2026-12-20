@@ -183,6 +183,7 @@ CREATE TABLE IF NOT EXISTS callback_outbox (
   job_id TEXT NOT NULL UNIQUE,
   run_id TEXT NOT NULL,
   wake_target_json TEXT NOT NULL,
+  target_version INTEGER NOT NULL DEFAULT 0,
   terminal_status TEXT NOT NULL,
   terminal_seq INTEGER NOT NULL,
   status TEXT NOT NULL DEFAULT 'pending',
@@ -324,6 +325,12 @@ export class JobDispatcher {
     );
     if (!columns.has("wake_target_json")) {
       this.#db.exec("ALTER TABLE jobs ADD COLUMN wake_target_json TEXT");
+    }
+    const outboxColumns = new Set(
+      this.#db.prepare("PRAGMA table_info(callback_outbox)").all().map((row) => row.name),
+    );
+    if (!outboxColumns.has("target_version")) {
+      this.#db.exec("ALTER TABLE callback_outbox ADD COLUMN target_version INTEGER NOT NULL DEFAULT 0");
     }
     const at = this.#now();
     const missing = this.#db.prepare(
@@ -623,10 +630,10 @@ export class JobDispatcher {
       updatedAt: at,
     };
     this.#db.prepare(
-      `INSERT INTO callback_outbox (delivery_id, job_id, run_id, wake_target_json,
+      `INSERT INTO callback_outbox (delivery_id, job_id, run_id, wake_target_json, target_version,
          terminal_status, terminal_seq, status, attempts, next_attempt_at,
          last_exit_code, last_error, created_at, acked_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, ?, NULL, ?)`,
+       VALUES (?, ?, ?, ?, 0, ?, ?, 'pending', 0, ?, NULL, NULL, ?, NULL, ?)`,
     ).run(
       delivery.deliveryId, delivery.jobId, delivery.runId, JSON.stringify(wakeTarget),
       delivery.terminalStatus, delivery.terminalSeq, at, at, at,
@@ -636,12 +643,16 @@ export class JobDispatcher {
 
   // Point the job (and every still-pending delivery for it) at a new wake
   // target. Acknowledged deliveries are historical and never rewritten.
+  // Each retarget bumps `target_version`, so an acknowledgement CAS keyed
+  // on the version read before invoking the hook cannot match a delivery
+  // that was retargeted (even back to the same target value) meanwhile.
   // Runs inside the caller's transaction; returns the pending count moved.
   #applyWakeTarget(row, wakeTarget) {
     row.wake_target_json = JSON.stringify(wakeTarget);
     const at = this.#now();
     const info = this.#db.prepare(
-      "UPDATE callback_outbox SET wake_target_json = ?, updated_at = ? WHERE job_id = ? AND status = 'pending'",
+      `UPDATE callback_outbox SET wake_target_json = ?, target_version = target_version + 1,
+         updated_at = ? WHERE job_id = ? AND status = 'pending'`,
     ).run(JSON.stringify(wakeTarget), at, row.job_id);
     return Number(info.changes ?? 0);
   }
@@ -652,6 +663,7 @@ export class JobDispatcher {
       jobId: row.job_id,
       runId: row.run_id,
       wakeTarget: JSON.parse(row.wake_target_json),
+      targetVersion: row.target_version ?? 0,
       terminalStatus: row.terminal_status,
       terminalSeq: row.terminal_seq,
       status: row.status,
@@ -1680,9 +1692,10 @@ export class JobDispatcher {
    * acknowledges (persisted — never redelivered, including across
    * restarts), every other outcome stays pending with exponential backoff
    * on the injected clock. Acknowledgement (and the retry bookkeeping) is
-   * a compare-and-swap on the wake target read before invocation: a
+   * a compare-and-swap on the wake target and its target_version read
+   * before invocation (the version bumps on every retarget): a
    * transfer/retarget landing while the hook runs leaves the delivery
-   * pending for the new target, even on a late exit 0, and the voided
+   * pending for the current target, even on a late exit 0, and the voided
    * attempt is not counted against it. With no hook configured this is a
    * no-op returning `[]` and rows remain pending. Returns one outcome per
    * attempted delivery; hook failures are outcomes, never thrown.
@@ -1715,6 +1728,7 @@ export class JobDispatcher {
       if (!row) break;
       attempted.add(row.delivery_id);
       const attemptedWakeTargetJson = row.wake_target_json;
+      const attemptedTargetVersion = row.target_version ?? 0;
       const delivery = this.#deliveryRecord(row);
       // eslint-disable-next-line no-await-in-loop
       const outcome = await invokeCallbackHook({
@@ -1734,17 +1748,19 @@ export class JobDispatcher {
       let persistedAttempts = delivery.attempts;
       let persistedNextAttemptAt = delivery.nextAttemptAt;
       this.#tx(() => {
-        // Compare-and-swap on the wake target attempted above: if a
-        // transfer/retarget landed while the hook ran, wake_target_json no
-        // longer matches and this UPDATE applies nothing — the delivery
-        // stays pending for the new target (the attempt neither
-        // acknowledges it nor counts against the new target). Only the
-        // delivery-state fields move here; wake_target_json itself is
-        // never rewritten by an attempt.
+        // Compare-and-swap on the wake target + target_version attempted
+        // above: if a transfer/retarget landed while the hook ran, either
+        // field no longer matches (the version moves even when a retarget
+        // lands back on the same target value) and this UPDATE applies
+        // nothing — the delivery stays pending for the current target
+        // (the attempt neither acknowledges it nor counts against it).
+        // Only the delivery-state fields move here; wake_target_json and
+        // target_version themselves are never rewritten by an attempt.
         const info = this.#db.prepare(
           `UPDATE callback_outbox SET status = ?, attempts = ?, next_attempt_at = ?,
              last_exit_code = ?, last_error = ?, acked_at = ?, updated_at = ?
-           WHERE delivery_id = ? AND status = 'pending' AND wake_target_json = ?`,
+           WHERE delivery_id = ? AND status = 'pending' AND wake_target_json = ?
+             AND target_version = ?`,
         ).run(
           hookAcked ? "acked" : "pending",
           attempts,
@@ -1755,6 +1771,7 @@ export class JobDispatcher {
           settledAt,
           delivery.deliveryId,
           attemptedWakeTargetJson,
+          attemptedTargetVersion,
         );
         applied = Number(info.changes ?? 0) > 0;
         if (!applied) {
