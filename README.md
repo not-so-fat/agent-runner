@@ -20,6 +20,7 @@ requires SQLite).
 | `@not-so-fat/agent-runner/fixture` | Deterministic in-memory v1 fixture transport built from the golden vectors. |
 | `@not-so-fat/agent-runner/mcp` | Leader MCP tools (including Dealer stream/completion) over a typed submit client. |
 | `@not-so-fat/agent-runner/jobs` | Durable SQLite job queue / loopback dispatcher: authenticated submit/status/list/wait/cancel/resume, idempotent by owner/key, fenced claim/terminal hooks. |
+| `@not-so-fat/agent-runner/linux-budget` | Per-job and aggregate Linux worker budgets: reservation ledger, systemd slice/unit properties, fail-closed transient-unit launcher over an injected runner. |
 
 The package also installs an `agent-runner` binary:
 
@@ -193,6 +194,26 @@ is canonical (`{ mcpServers }`) on the plan for every runtime: Claude takes
 the touched project files before registering and restores them afterwards
 (success or failure alike), so launch MCP setup — run token included — never
 persists in the repository and a readonly run leaves the tree untouched.
+## Linux worker budgets
+
+Workers run as transient `systemd-run --user` units under
+`agent-deck-workers.slice`. One budget unit is 1 GiB by default;
+`light`/`standard`/`heavy` map to 1/2/4 units, and the default budget is
+4 units (a 4 GiB aggregate `MemoryMax` ceiling on the slice). Each unit gets
+a per-weight `MemoryMax`, `MemorySwapMax=0`, `OOMPolicy=kill` and a
+`CPUQuota` from its reservation; the slice carries the aggregate ceiling and
+a low `CPUWeight` (10) so workers yield CPU to control services. The CPU
+budget comes from host config (`hostCpus` minus `controlReserveMilliCores`,
+or an explicit `cpuBudgetMilliCores`), at 1000m per unit by default.
+
+`createLinuxBudget` keeps the sum of reservations within those budgets and
+advertises the residual fit (`capacitySnapshot()`, also carried by a
+budget-attached node's heartbeat). `createLinuxUnitLauncher` reserves,
+preflights the slice via `systemctl --user show`, and only then starts the
+unit — a failed preflight or launch releases the reservation and never falls
+back to a bare process. `handleOom(jobId)` frees only the affected job's
+reservation. See `test/linux-budget.test.mjs` for the captured-properties
+fixture.
 
 ## Local development
 
@@ -205,6 +226,7 @@ node --test test/protocol.test.mjs  # v1 contract / golden-vector checks
 node --test test/client.test.mjs    # typed submit client / CLI / MCP checks
 node --test test/jobs.test.mjs      # durable fenced job queue checks
 node --test test/adapters.test.mjs  # launch-adapter snapshot / boundary checks
+node --test test/linux-budget.test.mjs  # Linux budget / transient-unit checks
 ```
 
 ## Pack and install locally (offline)
