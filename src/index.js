@@ -173,6 +173,18 @@ export {
   createDeckGrantManager,
 } from "./placement.js";
 export {
+  RESULT_KIND,
+  TRANSCRIPT_KIND,
+  OUTBOX_ARTIFACT_KINDS,
+  OutboxError,
+  FencedOutbox,
+  createFencedOutbox,
+  createOutboxPreTerminalHook,
+  createOutboxPublicationRecoverer,
+  sha256Hex,
+  stagedArtifactRef,
+} from "./outbox.js";
+export {
   TailnetError,
   NODE_RPC_ALLOWLIST,
   parseTailnetBind,

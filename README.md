@@ -25,6 +25,7 @@ requires SQLite).
 | `@not-so-fat/agent-runner/linux-budget` | Per-job and aggregate Linux worker budgets: reservation ledger, systemd slice/unit properties, fail-closed transient-unit launcher over an injected runner. |
 | `@not-so-fat/agent-runner/placement` | Weighted placement: `capacity(client, account, weight, labels)`, account quota (manual caps until probes land), atomic reservation, leader/Dealer-slot preference, and Deck grant admission/renewal/revoke over an injected grant client. |
 | `@not-so-fat/agent-runner/fleet` | Fleet snapshot projection (healthy/drained nodes, running jobs, queue reasons, per-account quota counted once) and the deduplicated health-event log (`node_lost` / `login_expired` / `account_capped`) with cursor replay. |
+| `@not-so-fat/agent-runner/outbox` | Fenced node outbox: stage a run's result + transcript under the claim lease with recorded length/SHA-256, then atomically publish to the authorized VPS briefs destination through the dispatcher's pre-terminal hook before any success callback. |
 | `@not-so-fat/agent-runner/tailnet` | Authenticated tailnet transport for remote Mac pull nodes: explicit dispatcher bind, verified-peer-bound enrolment/credentials, server authentication, the node-RPC fence, and the outbound-only worker client. |
 | `@not-so-fat/agent-runner/workspace` | Disposable GitHub checkouts with per-run credentials: exact repository/ref grant validation, job-scoped git transport, checkout-SHA verification, authorized-branch push, and cleanup on failure/cancel/dispose. |
 
@@ -433,6 +434,84 @@ after cleanup; cancel terminates the launch, releases the unit, and
 leaves no grant file; drain holds new work while the current run
 finishes in isolated scratch.
 
+## Fenced outbox for remote results and transcripts
+
+`createFencedOutbox` (`src/outbox.js`) returns a finished run's result
+and transcript to the leader through an isolated node outbox. With an
+`outbox` passed to `createLocalWorker`, the exact submitted result path
+— `join(workspaceRoot, resultFileName)`, bytes copied verbatim, brief
+wording untouched — and a separate sequenced transcript of the streamed
+adapter events are staged under the claim fence (length and SHA-256
+recorded per sequenced artifact kind; each is also announced as a
+sequenced artifact event) before cleanup removes the scratch dir.
+Uploads are untrusted: staging never follows a final-component symlink,
+rejects sources canonicalizing under forbidden roots (ledger trees,
+leader trees — never read or mounted) or inside the briefs destination,
+outside configured `allowedSourceRoots`, multiply-linked files (a
+hardlink alias can hide a forbidden inode behind an allowed pathname),
+over a size cap, or bound to another leader or a wrong/expired fence,
+and a declared length/hash mismatch stages inspectably with
+`integrityOk: false` instead of publishing.
+
+Publication is the dispatcher's pre-terminal hook:
+`createJobDispatcher({ preTerminalHook: createOutboxPreTerminalHook(outbox), recoverDeferredPublication: createOutboxPublicationRecoverer(outbox) })`
+runs inside worker `complete()` after the fence check and before the
+terminal transaction inserts the terminal event and its callback
+outbox row. On a `completed` completion it re-validates every staged
+file (regular file, length, hash — a swapped-in symlink is refused)
+and writes the bundle to a hidden temp directory beside its final
+name under `<briefsRoot>/<leaderId>/<jobId>/` (leader = job owner;
+symlinked destination components refused), with `manifest.json` last
+inside the temp bundle. The rename into place is deferred: the
+dispatcher commits it only after the terminal transaction succeeds
+under the same owner and fence snapshotted before the hook ran (the
+transaction re-checks both), and aborts — deleting the temp bundle —
+when that transaction fails. An owner transfer, cancel, lease loss
+or lease expiry landing while the hook runs therefore publishes
+nothing: no stale bundle under a former owner and no success bundle
+without a terminal record. The terminal commit's callback row starts
+`held` with the bundle's recovery descriptor persisted beside it and
+activates to `pending` only after the rename succeeds, so the success
+callback can never dispatch ahead of a missing bundle: a
+deferred-commit failure (e.g. the destination swapped after
+preparation) surfaces from `complete()` with the callback still held.
+The failed commits are retained in-process and retried by the next
+recovery once the destination is repaired (prepared handles re-prepare
+a fresh temp bundle on retry), and a crash between rename and
+activation is recovered from the descriptor after restart — both via
+`recoverHeldCallbacks`, also run at the head of every dispatch, and
+both activate the callback only after the bundle is durable. Every
+untrusted read — staging, staged
+revalidation, manifests — opens the pathname once with `O_NOFOLLOW`
+and validates/reads that same descriptor (type, inode identity,
+canonical authorization, capped read, final hash), so swapping the
+pathname mid-check cannot redirect a read. A rejection at prepare
+time — missing required result, integrity failure, wrong fence/leader
+— withholds the terminal record entirely: the job stays running under
+its lease (later `lost` on expiry, never published as a success) and
+staged partials remain inspectable via `outbox.inspect({ jobId })`. A duplicate stage/publish
+of identical bytes deduplicates to the one sequenced entry and the
+byte-identical published bundle; different bytes conflict. A completed
+worker run whose required result cannot be staged surfaces as a failed
+completion (`required result unavailable …`) rather than a silent
+success. Without an outbox, the worker's legacy artifact behaviour is
+unchanged.
+
+Focused evidence: `node --test test/outbox.test.mjs` (three
+deterministic cases on doubles and virtual time) — staged result +
+transcript publish through the hook before the callback with duplicate
+deduplication; required-missing-result failure and hook-withheld
+terminal until lease loss with inspectable partials, plus transfer /
+cancel / lease-expiry races landing between bundle preparation and
+the terminal commit publishing nothing stale, a deferred-commit
+failure after the terminal commit leaving the callback `held` until
+descriptor recovery across a restart publishes and activates it, and
+the same failure recovered in-process by retained-commit retry on the
+next dispatch with no recoverer configured; and boundary rejections
+for traversal, symlink (including deterministic check-then-open swap
+races and hardlink aliases), other leader, wrong fence, ledger
+destinations and integrity.
+
 ## Remote tailnet pulls
 
 Remote Mac pull nodes (`kind: "tailnet-mac"`) run over the authenticated
@@ -597,6 +676,7 @@ node --test test/callback.test.mjs      # durable callbacks / owner transfer che
 node --test test/placement.test.mjs     # weighted placement / quota / Deck-grant checks
 node --test test/node.test.mjs          # local pull worker claim→cleanup checks
 node --test test/fleet.test.mjs         # fleet snapshot / health-event checks
+node --test test/outbox.test.mjs        # fenced outbox result/transcript return checks
 node --test test/tailnet.test.mjs       # remote tailnet pull authentication checks
 node --test test/workspace.test.mjs     # disposable GitHub workspace / per-run credential checks
 ```

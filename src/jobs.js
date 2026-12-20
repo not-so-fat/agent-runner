@@ -81,6 +81,40 @@
 // `removeNode` revokes credential and peer binding together. Local
 // VPS nodes keep the legacy credential-only behaviour unchanged.
 //
+// Fenced-outbox publication (src/outbox.js) is opt-in — pass
+// `preTerminalHook`, e.g. `createOutboxPreTerminalHook(outbox)`. The
+// hook runs inside worker `complete()` after the fence/credential
+// check and before the terminal transaction commits (and therefore
+// before the callback outbox row is enqueued): a hook that publishes
+// the job's staged result bundle makes the published files visible
+// strictly before any success callback can be dispatched, and a hook
+// rejection withholds the terminal record entirely (no terminal
+// event, no callback row; the job stays running under its lease).
+// Publication is deferred, not direct: the hook prepares its bundle
+// and registers a commit/abort pair (`ctx.deferPublication`, or a
+// returned `{ commit, abort }` handle), and the dispatcher runs the
+// commit only after the terminal transaction has committed under the
+// same owner and fence snapshotted before the hook ran — the
+// transaction re-checks both, so an owner transfer, cancel, lease
+// loss or lease expiry landing while an async hook runs fails the
+// compare-and-swap (`owner_conflict`/`stale_fence`), the registered
+// abort deletes the prepared bundle, and nothing externally visible
+// survives a failed or owner-changed commit. When publications are
+// registered the commit's callback row starts `held` (never
+// dispatchable) with their descriptors persisted in the same
+// transaction; only a successful commit run activates it to `pending`.
+// A deferred-commit failure therefore surfaces from `complete()` with
+// the job terminal but no dispatchable callback — never a success
+// callback ahead of a missing bundle. The failed commits are retained
+// in-process and retried by the next recovery (`recoverHeldCallbacks`,
+// also run at the head of every dispatch) once the destination is
+// repaired; a crash between the filesystem publication and activation
+// is recovered from the durable descriptors by the configured
+// `recoverDeferredPublication` recoverer.
+// Owner cancel and the lease-expiry `lost` sweep do not run the hook —
+// they are not worker successes, and their staged partials stay
+// inspectable in the outbox.
+//
 // Weighted placement (src/placement.js) is opt-in — pass a `Placement`
 // instance or placement config as `placement`, manual account caps as
 // `accountCaps`/`manualCaps`, and/or a Deck grant client as `deckGrants`.
@@ -161,6 +195,21 @@ const UNASSIGNED_NODE = "unassigned";
 
 function fail(code, message) {
   throw new JobError(code, message);
+}
+
+// A deferred-publication descriptor is persisted in the terminal
+// transaction so crash recovery can finish (or verify) the publication
+// after a restart, when the in-memory commit handle is gone. Only
+// JSON-serializable descriptors are durable; anything else degrades to
+// null (the callback still activates on in-process commit success, it
+// just cannot be recovered across a crash).
+function durableDescriptor(descriptor) {
+  if (descriptor === null || descriptor === undefined) return null;
+  try {
+    return JSON.parse(JSON.stringify(descriptor));
+  } catch {
+    return null;
+  }
 }
 
 function isPlainLabelObject(value) {
@@ -250,6 +299,12 @@ CREATE TABLE IF NOT EXISTS callback_outbox (
   last_error TEXT,
   created_at INTEGER NOT NULL,
   acked_at INTEGER,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS deferred_publications (
+  job_id TEXT PRIMARY KEY,
+  descriptors_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS events (
@@ -351,6 +406,14 @@ export class JobDispatcher {
   #closed = false;
   #placement = null;
   #grantManager = null;
+  #preTerminalHook = null;
+  #recoverDeferredPublication = null;
+  // Deferred publications whose commit failed after the terminal
+  // commit (callback held), retained in-process so the next dispatch
+  // recovery retries the exact commits once the destination is
+  // repaired — even without a configured recoverer or a durable
+  // descriptor. Restart recovery uses the persisted descriptors.
+  #heldDeferred = new Map();
   #tailnet = null;
 
   constructor({
@@ -363,6 +426,8 @@ export class JobDispatcher {
     callbackBaseMs = 1_000,
     callbackMaxMs = 30_000,
     callbackTimeoutMs = 0,
+    preTerminalHook = null,
+    recoverDeferredPublication = null,
     placement = null,
     deckGrants = null,
     grantClient = null,
@@ -394,6 +459,12 @@ export class JobDispatcher {
     if (!Number.isFinite(callbackTimeoutMs) || callbackTimeoutMs < 0) {
       throw new TypeError("callbackTimeoutMs must be a finite number >= 0");
     }
+    if (preTerminalHook !== null && typeof preTerminalHook !== "function") {
+      throw new TypeError("preTerminalHook must be a function or null (disabled)");
+    }
+    if (recoverDeferredPublication !== null && typeof recoverDeferredPublication !== "function") {
+      throw new TypeError("recoverDeferredPublication must be a function or null (disabled)");
+    }
     // Remote tailnet access is explicit opt-in: a supplied `tailnet`
     // config must resolve fully (bind + serverId + allowRemote) or
     // construction fails here, before the database — let alone any
@@ -410,6 +481,8 @@ export class JobDispatcher {
     this.#callbackBaseMs = callbackBaseMs;
     this.#callbackMaxMs = callbackMaxMs;
     this.#callbackTimeoutMs = callbackTimeoutMs;
+    this.#preTerminalHook = preTerminalHook;
+    this.#recoverDeferredPublication = recoverDeferredPublication;
     this.#db = new (loadDatabaseSync())(path);
     this.#db.exec("PRAGMA journal_mode = WAL");
     this.#db.exec("PRAGMA foreign_keys = ON");
@@ -491,6 +564,12 @@ export class JobDispatcher {
 
   /** The Deck grant manager, or null when no grant client is configured. */
   get grantManager() { return this.#grantManager ?? this.#placement?.grantManager ?? null; }
+
+  /** The configured pre-terminal hook, or null when none is configured. */
+  get preTerminalHook() { return this.#preTerminalHook; }
+
+  /** The configured deferred-publication recoverer, or null when none. */
+  get recoverDeferredPublication() { return this.#recoverDeferredPublication; }
 
   /** Resolved tailnet listener config, or null when remote access is off. */
   get tailnet() { return this.#tailnet; }
@@ -889,11 +968,15 @@ export class JobDispatcher {
     if (!ok) fail("validation", "wakeTarget must be a non-empty string or an opaque object when present");
   }
 
-  // Insert the one pending outbox delivery for a terminal commit. Must run
+  // Insert the one outbox delivery for a terminal commit. Must run
   // inside the same transaction as the terminal record so a callback can
   // never be lost (or duplicated) across a crash between the two writes.
-  // `UNIQUE(job_id)` enforces exactly one delivery per terminal job.
-  #insertOutboxRow(row, terminalEvent, at = this.#now()) {
+  // `UNIQUE(job_id)` enforces exactly one delivery per terminal job. The
+  // initial status is `pending`, except for a completion that registered
+  // deferred publications: its row starts `held` (never selected for
+  // dispatch) and is activated to `pending` only after every deferred
+  // publication commits — see complete()/recoverHeldCallbacks().
+  #insertOutboxRow(row, terminalEvent, at = this.#now(), status = "pending") {
     const wakeTarget = this.#wakeTargetOf(row);
     const delivery = {
       deliveryId: this.#generateId("delivery"),
@@ -902,7 +985,7 @@ export class JobDispatcher {
       wakeTarget,
       terminalStatus: terminalEvent.status,
       terminalSeq: terminalEvent.seq,
-      status: "pending",
+      status,
       attempts: 0,
       nextAttemptAt: at,
       lastExitCode: null,
@@ -915,10 +998,10 @@ export class JobDispatcher {
       `INSERT INTO callback_outbox (delivery_id, job_id, run_id, wake_target_json, target_version,
          terminal_status, terminal_seq, status, attempts, next_attempt_at,
          last_exit_code, last_error, created_at, acked_at, updated_at)
-       VALUES (?, ?, ?, ?, 0, ?, ?, 'pending', 0, ?, NULL, NULL, ?, NULL, ?)`,
+       VALUES (?, ?, ?, ?, 0, ?, ?, ?, 0, ?, NULL, NULL, ?, NULL, ?)`,
     ).run(
       delivery.deliveryId, delivery.jobId, delivery.runId, JSON.stringify(wakeTarget),
-      delivery.terminalStatus, delivery.terminalSeq, at, at, at,
+      delivery.terminalStatus, delivery.terminalSeq, delivery.status, at, at, at,
     );
     return delivery;
   }
@@ -934,7 +1017,7 @@ export class JobDispatcher {
     const at = this.#now();
     const info = this.#db.prepare(
       `UPDATE callback_outbox SET wake_target_json = ?, target_version = target_version + 1,
-         updated_at = ? WHERE job_id = ? AND status = 'pending'`,
+         updated_at = ? WHERE job_id = ? AND status IN ('pending', 'held')`,
     ).run(JSON.stringify(wakeTarget), at, row.job_id);
     return Number(info.changes ?? 0);
   }
@@ -1021,11 +1104,16 @@ export class JobDispatcher {
   }
 
   // Commit the single terminal record for a job row inside an open
-  // transaction: terminal event, status fields and the one pending outbox
+  // transaction: terminal event, status fields and the one outbox
   // delivery land atomically (the transactional outbox). Callers set the
   // final fencing token on the row first (complete keeps the holder's,
   // cancel and the lost sweep bump it) and persist capacity afterwards.
-  #commitTerminal(row, { status, reason = null, exitCode } = {}) {
+  // `callbackStatus`/`descriptors` are complete()'s deferred-publication
+  // gate: with descriptors the delivery starts `held` and the durable
+  // descriptors land in the same transaction, so a crash after the
+  // filesystem rename but before activation is recoverable from the
+  // persisted descriptors alone.
+  #commitTerminal(row, { status, reason = null, exitCode, callbackStatus = "pending", descriptors = null } = {}) {
     const event = this.#insertEvent(row, {
       kind: "terminal", status, reason, exitCode,
       attemptId: row.attempt_id, nodeId: row.current_node_id ?? UNASSIGNED_NODE,
@@ -1034,8 +1122,46 @@ export class JobDispatcher {
     row.status = status;
     row.status_reason = reason ?? null;
     this.#persistJob(row);
-    this.#insertOutboxRow(row, { seq: event.seq, status });
+    this.#insertOutboxRow(row, { seq: event.seq, status }, this.#now(), callbackStatus);
+    if (descriptors !== null) {
+      const at = this.#now();
+      this.#db.prepare(
+        `INSERT INTO deferred_publications (job_id, descriptors_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(job_id) DO UPDATE SET descriptors_json = excluded.descriptors_json,
+           updated_at = excluded.updated_at`,
+      ).run(row.job_id, JSON.stringify(descriptors), at, at);
+    }
     return event;
+  }
+
+  // Activate a held delivery (`held` -> `pending`, due immediately) and
+  // drop its durable publication descriptors, in one transaction. Only
+  // ever called after every deferred publication for the job is durable
+  // at its destination (in-process commit, or verified recovery).
+  #activateHeld(jobId) {
+    this.#heldDeferred.delete(jobId);
+    this.#tx(() => {
+      const at = this.#now();
+      this.#db.prepare(
+        `UPDATE callback_outbox SET status = 'pending', next_attempt_at = ?,
+           last_error = NULL, updated_at = ? WHERE job_id = ? AND status = 'held'`,
+      ).run(at, at, jobId);
+      this.#db.prepare("DELETE FROM deferred_publications WHERE job_id = ?").run(jobId);
+    });
+  }
+
+  // Record why a held delivery has not activated yet (publication
+  // failure), so the gate is inspectable instead of silent. Best-effort:
+  // the original publication error is what complete() surfaces.
+  #recordHeldError(jobId, message) {
+    try {
+      const at = this.#now();
+      this.#db.prepare(
+        `UPDATE callback_outbox SET last_error = ?, updated_at = ?
+         WHERE job_id = ? AND status = 'held'`,
+      ).run(String(message).slice(0, 500), at, jobId);
+    } catch { /* bookkeeping never masks the publication failure */ }
   }
 
   #eventsAfter(jobId, afterSeq) {
@@ -2440,6 +2566,16 @@ export class JobDispatcher {
     return record;
   }
 
+  // Run deferred-publication aborts registered by the pre-terminal
+  // hook, newest first. Best-effort: an abort failure never masks the
+  // error that made the terminal transaction (or the hook) fail.
+  async #abortDeferred(deferred) {
+    for (const entry of [...deferred].reverse()) {
+      if (!entry.abort) continue;
+      try { await entry.abort(); } catch { /* the original failure stands */ }
+    }
+  }
+
   /**
    * Atomic terminal hook for workers: commits the single terminal record
    * only when the presenter still holds the current fence. After a cancel
@@ -2450,19 +2586,150 @@ export class JobDispatcher {
     if (status === "failed" && !(typeof reason === "string" && reason.length > 0)) {
       fail("validation", "reason is required for a failed completion");
     }
+    // Pre-terminal hook (opt-in): runs after the fence/credential check
+    // and before the terminal transaction inserts the terminal event
+    // and its callback outbox row, so a publishing hook's files are
+    // visible strictly before any callback can be dispatched, and a
+    // hook rejection withholds the terminal record entirely. Hook
+    // errors propagate unwrapped (outbox codes stay visible to the
+    // worker).
+    //
+    // Publication is deferred. The owner (and fence) are snapshotted
+    // before the possibly-async hook runs; the hook prepares its
+    // externally visible bundle without publishing it and registers
+    // `{ commit, abort, descriptor? }` via `ctx.deferPublication` (or
+    // returns such a handle). The terminal transaction below re-checks
+    // fence, credential AND owner, so a transfer (which does not bump
+    // the fence), cancel, lease loss or lease expiry landing while the
+    // hook runs fails the compare-and-swap; the registered abort then
+    // deletes the prepared bundle, so no publication survives a
+    // failed or owner-changed commit. When deferred publications are
+    // registered the commit's callback row starts `held` (never
+    // dispatchable) together with their durable descriptors; the
+    // deferred commits run right after the transaction and only their
+    // success activates the row to `pending`. A commit failure therefore
+    // surfaces from complete() with the job terminal but its callback
+    // still held — it can never dispatch ahead of a missing bundle —
+    // and a crash between the filesystem rename and that activation is
+    // recovered from the persisted descriptors (recoverHeldCallbacks,
+    // also run at the head of every dispatch). For a synchronous hook
+    // the pre-check below is the same read the transaction repeats.
+    const deferred = [];
+    let hookOwnerId = null;
+    if (this.#preTerminalHook) {
+      const preRow = this.#requireJob(jobId);
+      this.#checkFence(preRow, { nodeId, attemptId, fencingToken });
+      this.#checkWorkerCredential(preRow, credential);
+      hookOwnerId = preRow.owner_id;
+      const deferPublication = (entry) => {
+        if (!entry || typeof entry.commit !== "function") {
+          fail("validation", "deferPublication requires an entry with a commit() function ({ commit, abort? })");
+        }
+        deferred.push({
+          commit: entry.commit,
+          abort: typeof entry.abort === "function" ? entry.abort : null,
+          handle: entry.handle ?? null,
+          descriptor: durableDescriptor(entry.descriptor),
+        });
+      };
+      let hookResult;
+      try {
+        hookResult = await this.#preTerminalHook({
+          jobId, nodeId, attemptId, fencingToken, status,
+          reason: reason ?? null, exitCode, artifactRefs: [...artifactRefs],
+          ownerId: preRow.owner_id,
+          leaseId: preRow.lease_id,
+          leaseAcquiredAt: preRow.lease_acquired_at,
+          leaseExpiresAt: preRow.lease_expires_at,
+          job: JSON.parse(preRow.job_json),
+          deferPublication,
+        });
+      } catch (error) {
+        await this.#abortDeferred(deferred);
+        throw error;
+      }
+      // Returned-handle channel: a hook that returns its deferred
+      // `{ commit, abort }` handle (e.g. a wrapper around the outbox
+      // hook) defers the same way, without double-registering a
+      // handle already registered through the context.
+      if (
+        hookResult && typeof hookResult.commit === "function"
+        && !deferred.some((entry) => entry.handle === hookResult)
+      ) {
+        deferred.push({
+          commit: () => hookResult.commit(),
+          abort: typeof hookResult.abort === "function" ? () => hookResult.abort() : null,
+          handle: hookResult,
+          descriptor: durableDescriptor(hookResult.descriptor),
+        });
+      }
+    }
     let event = null;
-    const record = this.#tx(() => {
-      const row = { ...this.#requireJob(jobId) };
-      this.#checkFence(row, { nodeId, attemptId, fencingToken });
-      this.#checkWorkerCredential(row, credential, peerId);
-      event = this.#commitTerminal(row, { status, reason: reason ?? null, exitCode });
-      this.#restoreCapacity(row);
-      return this.#record(row, { event, artifactRefs });
-    });
+    let record;
+    const gated = deferred.length > 0;
+    try {
+      record = this.#tx(() => {
+        const row = { ...this.#requireJob(jobId) };
+        this.#checkFence(row, { nodeId, attemptId, fencingToken });
+        this.#checkWorkerCredential(row, credential, peerId);
+        if (hookOwnerId !== null && row.owner_id !== hookOwnerId) {
+          fail("owner_conflict",
+            `job ${row.job_id} owner changed from ${hookOwnerId} to ${row.owner_id} while completion was in flight; ` +
+            `refusing to commit under the new owner with a bundle prepared for the stale owner — retry under the current owner`);
+        }
+        event = this.#commitTerminal(row, {
+          status, reason: reason ?? null, exitCode,
+          callbackStatus: gated ? "held" : "pending",
+          descriptors: gated ? deferred.map((entry) => entry.descriptor) : null,
+        });
+        this.#restoreCapacity(row);
+        return this.#record(row, { event, artifactRefs });
+      });
+    } catch (error) {
+      await this.#abortDeferred(deferred);
+      throw error;
+    }
+    // The terminal compare-and-swap won: publish the deferred bundles
+    // now, before waiters wake or any callback dispatch can observe
+    // the terminal row. The callback row committed `held` above and is
+    // activated to `pending` only once every commit succeeds, so a
+    // publication failure can never produce a dispatchable success
+    // callback without its bundle: the error surfaces (after the usual
+    // post-commit notifications) with the delivery still held and
+    // inspectable, recoverable later by retrying the retained commits
+    // in-process or from its durable descriptors after a restart.
+    // Bundles already renamed stay (recovery verifies them at the
+    // destination).
+    let deferredError = null;
+    if (gated) {
+      let failedAt = -1;
+      try {
+        for (let i = 0; i < deferred.length; i += 1) {
+          failedAt = i;
+          // eslint-disable-next-line no-await-in-loop
+          await deferred[i].commit();
+        }
+        failedAt = -1;
+        this.#activateHeld(jobId);
+      } catch (error) {
+        deferredError = error;
+        // Retain the not-yet-committed entries (from the failed one
+        // onward; empty when only activation failed) for in-process
+        // recovery retry instead of aborting them: their temp bundles
+        // stay committable, and #recoverHeld retries the exact commits
+        // before activating. Bundles already renamed stay published;
+        // recovery verifies them at the destination.
+        this.#heldDeferred.set(jobId, {
+          remaining: failedAt >= 0 ? deferred.slice(failedAt) : [],
+        });
+        this.#recordHeldError(jobId, error?.message ?? String(error));
+      }
+    }
     // Terminal commits free quota: observe so a capped account rearms.
     this.#publishFleetHealth();
     this.#notify(jobId);
     await this.#revokeGrantTerminal(jobId, status);
+    if (deferredError) throw deferredError;
     record.snapshot = this.#statusSnapshot(this.#requireJob(jobId));
     return record;
   }
@@ -2589,8 +2856,8 @@ export class JobDispatcher {
    */
   async listCallbacks({ principal, jobId, status } = {}) {
     const ownerId = requirePrincipal(principal);
-    if (status !== undefined && status !== "pending" && status !== "acked") {
-      fail("validation", `callback status filter must be pending or acked, got ${status}`);
+    if (status !== undefined && status !== "pending" && status !== "held" && status !== "acked") {
+      fail("validation", `callback status filter must be pending, held, or acked, got ${status}`);
     }
     const clauses = ["j.owner_id = ?"];
     const params = [ownerId];
@@ -2628,7 +2895,107 @@ export class JobDispatcher {
     return result;
   }
 
+  /**
+   * Recover held deliveries: for each `held` callback row (a terminal
+   * commit whose deferred publication had not activated before a
+   * failure or crash), replay its durable descriptors through the
+   * configured `recoverDeferredPublication` recoverer and activate the
+   * row to `pending` only when every descriptor verifies durable at
+   * its destination. Recoverers must be idempotent — a descriptor whose
+   * bundle already renamed verifies true, one whose publication never
+   * landed is completed now. In-process, a failed deferred commit is
+   * retained and retried directly (idempotent commit handles
+   * re-validate and re-rename) before the descriptor path is consulted,
+   * so recovery also works without a recoverer or descriptor. Rows
+   * with none of these stay held (inspectable, never dispatched). Runs at the
+   * head of every dispatchCallbacks call; this method runs it on
+   * demand (e.g. right after a restart). Returns one outcome per held
+   * row; per-job failures are outcomes (recorded on the row), never
+   * thrown.
+   */
+  async recoverHeldCallbacks() {
+    const run = () => this.#recoverHeld();
+    const result = this.#callbackChain.then(run, run);
+    this.#callbackChain = result.catch(() => {});
+    return result;
+  }
+
+  async #recoverHeld() {
+    const held = this.#db.prepare(
+      "SELECT job_id FROM callback_outbox WHERE status = 'held' ORDER BY created_at ASC, job_id ASC",
+    ).all();
+    const results = [];
+    for (const { job_id: jobId } of held) {
+      // In-process retry first: a deferred commit that failed after
+      // the terminal commit is retained with its exact commit handles,
+      // so once the destination is repaired the next recovery retries
+      // those commits (idempotent handles re-validate and re-rename)
+      // and only then activates — no recoverer or descriptor needed.
+      const retained = this.#heldDeferred.get(jobId);
+      if (retained) {
+        try {
+          for (const entry of retained.remaining) {
+            // eslint-disable-next-line no-await-in-loop
+            await entry.commit();
+          }
+          this.#activateHeld(jobId);
+          results.push({ jobId, recovered: true, error: null });
+        } catch (error) {
+          const message = error?.message ?? String(error);
+          this.#recordHeldError(jobId, message);
+          results.push({ jobId, recovered: false, error: message });
+        }
+        continue;
+      }
+      const descRow = this.#db.prepare(
+        "SELECT descriptors_json FROM deferred_publications WHERE job_id = ?",
+      ).get(jobId);
+      if (!descRow) {
+        results.push({ jobId, recovered: false, error: "no durable publication descriptor" });
+        continue;
+      }
+      let descriptors;
+      try {
+        descriptors = JSON.parse(descRow.descriptors_json);
+      } catch {
+        results.push({ jobId, recovered: false, error: "unreadable publication descriptor" });
+        continue;
+      }
+      if (!Array.isArray(descriptors) || descriptors.some((d) => d === null)) {
+        results.push({ jobId, recovered: false, error: "publication registered without a durable descriptor" });
+        continue;
+      }
+      if (!this.#recoverDeferredPublication) {
+        results.push({ jobId, recovered: false, error: "no deferred-publication recoverer configured" });
+        continue;
+      }
+      try {
+        let published = true;
+        for (const descriptor of descriptors) {
+          // eslint-disable-next-line no-await-in-loop
+          if (!(await this.#recoverDeferredPublication(descriptor))) published = false;
+        }
+        if (!published) {
+          const message = "deferred publication not yet durable at its destination";
+          this.#recordHeldError(jobId, message);
+          results.push({ jobId, recovered: false, error: message });
+          continue;
+        }
+        this.#activateHeld(jobId);
+        results.push({ jobId, recovered: true, error: null });
+      } catch (error) {
+        const message = error?.message ?? String(error);
+        this.#recordHeldError(jobId, message);
+        results.push({ jobId, recovered: false, error: message });
+      }
+    }
+    return results;
+  }
+
   async #dispatchDue(limit) {
+    // Held deliveries recover (or stay held) before anything is
+    // selected: a callback can never dispatch ahead of its bundle.
+    await this.#recoverHeld();
     if (!this.#callbackHook) return [];
     const outcomes = [];
     const attempted = new Set();
