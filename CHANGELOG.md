@@ -1,0 +1,23 @@
+## v0.1.0
+
+Ship the first private Runner tarball with the standalone scheduler, worker runtime, submit client and CLI.
+
+- Automate verified private tarball releases (#18)
+- NOT-1331: Provision scoped Runner grants for individual leader owners (#17)
+- Merge pull request #16 from not-so-fat/yusukemuraoka0208/not-1293-contain-mac-jobs-with-a-process
+- Merge pull request #15 from not-so-fat/yusukemuraoka0208/not-1290-return-remote-results-and
+- Merge pull request #13 from not-so-fat/yusukemuraoka0208/not-1288-authenticate-remote-pulls-and
+- NOT-1291: Prepare disposable GitHub workspaces with per-run credentials (#14)
+- Merge pull request #11 from not-so-fat/yusukemuraoka0208/not-1276-run-one-local-pull-worker-from
+- NOT-1297: Expose fleet snapshots and deduplicated health events (#12)
+- NOT-1271: Admit weighted work against capacity, account quota and Deck grants (#10)
+- NOT-1273: Deliver terminal callbacks durably and transfer job ownership (#9)
+- NOT-1270: Register pull nodes and expire stale leases without replay (#8)
+- NOT-1275: Enforce per-job and aggregate Linux worker budgets (#4)
+- NOT-1272: Ship the shared submit library, CLI and leader MCP tools (#7)
+- NOT-1274: Unify Claude, Codex, Cursor and Muse launch adapters (#6)
+- NOT-1269: Persist a fenced job queue and resumable event stream (#5)
+- CI: add minimal GitHub Actions workflow (#3)
+- NOT-1267: Publish v1 job, grant, node and event contracts with consumer fixtures (#2)
+- NOT-1266: Package agent-runner as a standalone versioned Node module (#1)
+- Initial commit (agent-box bootstrap NOT-1265)
