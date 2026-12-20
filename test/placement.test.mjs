@@ -622,6 +622,35 @@ test("a capped account yields zero across nodes; unknown account and unknown pro
     );
     slotPlacement.release("job-slot-solo-a");
     assert.equal(slotPlacement.reserve(makeJob("job-slot-solo-b", { weight: 1 })).jobId, "job-slot-solo-b");
+
+    // Explicitly unavailable wins over an active state string: an
+    // otherwise-fitting node with { state: "active", available: false }
+    // (inconsistent/migrated row) is node_unavailable, admits nothing,
+    // and cannot be reserved.
+    const unavailablePlacement = createPlacement({
+      now: clock.now,
+      manualCaps: { [`${CLIENT}:${ACCOUNT}`]: 100 },
+    });
+    unavailablePlacement.setNodes([{
+      nodeId: "node-explicitly-unavailable", state: "active", available: false,
+      labels: { host: "vps" },
+      capabilities: ["read", "write"],
+      capacity: { totalWeight: 5, availableWeight: 5 },
+      freeCpu: 4, freeRamMb: 4096, freeSlots: 2,
+      cliLogin: "runner", cliAccount: ACCOUNT, heartbeatAt: NOW,
+    }]);
+    const unavailableEval = unavailablePlacement.capacity(CLIENT, ACCOUNT, 1, { host: "vps" });
+    assert.equal(unavailableEval.status, "no_fit");
+    assert.equal(unavailableEval.admissible, false);
+    assert.equal(unavailableEval.chosenNodeId, null);
+    assert.equal(unavailableEval.availableWeight, 0);
+    const unavailableNode = nodeEval(unavailableEval, "node-explicitly-unavailable");
+    assert.equal(unavailableNode.eligible, false);
+    assert.ok(unavailableNode.reasons.includes("node_unavailable"));
+    assert.throws(
+      () => unavailablePlacement.reserve(makeJob("job-explicitly-unavailable", { weight: 1 })),
+      /placement refused/,
+    );
   }
 });
 

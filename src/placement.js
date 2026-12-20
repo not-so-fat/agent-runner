@@ -316,7 +316,9 @@ function evaluateNode(node, query, config, nowValue, reservedByNode, reservedSlo
   const labels = isObject(node?.labels) ? node.labels : {};
   const leader = isLeaderNode(node, labels);
 
-  // Health.
+  // Health. An explicit `available: false` is unavailable regardless of
+  // any (possibly stale/migrated) active state string on the same row.
+  if (node?.available === false) hard("node_unavailable");
   const rawState = typeof node?.state === "string" ? node.state.toLowerCase()
     : typeof node?.status === "string" ? node.status.toLowerCase()
     : node?.available === false ? "offline" : null;
