@@ -30,6 +30,36 @@ import { PROTOCOL_VERSION } from "@not-so-fat/agent-runner/protocol";
 // PROTOCOL_VERSION === "0.1.0"
 ```
 
+## v1 contracts
+
+The protocol and main entry points also publish versioned v1 contract
+schemas and validators (`CONTRACT_VERSION` is `"1.0.0"`; only major 1 is
+accepted, any other major fails validation):
+
+- **Job** — idempotency key, owner, client/account, prompt, mode
+  (`readonly`/`edit`), deck/profile, workspace ref, weight, constraints,
+  resume affinity, outbox topics and an opaque callback reference.
+  `validateJob`, `validateJobForGrant`, `createJobMessage`.
+- **Grant** — subject, scopes (`job.readonly`, `job.edit`, `node.enrol`,
+  `node.heartbeat`, `node.claim`, `events.read`, `events.write`,
+  `grant.issue`, `grant.renew`, `grant.revoke`), issue/renew/revoke on
+  virtual time. Grants carry an opaque `reference`, never a reusable secret;
+  validators reject secret-bearing keys anywhere in a payload.
+- **Node** — enrol, heartbeat (with capacity snapshot) and claim, plus the
+  lease fence (`fencingToken`) a claim is bound to; stale fences fail.
+- **Events** — sequenced log/artifact/status/terminal events per job with
+  cursor encoding and replay (`createCursor`, `replayEvents`). Statuses are
+  `queued` (reason required), `running`, `completed`, `failed`, `canceled`
+  and `lost`.
+- **Attempts** — Dealer attempt submit/completion. When a current lease is
+  supplied (`{ lease, now }`), `leaseId`, `jobId`, `nodeId` and
+  `fencingToken` are cross-checked against the lease fence; stale fences
+  fail.
+
+Golden Deck (readonly/edit) and Dealer (submit/completion, enrol, heartbeat,
+claim, sequenced events) vectors ship as `GOLDEN_VECTORS` from the protocol
+entry point and round-trip in `test/protocol.test.mjs`.
+
 ## Local development
 
 No install step is needed (zero dependencies); the committed
@@ -37,6 +67,7 @@ No install step is needed (zero dependencies); the committed
 
 ```sh
 node --test test/package.test.mjs   # focused packaging checks
+node --test test/protocol.test.mjs  # v1 contract / golden-vector checks
 ```
 
 ## Pack and install locally (offline)
