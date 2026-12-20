@@ -45,6 +45,7 @@ export {
   leaderOwnerId,
   leaderGrantId,
   createLeaderGrant,
+  grantDeckIds,
   validateCapacity,
   validateNodeEnrol,
   createNodeEnrol,

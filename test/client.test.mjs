@@ -792,3 +792,155 @@ test("leader grant: configured leader submits as itself to its bound deck; unkno
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("leader grant deckIds: personal grant admits leader and listed planner worker, denies unlisted; CLI pipes and legacy", async () => {
+  // One valid personal grant bound to its own deck first and an
+  // owner-approved worker deck second, from trusted configuration.
+  const personalGrant = createLeaderGrant("personal", {
+    reference: "grant-ref-leader-personal-edit-1",
+    deckIds: ["leader", "planner"],
+    issuedAt: NOW,
+    expiresAt: NOW + 3_600_000,
+    now,
+  });
+  assert.equal(personalGrant.id, "grant-leader-personal-edit-1");
+  assert.deepEqual(personalGrant.deckIds, ["leader", "planner"]);
+  assert.equal(personalGrant.deckId, "leader");
+
+  const fx = createFixtureTransport({ now, additionalGrants: [personalGrant] });
+  const personalJobOn = (deckId, suffix) => ({
+    ...clone(v.deckEditJob),
+    id: `job-leader-personal-${suffix}`,
+    idempotencyKey: `idem-leader-personal-${suffix}`,
+    owner: { kind: "leader", id: "leader:personal" },
+    grantId: personalGrant.id,
+    deckId,
+  });
+
+  // Jobs on the leader's own deck and on the listed worker planner deck
+  // both succeed under the same grant and retain leader:personal.
+  const client = createSubmitClient({ transport: fx, now, grant: clone(personalGrant) });
+  for (const deckId of ["leader", "planner"]) {
+    const job = personalJobOn(deckId, deckId);
+    const ack = await client.submit(job);
+    assert.equal(ack.status, "queued", deckId);
+    assert.equal(ack.runId, job.id);
+    const stored = fx.jobs().find((candidate) => candidate.id === job.id);
+    assert.deepEqual(stored.owner, { kind: "leader", id: "leader:personal" }, "job retains leader:personal");
+    assert.equal(stored.grantId, personalGrant.id);
+    assert.equal(stored.deckId, deckId);
+  }
+  client.close();
+
+  // Changing only the job deck to an unlisted deck is denied with
+  // owner_unauthorized and admits no job — at the typed client, at the
+  // Runner authentication path (opaque credentials), and at the dispatcher.
+  const jobsBefore = fx.jobCount;
+  const unlistedJob = personalJobOn("unlisted", "unlisted");
+  const fullClient = createSubmitClient({ transport: fx, now, grant: clone(personalGrant) });
+  await assert.rejects(fullClient.submit(unlistedJob), (error) => {
+    assert.ok(error instanceof OwnerAuthError);
+    assert.equal(error.code, "owner_unauthorized");
+    assert.match(error.message, /deckId must match the deck bound to the grant/);
+    return true;
+  });
+  fullClient.close();
+  const opaqueClient = createSubmitClient({
+    transport: fx,
+    now,
+    ownerId: "leader:personal",
+    grantId: personalGrant.id,
+    authReference: personalGrant.reference,
+  });
+  await assert.rejects(opaqueClient.submit(unlistedJob), (error) => {
+    assert.ok(error instanceof OwnerAuthError);
+    assert.equal(error.code, "owner_unauthorized");
+    assert.ok(!error.message.includes(personalGrant.reference));
+    return true;
+  });
+  opaqueClient.close();
+  assert.equal(fx.jobCount, jobsBefore, "unlisted-deck submits queued no job");
+  assert.equal(fx.jobs().some((job) => job.id === unlistedJob.id), false);
+
+  const dispatcher = api.createJobDispatcher({ path: ":memory:", now });
+  try {
+    const dispatched = await dispatcher.submit({
+      principal: { ownerId: "leader:personal" },
+      job: { ...personalJobOn("planner", "dispatch"), id: "job-leader-personal-dispatch", idempotencyKey: "idem-leader-personal-dispatch" },
+      grant: clone(personalGrant),
+    });
+    assert.equal(dispatched.status, "queued", "listed worker-deck job queues at the dispatcher");
+    await assert.rejects(
+      dispatcher.submit({
+        principal: { ownerId: "leader:personal" },
+        job: clone(unlistedJob),
+        grant: clone(personalGrant),
+      }),
+      (error) => {
+        assert.equal(error.code, "validation");
+        assert.match(error.message, /deckId must match the deck bound to the grant/);
+        return true;
+      },
+    );
+  } finally {
+    dispatcher.close();
+  }
+  await fx.close();
+
+  // CLI: comma-separated leaders, pipe-separated decks. The first deck is
+  // the leader's own, followed by owner-approved workers; a legacy
+  // single-deck entry keeps admitting only that deck.
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-leader-decks-"));
+  try {
+    const writeJob = (name, job) => {
+      const path = join(dir, name);
+      writeFileSync(path, JSON.stringify(job));
+      return path;
+    };
+    const leaderPath = writeJob("leader.json", personalJobOn("leader", "cli-leader"));
+    const plannerPath = writeJob("planner.json", personalJobOn("planner", "cli-planner"));
+    const unlistedPath = writeJob("unlisted.json", unlistedJob);
+    const otherJob = {
+      ...personalJobOn("second", "cli-other"),
+      owner: { kind: "leader", id: "leader:other" },
+      grantId: "grant-leader-other-edit-1",
+    };
+    const otherPath = writeJob("other.json", otherJob);
+    const cliReference = "leader-cli-provisioned-reference";
+    const cliSubmit = (path, leaders, owner = "leader:personal") => runCli(
+      ["submit", "--fixture", "--owner", owner, "--job", path],
+      { env: { AGENT_RUNNER_LEADERS: leaders, AGENT_RUNNER_GRANT_REFERENCE: cliReference } },
+    );
+
+    const multiLeaders = "personal:leader|planner,other:second";
+    for (const path of [leaderPath, plannerPath]) {
+      const ok = cliSubmit(path, multiLeaders);
+      assert.equal(ok.status, 0, ok.stderr);
+      assert.equal(JSON.parse(ok.stdout.trim().split("\n")[0]).status, "queued");
+      assert.ok(!`${ok.stdout}\n${ok.stderr}`.includes(cliReference));
+    }
+    const otherOk = cliSubmit(otherPath, multiLeaders, "leader:other");
+    assert.equal(otherOk.status, 0, otherOk.stderr);
+    const cliUnlisted = cliSubmit(unlistedPath, multiLeaders);
+    assert.equal(cliUnlisted.status, 1);
+    assert.equal(JSON.parse(cliUnlisted.stderr.trim()).error.code, "owner_unauthorized");
+    assert.ok(!`${cliUnlisted.stdout}\n${cliUnlisted.stderr}`.includes(cliReference));
+
+    // Legacy single-deck configuration: accepts the leader deck, denies planner.
+    const legacyOk = cliSubmit(leaderPath, "personal:leader");
+    assert.equal(legacyOk.status, 0, legacyOk.stderr);
+    const legacyPlanner = cliSubmit(plannerPath, "personal:leader");
+    assert.equal(legacyPlanner.status, 1);
+    assert.equal(JSON.parse(legacyPlanner.stderr.trim()).error.code, "owner_unauthorized");
+    assert.ok(!`${legacyPlanner.stdout}\n${legacyPlanner.stderr}`.includes(cliReference));
+
+    // Empty deck entries and duplicate leader names fail closed.
+    for (const leaders of ["personal:leader|", "personal:leader||planner", "personal:leader,personal:planner"]) {
+      const bad = cliSubmit(leaderPath, leaders);
+      assert.equal(bad.status, 1, leaders);
+      assert.ok(!`${bad.stdout}\n${bad.stderr}`.includes(cliReference));
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
