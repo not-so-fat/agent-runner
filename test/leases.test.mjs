@@ -2,13 +2,15 @@
 //
 // Three deterministic cases, doubles and virtual time only, no live
 // service calls: (1) single-use enrolment tokens issue identity-bound
-// credentials — reuse, wrong-node and removed-credential calls fail,
-// (2) a draining node stops new claims while its current fence finishes,
-// with the 15s heartbeat snapshot (OS, labels, free CPU/RAM/slots, load,
-// CLI login/account) renewing the 60s lease, (3) at exactly 60s without
-// a heartbeat the node goes offline and its job is lost exactly once —
-// late completion is rejected, partial logs are retained, and the lost
-// job is never auto-retried.
+// credentials — issuance requires an authenticated principal, reuse,
+// wrong-node and removed-credential calls fail, (2) a draining node
+// stops new claims while its current fence finishes, with the 15s
+// heartbeat snapshot (OS, labels, free CPU/RAM/slots, load, CLI
+// login/account) renewing the 60s lease — and the drain survives a 60s
+// offline sweep plus heartbeat until explicitly undrained, (3) at
+// exactly 60s without a heartbeat the node goes offline and its job is
+// lost exactly once — late completion is rejected, partial logs are
+// retained, and the lost job is never auto-retried.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -69,6 +71,24 @@ test("single-use enrolment issues an identity-bound credential; reuse and remove
   const { dispatcher: d, tick } = harness();
   try {
     await d.submit({ principal: OWNER, job: makeJob("job-lease-1", "idem-lease-1") });
+
+    // Enrolment-token issuance is authenticated: the API route rejects an
+    // unauthenticated caller and a direct caller presenting an invalid
+    // principal; an authenticated principal issues successfully.
+    const unauthenticated = await d.handle({
+      method: "POST", path: "/enrolments", body: { nodeId: "node-evil-1" },
+    });
+    assert.equal(unauthenticated.status, 401);
+    assert.equal(unauthenticated.body.error, "unauthenticated");
+    await assert.rejects(
+      d.createEnrolmentToken({ principal: {}, nodeId: "node-evil-1" }),
+      isCode("unauthenticated"),
+    );
+    const issued = await d.handle({
+      method: "POST", path: "/enrolments", principal: OWNER, body: { nodeId: "node-vps-1" },
+    });
+    assert.equal(issued.status, 201);
+    assert.equal(typeof issued.body.enrolmentToken, "string");
 
     const token1 = await d.createEnrolmentToken({ nodeId: "node-vps-1" });
     const enrolled1 = await d.enrolNodeWithToken({
@@ -250,6 +270,7 @@ test("drain stops claims and allows the current fence to finish; heartbeat snaps
     // Drain: no new claims, heartbeats keep the drain, current fence ends.
     const drained = await d.drainNode({ nodeId: "node-vps-1", credential: pull.credential });
     assert.equal(drained.state, "draining");
+    assert.equal(drained.draining, true);
     await assert.rejects(pull.claimNext(), isCode("node_unavailable"));
     await pull.heartbeatNow();
     assert.equal((await d.getNode({ nodeId: "node-vps-1" })).state, "draining");
@@ -266,6 +287,30 @@ test("drain stops claims and allows the current fence to finish; heartbeat snaps
     // Still draining afterwards: the second job stays queued, unclaimed.
     await assert.rejects(pull.claimNext(), isCode("node_unavailable"));
     assert.equal((await d.status({ principal: OWNER, jobId: "job-drain-2" })).status, "queued");
+
+    // The drain survives 60s of silence: the sweep marks the node offline
+    // (flag retained), the heartbeat back revives it as draining — not
+    // active — and claims stay refused with the queued job untouched.
+    tick(STALE_AFTER_MS);
+    const swept = await d.expireStaleNodes();
+    assert.deepEqual(swept.offlineNodeIds, ["node-vps-1"]);
+    assert.deepEqual(swept.lostJobIds, []);
+    const offline = await d.getNode({ nodeId: "node-vps-1" });
+    assert.equal(offline.state, "offline");
+    assert.equal(offline.draining, true);
+    await pull.heartbeatNow();
+    const revived = await d.getNode({ nodeId: "node-vps-1" });
+    assert.equal(revived.state, "draining");
+    assert.equal(revived.draining, true);
+    await assert.rejects(pull.claimNext(), isCode("node_unavailable"));
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-drain-2" })).status, "queued");
+
+    // Only an explicit undrain clears it; claims then resume.
+    const undrained = await d.undrainNode({ nodeId: "node-vps-1", credential: pull.credential });
+    assert.equal(undrained.state, "active");
+    assert.equal(undrained.draining, false);
+    const claimed2 = await pull.claimNext();
+    assert.equal(claimed2.jobId, "job-drain-2");
   } finally {
     d.close();
   }

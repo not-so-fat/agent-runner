@@ -41,8 +41,14 @@
 // once 60s pass without a heartbeat, and likewise expires running jobs
 // whose lease has lapsed; lost work is never auto-retried or requeued.
 // `drainNode` stops new claims while letting the current fence finish;
-// `removeNode` revokes the credential so later heartbeat/claim calls fail.
-// Only local VPS pull nodes are supported initially.
+// the drain is a separate persistent flag, so it survives the node going
+// offline (60s silence) and heartbeating back — it clears only via an
+// explicit undrain/reactivation, removal, or re-enrolment. `removeNode`
+// revokes the credential so later heartbeat/claim calls fail. Issuing an
+// enrolment token requires an authenticated principal at the `handle`
+// route (the direct method is a trusted in-process operation that
+// validates a supplied principal when one is given). Only local VPS
+// pull nodes are supported initially.
 
 import { createRequire } from "node:module";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
@@ -175,6 +181,7 @@ CREATE TABLE IF NOT EXISTS nodes (
   enrolled_at INTEGER NOT NULL,
   heartbeat_at INTEGER,
   credential_hash TEXT,
+  draining INTEGER NOT NULL DEFAULT 0,
   state TEXT NOT NULL DEFAULT 'active',
   kind TEXT NOT NULL DEFAULT 'local-vps',
   labels_json TEXT NOT NULL DEFAULT '{}',
@@ -247,6 +254,7 @@ export class JobDispatcher {
     );
     const additions = [
       ["credential_hash", "TEXT"],
+      ["draining", "INTEGER NOT NULL DEFAULT 0"],
       ["state", "TEXT NOT NULL DEFAULT 'active'"],
       ["kind", "TEXT NOT NULL DEFAULT 'local-vps'"],
       ["labels_json", "TEXT NOT NULL DEFAULT '{}'"],
@@ -261,6 +269,9 @@ export class JobDispatcher {
     for (const [name, type] of additions) {
       if (!columns.has(name)) this.#db.exec(`ALTER TABLE nodes ADD COLUMN ${name} ${type}`);
     }
+    // Rows predating the draining flag carry the drain only in `state`;
+    // backfill the flag so it survives later offline transitions.
+    this.#db.exec("UPDATE nodes SET draining = 1 WHERE state = 'draining'");
     this.#db.exec(
       `CREATE TABLE IF NOT EXISTS enrolment_tokens (
          token_hash TEXT PRIMARY KEY,
@@ -335,6 +346,14 @@ export class JobDispatcher {
     return row;
   }
 
+  // A drain outlives the derived `state`: the sweep can take a draining
+  // node `offline`, and a heartbeat revives it — the persistent flag (or
+  // a legacy row carrying the drain only in `state`) keeps it draining
+  // until an explicit undrain, removal, or re-enrolment clears it.
+  #isDraining(row) {
+    return row.draining === 1 || (row.state ?? "active") === "draining";
+  }
+
   #nodeRecord(row) {
     return {
       nodeId: row.node_id,
@@ -343,6 +362,7 @@ export class JobDispatcher {
       labels: JSON.parse(row.labels_json ?? "{}"),
       kind: row.kind ?? DEFAULT_NODE_KIND,
       state: row.state ?? "active",
+      draining: this.#isDraining(row),
       available: row.available === 1,
       capacity: row.total_weight === null
         ? null
@@ -847,9 +867,13 @@ export class JobDispatcher {
    * returned exactly once; only its hash is stored. The token is consumed
    * by the first successful `enrolNodeWithToken` call and can never be
    * replayed (`enrolment_reused`), nor used after `expiresAt`
-   * (`enrolment_expired`) or for a different node.
+   * (`enrolment_expired`) or for a different node. Issuance is an
+   * operator/trusted operation: the `handle` route requires an
+   * authenticated principal, and a direct in-process caller that supplies
+   * a `principal` is validated the same way (`unauthenticated`).
    */
-  async createEnrolmentToken({ nodeId, ttlMs = ENROLMENT_TOKEN_TTL_MS } = {}) {
+  async createEnrolmentToken({ principal, nodeId, ttlMs = ENROLMENT_TOKEN_TTL_MS } = {}) {
+    if (principal !== undefined) requirePrincipal(principal);
     if (typeof nodeId !== "string" || nodeId.length === 0) fail("validation", "nodeId must be a non-empty string");
     if (!Number.isFinite(ttlMs) || ttlMs <= 0) fail("validation", "ttlMs must be a positive finite number");
     const at = this.#now();
@@ -912,7 +936,7 @@ export class JobDispatcher {
         this.#db.prepare(
           `UPDATE nodes SET capabilities_json = ?, labels_json = ?, kind = ?, os = ?,
              free_cpu = ?, free_ram_mb = ?, free_slots = ?, load = ?, cli_login = ?, cli_account = ?,
-             credential_hash = ?, state = 'active', available = 1,
+             credential_hash = ?, state = 'active', draining = 0, available = 1,
              total_weight = ?, available_weight = ?, enrolled_at = ?, heartbeat_at = ?
            WHERE node_id = ?`,
         ).run(JSON.stringify(capabilities), snap.labelsJson, snap.kind, snap.os,
@@ -955,7 +979,7 @@ export class JobDispatcher {
            state, kind, labels_json, os, free_cpu, free_ram_mb, free_slots, load, cli_login, cli_account)
          VALUES (?, ?, 1, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(node_id) DO UPDATE SET capabilities_json = excluded.capabilities_json,
-           available = 1, state = 'active', total_weight = excluded.total_weight,
+           available = 1, state = 'active', draining = 0, total_weight = excluded.total_weight,
            available_weight = excluded.available_weight, heartbeat_at = excluded.heartbeat_at,
            kind = excluded.kind, labels_json = excluded.labels_json, os = excluded.os,
            free_cpu = excluded.free_cpu, free_ram_mb = excluded.free_ram_mb,
@@ -986,25 +1010,48 @@ export class JobDispatcher {
       fail("unauthorized", `node ${nodeId} has been removed; its credential no longer authorizes any call`);
     }
     if (available) {
-      this.#db.prepare("UPDATE nodes SET available = 1, state = 'active' WHERE node_id = ?").run(nodeId);
-    } else if ((row.state ?? "active") !== "draining") {
+      // Explicit reactivation also clears any drain.
+      this.#db.prepare("UPDATE nodes SET available = 1, state = 'active', draining = 0 WHERE node_id = ?").run(nodeId);
+    } else if (!this.#isDraining(row)) {
       this.#db.prepare("UPDATE nodes SET available = 0, state = 'offline' WHERE node_id = ?").run(nodeId);
     } else {
       this.#db.prepare("UPDATE nodes SET available = 0 WHERE node_id = ?").run(nodeId);
     }
-    return { nodeId, available: Boolean(available), state: this.#requireNodeRow(nodeId).state ?? "active" };
+    const current = this.#requireNodeRow(nodeId);
+    return { nodeId, available: Boolean(available), state: current.state ?? "active", draining: this.#isDraining(current) };
   }
 
   /**
    * Drain a node: it accepts no new claims (`node_unavailable`) while its
    * current fence — running jobs under unexpired leases — finishes
-   * normally. Heartbeats keep working and do not clear the drain.
+   * normally. Heartbeats keep working and do not clear the drain, and
+   * neither does the node going offline and heartbeating back: the drain
+   * persists until `undrainNode` (or reactivation/removal/re-enrolment).
    */
   async drainNode({ nodeId, credential } = {}) {
     return this.#tx(() => {
       const row = this.#requireNodeRow(nodeId);
       this.#checkNodeCredential(row, credential);
-      this.#db.prepare("UPDATE nodes SET state = 'draining', available = 0 WHERE node_id = ?").run(nodeId);
+      this.#db.prepare("UPDATE nodes SET state = 'draining', available = 0, draining = 1 WHERE node_id = ?").run(nodeId);
+      return this.#nodeRecord(this.#requireNodeRow(nodeId));
+    });
+  }
+
+  /**
+   * Explicitly clear a node's drain. A node drained while online returns
+   * to `active`/available; a node currently `offline` stays offline (its
+   * next heartbeat revives it as active) but accepts claims again once
+   * online.
+   */
+  async undrainNode({ nodeId, credential } = {}) {
+    return this.#tx(() => {
+      const row = this.#requireNodeRow(nodeId);
+      this.#checkNodeCredential(row, credential);
+      if ((row.state ?? "active") === "draining") {
+        this.#db.prepare("UPDATE nodes SET state = 'active', available = 1, draining = 0 WHERE node_id = ?").run(nodeId);
+      } else {
+        this.#db.prepare("UPDATE nodes SET draining = 0 WHERE node_id = ?").run(nodeId);
+      }
       return this.#nodeRecord(this.#requireNodeRow(nodeId));
     });
   }
@@ -1028,7 +1075,7 @@ export class JobDispatcher {
         if (this.#markJobLostTx(jobRow, "node removed")) lostJobIds.push(jobRow.job_id);
       }
       this.#db.prepare(
-        "UPDATE nodes SET state = 'removed', available = 0, credential_hash = NULL WHERE node_id = ?",
+        "UPDATE nodes SET state = 'removed', available = 0, draining = 0, credential_hash = NULL WHERE node_id = ?",
       ).run(nodeId);
       return this.#nodeRecord(this.#requireNodeRow(nodeId));
     });
@@ -1042,7 +1089,8 @@ export class JobDispatcher {
    * into the stored record). Renews the lease (`now + leaseMs`) of each
    * reported running job still held unexpired by this node; an already
    * expired lease is never resurrected. A heartbeat revives an offline
-   * node to active (lost jobs stay lost) but never clears a drain.
+   * node to active (lost jobs stay lost) but never clears a drain: a
+   * drained node that went offline heartbeats back to `draining`.
    */
   async heartbeatNode({
     nodeId, credential, capacity, runningJobIds = [], os, labels, freeCpu, freeRamMb,
@@ -1057,7 +1105,7 @@ export class JobDispatcher {
     return this.#tx(() => {
       const row = this.#requireNodeRow(nodeId);
       this.#checkNodeCredential(row, credential);
-      const state = (row.state ?? "active") === "draining" ? "draining" : "active";
+      const state = this.#isDraining(row) ? "draining" : "active";
       const available = state === "draining" ? 0 : 1;
       const sets = ["state = ?", "available = ?", "heartbeat_at = ?",
         "total_weight = COALESCE(?, total_weight)", "available_weight = COALESCE(?, available_weight)"];
@@ -1116,6 +1164,8 @@ export class JobDispatcher {
         const lastSeen = node.heartbeat_at ?? node.enrolled_at;
         if (lastSeen != null && at - lastSeen >= STALE_AFTER_MS) {
           stale.add(node.node_id);
+          // Only the derived state goes offline; a draining node's flag
+          // is left set so the drain survives the offline/online cycle.
           this.#db.prepare("UPDATE nodes SET state = 'offline', available = 0 WHERE node_id = ?").run(node.node_id);
           offlineNodeIds.push(node.node_id);
         }
@@ -1164,7 +1214,7 @@ export class JobDispatcher {
     const record = this.#tx(() => {
       const node = this.#requireNodeRow(nodeId);
       this.#checkNodeCredential(node, credential);
-      if ((node.state ?? "active") === "draining") {
+      if (this.#isDraining(node)) {
         fail("node_unavailable", `node ${nodeId} is draining; it accepts no new claims`);
       }
       if ((node.state ?? "active") === "offline") {
@@ -1310,11 +1360,12 @@ export class JobDispatcher {
    *   POST /jobs/:id/cancel         cancel (body: { reason? })
    *   POST /jobs/:id/resume         resume
    *   POST /nodes/:id/claim         claim next queued job for that node (body: { credential? })
-   *   POST /enrolments              issue a single-use enrolment token (body: { nodeId, ttlMs? })
+   *   POST /enrolments              issue a single-use enrolment token (authenticated principal required; body: { nodeId, ttlMs? })
    *   POST /nodes/enrol             enrol with token (body: { enrolmentToken, nodeId, ... })
    *   GET  /nodes/:id               node record (state + last heartbeat snapshot)
    *   POST /nodes/:id/heartbeat     heartbeat (body: { credential?, capacity?, ...snapshot })
    *   POST /nodes/:id/drain         drain (body: { credential? })
+   *   POST /nodes/:id/undrain       clear drain (body: { credential? })
    *   POST /nodes/:id/remove        remove (body: { credential? })
    *   POST /leases/expire           expire stale nodes/leases (60s without heartbeat)
    * Returns `{ status, body }`; JobError codes map to HTTP-ish statuses and
@@ -1355,7 +1406,10 @@ export class JobDispatcher {
         }
       }
       if (verb === "POST" && segments.length === 1 && segments[0] === "enrolments") {
-        return { status: 201, body: await this.createEnrolmentToken({ nodeId: body.nodeId, ttlMs: body.ttlMs }) };
+        // Token issuance is the trust root for node enrolment: an
+        // unauthenticated caller must never mint one here.
+        requirePrincipal(principal);
+        return { status: 201, body: await this.createEnrolmentToken({ principal, nodeId: body.nodeId, ttlMs: body.ttlMs }) };
       }
       if (verb === "POST" && segments.length === 2 && segments[0] === "nodes" && segments[1] === "enrol") {
         return { status: 201, body: await this.enrolNodeWithToken(body) };
@@ -1375,6 +1429,9 @@ export class JobDispatcher {
       }
       if (verb === "POST" && segments.length === 3 && segments[0] === "nodes" && segments[2] === "drain") {
         return { status: 200, body: await this.drainNode({ nodeId: segments[1], credential: body.credential }) };
+      }
+      if (verb === "POST" && segments.length === 3 && segments[0] === "nodes" && segments[2] === "undrain") {
+        return { status: 200, body: await this.undrainNode({ nodeId: segments[1], credential: body.credential }) };
       }
       if (verb === "POST" && segments.length === 3 && segments[0] === "nodes" && segments[2] === "remove") {
         return { status: 200, body: await this.removeNode({ nodeId: segments[1], credential: body.credential }) };

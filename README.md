@@ -94,7 +94,9 @@ plus direct async methods: `submit`, `status`, `list`, `wait`, `cancel`,
   targets only that node, or fails `node_unavailable` without assigning
   elsewhere.
 - **Pull-node enrolment** — `createEnrolmentToken` issues a single-use,
-  node-bound token; `enrolNodeWithToken` consumes it exactly once (reuse
+  node-bound token; the `POST /enrolments` route requires an authenticated
+  principal (the direct method is a trusted in-process operation).
+  `enrolNodeWithToken` consumes it exactly once (reuse
   fails `enrolment_reused`) and returns an identity-bound credential whose
   hash alone is stored. Heartbeat and outbound `claimNext` require that
   credential for bound nodes. The legacy credential-less `enrollNode`
@@ -107,7 +109,9 @@ plus direct async methods: `submit`, `status`, `list`, `wait`, `cancel`,
   (`@not-so-fat/agent-runner/leases`) bundles enrol, outbound claim and
   the heartbeat loop with an injectable scheduler.
 - **Drain and remove** — `drainNode` stops new claims
-  (`node_unavailable`) while the current fence finishes normally;
+  (`node_unavailable`) while the current fence finishes normally; the
+  drain persists across offline/heartbeat transitions until `undrainNode`
+  (or reactivation, removal, or re-enrolment) clears it;
   `removeNode` revokes the credential (later calls fail `unauthorized`)
   and marks running jobs `lost`.
 - **Expiry without replay** — `expireStaleNodes` marks a node `offline`
