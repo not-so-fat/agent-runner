@@ -531,6 +531,15 @@ export class SubmitClient {
         { timeoutMs },
       );
       for (const event of p.events ?? []) deliver(event);
+      // A resume cursor can already include the terminal event. Keep it
+      // as result metadata without delivering it to the caller twice.
+      if (p.terminal) {
+        const last = checkedEvent(p.terminal);
+        if (last.jobId === jobId && last.seq === from.afterSeq && last.kind === "terminal"
+            && TERMINAL_JOB_STATUSES.includes(last.payload?.status)) {
+          terminal = last;
+        }
+      }
       // Block on streamed events until the terminal one arrives. Each
       // delivery re-arms `changed` before waking waiters, so no polling
       // timer or busy loop is involved.

@@ -170,6 +170,22 @@ test("CLI and MCP submit the same fixture to one job; wait blocks without pollin
   });
   assert.equal(mcpWait.result.structuredContent.status, "completed");
   assert.equal(mcpFx.jobCount, 1);
+  const terminalCursor = mcpResume.result.structuredContent.cursor;
+  const before = mcpFx.sent.length;
+  for (const name of ["wait_job", "dealer_stream"]) {
+    const reply = await handler.handle({
+      jsonrpc: "2.0", id: 6, method: "tools/call",
+      params: { name, arguments: { jobId: submitted.runId, cursor: terminalCursor } },
+    });
+    const result = reply.result.structuredContent;
+    assert.equal(result.cursor, terminalCursor);
+    if (name === "wait_job") assert.equal(result.status, "completed");
+    else {
+      assert.deepEqual(result.events, []);
+      assert.equal(result.terminal.seq, 5);
+    }
+  }
+  assert.deepEqual(mcpFx.sent.slice(before).map((m) => m.type), Array(2).fill(api.SUBMIT_TYPES.EVENTS_READ));
   mcpClient.close();
 
   // The spawned `mcp` stdio server submits the same fixture to the same run.

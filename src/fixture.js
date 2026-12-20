@@ -424,9 +424,12 @@ export class FixtureTransport {
         if (authError) return this.#fail(request, authError.code, authError.message, { jobId: payload.jobId });
         if (this.#autoStream) this.#releasePending(record);
         const events = this.#replay(record, payload.cursor);
+        const last = record.events.at(-1);
+        const atTerminal = last?.kind === "terminal" && last.seq === payload.cursor?.afterSeq;
         return ok({
           jobId: record.job.id,
           events,
+          ...(atTerminal ? { terminal: clone(last) } : {}),
           afterSeq: events.at(-1)?.seq ?? payload.cursor?.afterSeq ?? 0,
         });
       }
