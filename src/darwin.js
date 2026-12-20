@@ -619,12 +619,16 @@ export function createPsProcessSampler({ runner = createSpawnRunner() } = {}) {
  * pressure is the budget's separate fail-closed gate). A job whose
  * tree could not be signalled (`killTree` returned false or threw)
  * stays tracked with the failure recorded on the sample, so the next
- * tick retries it. Only a delivered kill untracks the job — later
- * ticks do not re-signal it; the launcher learns of the death when
- * the child's `done` settles.
+ * tick retries it. A delivered SIGTERM likewise does NOT untrack the
+ * job: acceptance by `process.kill` proves nothing about exit, so the
+ * tree stays tracked until its exit/disappearance is observed in a
+ * sample (or the launcher untracks it when the child's `done`
+ * settles). A tree still present on the next tick escalates to
+ * SIGKILL, and keeps receiving SIGKILL while it persists.
  */
 export class DarwinWatchdog {
   #tracked = new Map();
+  #termination = new Map();
   #timer = null;
   #intervalMs;
   #sampleProcesses;
@@ -695,12 +699,18 @@ export class DarwinWatchdog {
     }
     const entry = Object.freeze({ jobId, rootPid, softCapBytes });
     this.#tracked.set(jobId, entry);
+    this.#termination.set(jobId, { stage: 0, notified: false });
     return entry;
+  }
+
+  #forget(jobId) {
+    this.#termination.delete(jobId);
+    return this.#tracked.delete(jobId);
   }
 
   /** Stop tracking a job. Returns true when it was tracked. */
   untrack(jobId) {
-    return this.#tracked.delete(jobId);
+    return this.#forget(jobId);
   }
 
   has(jobId) {
@@ -761,41 +771,68 @@ export class DarwinWatchdog {
     for (const entry of [...this.#tracked.values()]) {
       const aggregate = aggregateProcessTree(processes, entry.rootPid);
       const overBudget = aggregate.found && aggregate.totalRssBytes > entry.softCapBytes;
+      const terms = this.#termination.get(entry.jobId) ?? { stage: 0, notified: false };
+      this.#termination.set(entry.jobId, terms);
       let killed = false;
       let killError = null;
-      if (overBudget) {
+      if (!aggregate.found) {
+        // Exit/disappearance observed: only now is the tree confirmed
+        // gone, so only now does tracking end (the launcher also
+        // untracks when the child's `done` settles, whichever first).
+        this.#forget(entry.jobId);
+      } else if (terms.stage > 0) {
+        // Termination was already initiated but the tree is still
+        // here — the earlier signal was delivered yet ignored.
+        // Escalate to (and stay on) SIGKILL while it persists.
+        try {
+          const delivered = await this.#killTree(entry.rootPid, "SIGKILL", aggregate);
+          if (delivered === false) {
+            killError = "killTree could not signal the process tree";
+          } else {
+            killed = true;
+            terms.stage = 2;
+          }
+        } catch (error) {
+          killError = String(error?.message ?? error);
+        }
+      } else if (overBudget) {
         try {
           const delivered = await this.#killTree(entry.rootPid, this.#killSignal, aggregate);
           // `defaultKillTree` returns false when neither the process
           // group nor the root could be signalled. That is a failed
           // kill, not a successful one: keep the job tracked so the
           // next sample retries instead of letting the tree run on.
+          // A delivered signal is not proof of exit either: stay
+          // tracked (stage 1) until disappearance/done is observed.
           if (delivered === false) {
             killError = "killTree could not signal the process tree";
           } else {
             killed = true;
+            terms.stage = 1;
           }
         } catch (error) {
           killError = String(error?.message ?? error);
         }
         if (killed) {
-          this.#tracked.delete(entry.jobId);
           killedJobIds.push(entry.jobId);
-          try {
-            const info = Object.freeze({
-              jobId: entry.jobId,
-              rootPid: entry.rootPid,
-              softCapBytes: entry.softCapBytes,
-              totalRssBytes: aggregate.totalRssBytes,
-              processCount: aggregate.processCount,
-              childCount: aggregate.childCount,
-              pids: aggregate.pids,
-              sample: aggregate,
-            });
-            for (const listener of this.#overBudgetListeners) {
-              try { listener(info); } catch { /* observer errors never fail the tick */ }
-            }
-          } catch { /* observer errors never fail the tick */ }
+          if (!terms.notified) {
+            terms.notified = true;
+            try {
+              const info = Object.freeze({
+                jobId: entry.jobId,
+                rootPid: entry.rootPid,
+                softCapBytes: entry.softCapBytes,
+                totalRssBytes: aggregate.totalRssBytes,
+                processCount: aggregate.processCount,
+                childCount: aggregate.childCount,
+                pids: aggregate.pids,
+                sample: aggregate,
+              });
+              for (const listener of this.#overBudgetListeners) {
+                try { listener(info); } catch { /* observer errors never fail the tick */ }
+              }
+            } catch { /* observer errors never fail the tick */ }
+          }
         }
       }
       samples.push(Object.freeze({
@@ -809,6 +846,7 @@ export class DarwinWatchdog {
         softCapBytes: entry.softCapBytes,
         overBudget,
         killed,
+        terminating: terms.stage > 0,
         ...(killError ? { killError } : {}),
       }));
     }
@@ -1069,7 +1107,11 @@ export function createDarwinSpawnChild({ spawn = defaultSpawn } = {}) {
  * budget reservation is freed by `stop()` after SIGTERM, escalating
  * to SIGKILL within bounded grace waits (`terminateGraceMs` each,
  * on injectable timers) so a process that ignores SIGTERM can never
- * leave cancellation pending with its reservation and lease retained.
+ * leave cancellation pending forever. If the tree still has not
+ * settled after SIGKILL's grace, `stop()` rejects and retains the
+ * handle, reservation, watchdog tracking and lease for
+ * reconciliation rather than reporting successful cleanup over a
+ * live tree.
  * There is no
  * bare-process fallback path distinct from this spawn: the command
  * only ever runs as a tracked, leased child.
@@ -1349,19 +1391,18 @@ export class DarwinLauncher {
 
   /**
    * Terminate with escalation, never an unbounded wait: SIGTERM, one
-   * grace period for exit, then SIGKILL and a second grace. A process
-   * that ignores SIGTERM therefore cannot leave `stop()` (and with it
-   * cancellation/cleanup, the budget reservation and the keep-awake
-   * lease) pending forever. If the tree still has not settled after
-   * SIGKILL's grace — only possible for a process stuck beyond
-   * signals — `stop()` releases the bookkeeping anyway rather than
-   * hanging; the reservation/lease must not be retained indefinitely.
+   * grace period for exit, then SIGKILL and a second grace. Returns
+   * true only when the child's `done` was actually observed settled.
+   * False after both bounded graces means a live tree remains: the
+   * caller must surface a failed stop and retain containment for
+   * reconciliation instead of reporting successful cleanup over a
+   * running process.
    */
   async #terminate(handle) {
     await this.#signalTree(handle, "SIGTERM");
-    if (await this.#waitSettled(handle)) return;
+    if (await this.#waitSettled(handle)) return true;
     await this.#signalTree(handle, "SIGKILL");
-    await this.#waitSettled(handle);
+    return this.#waitSettled(handle);
   }
 
   #stop(jobId) {
@@ -1370,27 +1411,37 @@ export class DarwinLauncher {
     const handle = this.#handles.get(jobId);
     if (!handle) return Promise.resolve(false);
     const stopping = (async () => {
-      try {
-        if (!this.#finished.has(jobId)) {
-          // Bounded escalation only: #terminate returns once the tree
-          // settles or both graces expire. Never await `done` unbounded
-          // here — a SIGKILL-resistant process would hang stop() forever.
-          await this.#terminate(handle);
-        } else {
-          await handle.done.catch(() => {});
-        }
-        return true;
-      } finally {
-        this.#handles.delete(jobId);
-        this.#finished.delete(jobId);
-        this.#children.delete(jobId);
-        this.#leases.get(jobId)?.release();
-        this.#leases.delete(jobId);
-        try { this.#watchdog.untrack(jobId); } catch { /* already untracked */ }
-        this.#budget.release(jobId);
-        this.#stops.delete(jobId);
-        this.#maybeStopWatchdog();
+      let terminated;
+      if (!this.#finished.has(jobId)) {
+        // Bounded escalation only: #terminate returns once the tree
+        // settles or both graces expire. Never await `done` unbounded
+        // here — a SIGKILL-resistant process would hang stop() forever.
+        terminated = await this.#terminate(handle);
+      } else {
+        await handle.done.catch(() => {});
+        terminated = true;
       }
+      if (!terminated) {
+        // Still alive after SIGKILL's grace: fail the stop and retain
+        // the handle, reservation, watchdog tracking and keep-awake
+        // lease so LocalWorker withholds completion and a reconciler
+        // (or a retried stop) can finish the job. Clearing only the
+        // inflight-stop slot keeps a later stop() retryable.
+        this.#stops.delete(jobId);
+        throw new TypeError(
+          `failed to stop job ${jobId}: process tree still running after SIGTERM/SIGKILL grace; containment retained for reconciliation`,
+        );
+      }
+      this.#handles.delete(jobId);
+      this.#finished.delete(jobId);
+      this.#children.delete(jobId);
+      this.#leases.get(jobId)?.release();
+      this.#leases.delete(jobId);
+      try { this.#watchdog.untrack(jobId); } catch { /* already untracked */ }
+      this.#budget.release(jobId);
+      this.#stops.delete(jobId);
+      this.#maybeStopWatchdog();
+      return true;
     })();
     this.#stops.set(jobId, stopping);
     stopping.catch(() => {});

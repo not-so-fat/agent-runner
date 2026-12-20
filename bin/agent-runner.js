@@ -282,12 +282,33 @@ async function runNodeCommand(rest, flags) {
       // ticks refresh on their own cadence as well.
       let pressureTimer = null;
       if (isDarwin) {
-        void budget.refreshPressure();
+        // Await the first sample and publish it (zero capacity under
+        // pressure) BEFORE claiming: the dispatcher admits against the
+        // last heartbeated capacity, so a fire-and-forget refresh
+        // would let a startup claim transition a queued job to running
+        // and only then hit the launcher's pressure refusal —
+        // completing it as a setup failure instead of leaving it
+        // queued. The local gate below stops the pull before the
+        // dispatcher transitions anything even if publishing fails.
+        await budget.refreshPressure();
         pressureTimer = setInterval(() => { void budget.refreshPressure(); }, budget.config.watchdogIntervalMs);
         pressureTimer.unref?.();
       }
       worker.start();
       try {
+        if (isDarwin) {
+          try {
+            await worker.heartbeatNow();
+          } catch {
+            // Publishing failed; the local gate below still stops the
+            // pull before the dispatcher can transition a job, and a
+            // later heartbeat resumes advertising capacity.
+          }
+          if (budget.claimsPaused()) {
+            print({ status: null, reason: "memory pressure: claims paused until pressure returns to normal" });
+            return 1;
+          }
+        }
         const outcome = await worker.runNext();
         print(outcome ?? { status: null, reason: "no claimable work" });
         return outcome?.status === "completed" ? 0 : 1;
