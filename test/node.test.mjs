@@ -1,0 +1,439 @@
+// Focused checks for the local pull worker (NOT-1276): claim through
+// cleanup on doubles and virtual time, no live service calls.
+//
+// Three deterministic cases: (1) a fake CLI receives the Deck skill
+// binding (MCP env) and a per-run LEXICON_ACTOR, writes a local result in
+// the authorized workspace, and status replays strictly ordered events
+// with exactly one completion that lands after unit/grant cleanup; the
+// adapter session id is preserved as resume data for the next run,
+// (2) an owner cancel committed at the dispatcher propagates through the
+// poll readback, aborts the launch (process-tree termination), releases
+// the unit, leaves no grant file, and never creates a second terminal,
+// (3) drain rejects new claims (locally and at the dispatcher) while the
+// current run finishes in an isolated scratch workspace, and the
+// `node run-one` / `dispatcher enrol` CLI commands run the same wiring.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { GOLDEN_VECTORS, validateEvent, validateEventSequence } from "../src/protocol.js";
+import { createJobDispatcher, JobError } from "../src/jobs.js";
+import { createPullNode } from "../src/leases.js";
+import { createLocalWorker } from "../src/node.js";
+import { createLaunchAdapter } from "../src/adapters.js";
+import { createLinuxBudget, unitNameForJobId } from "../src/linux-budget.js";
+
+const NOW = 1_700_000_000_000;
+const OWNER = { ownerId: "owner-deck-1" };
+const PARENT_ENV = { PATH: "/usr/bin:/bin", HOME: "/home/fixture" };
+const BIN = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "agent-runner.js");
+const isCode = (code) => (error) => error?.code === code;
+
+function intervalCapture() {
+  const timers = new Map();
+  return {
+    timers,
+    setIntervalFn(cb, ms) {
+      const handle = { cb, ms, unref() {} };
+      timers.set(ms, handle);
+      return handle;
+    },
+    clearIntervalFn(handle) {
+      for (const [ms, current] of timers) if (current === handle) timers.delete(ms);
+    },
+    fire(ms) {
+      return timers.get(ms)?.cb?.();
+    },
+  };
+}
+
+function harness() {
+  let t = NOW;
+  let n = 0;
+  const dispatcher = createJobDispatcher({
+    now: () => t,
+    idGenerator: () => `id-${++n}`,
+  });
+  return {
+    dispatcher,
+    tick(ms = 1_000) { t += ms; return t; },
+    now: () => t,
+  };
+}
+
+function makeJob(id, key, workspacePath) {
+  const job = structuredClone(GOLDEN_VECTORS.deckEditJob);
+  job.id = id;
+  job.idempotencyKey = key;
+  job.weight = 2;
+  job.workspace = { ...job.workspace, path: workspacePath };
+  job.createdAt = NOW;
+  return job;
+}
+
+// Fake CLI: reads the Deck skill binding out of the launch plan, writes a
+// local result file into the launch cwd, optionally blocks on a gate, then
+// emits one claude-format session/message/result stream.
+function fakeCli({ sessionId = "session-node-1", gate = null, onPlan = null } = {}) {
+  return async (plan, helpers) => {
+    onPlan?.(plan, helpers);
+    const skillEnv = plan.mcpConfig?.mcpServers?.["agent-deck"]?.env ?? {};
+    writeFileSync(join(plan.cwd, "result.json"), `${JSON.stringify({
+      ok: true,
+      actor: plan.env.LEXICON_ACTOR ?? null,
+      grantRef: plan.env.AGENT_RUN_GRANT_REF ?? null,
+      skillGrantRef: skillEnv.AGENT_RUN_GRANT_REF ?? null,
+      deckId: plan.env.AGENT_DECK_ID ?? null,
+      tmpdir: plan.env.TMPDIR ?? null,
+    }, null, 2)}\n`);
+    if (gate) await gate(plan, helpers);
+    const aborted = Boolean(helpers.signal?.aborted);
+    return {
+      exitCode: aborted ? 130 : 0,
+      lines: [
+        `{"type":"system","subtype":"init","session_id":"${sessionId}"}\n`
+        + `{"type":"assistant","message":{"content":[{"type":"text","text":"Working."}]},"session_id":"${sessionId}"}\n`
+        + `{"type":"result","subtype":"success","result":"Done.","session_id":"${sessionId}"}\n`,
+      ],
+    };
+  };
+}
+
+function fakeLauncher(budget, order) {
+  const launcher = {
+    launches: [],
+    async launch({ jobId, weight, command }) {
+      const reservation = budget.reserve({ jobId, weight });
+      order.push(`launch:${jobId}`);
+      const handle = {
+        jobId,
+        weight,
+        command,
+        reservation,
+        unitName: unitNameForJobId(jobId),
+        stopped: false,
+        async stop() {
+          order.push(`stop:${jobId}`);
+          this.stopped = true;
+          budget.release(jobId);
+          return true;
+        },
+      };
+      launcher.launches.push(handle);
+      return handle;
+    },
+  };
+  return launcher;
+}
+
+async function setupWorker({ dispatcher, intervals, adapter, budget, launcher, workspaces, scratchRoot }) {
+  const token = await dispatcher.createEnrolmentToken({ nodeId: "node-vps-1" });
+  const pull = createPullNode({
+    dispatcher,
+    nodeId: "node-vps-1",
+    enrolmentToken: token.enrolmentToken,
+    enrol: {
+      capabilities: ["read", "write"],
+      capacity: { totalWeight: 10, availableWeight: 10 },
+      labels: { host: "vps" },
+      os: "linux/x64",
+    },
+    snapshot: () => ({ capacity: { totalWeight: 10, availableWeight: 10 } }),
+    setIntervalFn: intervals.setIntervalFn,
+    clearIntervalFn: intervals.clearIntervalFn,
+  });
+  await pull.enrol();
+  const worker = createLocalWorker({
+    pullNode: pull,
+    adapter,
+    dispatcher,
+    budget,
+    launcher,
+    workspaces,
+    scratchRoot,
+    deck: { url: "https://deck.example.test" },
+    skillServers: [{ name: "agent-deck", command: "deck-mcp" }],
+    grantReferences: { "grant-deck-edit-1": "grant-ref-deck-edit-1" },
+    setIntervalFn: intervals.setIntervalFn,
+    clearIntervalFn: intervals.clearIntervalFn,
+    cancelPollMs: 1_000,
+  });
+  return { pull, worker };
+}
+
+function tempRoot(label) {
+  return mkdtempSync(join(tmpdir(), `agent-runner-node-${label}-`));
+}
+
+test("fake CLI receives Deck skill binding, writes local result; status replays ordered events and one completion after cleanup", async () => {
+  const root = tempRoot("happy");
+  const workspace = join(root, "ws");
+  const scratchRoot = join(root, "scratch");
+  const { dispatcher: d, tick } = harness();
+  const intervals = intervalCapture();
+  const order = [];
+  const budget = createLinuxBudget();
+  const launcher = fakeLauncher(budget, order);
+  const plans = [];
+  const adapter = createLaunchAdapter("claude", {
+    parentEnv: PARENT_ENV,
+    spawnFn: fakeCli({ onPlan: (plan) => plans.push(plan) }),
+  });
+  try {
+    const { worker } = await setupWorker({
+      dispatcher: d, intervals, adapter, budget, launcher,
+      workspaces: [root], scratchRoot,
+    });
+    // Completion must observe cleanup already done: record budget state
+    // and unit-stop position at completion time.
+    const originalComplete = d.complete.bind(d);
+    d.complete = async (...args) => {
+      order.push(`complete:${args[0].jobId}:reserved=${budget.has(args[0].jobId)}`);
+      return originalComplete(...args);
+    };
+
+    await d.submit({ principal: OWNER, job: makeJob("job-node-1", "idem-node-1", workspace) });
+    tick(5_000);
+    const outcome = await worker.runNext();
+
+    assert.equal(outcome.status, "completed");
+    assert.equal(outcome.intendedStatus, "completed");
+    assert.equal(outcome.exitCode, 0);
+    assert.equal(outcome.completedAfterCleanup, true);
+    assert.equal(outcome.actor, "owner-deck-1:job-node-1");
+    assert.equal(outcome.sessionId, "session-node-1");
+    assert.equal(outcome.resumeId, "session-node-1", "CLI resume data preserved");
+    assert.equal(outcome.heartbeatError, null);
+    assert.equal(worker.lastHeartbeatError, null);
+    assert.equal((await d.getNode({ nodeId: "node-vps-1" })).heartbeatAt, NOW + 5_000);
+    assert.equal(outcome.grantFileRemoved, true);
+    assert.equal(existsSync(outcome.grantFile), false);
+    assert.equal(existsSync(outcome.scratchDir), false, "per-run scratch removed");
+    assert.equal(outcome.unitReleased, true);
+    assert.equal(budget.has("job-node-1"), false);
+    assert.equal(launcher.launches[0].stopped, true);
+    assert.deepEqual(outcome.cleanupErrors, []);
+    assert.deepEqual(outcome.appendErrors, []);
+
+    // The single completion landed after the unit stop, with no budget
+    // reservation held at completion time.
+    const stopAt = order.indexOf("stop:job-node-1");
+    const completeAt = order.findIndex((entry) => entry.startsWith("complete:job-node-1"));
+    assert.ok(stopAt >= 0 && completeAt > stopAt, `order: ${order.join(", ")}`);
+    assert.match(order[completeAt], /reserved=false$/);
+
+    // Fake CLI received the Deck skill binding and per-run actor, and
+    // wrote the local result into the authorized workspace.
+    assert.equal(plans.length, 1);
+    assert.equal(plans[0].resumeId, "session-deck-1");
+    assert.equal(plans[0].env.LEXICON_ACTOR, "owner-deck-1:job-node-1");
+    assert.equal(plans[0].env.AGENT_DECK_ID, GOLDEN_VECTORS.deckEditJob.deckId);
+    assert.equal(plans[0].mcpConfig.mcpServers["agent-deck"].env.AGENT_RUN_GRANT_REF, "grant-ref-deck-edit-1");
+    const result = JSON.parse(readFileSync(join(workspace, "result.json"), "utf8"));
+    assert.deepEqual(result, {
+      ok: true,
+      actor: "owner-deck-1:job-node-1",
+      grantRef: "grant-ref-deck-edit-1",
+      skillGrantRef: "grant-ref-deck-edit-1",
+      deckId: GOLDEN_VECTORS.deckEditJob.deckId,
+      tmpdir: outcome.scratchDir,
+    });
+
+    // Status replays strictly ordered events with exactly one terminal.
+    const replay = await d.readEvents({ principal: OWNER, jobId: "job-node-1", afterSeq: 0 });
+    assert.deepEqual(replay.events.map((e) => e.seq), [1, 2, 3, 4, 5, 6, 7]);
+    assert.deepEqual(replay.events.map((e) => e.kind), ["status", "status", "log", "log", "log", "artifact", "terminal"]);
+    assert.ok(replay.events.every((e) => validateEvent(e).ok));
+    assert.deepEqual(validateEventSequence(replay.events), { ok: true, errors: [] });
+    const terminals = replay.events.filter((e) => e.kind === "terminal");
+    assert.equal(terminals.length, 1);
+    assert.equal(terminals[0].payload.status, "completed");
+    const snapshot = await d.status({ principal: OWNER, jobId: "job-node-1" });
+    assert.equal(snapshot.status, "completed");
+    assert.equal(snapshot.snapshot.seq, 7);
+
+    // A late second completion cannot create another terminal record.
+    await assert.rejects(d.complete({
+      jobId: "job-node-1", nodeId: "node-vps-1",
+      attemptId: snapshot.attemptId, fencingToken: snapshot.fencingToken,
+      status: "completed", exitCode: 0,
+    }), isCode("already_terminal"));
+    assert.equal((await d.readEvents({ principal: OWNER, jobId: "job-node-1" })).events.filter((e) => e.kind === "terminal").length, 1);
+
+    // Resume data carries into the next run's launch plan.
+    const next = makeJob("job-node-2", "idem-node-2", workspace);
+    next.resumeAffinity = outcome.resumeId;
+    await d.submit({ principal: OWNER, job: next });
+    const second = await worker.runNext();
+    assert.equal(second.status, "completed");
+    assert.equal(second.actor, "owner-deck-1:job-node-2");
+    assert.equal(plans.at(-1).resumeId, "session-node-1");
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("cancel terminates the launch, releases its unit, and leaves no grant file", async () => {
+  const root = tempRoot("cancel");
+  const workspace = join(root, "ws");
+  const scratchRoot = join(root, "scratch");
+  const { dispatcher: d } = harness();
+  const intervals = intervalCapture();
+  const order = [];
+  const budget = createLinuxBudget();
+  const launcher = fakeLauncher(budget, order);
+  const state = { entered: false, aborted: false };
+  let markEntered;
+  const entered = new Promise((resolvePromise) => { markEntered = resolvePromise; });
+  const gate = (plan, helpers) => new Promise((resolvePromise) => {
+    state.entered = true;
+    markEntered();
+    const onAbort = () => { state.aborted = true; resolvePromise(); };
+    if (helpers.signal?.aborted) onAbort();
+    else helpers.signal?.addEventListener?.("abort", onAbort, { once: true });
+  });
+  const adapter = createLaunchAdapter("claude", {
+    parentEnv: PARENT_ENV,
+    spawnFn: fakeCli({ gate }),
+  });
+  try {
+    const { worker } = await setupWorker({
+      dispatcher: d, intervals, adapter, budget, launcher,
+      workspaces: [root], scratchRoot,
+    });
+    await d.submit({ principal: OWNER, job: makeJob("job-cancel-1", "idem-cancel-1", workspace) });
+
+    const runPromise = worker.runNext();
+    await entered;
+    assert.equal(state.entered, true);
+
+    // Owner cancel commits the one terminal record at the dispatcher; the
+    // worker poll readback observes it and aborts the launch.
+    const canceled = await d.cancel({ principal: OWNER, jobId: "job-cancel-1" });
+    assert.equal(canceled.status, "canceled");
+    await intervals.fire(1_000);
+
+    const outcome = await runPromise;
+    assert.equal(state.aborted, true, "launch aborted (process tree terminated)");
+    assert.equal(outcome.status, "canceled");
+    assert.equal(outcome.intendedStatus, "canceled");
+    assert.equal(outcome.aborted, true);
+    assert.equal(outcome.exitCode, 130);
+    assert.equal(outcome.unitReleased, true);
+    assert.equal(budget.has("job-cancel-1"), false, "unit reservation released");
+    assert.equal(launcher.launches[0].stopped, true);
+    assert.equal(outcome.unitName, unitNameForJobId("job-cancel-1"));
+    assert.equal(outcome.grantFileRemoved, true);
+    assert.equal(existsSync(outcome.grantFile), false, "no grant file left");
+    assert.equal(existsSync(outcome.scratchDir), false, "per-run scratch removed");
+    assert.deepEqual(outcome.cleanupErrors, []);
+    assert.equal(outcome.completionError.code, "already_terminal");
+    assert.equal(outcome.terminalDeduplicated, true);
+    assert.equal(worker.cancel("job-cancel-1"), false, "no active run remains");
+
+    // Exactly one terminal record stands: the dispatcher's cancel.
+    const replay = await d.readEvents({ principal: OWNER, jobId: "job-cancel-1", afterSeq: 0 });
+    assert.deepEqual(validateEventSequence(replay.events), { ok: true, errors: [] });
+    const terminals = replay.events.filter((e) => e.kind === "terminal");
+    assert.equal(terminals.length, 1);
+    assert.equal(terminals[0].payload.status, "canceled");
+    assert.equal(terminals[0].payload.reason, "canceled by owner");
+    assert.equal(terminals.at(-1).seq, replay.events.at(-1).seq);
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-cancel-1" })).status, "canceled");
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("drain rejects new work while the current run finishes in isolated scratch; CLI commands run the same wiring", async () => {
+  const root = tempRoot("drain");
+  const scratchRoot = join(root, "scratch");
+  const { dispatcher: d } = harness();
+  const intervals = intervalCapture();
+  const order = [];
+  const budget = createLinuxBudget();
+  const launcher = fakeLauncher(budget, order);
+  const plans = [];
+  let markEntered;
+  const entered = new Promise((resolvePromise) => { markEntered = resolvePromise; });
+  let releaseGate;
+  const gatePromise = new Promise((resolvePromise) => { releaseGate = resolvePromise; });
+  const adapter = createLaunchAdapter("claude", {
+    parentEnv: PARENT_ENV,
+    spawnFn: fakeCli({
+      onPlan: (plan) => { plans.push(plan); markEntered(); },
+      gate: () => gatePromise,
+    }),
+  });
+  try {
+    const { worker } = await setupWorker({
+      dispatcher: d, intervals, adapter, budget, launcher,
+      workspaces: [join(root, "authorized")], scratchRoot,
+    });
+    // Job A names a workspace outside the authorized roots: it must run
+    // in isolated scratch. Job B is authorized and stays queued.
+    await d.submit({ principal: OWNER, job: makeJob("job-drain-a", "idem-drain-a", join(root, "unauthorized")) });
+    await d.submit({ principal: OWNER, job: makeJob("job-drain-b", "idem-drain-b", join(root, "authorized", "b")) });
+
+    const runPromise = worker.runNext();
+    await entered;
+    assert.equal(plans[0].workspaceRoot.startsWith(scratchRoot), true);
+    assert.equal(plans[0].env.TMPDIR, plans[0].workspaceRoot);
+
+    const drained = await worker.drain();
+    assert.equal(worker.draining, true);
+    assert.equal(drained.draining, true);
+    assert.equal((await d.getNode({ nodeId: "node-vps-1" })).state, "draining");
+    await assert.rejects(async () => worker.claimNext(), isCode("node_unavailable"));
+    assert.equal(await worker.runNext(), null, "drain rejects new work without claiming");
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-drain-b" })).status, "queued");
+
+    // The current run finishes normally under the drain.
+    releaseGate();
+    const outcome = await runPromise;
+    assert.equal(outcome.status, "completed");
+    assert.equal(outcome.isolatedWorkspace, true);
+    assert.equal(outcome.workspaceRoot, outcome.scratchDir);
+    assert.equal(outcome.grantFileRemoved, true);
+    assert.equal(existsSync(outcome.scratchDir), false, "isolated scratch workspace removed");
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-drain-b" })).status, "queued");
+
+    // CLI wiring: `node run-one` runs claim→cleanup against the fixture
+    // fake CLI; `dispatcher enrol` issues a credential on a --db file.
+    const cliWorkspace = join(root, "cli-ws");
+    const runOne = spawnSync(
+      process.execPath,
+      [BIN, "node", "run-one", "--fixture", "--workspace", cliWorkspace],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    assert.equal(runOne.status, 0, runOne.stderr);
+    const cliOutcome = JSON.parse(runOne.stdout.trim().split("\n")[0]);
+    assert.equal(cliOutcome.status, "completed");
+    assert.equal(cliOutcome.sessionId, "session-node-cli-1");
+    assert.equal(cliOutcome.grantFileRemoved, true);
+    const cliResult = JSON.parse(readFileSync(join(cliWorkspace, "result.json"), "utf8"));
+    assert.equal(cliResult.actor, "owner-deck-1:job-node-cli-1");
+    assert.equal(cliResult.skillGrantRef, "grant-ref-deck-edit-1");
+
+    const enrol = spawnSync(
+      process.execPath,
+      [BIN, "dispatcher", "enrol", "node-cli-1", "--db", join(root, "dispatcher.sqlite")],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    assert.equal(enrol.status, 0, enrol.stderr);
+    const enrolled = JSON.parse(enrol.stdout.trim().split("\n")[0]);
+    assert.equal(enrolled.nodeId, "node-cli-1");
+    assert.equal(typeof enrolled.credential, "string");
+    assert.equal(enrolled.state, "active");
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

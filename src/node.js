@@ -380,6 +380,7 @@ export class LocalWorker {
     const onCallerAbort = () => controller.abort();
     signal?.addEventListener?.("abort", onCallerAbort, { once: true });
 
+    mkdirSync(this.#scratchRoot, { recursive: true });
     const runDir = mkdtempSync(join(this.#scratchRoot, "agent-runner-run-"));
     const grantFile = join(runDir, "grant.json");
     const authorized = isAuthorizedWorkspace(job.workspace?.path, this.#workspaces);
@@ -407,6 +408,7 @@ export class LocalWorker {
       artifactRefs: [],
       unitReleased: false,
       completedAfterCleanup: false,
+      aborted: false,
       appendErrors: [],
       cleanupErrors: [],
       completionError: null,
@@ -525,6 +527,7 @@ export class LocalWorker {
       await eventChain;
 
       const aborted = controller.signal.aborted || Boolean(runResult?.aborted);
+      outcome.aborted = aborted;
       if (!sessionId && runResult?.sessionId) sessionId = runResult.sessionId;
       if (aborted) {
         status = "canceled";
