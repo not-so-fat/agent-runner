@@ -38,6 +38,15 @@
 // This module opens no sockets, starts no timers and calls no live
 // service: the client, clock, account provider and revoke store are all
 // injected, so tests run on doubles and virtual time.
+//
+// Remote (tailnet Mac) nodes are placement opt-in only: a `tailnet-mac`
+// node fits only explicitly remote-opted-in work (`constraints.remote`
+// or `constraints.allowRemote`) whose labels match the node (e.g.
+// `host:mac`). Default work and `host:vps` work keep the `host:vps`
+// default and therefore never land on a Mac; a Mac-labelled job without
+// the remote flag fits no Mac either (`remote_not_opted_in`).
+
+import { TAILNET_NODE_KIND } from "./protocol.js";
 
 export const DEFAULT_PLACEMENT_LABELS = Object.freeze({ host: "vps" });
 export const GRANT_RENEW_FRACTION = 0.5;
@@ -51,6 +60,7 @@ const HARD_REASONS = new Set([
   "affinity_mismatch", "cli_not_signed_in", "cli_account_mismatch",
   "insufficient_cpu", "insufficient_memory", "insufficient_slots",
   "insufficient_weight", "load_too_high", "dealer_reserve", "leader_preferred",
+  "remote_not_opted_in",
 ]);
 const UNKNOWN_REASONS = new Set([
   "health_unknown", "cli_login_unknown", "cli_account_unknown",
@@ -82,6 +92,21 @@ function clonePlain(value) {
   } catch {
     return isObject(value) ? { ...value } : value;
   }
+}
+
+/**
+ * Whether a job (or a placement query carrying one) explicitly opted
+ * into remote tailnet placement: `remote: true` or `allowRemote: true`
+ * on the job or its constraints. Labels alone do not opt in — a
+ * `host:mac` job without the flag fits no remote node.
+ */
+export function isRemoteOptInJob(input) {
+  if (!isObject(input)) return false;
+  const job = isObject(input.job) ? input.job : input;
+  if (input.remote === true || input.allowRemote === true) return true;
+  const constraints = isObject(job?.constraints) ? job.constraints : {};
+  return constraints.remote === true || constraints.allowRemote === true
+    || job?.remote === true || job?.allowRemote === true;
 }
 
 /** Whether a job/query is Dealer work (explicit flags, or a dealer client). */
@@ -179,6 +204,9 @@ export function normalizePlacementQuery(...args) {
     || (isFiniteNumber(raw.waitingDealerWeight) && raw.waitingDealerWeight > 0)
     || (Array.isArray(raw.waitingDealerJobs) && raw.waitingDealerJobs.length > 0);
   query.dealer = raw.dealer === true || isDealerWork(job ?? raw);
+  query.remote = raw.remote === true || raw.allowRemote === true
+    || constraints.remote === true || constraints.allowRemote === true
+    || job?.remote === true || job?.allowRemote === true;
   return query;
 }
 
@@ -336,9 +364,13 @@ function evaluateNode(node, query, config, nowValue, reservedByNode, reservedSlo
     else if (nowValue - heartbeatAt >= staleAfterMs) hard("node_stale");
   }
 
-  // Kind: only local VPS pull nodes are placed initially (default host:vps).
+  // Kind: local VPS nodes are placed by default (host:vps). Remote
+  // tailnet Mac nodes fit only explicitly remote-opted-in work; the
+  // label check below then decides which labelled node matches.
   const kind = node?.kind ?? "local-vps";
-  if (kind !== "local-vps") hard("kind_unsupported");
+  if (kind === TAILNET_NODE_KIND) {
+    if (!query.remote) hard("remote_not_opted_in");
+  } else if (kind !== "local-vps") hard("kind_unsupported");
 
   // Affinity, then labels and capabilities.
   if (query.affinityNodeId && nodeId !== query.affinityNodeId) hard("affinity_mismatch");
@@ -592,6 +624,7 @@ function buildEvaluation(query, config, overlay) {
     labels: effectiveLabels,
     capabilities: [...query.capabilities],
     dealer: query.dealer,
+    remote: query.remote === true,
     waitingDealer: query.waitingDealer,
     affinityNodeId: query.affinityNodeId,
     account,
