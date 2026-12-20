@@ -491,7 +491,7 @@ test("boundaries: secrets stay out and unsupported combinations fail before spaw
 
     const cursorFake = join(tmp, "fake-cursor.mjs");
     writeFileSync(cursorFake, [
-      "#!/usr/bin/env node",
+      `#!${process.execPath}`,
       'import { readFileSync, writeFileSync } from "node:fs";',
       'import { join } from "node:path";',
       "const argv = process.argv.slice(2);",
@@ -511,7 +511,7 @@ test("boundaries: secrets stay out and unsupported combinations fail before spaw
 
     const museFake = join(tmp, "fake-muse.mjs");
     writeFileSync(museFake, [
-      "#!/usr/bin/env node",
+      `#!${process.execPath}`,
       'import { mkdirSync, readFileSync, writeFileSync } from "node:fs";',
       'import { dirname, join } from "node:path";',
       "const argv = process.argv.slice(2);",
@@ -653,7 +653,7 @@ test("boundaries: secrets stay out and unsupported combinations fail before spaw
     // resolving while the run token remains in the repository config.
     const cursorReplaceFake = join(tmp, "fake-cursor-replace.mjs");
     writeFileSync(cursorReplaceFake, [
-      "#!/usr/bin/env node",
+      `#!${process.execPath}`,
       'import { mkdirSync, rmSync, writeFileSync } from "node:fs";',
       'import { join } from "node:path";',
       "const argv = process.argv.slice(2);",
@@ -674,7 +674,7 @@ test("boundaries: secrets stay out and unsupported combinations fail before spaw
 
     const cursorLockFake = join(tmp, "fake-cursor-lock.mjs");
     writeFileSync(cursorLockFake, [
-      "#!/usr/bin/env node",
+      `#!${process.execPath}`,
       'import { chmodSync } from "node:fs";',
       'import { join } from "node:path";',
       "const argv = process.argv.slice(2);",
