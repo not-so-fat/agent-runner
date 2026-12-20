@@ -42,6 +42,8 @@ export { WEIGHT_UNITS, unitsForWeight };
 export const DARWIN_DEFAULT_TOTAL_UNITS = 8;
 export const DARWIN_UNIT_MEMORY_BYTES = UNIT_MEMORY_BYTES;
 export const DEFAULT_WATCHDOG_INTERVAL_MS = 2_000;
+/** Grace after SIGTERM (and again after SIGKILL) before `stop()` escalates/gives up. */
+export const DEFAULT_TERMINATE_GRACE_MS = 5_000;
 export const PRESSURE_LEVELS = Object.freeze(["normal", "warn", "critical"]);
 export const DEFAULT_WARN_BELOW_FREE_PERCENT = 25;
 export const DEFAULT_CRITICAL_BELOW_FREE_PERCENT = 10;
@@ -588,9 +590,12 @@ export function createPsProcessSampler({ runner = createSpawnRunner() } = {}) {
  * terminates — through the injected `killTree` — only a tree whose
  * aggregate RSS strictly exceeds its soft cap. A sampling failure
  * kills nobody (soft enforcement fails open for live trees; admission
- * pressure is the budget's separate fail-closed gate). A killed job is
- * untracked so later ticks do not re-signal it; the launcher learns of
- * the death when the child's `done` settles.
+ * pressure is the budget's separate fail-closed gate). A job whose
+ * tree could not be signalled (`killTree` returned false or threw)
+ * stays tracked with the failure recorded on the sample, so the next
+ * tick retries it. Only a delivered kill untracks the job — later
+ * ticks do not re-signal it; the launcher learns of the death when
+ * the child's `done` settles.
  */
 export class DarwinWatchdog {
   #tracked = new Map();
@@ -734,8 +739,16 @@ export class DarwinWatchdog {
       let killError = null;
       if (overBudget) {
         try {
-          await this.#killTree(entry.rootPid, this.#killSignal, aggregate);
-          killed = true;
+          const delivered = await this.#killTree(entry.rootPid, this.#killSignal, aggregate);
+          // `defaultKillTree` returns false when neither the process
+          // group nor the root could be signalled. That is a failed
+          // kill, not a successful one: keep the job tracked so the
+          // next sample retries instead of letting the tree run on.
+          if (delivered === false) {
+            killError = "killTree could not signal the process tree";
+          } else {
+            killed = true;
+          }
         } catch (error) {
           killError = String(error?.message ?? error);
         }
@@ -1027,8 +1040,11 @@ export function createDarwinSpawnChild({ spawn = defaultSpawn } = {}) {
  * contained-execution path drives it unchanged: abort calls `stop()`,
  * and cleanup calls `stop()` again. `done` settling — completion or
  * crash — releases the lease and untracks the tree immediately; the
- * budget reservation is freed by `stop()` once the tree is confirmed
- * down, mirroring the Linux stop-then-release discipline. There is no
+ * budget reservation is freed by `stop()` after SIGTERM, escalating
+ * to SIGKILL within bounded grace waits (`terminateGraceMs` each,
+ * on injectable timers) so a process that ignores SIGTERM can never
+ * leave cancellation pending with its reservation and lease retained.
+ * There is no
  * bare-process fallback path distinct from this spawn: the command
  * only ever runs as a tracked, leased child.
  */
@@ -1045,6 +1061,9 @@ export class DarwinLauncher {
   #overBudget = new Set();
   #stops = new Map();
   #ownsWatchdogStart;
+  #terminateGraceMs;
+  #setTimeoutFn;
+  #clearTimeoutFn;
 
   constructor({
     budget,
@@ -1055,6 +1074,9 @@ export class DarwinLauncher {
     watchdog = null,
     keepAwake = null,
     autoStartWatchdog = true,
+    terminateGraceMs = DEFAULT_TERMINATE_GRACE_MS,
+    setTimeoutFn = setTimeout,
+    clearTimeoutFn = clearTimeout,
   } = {}) {
     if (!(budget instanceof DarwinBudget)) {
       throw new TypeError("launcher requires a DarwinBudget from createDarwinBudget");
@@ -1071,6 +1093,12 @@ export class DarwinLauncher {
     }
     if (keepAwake !== null && typeof keepAwake.acquire !== "function") {
       throw new TypeError("keepAwake must provide acquire(jobId)");
+    }
+    if (!isFiniteNumber(terminateGraceMs) || terminateGraceMs <= 0) {
+      throw new TypeError("terminateGraceMs must be a positive finite number");
+    }
+    if (typeof setTimeoutFn !== "function" || typeof clearTimeoutFn !== "function") {
+      throw new TypeError("launcher requires setTimeoutFn/clearTimeoutFn functions");
     }
     this.#budget = budget;
     this.#killTree = killTree;
@@ -1106,6 +1134,9 @@ export class DarwinLauncher {
     }
     this.#keepAwake = keepAwake ?? new KeepAwakeLeaseManager();
     this.#ownsWatchdogStart = Boolean(autoStartWatchdog);
+    this.#terminateGraceMs = terminateGraceMs;
+    this.#setTimeoutFn = setTimeoutFn;
+    this.#clearTimeoutFn = clearTimeoutFn;
   }
 
   get budget() {
@@ -1266,14 +1297,45 @@ export class DarwinLauncher {
     }
   }
 
-  async #terminate(handle) {
+  async #signalTree(handle, signal) {
     const child = this.#children.get(handle.jobId);
     const pid = handle.rootPid ?? handle.pid;
-    if (Number.isInteger(pid)) {
-      await this.#killTree(pid, "SIGTERM", null);
-    } else if (child && typeof child.kill === "function") {
-      await child.kill("SIGTERM");
+    try {
+      if (Number.isInteger(pid)) await this.#killTree(pid, signal, null);
+      else if (child && typeof child.kill === "function") await child.kill(signal);
+    } catch {
+      // A failed signal (e.g. the tree is already gone) must not abort
+      // escalation: the bounded waits in #terminate verify exit either way.
     }
+  }
+
+  /** Race `done` against the terminate grace. True when `done` settled first. */
+  async #waitSettled(handle) {
+    let timer = null;
+    const timedOut = new Promise((resolvePromise) => {
+      timer = this.#setTimeoutFn(() => resolvePromise(false), this.#terminateGraceMs);
+    });
+    const settled = Promise.resolve(handle.done).then(() => true, () => true);
+    const result = await Promise.race([settled, timedOut]);
+    this.#clearTimeoutFn(timer);
+    return result;
+  }
+
+  /**
+   * Terminate with escalation, never an unbounded wait: SIGTERM, one
+   * grace period for exit, then SIGKILL and a second grace. A process
+   * that ignores SIGTERM therefore cannot leave `stop()` (and with it
+   * cancellation/cleanup, the budget reservation and the keep-awake
+   * lease) pending forever. If the tree still has not settled after
+   * SIGKILL's grace — only possible for a process stuck beyond
+   * signals — `stop()` releases the bookkeeping anyway rather than
+   * hanging; the reservation/lease must not be retained indefinitely.
+   */
+  async #terminate(handle) {
+    await this.#signalTree(handle, "SIGTERM");
+    if (await this.#waitSettled(handle)) return;
+    await this.#signalTree(handle, "SIGKILL");
+    await this.#waitSettled(handle);
   }
 
   #stop(jobId) {
@@ -1284,8 +1346,10 @@ export class DarwinLauncher {
     const stopping = (async () => {
       try {
         if (!this.#finished.has(jobId)) {
+          // Bounded escalation only: #terminate returns once the tree
+          // settles or both graces expire. Never await `done` unbounded
+          // here — a SIGKILL-resistant process would hang stop() forever.
           await this.#terminate(handle);
-          await handle.done.catch(() => {});
         } else {
           await handle.done.catch(() => {});
         }
