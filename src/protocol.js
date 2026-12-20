@@ -14,6 +14,18 @@ export const MESSAGE_TYPES = Object.freeze({
   NODE_HELLO: "node.hello",
   NODE_HEARTBEAT: "node.heartbeat",
   DISPATCH_ASSIGN: "dispatch.assign",
+  NODE_ENROL: "node.enrol",
+  NODE_CLAIM: "node.claim",
+  LEASE_FENCE: "lease.fence",
+  EVENT_LOG: "event.log",
+  EVENT_ARTIFACT: "event.artifact",
+  EVENT_STATUS: "event.status",
+  EVENT_TERMINAL: "event.terminal",
+  ATTEMPT_SUBMIT: "attempt.submit",
+  ATTEMPT_COMPLETE: "attempt.complete",
+  GRANT_ISSUE: "grant.issue",
+  GRANT_RENEW: "grant.renew",
+  GRANT_REVOKE: "grant.revoke",
 });
 
 const KNOWN_TYPES = new Set(Object.values(MESSAGE_TYPES));
@@ -105,3 +117,1164 @@ export const protocol = Object.freeze({
 });
 
 export default protocol;
+
+// ---------------------------------------------------------------------------
+// v1 contracts: job, grant, node, lease fence, sequenced events, attempts.
+//
+// Payloads carry `contractVersion` ("1.0.0"); only major 1 is understood by
+// this build and any other major fails validation. The wire envelope stays
+// at PROTOCOL_VERSION above. Grants and callbacks carry opaque references
+// only — validators reject secret-bearing keys anywhere in a payload, so no
+// reusable secret can ride in a contract object or a golden fixture.
+// ---------------------------------------------------------------------------
+
+export const CONTRACT_VERSION = "1.0.0";
+export const CONTRACT_MAJOR = 1;
+export const CONTRACT_ID = `${PROTOCOL_NAME}-contract/${CONTRACT_VERSION}`;
+
+export const SCOPES = Object.freeze({
+  JOB_READONLY: "job.readonly",
+  JOB_EDIT: "job.edit",
+  NODE_ENROL: "node.enrol",
+  NODE_HEARTBEAT: "node.heartbeat",
+  NODE_CLAIM: "node.claim",
+  EVENTS_READ: "events.read",
+  EVENTS_WRITE: "events.write",
+  GRANT_ISSUE: "grant.issue",
+  GRANT_RENEW: "grant.renew",
+  GRANT_REVOKE: "grant.revoke",
+});
+export const GRANT_SCOPES = Object.freeze(Object.values(SCOPES));
+const KNOWN_SCOPES = new Set(GRANT_SCOPES);
+
+export const JOB_MODES = Object.freeze(["readonly", "edit"]);
+export const JOB_STATUSES = Object.freeze([
+  "queued",
+  "running",
+  "completed",
+  "failed",
+  "canceled",
+  "lost",
+]);
+export const TERMINAL_JOB_STATUSES = Object.freeze([
+  "completed",
+  "failed",
+  "canceled",
+  "lost",
+]);
+export const EVENT_KINDS = Object.freeze(["log", "artifact", "status", "terminal"]);
+
+const FORBIDDEN_SECRET_KEYS = new Set([
+  "token",
+  "secret",
+  "password",
+  "passwd",
+  "authorization",
+  "apikey",
+  "api_key",
+  "credential",
+  "credentials",
+  "privatekey",
+  "private_key",
+]);
+
+/** Parse "1.2.3" into { major, minor, patch }; null when malformed. */
+export function parseContractVersion(version) {
+  if (typeof version !== "string") return null;
+  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
+  if (!match) return null;
+  return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]) };
+}
+
+/** True only for contract versions whose major this build understands. */
+export function isSupportedContractVersion(version) {
+  return parseContractVersion(version)?.major === CONTRACT_MAJOR;
+}
+
+/** Published schema descriptors: required fields per v1 contract object. */
+export const SCHEMAS = Object.freeze({
+  job: Object.freeze({
+    contractVersion: CONTRACT_VERSION,
+    required: Object.freeze([
+      "id", "idempotencyKey", "owner", "clientId", "accountId", "prompt",
+      "mode", "deckId", "profileId", "workspace", "weight", "constraints",
+      "resumeAffinity", "outbox", "callback", "requiredScopes", "grantId",
+      "createdAt",
+    ]),
+  }),
+  grant: Object.freeze({
+    contractVersion: CONTRACT_VERSION,
+    required: Object.freeze([
+      "id", "subject", "scopes", "issuedAt", "expiresAt", "revokedAt",
+      "status", "reference",
+    ]),
+  }),
+  nodeEnrol: Object.freeze({
+    contractVersion: CONTRACT_VERSION,
+    required: Object.freeze(["nodeId", "capabilities", "capacity", "labels", "enrolledAt"]),
+  }),
+  nodeHeartbeat: Object.freeze({
+    contractVersion: CONTRACT_VERSION,
+    required: Object.freeze(["nodeId", "ts", "capacity", "runningJobIds"]),
+  }),
+  leaseFence: Object.freeze({
+    contractVersion: CONTRACT_VERSION,
+    required: Object.freeze([
+      "leaseId", "jobId", "nodeId", "fencingToken", "acquiredAt", "expiresAt",
+    ]),
+  }),
+  claim: Object.freeze({
+    contractVersion: CONTRACT_VERSION,
+    required: Object.freeze(["claimId", "nodeId", "jobId", "weight", "lease"]),
+  }),
+  event: Object.freeze({
+    contractVersion: CONTRACT_VERSION,
+    required: Object.freeze([
+      "eventId", "jobId", "attemptId", "nodeId", "seq", "ts",
+      "fencingToken", "kind", "payload",
+    ]),
+  }),
+  jobStatus: Object.freeze({
+    contractVersion: CONTRACT_VERSION,
+    required: Object.freeze(["jobId", "status", "seq", "ts"]),
+  }),
+  attemptSubmit: Object.freeze({
+    contractVersion: CONTRACT_VERSION,
+    required: Object.freeze([
+      "attemptId", "jobId", "nodeId", "leaseId", "fencingToken", "submittedAt",
+    ]),
+  }),
+  attemptCompletion: Object.freeze({
+    contractVersion: CONTRACT_VERSION,
+    required: Object.freeze([
+      "attemptId", "jobId", "nodeId", "leaseId", "fencingToken", "status",
+      "artifactRefs", "completedAt",
+    ]),
+  }),
+});
+
+// -- internal helpers --------------------------------------------------------
+
+const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+const isNonEmptyString = (v) => typeof v === "string" && v.length > 0;
+const isFiniteNumber = (v) => typeof v === "number" && Number.isFinite(v);
+const isPositiveInt = (v) => Number.isInteger(v) && v >= 1;
+const result = (errors) =>
+  errors.length > 0 ? { ok: false, errors } : { ok: true, errors: [] };
+const fail = (errors) => new TypeError(errors.join("; "));
+
+function deepFreeze(value) {
+  if (value && typeof value === "object") {
+    for (const child of Object.values(value)) deepFreeze(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+function collectSecretKeys(value, path, errors) {
+  if (Array.isArray(value)) {
+    value.forEach((child, i) => collectSecretKeys(child, `${path}[${i}]`, errors));
+  } else if (isObject(value)) {
+    for (const [key, child] of Object.entries(value)) {
+      if (FORBIDDEN_SECRET_KEYS.has(key.toLowerCase())) {
+        errors.push(`${path}.${key} is a secret-bearing key and must not appear in a contract`);
+      }
+      collectSecretKeys(child, `${path}.${key}`, errors);
+    }
+  }
+}
+
+function checkContractVersion(obj, errors) {
+  if (!isSupportedContractVersion(obj?.contractVersion)) {
+    errors.push(
+      `contractVersion must be a supported major ${CONTRACT_MAJOR} version, got ${JSON.stringify(obj?.contractVersion)}`,
+    );
+  }
+}
+
+function checkString(obj, field, errors) {
+  if (!isNonEmptyString(obj[field])) errors.push(`${field} must be a non-empty string`);
+}
+
+function checkStringArray(value, field, errors) {
+  if (!Array.isArray(value) || value.some((v) => !isNonEmptyString(v))) {
+    errors.push(`${field} must be an array of non-empty strings`);
+  }
+}
+
+function stamp(options) {
+  return { now: options.now ?? Date.now, idGenerator: options.idGenerator, id: options.id };
+}
+
+function wrapMessage(type, payload, options) {
+  const message = createMessage(type, payload, stamp(options));
+  assertMessage(message);
+  return message;
+}
+
+// -- job ---------------------------------------------------------------------
+
+/** Scope a job mode requires: readonly -> job.readonly, edit -> job.edit. */
+export function requiredScopeForMode(mode) {
+  if (mode === "readonly") return SCOPES.JOB_READONLY;
+  if (mode === "edit") return SCOPES.JOB_EDIT;
+  return null;
+}
+
+export function validateJob(job) {
+  if (!isObject(job)) return result(["job must be an object"]);
+  const errors = [];
+  checkContractVersion(job, errors);
+  collectSecretKeys(job, "job", errors);
+  for (const field of [
+    "id", "idempotencyKey", "clientId", "accountId", "prompt",
+    "deckId", "profileId", "grantId",
+  ]) {
+    checkString(job, field, errors);
+  }
+  if (!isObject(job.owner) || !isNonEmptyString(job.owner.id)) {
+    errors.push("owner must be an object with a non-empty id");
+  } else if (job.owner.kind !== undefined && !isNonEmptyString(job.owner.kind)) {
+    errors.push("owner.kind must be a non-empty string when present");
+  }
+  if (!JOB_MODES.includes(job.mode)) {
+    errors.push(`mode must be one of ${JOB_MODES.join(", ")}`);
+  }
+  if (!isObject(job.workspace) || !isNonEmptyString(job.workspace.ref)) {
+    errors.push("workspace must be an object with a non-empty ref");
+  } else if (job.workspace.path !== undefined && !isNonEmptyString(job.workspace.path)) {
+    errors.push("workspace.path must be a non-empty string when present");
+  }
+  if (!isFiniteNumber(job.weight) || job.weight <= 0) {
+    errors.push("weight must be a positive finite number");
+  }
+  if (!isObject(job.constraints)) {
+    errors.push("constraints must be an object");
+  } else {
+    if (job.constraints.capabilities !== undefined) {
+      checkStringArray(job.constraints.capabilities, "constraints.capabilities", errors);
+    }
+    if (
+      job.constraints.maxDurationMs !== undefined &&
+      (!isFiniteNumber(job.constraints.maxDurationMs) || job.constraints.maxDurationMs <= 0)
+    ) {
+      errors.push("constraints.maxDurationMs must be a positive finite number when present");
+    }
+  }
+  if (!("resumeAffinity" in job) || !(job.resumeAffinity === null || isNonEmptyString(job.resumeAffinity))) {
+    errors.push("resumeAffinity must be present and be a non-empty string or null");
+  }
+  checkStringArray(job.outbox, "outbox", errors);
+  if (!isObject(job.callback) || !isNonEmptyString(job.callback.ref)) {
+    errors.push("callback must be an opaque object with a non-empty ref");
+  }
+  if (!Array.isArray(job.requiredScopes) || job.requiredScopes.length === 0) {
+    errors.push("requiredScopes must be a non-empty array (absent scope fails validation)");
+  } else {
+    checkStringArray(job.requiredScopes, "requiredScopes", errors);
+    for (const scope of job.requiredScopes) {
+      if (!KNOWN_SCOPES.has(scope)) errors.push(`unknown required scope: ${scope}`);
+    }
+    const modeScope = requiredScopeForMode(job.mode);
+    if (modeScope && !job.requiredScopes.includes(modeScope)) {
+      errors.push(`requiredScopes must include ${modeScope} for a ${job.mode} job`);
+    }
+  }
+  if (!isFiniteNumber(job.createdAt)) errors.push("createdAt must be a finite number");
+  return result(errors);
+}
+
+/** Validate a job against a grant: grant valid now, job bound to it, scopes held. */
+export function validateJobForGrant(job, grant, { now = Date.now } = {}) {
+  const errors = [];
+  errors.push(...validateJob(job).errors);
+  if (isObject(job) && isObject(grant) && job.grantId !== grant.id) {
+    errors.push("job.grantId must reference the authorizing grant id");
+  }
+  errors.push(...validateGrant(grant, { now }).errors);
+  if (isObject(job) && isObject(grant) && Array.isArray(job.requiredScopes) && Array.isArray(grant.scopes)) {
+    for (const scope of job.requiredScopes) {
+      if (!grant.scopes.includes(scope)) errors.push(`grant is missing required scope: ${scope}`);
+    }
+  }
+  return result(errors);
+}
+
+/** Build a validated, frozen v1 job. Throws TypeError when invalid. */
+export function createJob(fields, { now = Date.now } = {}) {
+  const job = structuredClone(fields ?? {});
+  job.contractVersion = CONTRACT_VERSION;
+  job.createdAt = job.createdAt ?? now();
+  job.constraints = job.constraints ?? {};
+  job.resumeAffinity = job.resumeAffinity ?? null;
+  const check = validateJob(job);
+  if (!check.ok) throw fail(check.errors.map((e) => `invalid job: ${e}`));
+  return deepFreeze(job);
+}
+
+/** Wrap a v1 job in a `job.request` message. Throws TypeError when invalid. */
+export function createJobMessage(job, options = {}) {
+  const check = validateJob(job);
+  if (!check.ok) throw fail(check.errors.map((e) => `invalid job: ${e}`));
+  return wrapMessage(MESSAGE_TYPES.JOB_REQUEST, job, options);
+}
+
+// -- grant -------------------------------------------------------------------
+
+export function validateGrant(grant, { now = Date.now } = {}) {
+  if (!isObject(grant)) return result(["grant must be an object"]);
+  const errors = [];
+  checkContractVersion(grant, errors);
+  collectSecretKeys(grant, "grant", errors);
+  checkString(grant, "id", errors);
+  checkString(grant, "reference", errors);
+  if (!isObject(grant.subject) || !isNonEmptyString(grant.subject.id)) {
+    errors.push("subject must be an object with a non-empty id");
+  }
+  if (!Array.isArray(grant.scopes) || grant.scopes.length === 0) {
+    errors.push("scopes must be a non-empty array (absent scope fails validation)");
+  } else {
+    checkStringArray(grant.scopes, "scopes", errors);
+    for (const scope of grant.scopes) {
+      if (!KNOWN_SCOPES.has(scope)) errors.push(`unknown scope: ${scope}`);
+    }
+  }
+  if (!isFiniteNumber(grant.issuedAt)) errors.push("issuedAt must be a finite number");
+  if (!isFiniteNumber(grant.expiresAt)) {
+    errors.push("expiresAt must be a finite number");
+  } else if (isFiniteNumber(grant.issuedAt) && grant.expiresAt <= grant.issuedAt) {
+    errors.push("expiresAt must be after issuedAt");
+  }
+  if (!["active", "revoked"].includes(grant.status)) {
+    errors.push("status must be active or revoked");
+  }
+  if (grant.status === "revoked" && !isFiniteNumber(grant.revokedAt)) {
+    errors.push("revokedAt must be a finite number when status is revoked");
+  }
+  if (grant.status === "active" && grant.revokedAt !== null && grant.revokedAt !== undefined) {
+    errors.push("revokedAt must be null while status is active");
+  }
+  const at = now();
+  if (isFiniteNumber(grant.expiresAt) && at >= grant.expiresAt) {
+    errors.push("grant is expired");
+  }
+  if (grant.status === "revoked") errors.push("grant is revoked");
+  return result(errors);
+}
+
+/** Validate a grant and that it holds `scope`, at virtual time `now`. */
+export function validateGrantForScope(grant, scope, { now = Date.now } = {}) {
+  const errors = [...validateGrant(grant, { now }).errors];
+  if (!KNOWN_SCOPES.has(scope)) {
+    errors.push(`unknown scope: ${scope}`);
+  } else if (!Array.isArray(grant?.scopes) || !grant.scopes.includes(scope)) {
+    errors.push(`grant is missing required scope: ${scope}`);
+  }
+  return result(errors);
+}
+
+/** Build a validated, frozen v1 grant. Throws TypeError when invalid. */
+export function createGrant(fields, { now = Date.now } = {}) {
+  const grant = structuredClone(fields ?? {});
+  grant.contractVersion = CONTRACT_VERSION;
+  grant.issuedAt = grant.issuedAt ?? now();
+  grant.status = grant.status ?? "active";
+  grant.revokedAt = grant.revokedAt ?? null;
+  const check = validateGrant(grant, { now });
+  if (!check.ok) throw fail(check.errors.map((e) => `invalid grant: ${e}`));
+  return deepFreeze(grant);
+}
+
+/** Renew a grant to a later expiry. Returns a new grant; input is untouched. */
+export function renewGrant(grant, { expiresAt, now = Date.now } = {}) {
+  const errors = [];
+  if (grant?.status === "revoked") errors.push("cannot renew a revoked grant");
+  if (!isFiniteNumber(expiresAt)) errors.push("expiresAt must be a finite number");
+  else if (expiresAt <= now()) errors.push("expiresAt must be in the future");
+  else if (isFiniteNumber(grant?.expiresAt) && expiresAt <= grant.expiresAt) {
+    errors.push("expiresAt must be after the current expiresAt");
+  }
+  if (errors.length > 0) throw fail(errors.map((e) => `invalid grant renewal: ${e}`));
+  return deepFreeze({ ...structuredClone(grant), expiresAt, status: "active", revokedAt: null });
+}
+
+/** Revoke a grant. Returns a new frozen grant; input is untouched. */
+export function revokeGrant(grant, { reason, now = Date.now } = {}) {
+  if (!isObject(grant)) throw new TypeError("invalid grant revocation: grant must be an object");
+  const revoked = structuredClone(grant);
+  revoked.status = "revoked";
+  revoked.revokedAt = now();
+  if (reason !== undefined) revoked.revokeReason = reason;
+  return deepFreeze(revoked);
+}
+
+function grantMessage(type, grant, options, verb) {
+  if (!isObject(grant)) throw new TypeError(`invalid grant ${verb}: grant must be an object`);
+  // Revoked grants are the payload of grant.revoke, so expiry/revocation
+  // state is not re-checked here beyond shape and contract version.
+  const errors = [];
+  checkContractVersion(grant, errors);
+  collectSecretKeys(grant, "grant", errors);
+  checkString(grant, "id", errors);
+  if (!Array.isArray(grant.scopes) || grant.scopes.length === 0) {
+    errors.push("scopes must be a non-empty array");
+  }
+  if (errors.length > 0) throw fail(errors.map((e) => `invalid grant ${verb}: ${e}`));
+  return wrapMessage(type, grant, options);
+}
+
+/** Wrap a grant in a `grant.issue` message. */
+export function createGrantIssueMessage(grant, options = {}) {
+  return grantMessage(MESSAGE_TYPES.GRANT_ISSUE, grant, options, "issue");
+}
+
+/** Wrap a grant in a `grant.renew` message. */
+export function createGrantRenewMessage(grant, options = {}) {
+  return grantMessage(MESSAGE_TYPES.GRANT_RENEW, grant, options, "renew");
+}
+
+/** Wrap a revoked grant in a `grant.revoke` message. */
+export function createGrantRevokeMessage(grant, options = {}) {
+  return grantMessage(MESSAGE_TYPES.GRANT_REVOKE, grant, options, "revoke");
+}
+
+// -- node: capacity, enrol, heartbeat, lease fence, claim --------------------
+
+export function validateCapacity(capacity) {
+  if (!isObject(capacity)) return result(["capacity must be an object"]);
+  const errors = [];
+  if (!isFiniteNumber(capacity.totalWeight) || capacity.totalWeight <= 0) {
+    errors.push("capacity.totalWeight must be a positive finite number");
+  }
+  if (!isFiniteNumber(capacity.availableWeight) || capacity.availableWeight < 0) {
+    errors.push("capacity.availableWeight must be a non-negative finite number");
+  } else if (
+    isFiniteNumber(capacity.totalWeight) &&
+    capacity.availableWeight > capacity.totalWeight
+  ) {
+    errors.push("capacity.availableWeight must not exceed capacity.totalWeight");
+  }
+  return result(errors);
+}
+
+export function validateNodeEnrol(enrol) {
+  if (!isObject(enrol)) return result(["enrol must be an object"]);
+  const errors = [];
+  checkContractVersion(enrol, errors);
+  collectSecretKeys(enrol, "enrol", errors);
+  checkString(enrol, "nodeId", errors);
+  checkStringArray(enrol.capabilities, "capabilities", errors);
+  errors.push(...validateCapacity(enrol.capacity).errors);
+  if (!isObject(enrol.labels)) errors.push("labels must be an object");
+  if (!isFiniteNumber(enrol.enrolledAt)) errors.push("enrolledAt must be a finite number");
+  return result(errors);
+}
+
+/** Build a validated, frozen v1 enrol payload. */
+export function createNodeEnrol(fields, { now = Date.now } = {}) {
+  const enrol = structuredClone(fields ?? {});
+  enrol.contractVersion = CONTRACT_VERSION;
+  enrol.enrolledAt = enrol.enrolledAt ?? now();
+  enrol.labels = enrol.labels ?? {};
+  const check = validateNodeEnrol(enrol);
+  if (!check.ok) throw fail(check.errors.map((e) => `invalid enrol: ${e}`));
+  return deepFreeze(enrol);
+}
+
+/** Wrap an enrol payload in a `node.enrol` message. */
+export function createEnrolMessage(enrol, options = {}) {
+  const check = validateNodeEnrol(enrol);
+  if (!check.ok) throw fail(check.errors.map((e) => `invalid enrol: ${e}`));
+  return wrapMessage(MESSAGE_TYPES.NODE_ENROL, enrol, options);
+}
+
+export function validateNodeHeartbeat(heartbeat) {
+  if (!isObject(heartbeat)) return result(["heartbeat must be an object"]);
+  const errors = [];
+  checkContractVersion(heartbeat, errors);
+  collectSecretKeys(heartbeat, "heartbeat", errors);
+  checkString(heartbeat, "nodeId", errors);
+  if (!isFiniteNumber(heartbeat.ts)) errors.push("ts must be a finite number");
+  errors.push(...validateCapacity(heartbeat.capacity).errors);
+  checkStringArray(heartbeat.runningJobIds, "runningJobIds", errors);
+  return result(errors);
+}
+
+/** Build a validated, frozen v1 heartbeat payload. */
+export function createNodeHeartbeat(fields, { now = Date.now } = {}) {
+  const heartbeat = structuredClone(fields ?? {});
+  heartbeat.contractVersion = CONTRACT_VERSION;
+  heartbeat.ts = heartbeat.ts ?? now();
+  heartbeat.runningJobIds = heartbeat.runningJobIds ?? [];
+  const check = validateNodeHeartbeat(heartbeat);
+  if (!check.ok) throw fail(check.errors.map((e) => `invalid heartbeat: ${e}`));
+  return deepFreeze(heartbeat);
+}
+
+/** Wrap a heartbeat payload in a `node.heartbeat` message. */
+export function createHeartbeatMessage(heartbeat, options = {}) {
+  const check = validateNodeHeartbeat(heartbeat);
+  if (!check.ok) throw fail(check.errors.map((e) => `invalid heartbeat: ${e}`));
+  return wrapMessage(MESSAGE_TYPES.NODE_HEARTBEAT, heartbeat, options);
+}
+
+export function validateLeaseFence(lease, { now = Date.now } = {}) {
+  if (!isObject(lease)) return result(["lease must be an object"]);
+  const errors = [];
+  checkContractVersion(lease, errors);
+  collectSecretKeys(lease, "lease", errors);
+  for (const field of ["leaseId", "jobId", "nodeId"]) checkString(lease, field, errors);
+  if (!isPositiveInt(lease.fencingToken)) {
+    errors.push("fencingToken must be a positive integer");
+  }
+  if (!isFiniteNumber(lease.acquiredAt)) errors.push("acquiredAt must be a finite number");
+  if (!isFiniteNumber(lease.expiresAt)) {
+    errors.push("expiresAt must be a finite number");
+  } else if (isFiniteNumber(lease.acquiredAt) && lease.expiresAt <= lease.acquiredAt) {
+    errors.push("expiresAt must be after acquiredAt");
+  }
+  if (isFiniteNumber(lease.expiresAt) && now() >= lease.expiresAt) {
+    errors.push("lease is expired");
+  }
+  return result(errors);
+}
+
+/** Build a validated, frozen lease fence. */
+export function createLeaseFence(fields, { now = Date.now } = {}) {
+  const lease = structuredClone(fields ?? {});
+  lease.contractVersion = CONTRACT_VERSION;
+  lease.acquiredAt = lease.acquiredAt ?? now();
+  const check = validateLeaseFence(lease, { now });
+  if (!check.ok) throw fail(check.errors.map((e) => `invalid lease fence: ${e}`));
+  return deepFreeze(lease);
+}
+
+/** Wrap a lease fence in a `lease.fence` message. */
+export function createLeaseFenceMessage(lease, options = {}) {
+  const check = validateLeaseFence(lease, { now: options.now ?? Date.now });
+  if (!check.ok) throw fail(check.errors.map((e) => `invalid lease fence: ${e}`));
+  return wrapMessage(MESSAGE_TYPES.LEASE_FENCE, lease, options);
+}
+
+/**
+ * Check a presented fencing token against a lease: it must match exactly
+ * and the lease must be unexpired. A smaller token is a stale fence.
+ */
+export function checkLeaseFence(lease, fencingToken, { now = Date.now } = {}) {
+  const errors = [...validateLeaseFence(lease, { now }).errors];
+  if (!isPositiveInt(fencingToken)) {
+    errors.push("fencingToken must be a positive integer");
+  } else if (isPositiveInt(lease?.fencingToken) && fencingToken !== lease.fencingToken) {
+    errors.push(
+      fencingToken < lease.fencingToken
+        ? `stale fencing token ${fencingToken}; current fence is ${lease.fencingToken}`
+        : `fencing token ${fencingToken} does not match lease fence ${lease.fencingToken}`,
+    );
+  }
+  return result(errors);
+}
+
+/** Throwing form of checkLeaseFence. */
+export function assertLeaseFenceCurrent(lease, fencingToken, options = {}) {
+  const check = checkLeaseFence(lease, fencingToken, options);
+  if (!check.ok) throw fail(check.errors.map((e) => `invalid lease fence: ${e}`));
+  return lease;
+}
+
+export function validateClaim(claim, { job, node, now = Date.now } = {}) {
+  if (!isObject(claim)) return result(["claim must be an object"]);
+  const errors = [];
+  checkContractVersion(claim, errors);
+  collectSecretKeys(claim, "claim", errors);
+  checkString(claim, "claimId", errors);
+  checkString(claim, "nodeId", errors);
+  checkString(claim, "jobId", errors);
+  if (!isFiniteNumber(claim.weight) || claim.weight <= 0) {
+    errors.push("weight must be a positive finite number");
+  }
+  errors.push(...validateLeaseFence(claim.lease, { now }).errors);
+  if (isObject(claim.lease)) {
+    if (claim.lease.jobId !== claim.jobId) errors.push("lease.jobId must match claim jobId");
+    if (claim.lease.nodeId !== claim.nodeId) errors.push("lease.nodeId must match claim nodeId");
+  }
+  if (job !== undefined) {
+    if (job?.id !== claim.jobId) errors.push("claim jobId must match job id");
+    if (isFiniteNumber(job?.weight) && job.weight !== claim.weight) {
+      errors.push("claim weight must match job weight");
+    }
+  }
+  if (node !== undefined) {
+    if (node?.nodeId !== claim.nodeId) errors.push("claim nodeId must match node nodeId");
+    const capacity = validateCapacity(node?.capacity);
+    errors.push(...capacity.errors);
+    if (
+      capacity.ok &&
+      isFiniteNumber(claim.weight) &&
+      claim.weight > node.capacity.availableWeight
+    ) {
+      errors.push(
+        `node capacity availableWeight ${node.capacity.availableWeight} is below claim weight ${claim.weight}`,
+      );
+    }
+  }
+  return result(errors);
+}
+
+/** Build a validated, frozen claim; cross-checks job/node when supplied. */
+export function createClaim(fields, { job, node, now = Date.now } = {}) {
+  const claim = structuredClone(fields ?? {});
+  claim.contractVersion = CONTRACT_VERSION;
+  if (claim.lease && typeof claim.lease === "object") {
+    claim.lease.contractVersion = CONTRACT_VERSION;
+  }
+  const check = validateClaim(claim, { job, node, now });
+  if (!check.ok) throw fail(check.errors.map((e) => `invalid claim: ${e}`));
+  return deepFreeze(claim);
+}
+
+/** Wrap a claim in a `node.claim` message. */
+export function createClaimMessage(claim, options = {}) {
+  const check = validateClaim(claim, { now: options.now ?? Date.now });
+  if (!check.ok) throw fail(check.errors.map((e) => `invalid claim: ${e}`));
+  return wrapMessage(MESSAGE_TYPES.NODE_CLAIM, claim, options);
+}
+
+// -- events: sequenced log / artifact / status / terminal --------------------
+
+export function validateJobStatus(snapshot) {
+  if (!isObject(snapshot)) return result(["job status must be an object"]);
+  const errors = [];
+  checkContractVersion(snapshot, errors);
+  collectSecretKeys(snapshot, "jobStatus", errors);
+  checkString(snapshot, "jobId", errors);
+  if (!JOB_STATUSES.includes(snapshot.status)) {
+    errors.push(`status must be one of ${JOB_STATUSES.join(", ")}`);
+  }
+  if (snapshot.status === "queued" && !isNonEmptyString(snapshot.reason)) {
+    errors.push("reason must be a non-empty string for a queued status");
+  }
+  if (snapshot.reason !== undefined && snapshot.reason !== null && typeof snapshot.reason !== "string") {
+    errors.push("reason must be a string or null when present");
+  }
+  if (!isPositiveInt(snapshot.seq)) errors.push("seq must be a positive integer");
+  if (!isFiniteNumber(snapshot.ts)) errors.push("ts must be a finite number");
+  return result(errors);
+}
+
+function validateEventPayload(event, errors) {
+  const payload = event.payload;
+  if (!isObject(payload)) {
+    errors.push("payload must be an object");
+    return;
+  }
+  if (event.kind === "log") {
+    if (!isNonEmptyString(payload.stream)) errors.push("payload.stream must be a non-empty string");
+    if (typeof payload.text !== "string") errors.push("payload.text must be a string");
+  } else if (event.kind === "artifact") {
+    if (!isNonEmptyString(payload.artifactRef)) {
+      errors.push("payload.artifactRef must be a non-empty string");
+    }
+    if (payload.mediaType !== undefined && !isNonEmptyString(payload.mediaType)) {
+      errors.push("payload.mediaType must be a non-empty string when present");
+    }
+    if (
+      payload.sizeBytes !== undefined &&
+      (!Number.isInteger(payload.sizeBytes) || payload.sizeBytes < 0)
+    ) {
+      errors.push("payload.sizeBytes must be a non-negative integer when present");
+    }
+  } else if (event.kind === "status") {
+    if (!["queued", "running"].includes(payload.status)) {
+      errors.push("payload.status must be queued or running for a status event");
+    } else if (payload.status === "queued" && !isNonEmptyString(payload.reason)) {
+      errors.push("payload.reason must be a non-empty string for a queued status event");
+    }
+  } else if (event.kind === "terminal") {
+    if (!TERMINAL_JOB_STATUSES.includes(payload.status)) {
+      errors.push(`payload.status must be one of ${TERMINAL_JOB_STATUSES.join(", ")}`);
+    } else if (payload.status === "failed" && !isNonEmptyString(payload.reason)) {
+      errors.push("payload.reason must be a non-empty string for a failed terminal event");
+    }
+    if (payload.exitCode !== undefined && !Number.isInteger(payload.exitCode)) {
+      errors.push("payload.exitCode must be an integer when present");
+    }
+  }
+}
+
+export function validateEvent(event) {
+  if (!isObject(event)) return result(["event must be an object"]);
+  const errors = [];
+  checkContractVersion(event, errors);
+  collectSecretKeys(event, "event", errors);
+  for (const field of ["eventId", "jobId", "attemptId", "nodeId"]) checkString(event, field, errors);
+  if (!isPositiveInt(event.seq)) errors.push("seq must be a positive integer");
+  if (!isFiniteNumber(event.ts)) errors.push("ts must be a finite number");
+  if (!isPositiveInt(event.fencingToken)) errors.push("fencingToken must be a positive integer");
+  if (!EVENT_KINDS.includes(event.kind)) {
+    errors.push(`kind must be one of ${EVENT_KINDS.join(", ")}`);
+  } else {
+    validateEventPayload(event, errors);
+  }
+  return result(errors);
+}
+
+function buildEvent(kind, fields, { now = Date.now } = {}) {
+  const event = structuredClone(fields ?? {});
+  event.contractVersion = CONTRACT_VERSION;
+  // Builders take kind-specific fields flat (stream/text, status, ...) and
+  // nest them under payload; a pre-nested `payload` is accepted as-is.
+  if (event.payload === undefined) {
+    const payload = {};
+    for (const key of ["stream", "text", "artifactRef", "mediaType", "sizeBytes", "status", "reason", "exitCode"]) {
+      if (key in event) {
+        payload[key] = event[key];
+        delete event[key];
+      }
+    }
+    event.payload = payload;
+  }
+  event.kind = kind;
+  event.ts = event.ts ?? now();
+  const check = validateEvent(event);
+  if (!check.ok) throw fail(check.errors.map((e) => `invalid ${kind} event: ${e}`));
+  return deepFreeze(event);
+}
+
+/** Build a validated, frozen log event. */
+export function createLogEvent(fields, options = {}) {
+  return buildEvent("log", fields, options);
+}
+
+/** Build a validated, frozen artifact event. */
+export function createArtifactEvent(fields, options = {}) {
+  return buildEvent("artifact", fields, options);
+}
+
+/** Build a validated, frozen status (queued/running) event. */
+export function createStatusEvent(fields, options = {}) {
+  return buildEvent("status", fields, options);
+}
+
+/** Build a validated, frozen terminal event. */
+export function createTerminalEvent(fields, options = {}) {
+  return buildEvent("terminal", fields, options);
+}
+
+/** Wrap a validated event in its `event.<kind>` message. */
+export function createEventMessage(event, options = {}) {
+  const check = validateEvent(event);
+  if (!check.ok) throw fail(check.errors.map((e) => `invalid event: ${e}`));
+  const type = MESSAGE_TYPES[`EVENT_${event.kind.toUpperCase()}`];
+  return wrapMessage(type, event, options);
+}
+
+/**
+ * Validate a sequenced stream: one job, strictly consecutive ascending
+ * seq values, every event individually valid. Replay windows are checked
+ * with replayEvents; a full stream must have no duplicates or gaps.
+ */
+export function validateEventSequence(events) {
+  if (!Array.isArray(events)) return result(["events must be an array"]);
+  const errors = [];
+  let jobId = null;
+  events.forEach((event, index) => {
+    errors.push(...validateEvent(event).errors.map((e) => `events[${index}]: ${e}`));
+    if (isObject(event)) {
+      if (jobId === null) jobId = event.jobId;
+      else if (event.jobId !== jobId) errors.push(`events[${index}] jobId ${event.jobId} does not match ${jobId}`);
+      if (index > 0 && isPositiveInt(event.seq) && isPositiveInt(events[index - 1]?.seq)) {
+        if (event.seq === events[index - 1].seq) {
+          errors.push(`duplicate seq ${event.seq}`);
+        } else if (event.seq !== events[index - 1].seq + 1) {
+          errors.push(`seq gap: expected ${events[index - 1].seq + 1}, got ${event.seq}`);
+        }
+      }
+    }
+  });
+  return result(errors);
+}
+
+// -- cursor replay -----------------------------------------------------------
+
+/** Create a replay cursor positioned after `afterSeq` for one job. */
+export function createCursor({ jobId, afterSeq } = {}) {
+  const errors = [];
+  if (!isNonEmptyString(jobId)) errors.push("cursor jobId must be a non-empty string");
+  if (!Number.isInteger(afterSeq) || afterSeq < 0) {
+    errors.push("cursor afterSeq must be a non-negative integer");
+  }
+  if (errors.length > 0) throw fail(errors.map((e) => `invalid cursor: ${e}`));
+  return deepFreeze({ contractVersion: CONTRACT_VERSION, jobId, afterSeq });
+}
+
+/** Encode a cursor as an opaque `v1.<base64url-json>` string. */
+export function encodeCursor(cursor) {
+  const errors = [];
+  checkContractVersion(cursor ?? {}, errors);
+  if (!isNonEmptyString(cursor?.jobId)) errors.push("cursor jobId must be a non-empty string");
+  if (!Number.isInteger(cursor?.afterSeq) || cursor.afterSeq < 0) {
+    errors.push("cursor afterSeq must be a non-negative integer");
+  }
+  if (errors.length > 0) throw fail(errors.map((e) => `invalid cursor: ${e}`));
+  const body = Buffer.from(
+    JSON.stringify({ jobId: cursor.jobId, afterSeq: cursor.afterSeq }),
+    "utf8",
+  ).toString("base64url");
+  return `v${CONTRACT_MAJOR}.${body}`;
+}
+
+/** Decode a cursor string. Throws TypeError on unknown major or malformed body. */
+export function parseCursor(encoded) {
+  if (typeof encoded !== "string" || !/^v\d+\./.test(encoded)) {
+    throw new TypeError("invalid cursor: expected a v<major>.<body> string");
+  }
+  const [prefix, body] = encoded.split(".", 2);
+  if (Number(prefix.slice(1)) !== CONTRACT_MAJOR) {
+    throw new TypeError(`invalid cursor: unknown major ${prefix} in cursor`);
+  }
+  let decoded;
+  try {
+    decoded = JSON.parse(Buffer.from(body ?? "", "base64url").toString("utf8"));
+  } catch {
+    throw new TypeError("invalid cursor: malformed body");
+  }
+  return createCursor(decoded);
+}
+
+/**
+ * Replay events for a cursor's job with seq > cursor.afterSeq, ascending.
+ * Accepts a cursor object or an encoded cursor string. Every event in the
+ * input is validated; TypeError is thrown on the first invalid one.
+ */
+export function replayEvents(events, cursorOrEncoded) {
+  if (!Array.isArray(events)) throw new TypeError("invalid replay: events must be an array");
+  const cursor =
+    typeof cursorOrEncoded === "string" ? parseCursor(cursorOrEncoded) : cursorOrEncoded;
+  const errors = [];
+  checkContractVersion(cursor ?? {}, errors);
+  if (!isNonEmptyString(cursor?.jobId)) errors.push("cursor jobId must be a non-empty string");
+  if (!Number.isInteger(cursor?.afterSeq) || cursor.afterSeq < 0) {
+    errors.push("cursor afterSeq must be a non-negative integer");
+  }
+  if (errors.length > 0) throw fail(errors.map((e) => `invalid cursor: ${e}`));
+  for (const event of events) {
+    const check = validateEvent(event);
+    if (!check.ok) throw fail(check.errors.map((e) => `invalid event in replay: ${e}`));
+  }
+  return events
+    .filter((event) => event.jobId === cursor.jobId && event.seq > cursor.afterSeq)
+    .sort((a, b) => a.seq - b.seq);
+}
+
+// -- attempts: Dealer submit / completion ------------------------------------
+
+function attemptCommon(attempt, errors) {
+  for (const field of ["attemptId", "jobId", "nodeId", "leaseId"]) checkString(attempt, field, errors);
+  if (!isPositiveInt(attempt.fencingToken)) {
+    errors.push("fencingToken must be a positive integer");
+  }
+}
+
+export function validateAttemptSubmit(attempt) {
+  if (!isObject(attempt)) return result(["attempt submit must be an object"]);
+  const errors = [];
+  checkContractVersion(attempt, errors);
+  collectSecretKeys(attempt, "attemptSubmit", errors);
+  attemptCommon(attempt, errors);
+  if (!isFiniteNumber(attempt.submittedAt)) errors.push("submittedAt must be a finite number");
+  return result(errors);
+}
+
+export function validateAttemptCompletion(completion, submit) {
+  if (!isObject(completion)) return result(["attempt completion must be an object"]);
+  const errors = [];
+  checkContractVersion(completion, errors);
+  collectSecretKeys(completion, "attemptCompletion", errors);
+  attemptCommon(completion, errors);
+  if (!TERMINAL_JOB_STATUSES.includes(completion.status)) {
+    errors.push(`status must be one of ${TERMINAL_JOB_STATUSES.join(", ")}`);
+  }
+  if (completion.status === "failed" && !isNonEmptyString(completion.reason)) {
+    errors.push("reason must be a non-empty string for a failed completion");
+  }
+  if (completion.exitCode !== undefined && completion.exitCode !== null && !Number.isInteger(completion.exitCode)) {
+    errors.push("exitCode must be an integer or null when present");
+  }
+  checkStringArray(completion.artifactRefs, "artifactRefs", errors);
+  if (!isFiniteNumber(completion.completedAt)) {
+    errors.push("completedAt must be a finite number");
+  }
+  if (submit !== undefined) {
+    errors.push(...validateAttemptSubmit(submit).errors.map((e) => `submit: ${e}`));
+    if (isObject(submit)) {
+      for (const field of ["attemptId", "jobId", "nodeId", "leaseId", "fencingToken"]) {
+        if (completion[field] !== submit[field]) {
+          errors.push(`completion ${field} must match submit ${field}`);
+        }
+      }
+    }
+  }
+  return result(errors);
+}
+
+/** Build a validated, frozen attempt submit. */
+export function createAttemptSubmit(fields, { now = Date.now } = {}) {
+  const attempt = structuredClone(fields ?? {});
+  attempt.contractVersion = CONTRACT_VERSION;
+  attempt.submittedAt = attempt.submittedAt ?? now();
+  const check = validateAttemptSubmit(attempt);
+  if (!check.ok) throw fail(check.errors.map((e) => `invalid attempt submit: ${e}`));
+  return deepFreeze(attempt);
+}
+
+/** Wrap an attempt submit in an `attempt.submit` message. */
+export function createAttemptSubmitMessage(attempt, options = {}) {
+  const check = validateAttemptSubmit(attempt);
+  if (!check.ok) throw fail(check.errors.map((e) => `invalid attempt submit: ${e}`));
+  return wrapMessage(MESSAGE_TYPES.ATTEMPT_SUBMIT, attempt, options);
+}
+
+/** Build a validated, frozen attempt completion, bound to its submit. */
+export function createAttemptCompletion(fields, submit, { now = Date.now } = {}) {
+  const completion = structuredClone(fields ?? {});
+  completion.contractVersion = CONTRACT_VERSION;
+  completion.completedAt = completion.completedAt ?? now();
+  completion.artifactRefs = completion.artifactRefs ?? [];
+  const check = validateAttemptCompletion(completion, submit);
+  if (!check.ok) throw fail(check.errors.map((e) => `invalid attempt completion: ${e}`));
+  return deepFreeze(completion);
+}
+
+/**
+ * Wrap an attempt completion in an `attempt.complete` message. Pass the
+ * matching submit as `options.submit` to also enforce the submit binding.
+ */
+export function createAttemptCompletionMessage(completion, options = {}) {
+  const { submit, ...stampOptions } = options;
+  const check = validateAttemptCompletion(completion, submit);
+  if (!check.ok) throw fail(check.errors.map((e) => `invalid attempt completion: ${e}`));
+  return wrapMessage(MESSAGE_TYPES.ATTEMPT_COMPLETE, completion, stampOptions);
+}
+
+// -- golden consumer vectors -------------------------------------------------
+//
+// Deterministic fixtures (virtual time 1700000000000) for consumer
+// round-trip tests. They carry opaque references only — no reusable secrets.
+
+const GOLDEN_TS = 1_700_000_000_000;
+
+const goldenDeckReadonlyGrant = {
+  contractVersion: CONTRACT_VERSION,
+  id: "grant-deck-readonly-1",
+  subject: { kind: "deck", id: "owner-deck-1" },
+  scopes: [SCOPES.JOB_READONLY],
+  issuedAt: GOLDEN_TS,
+  expiresAt: GOLDEN_TS + 3_600_000,
+  revokedAt: null,
+  status: "active",
+  reference: "grant-ref-deck-readonly-1",
+};
+
+const goldenDeckEditGrant = {
+  contractVersion: CONTRACT_VERSION,
+  id: "grant-deck-edit-1",
+  subject: { kind: "deck", id: "owner-deck-1" },
+  scopes: [SCOPES.JOB_EDIT],
+  issuedAt: GOLDEN_TS,
+  expiresAt: GOLDEN_TS + 3_600_000,
+  revokedAt: null,
+  status: "active",
+  reference: "grant-ref-deck-edit-1",
+};
+
+const goldenDeckReadonlyJob = {
+  contractVersion: CONTRACT_VERSION,
+  id: "job-deck-readonly-1",
+  idempotencyKey: "idem-deck-readonly-1",
+  owner: { kind: "deck", id: "owner-deck-1" },
+  clientId: "client-deck-1",
+  accountId: "acct-deck-1",
+  prompt: "Summarize the workspace README (read only).",
+  mode: "readonly",
+  deckId: "deck-7eb62206-f3a3-44d1-99e5-8f40b39be084",
+  profileId: "profile-readonly",
+  workspace: { path: "/workspaces/deck-readonly", ref: "main" },
+  weight: 1,
+  constraints: { capabilities: ["read"], maxDurationMs: 60_000 },
+  resumeAffinity: null,
+  outbox: ["job-events:job-deck-readonly-1"],
+  callback: { ref: "callback-ref-deck-readonly-1" },
+  requiredScopes: [SCOPES.JOB_READONLY],
+  grantId: "grant-deck-readonly-1",
+  createdAt: GOLDEN_TS,
+};
+
+const goldenDeckEditJob = {
+  contractVersion: CONTRACT_VERSION,
+  id: "job-deck-edit-1",
+  idempotencyKey: "idem-deck-edit-1",
+  owner: { kind: "deck", id: "owner-deck-1" },
+  clientId: "client-deck-1",
+  accountId: "acct-deck-1",
+  prompt: "Update the workspace README and run the focused tests.",
+  mode: "edit",
+  deckId: "deck-7eb62206-f3a3-44d1-99e5-8f40b39be084",
+  profileId: "profile-edit",
+  workspace: { path: "/workspaces/deck-edit", ref: "main" },
+  weight: 3,
+  constraints: { capabilities: ["read", "write"], maxDurationMs: 120_000 },
+  resumeAffinity: "session-deck-1",
+  outbox: ["job-events:job-deck-edit-1"],
+  callback: { ref: "callback-ref-deck-edit-1" },
+  requiredScopes: [SCOPES.JOB_EDIT],
+  grantId: "grant-deck-edit-1",
+  createdAt: GOLDEN_TS + 1_000,
+};
+
+const goldenNodeEnrol = {
+  contractVersion: CONTRACT_VERSION,
+  nodeId: "node-dealer-1",
+  capabilities: ["agent", "shell"],
+  capacity: { totalWeight: 10, availableWeight: 7 },
+  labels: { pool: "dealer" },
+  enrolledAt: GOLDEN_TS,
+};
+
+const goldenNodeHeartbeat = {
+  contractVersion: CONTRACT_VERSION,
+  nodeId: "node-dealer-1",
+  ts: GOLDEN_TS + 1_000,
+  capacity: { totalWeight: 10, availableWeight: 7 },
+  runningJobIds: ["job-deck-edit-1"],
+};
+
+const goldenLeaseFence = {
+  contractVersion: CONTRACT_VERSION,
+  leaseId: "lease-1",
+  jobId: "job-deck-edit-1",
+  nodeId: "node-dealer-1",
+  fencingToken: 7,
+  acquiredAt: GOLDEN_TS + 2_000,
+  expiresAt: GOLDEN_TS + 120_000,
+};
+
+const goldenClaim = {
+  contractVersion: CONTRACT_VERSION,
+  claimId: "claim-1",
+  nodeId: "node-dealer-1",
+  jobId: "job-deck-edit-1",
+  weight: 3,
+  lease: goldenLeaseFence,
+};
+
+const goldenDealerAttemptSubmit = {
+  contractVersion: CONTRACT_VERSION,
+  attemptId: "attempt-dealer-1",
+  jobId: "job-deck-edit-1",
+  nodeId: "node-dealer-1",
+  leaseId: "lease-1",
+  fencingToken: 7,
+  submittedAt: GOLDEN_TS + 3_000,
+};
+
+const goldenDealerAttemptCompletion = {
+  contractVersion: CONTRACT_VERSION,
+  attemptId: "attempt-dealer-1",
+  jobId: "job-deck-edit-1",
+  nodeId: "node-dealer-1",
+  leaseId: "lease-1",
+  fencingToken: 7,
+  status: "completed",
+  reason: null,
+  exitCode: 0,
+  artifactRefs: ["artifact-deck-edit-1"],
+  completedAt: GOLDEN_TS + 90_000,
+};
+
+function goldenEvent(eventId, jobId, seq, offsetMs, kind, payload, fencingToken = 7) {
+  return {
+    contractVersion: CONTRACT_VERSION,
+    eventId,
+    jobId,
+    attemptId: "attempt-dealer-1",
+    nodeId: "node-dealer-1",
+    seq,
+    ts: GOLDEN_TS + offsetMs,
+    fencingToken,
+    kind,
+    payload,
+  };
+}
+
+const goldenEvents = [
+  goldenEvent("evt-1", "job-deck-edit-1", 1, 3_000, "status", {
+    status: "queued",
+    reason: "awaiting-capacity",
+  }),
+  goldenEvent("evt-2", "job-deck-edit-1", 2, 4_000, "status", { status: "running" }),
+  goldenEvent("evt-3", "job-deck-edit-1", 3, 5_000, "log", {
+    stream: "stdout",
+    text: "starting\n",
+  }),
+  goldenEvent("evt-4", "job-deck-edit-1", 4, 60_000, "artifact", {
+    artifactRef: "artifact-deck-edit-1",
+    mediaType: "text/plain",
+    sizeBytes: 128,
+  }),
+  goldenEvent("evt-5", "job-deck-edit-1", 5, 90_000, "terminal", {
+    status: "completed",
+    exitCode: 0,
+  }),
+];
+
+const goldenTerminalEvents = [
+  {
+    ...goldenEvent("evt-failed-1", "job-dealer-failed-1", 3, 10_000, "terminal", {
+      status: "failed",
+      reason: "handler exited 1",
+      exitCode: 1,
+    }, 3),
+    attemptId: "attempt-dealer-failed-1",
+  },
+  {
+    ...goldenEvent("evt-canceled-1", "job-deck-canceled-1", 2, 10_000, "terminal", {
+      status: "canceled",
+      reason: "canceled by owner",
+    }, 2),
+    attemptId: "attempt-deck-canceled-1",
+  },
+  {
+    ...goldenEvent("evt-lost-1", "job-dealer-lost-1", 4, 10_000, "terminal", {
+      status: "lost",
+      reason: "node heartbeat expired",
+    }, 5),
+    attemptId: "attempt-dealer-lost-1",
+  },
+];
+
+const goldenStatuses = [
+  { contractVersion: CONTRACT_VERSION, jobId: "job-deck-edit-1", status: "queued", reason: "awaiting-capacity", seq: 1, ts: GOLDEN_TS + 3_000 },
+  { contractVersion: CONTRACT_VERSION, jobId: "job-deck-edit-1", status: "running", reason: null, seq: 2, ts: GOLDEN_TS + 4_000 },
+  { contractVersion: CONTRACT_VERSION, jobId: "job-deck-edit-1", status: "completed", reason: null, seq: 5, ts: GOLDEN_TS + 90_000 },
+  { contractVersion: CONTRACT_VERSION, jobId: "job-dealer-failed-1", status: "failed", reason: "handler exited 1", seq: 3, ts: GOLDEN_TS + 10_000 },
+  { contractVersion: CONTRACT_VERSION, jobId: "job-deck-canceled-1", status: "canceled", reason: "canceled by owner", seq: 2, ts: GOLDEN_TS + 10_000 },
+  { contractVersion: CONTRACT_VERSION, jobId: "job-dealer-lost-1", status: "lost", reason: "node heartbeat expired", seq: 4, ts: GOLDEN_TS + 10_000 },
+];
+
+/** Golden Deck and Dealer consumer vectors, deeply frozen. */
+export const GOLDEN_VECTORS = deepFreeze({
+  contractVersion: CONTRACT_VERSION,
+  deckReadonlyGrant: goldenDeckReadonlyGrant,
+  deckEditGrant: goldenDeckEditGrant,
+  deckReadonlyJob: goldenDeckReadonlyJob,
+  deckEditJob: goldenDeckEditJob,
+  nodeEnrol: goldenNodeEnrol,
+  nodeHeartbeat: goldenNodeHeartbeat,
+  leaseFence: goldenLeaseFence,
+  claim: goldenClaim,
+  dealerAttemptSubmit: goldenDealerAttemptSubmit,
+  dealerAttemptCompletion: goldenDealerAttemptCompletion,
+  events: goldenEvents,
+  terminalEvents: goldenTerminalEvents,
+  statuses: goldenStatuses,
+});
