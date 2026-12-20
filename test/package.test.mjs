@@ -1,8 +1,8 @@
-// Focused packaging checks for @not-so-fat/agent-runner 0.1.0.
+// Focused packaging checks for @not-so-fat/agent-runner.
 //
 // Three deterministic cases, doubles and virtual time only, no live service
 // calls: (1) pack dry-run lists the five entry points and the binary,
-// (2) an offline tarball install runs `agent-runner --version` -> 0.1.0,
+// (2) an offline tarball install runs `agent-runner --version` -> the package version,
 // (3) the production import graph stays standalone and loading protocol
 // starts no service.
 
@@ -22,7 +22,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const VERSION = "0.1.0";
+const VERSION = JSON.parse(readFileSync(join(root, "package.json"))).version;
 
 const ENTRY_POINT_FILES = [
   "src/protocol.js",
@@ -69,7 +69,7 @@ test("npm pack --dry-run lists the five entry points and the binary", () => {
   }
 });
 
-test("offline tarball install prints 0.1.0 for agent-runner --version", () => {
+test("offline tarball install prints the package version for agent-runner --version", () => {
   const dir = tempDir("agent-runner-install-");
   const cacheDir = join(dir, "npm-cache");
   try {
