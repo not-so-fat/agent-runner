@@ -421,7 +421,14 @@ export function createJobMessage(job, options = {}) {
 
 // -- grant -------------------------------------------------------------------
 
-export function validateGrant(grant, { now = Date.now } = {}) {
+/**
+ * Validate grant shape only: every required field, known scopes, contract
+ * version and status/revokedAt consistency. Independent of the current
+ * time and of whether the grant is active or revoked, so a well-formed
+ * grant in either state passes. Use validateGrant to also enforce expiry
+ * and revocation at a point in time.
+ */
+export function validateGrantShape(grant) {
   if (!isObject(grant)) return result(["grant must be an object"]);
   const errors = [];
   checkContractVersion(grant, errors);
@@ -430,6 +437,8 @@ export function validateGrant(grant, { now = Date.now } = {}) {
   checkString(grant, "reference", errors);
   if (!isObject(grant.subject) || !isNonEmptyString(grant.subject.id)) {
     errors.push("subject must be an object with a non-empty id");
+  } else if (grant.subject.kind !== undefined && !isNonEmptyString(grant.subject.kind)) {
+    errors.push("subject.kind must be a non-empty string when present");
   }
   if (!Array.isArray(grant.scopes) || grant.scopes.length === 0) {
     errors.push("scopes must be a non-empty array (absent scope fails validation)");
@@ -448,17 +457,23 @@ export function validateGrant(grant, { now = Date.now } = {}) {
   if (!["active", "revoked"].includes(grant.status)) {
     errors.push("status must be active or revoked");
   }
-  if (grant.status === "revoked" && !isFiniteNumber(grant.revokedAt)) {
+  if (!("revokedAt" in grant)) {
+    errors.push("revokedAt is required (null while active, a finite number when revoked)");
+  } else if (grant.status === "revoked" && !isFiniteNumber(grant.revokedAt)) {
     errors.push("revokedAt must be a finite number when status is revoked");
-  }
-  if (grant.status === "active" && grant.revokedAt !== null && grant.revokedAt !== undefined) {
+  } else if (grant.status === "active" && grant.revokedAt !== null) {
     errors.push("revokedAt must be null while status is active");
   }
+  return result(errors);
+}
+
+export function validateGrant(grant, { now = Date.now } = {}) {
+  const errors = [...validateGrantShape(grant).errors];
   const at = now();
-  if (isFiniteNumber(grant.expiresAt) && at >= grant.expiresAt) {
+  if (isFiniteNumber(grant?.expiresAt) && at >= grant.expiresAt) {
     errors.push("grant is expired");
   }
-  if (grant.status === "revoked") errors.push("grant is revoked");
+  if (grant?.status === "revoked") errors.push("grant is revoked");
   return result(errors);
 }
 
@@ -510,14 +525,15 @@ export function revokeGrant(grant, { reason, now = Date.now } = {}) {
 
 function grantMessage(type, grant, options, verb) {
   if (!isObject(grant)) throw new TypeError(`invalid grant ${verb}: grant must be an object`);
-  // Revoked grants are the payload of grant.revoke, so expiry/revocation
-  // state is not re-checked here beyond shape and contract version.
-  const errors = [];
-  checkContractVersion(grant, errors);
-  collectSecretKeys(grant, "grant", errors);
-  checkString(grant, "id", errors);
-  if (!Array.isArray(grant.scopes) || grant.scopes.length === 0) {
-    errors.push("scopes must be a non-empty array");
+  // Complete shape first, then the state the operation publishes: issue
+  // and renew carry an active grant, revoke carries the revoked grant.
+  // Expiry at a point in time stays validateGrant's concern.
+  const errors = [...validateGrantShape(grant).errors];
+  const expectedStatus = verb === "revoke" ? "revoked" : "active";
+  if (grant.status !== expectedStatus) {
+    errors.push(
+      `grant ${verb} requires a ${expectedStatus} grant (status must be ${expectedStatus}), got ${JSON.stringify(grant.status ?? null)}`,
+    );
   }
   if (errors.length > 0) throw fail(errors.map((e) => `invalid grant ${verb}: ${e}`));
   return wrapMessage(type, grant, options);

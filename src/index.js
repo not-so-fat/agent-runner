@@ -30,6 +30,7 @@ export {
   createJob,
   createJobMessage,
   validateGrant,
+  validateGrantShape,
   validateGrantForScope,
   createGrant,
   renewGrant,

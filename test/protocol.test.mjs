@@ -22,6 +22,7 @@ const {
   validateJob,
   validateJobForGrant,
   validateGrant,
+  validateGrantShape,
   validateGrantForScope,
   validateNodeEnrol,
   validateNodeHeartbeat,
@@ -215,6 +216,38 @@ test("boundaries reject unknown major, absent scope, stale event shape and secre
   assert.equal(validateGrantForScope(roundTrip(v.deckReadonlyGrant), "job.edit", { now }).ok, false);
   // Expired and revoked grants fail on virtual time.
   assert.equal(validateGrant(roundTrip(v.deckEditGrant), { now: () => NOW + 99_000_000 }).ok, false);
+
+  // Grant lifecycle builders reject malformed grants: every required field
+  // of SCHEMAS.grant is enforced, scopes must be known, and the grant state
+  // must match the operation (issue/renew carry active, revoke carries revoked).
+  const grantBuilders = [createGrantIssueMessage, createGrantRenewMessage, createGrantRevokeMessage];
+  const malformed = { contractVersion: "1.0.0", id: "g", scopes: ["job.edit"] };
+  for (const build of grantBuilders) {
+    assert.throws(() => build({ ...malformed }, { now }), /invalid grant/);
+  }
+  assert.equal(validateGrantShape({ ...malformed }).ok, false);
+  for (const field of ["id", "subject", "scopes", "reference", "issuedAt", "expiresAt", "status", "revokedAt"]) {
+    const incomplete = roundTrip(v.deckEditGrant);
+    delete incomplete[field];
+    for (const build of grantBuilders) {
+      assert.throws(() => build(incomplete, { now }), /invalid grant/, `missing ${field}`);
+    }
+  }
+  const unknownScopeGrant = { ...roundTrip(v.deckEditGrant), scopes: ["job.fly"] };
+  for (const build of grantBuilders) {
+    assert.throws(() => build(unknownScopeGrant, { now }), /unknown scope/);
+  }
+  const secretGrant = { ...roundTrip(v.deckEditGrant), token: "[REDACTED]" };
+  assert.throws(() => createGrantIssueMessage(secretGrant, { now }), /invalid grant/);
+  // State-independent shape: both active and revoked shapes pass, but each
+  // builder only publishes its own state.
+  const revokedGrant = { ...roundTrip(v.deckEditGrant), status: "revoked", revokedAt: NOW + 1_000 };
+  assert.deepEqual(validateGrantShape(roundTrip(v.deckEditGrant)), { ok: true, errors: [] });
+  assert.deepEqual(validateGrantShape(revokedGrant), { ok: true, errors: [] });
+  assert.throws(() => createGrantIssueMessage(revokedGrant, { now }), /invalid grant/);
+  assert.throws(() => createGrantRenewMessage(revokedGrant, { now }), /invalid grant/);
+  assert.equal(createGrantRevokeMessage(revokedGrant, { now }).type, "grant.revoke");
+  assert.throws(() => createGrantRevokeMessage(roundTrip(v.deckEditGrant), { now }), /invalid grant/);
 
   // Stale event shapes fail: missing seq/fencing token, pre-v1 bare status, bad terminal status.
   const stale = roundTrip(v.events[2]);
