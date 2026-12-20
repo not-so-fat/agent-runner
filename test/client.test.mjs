@@ -605,11 +605,14 @@ test("status/list/capacity/drain and Dealer stream/completion share one transpor
   roClient.close();
 });
 
-test("leader grant: configured leader submits as itself; unknown leader cannot reuse its grant", async () => {
+test("leader grant: configured leader submits as itself to its bound deck; unknown leader and wrong deck cannot reuse its grant", async () => {
   // Provisioning contract: one distinct grant per configured leader,
-  // subject leader:<name>, limited to the existing edit capability.
+  // subject leader:<name>, limited to the existing edit capability and
+  // bound to that leader's provisioned deck from trusted configuration.
+  const aliceDeckId = v.deckEditJob.deckId;
   const leaderGrant = createLeaderGrant("alice", {
     reference: "grant-ref-leader-alice-edit-1",
+    deckId: aliceDeckId,
     issuedAt: NOW,
     expiresAt: NOW + 3_600_000,
     now,
@@ -617,10 +620,16 @@ test("leader grant: configured leader submits as itself; unknown leader cannot r
   assert.equal(leaderGrant.id, "grant-leader-alice-edit-1");
   assert.deepEqual(leaderGrant.subject, { kind: "leader", id: "leader:alice" });
   assert.deepEqual(leaderGrant.scopes, ["job.edit"]);
+  assert.equal(leaderGrant.deckId, aliceDeckId, "grant carries the provisioned deck binding");
   assert.equal(api.leaderOwnerId("alice"), "leader:alice");
   assert.equal(api.leaderGrantId("alice"), "grant-leader-alice-edit-1");
   assert.throws(() => createLeaderGrant("alice"), /invalid leader grant/);
-  assert.throws(() => createLeaderGrant("bad/name", { reference: "ref-1", now }), /invalid leader/);
+  assert.throws(
+    () => createLeaderGrant("alice", { reference: "ref-1", now }),
+    /invalid leader grant: deckId must be/,
+    "provisioning without a trusted deck binding fails closed",
+  );
+  assert.throws(() => createLeaderGrant("bad/name", { reference: "ref-1", deckId: aliceDeckId, now }), /invalid leader/);
 
   // Runner recognition: the provisioned grant is seeded into the fixture
   // transport, which authenticates submits through the same
@@ -671,19 +680,81 @@ test("leader grant: configured leader submits as itself; unknown leader cannot r
   assert.equal(fx.jobCount, jobsBefore, "unknown leader queued no job");
   assert.equal(fx.jobs().some((job) => job.id === malloryJob.id), false);
   impostor.close();
+
+  // Negative (deck binding): alice's own valid grant aimed at a deck other
+  // than her provisioned one is rejected and queues no job — at the typed
+  // client (validateJobForGrant), at the Runner authentication path when
+  // the client presents only opaque credentials, and at the dispatcher.
+  const wrongDeckJob = {
+    ...leaderJob,
+    id: "job-leader-alice-wrong-deck",
+    idempotencyKey: "idem-leader-alice-wrong-deck",
+    deckId: "deck-not-alices",
+  };
+  const deckClient = createSubmitClient({ transport: fx, now, grant: clone(leaderGrant) });
+  await assert.rejects(deckClient.submit(wrongDeckJob), (error) => {
+    assert.ok(error instanceof OwnerAuthError);
+    assert.match(error.message, /deckId must match the deck bound to the grant/);
+    return true;
+  });
+  deckClient.close();
+
+  const opaqueWrongDeck = createSubmitClient({
+    transport: fx,
+    now,
+    ownerId: "leader:alice",
+    grantId: leaderGrant.id,
+    authReference: leaderGrant.reference,
+  });
+  await assert.rejects(opaqueWrongDeck.submit(wrongDeckJob), (error) => {
+    assert.ok(error instanceof OwnerAuthError);
+    assert.equal(error.code, "owner_unauthorized");
+    assert.ok(!error.message.includes(leaderGrant.reference));
+    return true;
+  });
+  opaqueWrongDeck.close();
+  assert.equal(fx.jobCount, jobsBefore, "wrong-deck submits queued no job");
+  assert.equal(fx.jobs().some((job) => job.id === wrongDeckJob.id), false);
+
+  const dispatcher = api.createJobDispatcher({ path: ":memory:", now });
+  try {
+    await assert.rejects(
+      dispatcher.submit({
+        principal: { ownerId: "leader:alice" },
+        job: clone(wrongDeckJob),
+        grant: clone(leaderGrant),
+      }),
+      (error) => {
+        assert.equal(error.code, "validation");
+        assert.match(error.message, /deckId must match the deck bound to the grant/);
+        return true;
+      },
+    );
+    const dispatched = await dispatcher.submit({
+      principal: { ownerId: "leader:alice" },
+      job: { ...clone(leaderJob), id: "job-leader-alice-dispatch", idempotencyKey: "idem-leader-alice-dispatch" },
+      grant: clone(leaderGrant),
+    });
+    assert.equal(dispatched.status, "queued", "bound-deck job queues at the dispatcher");
+  } finally {
+    dispatcher.close();
+  }
   await fx.close();
 
   // CLI selection: --owner leader:<name> selects the configured leader's
-  // grant (AGENT_RUNNER_LEADERS), and an unconfigured leader name fails
-  // owner_unauthorized without minting a grant from the supplied name.
+  // grant (AGENT_RUNNER_LEADERS=<name>:<deckId> trusted configuration), and
+  // an unconfigured leader name fails owner_unauthorized without minting a
+  // grant from the supplied name. A job aimed at any other deck fails too:
+  // the binding comes from configuration, never from the submitted job.
   const dir = mkdtempSync(join(tmpdir(), "agent-runner-leader-"));
   try {
     const jobPath = join(dir, "leader-job.json");
     writeFileSync(jobPath, JSON.stringify(leaderJob));
     const cliReference = "leader-cli-provisioned-reference";
+    const cliLeaders = `alice:${aliceDeckId}`;
     const cliOk = runCli(
       ["submit", "--fixture", "--owner", "leader:alice", "--job", jobPath],
-      { env: { AGENT_RUNNER_LEADERS: "alice", AGENT_RUNNER_GRANT_REFERENCE: cliReference } },
+      { env: { AGENT_RUNNER_LEADERS: cliLeaders, AGENT_RUNNER_GRANT_REFERENCE: cliReference } },
     );
     assert.equal(cliOk.status, 0, cliOk.stderr);
     const cliAck = JSON.parse(cliOk.stdout.trim().split("\n")[0]);
@@ -693,11 +764,30 @@ test("leader grant: configured leader submits as itself; unknown leader cannot r
 
     const cliBad = runCli(
       ["submit", "--fixture", "--owner", "leader:mallory", "--job", jobPath],
-      { env: { AGENT_RUNNER_LEADERS: "alice", AGENT_RUNNER_GRANT_REFERENCE: cliReference } },
+      { env: { AGENT_RUNNER_LEADERS: cliLeaders, AGENT_RUNNER_GRANT_REFERENCE: cliReference } },
     );
     assert.equal(cliBad.status, 1);
     assert.equal(JSON.parse(cliBad.stderr.trim()).error.code, "owner_unauthorized");
     assert.ok(!`${cliBad.stdout}\n${cliBad.stderr}`.includes(cliReference));
+
+    const wrongDeckPath = join(dir, "leader-wrong-deck-job.json");
+    writeFileSync(wrongDeckPath, JSON.stringify(wrongDeckJob));
+    const cliWrongDeck = runCli(
+      ["submit", "--fixture", "--owner", "leader:alice", "--job", wrongDeckPath],
+      { env: { AGENT_RUNNER_LEADERS: cliLeaders, AGENT_RUNNER_GRANT_REFERENCE: cliReference } },
+    );
+    assert.equal(cliWrongDeck.status, 1);
+    assert.equal(JSON.parse(cliWrongDeck.stderr.trim()).error.code, "owner_unauthorized");
+    assert.ok(!`${cliWrongDeck.stdout}\n${cliWrongDeck.stderr}`.includes(cliReference));
+
+    // Configuration without the trusted deck binding fails closed instead
+    // of falling back to a deck taken from the submitted job.
+    const cliUnbound = runCli(
+      ["submit", "--fixture", "--owner", "leader:alice", "--job", jobPath],
+      { env: { AGENT_RUNNER_LEADERS: "alice", AGENT_RUNNER_GRANT_REFERENCE: cliReference } },
+    );
+    assert.equal(cliUnbound.status, 1);
+    assert.ok(!`${cliUnbound.stdout}\n${cliUnbound.stderr}`.includes(cliReference));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
