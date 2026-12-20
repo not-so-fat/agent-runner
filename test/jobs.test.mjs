@@ -1,13 +1,15 @@
 // Focused checks for the durable fenced job queue (src/jobs.js).
 //
-// Three deterministic cases, doubles and virtual time only, no live service
+// Deterministic cases, doubles and virtual time only, no live service
 // calls: (1) repeat submit across a restart yields the one queued ID, claim
 // selection is serialized, and cursor wait delivers just later events,
 // (2) an expired lease and an incomplete fence fail stale_fence, and cancel
 // commits one terminal record despite a late worker write,
 // (3) owner boundaries: another session of the owner can read/cancel, a
 // different owner fails, and resume targets only the recorded node or
-// returns node_unavailable.
+// returns node_unavailable,
+// (4) a cancel that commits between resume's pre-check and its transaction
+// is not resurrected: resume rechecks the row loaded inside the transaction.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -308,6 +310,54 @@ test("another session of the owner can read/cancel, a different owner fails, res
     const canceled = await d.cancel({ principal: session2, jobId: job.id });
     assert.equal(canceled.status, "canceled");
     await assert.rejects(d.cancel({ principal: stranger, jobId: job.id }), isCode("forbidden"));
+  } finally {
+    d.close();
+  }
+});
+
+test("resume does not resurrect a job canceled between its pre-check and transaction", async () => {
+  const { dispatcher: d, tick } = harness();
+  try {
+    const owner = { ownerId: "owner-a", sessionId: "s1" };
+    const job = makeJob("job-resume-race-1", "idem-resume-race-1", "owner-a");
+    await d.submit({ principal: owner, job });
+    await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"] });
+    tick();
+    const claimed = await d.claimNext({ nodeId: "node-1" });
+    assert.equal(claimed.status, "running");
+    assert.equal(claimed.originalNodeId, "node-1");
+
+    // Simulate the concurrent cancel deterministically: resume() snapshots
+    // the running row, then reads the principal's owner id before opening
+    // its transaction. This getter commits the cancel at exactly that
+    // point — after resume's snapshot, before its BEGIN IMMEDIATE — the
+    // same interleaving two connections can produce.
+    let raced = null;
+    let fired = false;
+    const racingPrincipal = {
+      get ownerId() {
+        if (!fired) {
+          fired = true;
+          raced = d.cancel({ principal: owner, jobId: job.id, reason: "canceled concurrently" });
+        }
+        return "owner-a";
+      },
+    };
+    await assert.rejects(d.resume({ principal: racingPrincipal, jobId: job.id }), isCode("already_terminal"));
+    assert.equal(fired, true);
+    const canceled = await raced;
+    assert.equal(canceled.status, "canceled");
+
+    // The terminal record stands: no status event after it, the cancel's
+    // fencing token is untouched, and exactly one terminal exists.
+    const held = await d.status({ principal: owner, jobId: job.id });
+    assert.equal(held.status, "canceled");
+    assert.equal(held.fencingToken, canceled.fencingToken);
+    const all = await d.readEvents({ principal: owner, jobId: job.id, afterSeq: 0 });
+    assert.deepEqual(all.events.map((e) => e.seq), [1, 2, 3]);
+    assert.equal(all.events.filter((e) => e.kind === "terminal").length, 1);
+    assert.equal(all.events[2].kind, "terminal");
+    assert.equal(all.events[2].payload.status, "canceled");
   } finally {
     d.close();
   }

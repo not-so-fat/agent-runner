@@ -588,26 +588,35 @@ export class JobDispatcher {
     if (!target) fail("node_unavailable", `job ${jobId} has no recorded node to resume on`);
     let appended = null;
     const record = this.#tx(() => {
-      const node = this.#db.prepare("SELECT * FROM nodes WHERE node_id = ?").get(target);
-      if (!node || node.available !== 1) {
-        fail("node_unavailable", `recorded node ${target} is unavailable for job ${jobId}`);
-      }
+      // Authoritative recheck on the row loaded inside the transaction: a
+      // cancel that committed after the pre-check above must not be
+      // resurrected back to running, and the resume target comes from this
+      // transactional row, not the stale pre-transaction snapshot.
       const row = { ...this.#requireJob(jobId) };
+      if (TERMINAL.has(row.status)) {
+        fail("already_terminal", `job ${jobId} is already ${row.status} and cannot be resumed`);
+      }
+      const resumeTarget = row.original_node_id ?? null;
+      if (!resumeTarget) fail("node_unavailable", `job ${jobId} has no recorded node to resume on`);
+      const node = this.#db.prepare("SELECT * FROM nodes WHERE node_id = ?").get(resumeTarget);
+      if (!node || node.available !== 1) {
+        fail("node_unavailable", `recorded node ${resumeTarget} is unavailable for job ${jobId}`);
+      }
       row.fencing_token += 1;
       row.attempt_id = this.#generateId("attempt");
       row.lease_id = this.#generateId("lease");
       const at = this.#now();
       row.lease_acquired_at = at;
       row.lease_expires_at = at + this.#leaseMs;
-      row.current_node_id = target;
+      row.current_node_id = resumeTarget;
       row.status = "running";
       row.status_reason = null;
       appended = this.#insertEvent(row, {
         kind: "status", status: "running",
-        attemptId: row.attempt_id, nodeId: target, fencingToken: row.fencing_token,
+        attemptId: row.attempt_id, nodeId: resumeTarget, fencingToken: row.fencing_token,
       });
       this.#persistJob(row);
-      return this.#record(row, { resumed: true, nodeId: target, event: appended });
+      return this.#record(row, { resumed: true, nodeId: resumeTarget, event: appended });
     });
     if (appended) this.#notify(jobId);
     record.snapshot = this.#statusSnapshot(this.#requireJob(jobId));
