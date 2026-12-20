@@ -21,6 +21,7 @@
     "./callback": "./src/callback.js",
     "./leases": "./src/leases.js",
     "./linux-budget": "./src/linux-budget.js",
+    "./placement": "./src/placement.js",
     "./package.json": "./package.json"
   },
   "bin": {

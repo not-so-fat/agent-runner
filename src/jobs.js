@@ -62,6 +62,21 @@
 // route (the direct method is a trusted in-process operation that
 // validates a supplied principal when one is given). Only local VPS
 // pull nodes are supported initially.
+//
+// Weighted placement (src/placement.js) is opt-in — pass a `Placement`
+// instance or placement config as `placement`, manual account caps as
+// `accountCaps`/`manualCaps`, and/or a Deck grant client as `deckGrants`.
+// When enabled, `claimNext` admits work only where placement fits (health,
+// signed-in CLI, affinity, labels defaulting to host:vps, CPU, memory,
+// free slot/weight and account quota), prefers leaders, holds one slot
+// for waiting Dealer work, and checks the job's Deck grant before starting
+// (explicit denial fails closed; an outage leaves the job queued). The
+// capacity check and the in-node weight decrement land in the same
+// serialized claim transaction, so contending claims cannot both take the
+// same capacity. Terminal commits free node weight and the placement
+// reservation, then revoke the job's Deck grant through the grant manager
+// (durable pending-revoke retry on outage; see placement.js). Without
+// placement options, claim behaviour is exactly the legacy path above.
 
 import { createRequire } from "node:module";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
@@ -85,6 +100,12 @@ import {
   validateNodeEnrol,
 } from "./protocol.js";
 import { computeCallbackBackoffMs, invokeCallbackHook } from "./callback.js";
+import {
+  DeckGrantManager,
+  Placement,
+  isDealerWork,
+  normalizePlacementQuery,
+} from "./placement.js";
 
 /** Pull-node heartbeat cadence in milliseconds (15s). */
 export const HEARTBEAT_INTERVAL_MS = 15_000;
@@ -233,6 +254,17 @@ CREATE TABLE IF NOT EXISTS enrolment_tokens (
   used_at INTEGER,
   created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS pending_grant_revokes (
+  job_id TEXT PRIMARY KEY,
+  grant_id TEXT,
+  grant_json TEXT,
+  terminal_status TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at INTEGER NOT NULL,
+  last_error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_jobs_owner_status ON jobs (owner_id, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs (status, created_at);
 CREATE INDEX IF NOT EXISTS idx_events_job_seq ON events (job_id, seq);
@@ -253,6 +285,8 @@ export class JobDispatcher {
   #callbackChain = Promise.resolve();
   #waiters = new Map();
   #closed = false;
+  #placement = null;
+  #grantManager = null;
 
   constructor({
     path = ":memory:",
@@ -264,6 +298,18 @@ export class JobDispatcher {
     callbackBaseMs = 1_000,
     callbackMaxMs = 30_000,
     callbackTimeoutMs = 0,
+    placement = null,
+    deckGrants = null,
+    grantClient = null,
+    accountCaps,
+    manualCaps,
+    accounts,
+    accountProvider,
+    grantTtlMs,
+    grantRetryBaseMs,
+    grantRetryMaxMs,
+    revokeStore,
+    grantManager: suppliedGrantManager = null,
   } = {}) {
     if (typeof now !== "function") throw new TypeError("now must be a function");
     if (!Number.isFinite(leaseMs) || leaseMs <= 0) throw new TypeError("leaseMs must be a positive finite number");
@@ -297,6 +343,108 @@ export class JobDispatcher {
     this.#ensureLeaseColumns();
     this.#ensureCallbackArtifacts();
     this.#ensureNodeColumns();
+
+    // Weighted placement is opt-in (see the module header). A plain-object
+    // `placement` config, manual-cap shorthands, or a Deck grant client
+    // enable it; a supplied Placement/DeckGrantManager instance is used
+    // as-is. The dispatcher-created manager persists pending revokes in
+    // SQLite, so a revoke retry survives a restart on the same file.
+    const deckClient = deckGrants ?? grantClient ?? null;
+    const shorthand = {};
+    if (accountCaps !== undefined) shorthand.manualCaps = accountCaps;
+    if (manualCaps !== undefined) shorthand.manualCaps = manualCaps;
+    if (accounts !== undefined) shorthand.accounts = accounts;
+    if (accountProvider !== undefined) shorthand.accountProvider = accountProvider;
+    if (placement instanceof Placement) {
+      this.#placement = placement;
+    } else if (placement !== null && placement !== undefined) {
+      if (typeof placement !== "object" || Array.isArray(placement)) {
+        throw new TypeError("placement must be a Placement instance or a config object");
+      }
+      const { deckGrants: pDeck, grantClient: pGrantClient, deck: pDeckAlias, ...placementConfig } = placement;
+      const client = deckClient ?? pDeck ?? pGrantClient ?? pDeckAlias ?? null;
+      let manager = suppliedGrantManager ?? placementConfig.grantManager ?? null;
+      if (!manager && client) {
+        manager = new DeckGrantManager({
+          client,
+          now,
+          store: revokeStore ?? placementConfig.revokeStore ?? placementConfig.grantRevokeStore ?? this.#grantRevokeStore(),
+          grantTtlMs: grantTtlMs ?? placementConfig.grantTtlMs ?? leaseMs,
+          retryBaseMs: grantRetryBaseMs ?? placementConfig.grantRetryBaseMs,
+          retryMaxMs: grantRetryMaxMs ?? placementConfig.grantRetryMaxMs,
+        });
+      }
+      this.#placement = new Placement({
+        now: placementConfig.now ?? now,
+        ...placementConfig,
+        ...shorthand,
+        grantManager: manager ?? undefined,
+      });
+      if (manager) this.#placement.grantManager = manager;
+    } else if (Object.keys(shorthand).length > 0 || deckClient || suppliedGrantManager) {
+      let manager = suppliedGrantManager ?? null;
+      if (!manager && deckClient) {
+        manager = new DeckGrantManager({
+          client: deckClient,
+          now,
+          store: revokeStore ?? this.#grantRevokeStore(),
+          grantTtlMs: grantTtlMs ?? leaseMs,
+          retryBaseMs: grantRetryBaseMs,
+          retryMaxMs: grantRetryMaxMs,
+        });
+      }
+      this.#placement = new Placement({ now, ...shorthand, grantManager: manager ?? undefined });
+      if (manager) this.#placement.grantManager = manager;
+    }
+    this.#grantManager = suppliedGrantManager ?? this.#placement?.grantManager ?? null;
+    if (this.#grantManager && this.#placement && !this.#placement.grantManager) {
+      this.#placement.grantManager = this.#grantManager;
+    }
+  }
+
+  /** The configured Placement, or null when placement is not enabled. */
+  get placement() { return this.#placement; }
+
+  /** The Deck grant manager, or null when no grant client is configured. */
+  get grantManager() { return this.#grantManager ?? this.#placement?.grantManager ?? null; }
+
+  // SQLite-backed pending-revoke store for the DeckGrantManager: a revoke
+  // that met a Deck outage is retried after a restart on the same file.
+  #grantRevokeStore() {
+    const db = this.#db;
+    const toRecord = (row) => ({
+      jobId: row.job_id,
+      grantId: row.grant_id ?? null,
+      grant: row.grant_json ? JSON.parse(row.grant_json) : null,
+      terminalStatus: row.terminal_status ?? null,
+      attempts: row.attempts,
+      nextAttemptAt: row.next_attempt_at,
+      lastError: row.last_error ?? null,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    });
+    return {
+      listPending: () => db.prepare(
+        "SELECT * FROM pending_grant_revokes ORDER BY created_at ASC, job_id ASC",
+      ).all().map(toRecord),
+      putPending: (record) => {
+        db.prepare(
+          `INSERT INTO pending_grant_revokes (job_id, grant_id, grant_json, terminal_status, attempts, next_attempt_at, last_error, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(job_id) DO UPDATE SET grant_id = excluded.grant_id, grant_json = excluded.grant_json,
+             terminal_status = excluded.terminal_status, attempts = excluded.attempts,
+             next_attempt_at = excluded.next_attempt_at, last_error = excluded.last_error,
+             updated_at = excluded.updated_at`,
+        ).run(
+          record.jobId, record.grantId ?? null, record.grant ? JSON.stringify(record.grant) : null,
+          record.terminalStatus ?? null, record.attempts ?? 0, record.nextAttemptAt,
+          record.lastError ?? null, record.createdAt, record.updatedAt,
+        );
+      },
+      deletePending: (jobId) => {
+        db.prepare("DELETE FROM pending_grant_revokes WHERE job_id = ?").run(jobId);
+      },
+    };
   }
 
   // Databases created before lease bounds were persisted lack the columns;
@@ -792,6 +940,12 @@ export class JobDispatcher {
   }
 
   #restoreCapacity(row) {
+    // Every terminal commit frees the placement reservation too (idempotent:
+    // a job claimed before placement was enabled simply has none), so node
+    // weight and account quota are usable by the next claim immediately —
+    // including while a Deck grant revoke is still retrying (see the
+    // terminal hooks, which run after this transaction commits).
+    this.#placement?.release(row.job_id);
     const nodeId = row.current_node_id;
     if (!nodeId) return;
     const job = JSON.parse(row.job_json);
@@ -799,6 +953,95 @@ export class JobDispatcher {
     if (!node || node.available_weight === null || node.total_weight === null) return;
     const restored = Math.min(node.total_weight, node.available_weight + (job.weight ?? 0));
     this.#db.prepare("UPDATE nodes SET available_weight = ? WHERE node_id = ?").run(restored, nodeId);
+  }
+
+  // -- weighted placement / Deck grants -----------------------------------------
+
+  // Fresh placement inputs from the durable rows: node snapshots, account
+  // usage summed over running jobs, and queued Dealer work awaiting a slot.
+  // Read inside the claim transaction for the authoritative decision, and
+  // outside it only to decide which jobs are worth a Deck grant check.
+  #placementContext() {
+    const nodes = this.#db.prepare("SELECT * FROM nodes ORDER BY enrolled_at ASC, node_id ASC")
+      .all().map((row) => this.#nodeRecord(row));
+    const accountUsage = {};
+    for (const row of this.#db.prepare("SELECT job_json FROM jobs WHERE status = 'running'").all()) {
+      const job = JSON.parse(row.job_json);
+      const key = `${job.clientId}:${job.accountId}`;
+      accountUsage[key] = (accountUsage[key] ?? 0) + (job.weight ?? 0);
+    }
+    let waitingDealerCount = 0;
+    let waitingDealerWeight = 0;
+    for (const row of this.#db.prepare("SELECT job_json FROM jobs WHERE status = 'queued'").all()) {
+      const job = JSON.parse(row.job_json);
+      if (isDealerWork(job)) { waitingDealerCount += 1; waitingDealerWeight += job.weight ?? 0; }
+    }
+    return { nodes, accountUsage, waitingDealerCount, waitingDealerWeight };
+  }
+
+  #placementEvaluate({ job, jobId, nodeId, affinityNodeId, context, grantStatus }) {
+    return this.#placement.evaluate({
+      job,
+      jobId,
+      nodeId,
+      affinityNodeId: affinityNodeId ?? null,
+      nodes: context.nodes,
+      accountUsage: context.accountUsage,
+      waitingDealerCount: context.waitingDealerCount,
+      waitingDealerWeight: context.waitingDealerWeight,
+      grantStatus,
+      useReservations: false,
+    });
+  }
+
+  // Revoke a terminal job's Deck grant after its commit has landed. The
+  // manager never throws for a Deck outage (it enqueues a durable retry),
+  // and this hook additionally guards the already-committed terminal
+  // record: a grant problem can never un-commit or lose a terminal job.
+  async #revokeGrantTerminal(jobId, status) {
+    const manager = this.grantManager;
+    if (!manager) return null;
+    let grantId = null;
+    try {
+      const row = this.#jobRow(jobId);
+      grantId = row ? (JSON.parse(row.job_json).grantId ?? null) : null;
+    } catch { grantId = null; }
+    try {
+      return await manager.revokeForJob(jobId, { status, grantId });
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Weighted capacity for `capacity(client, account, weight, labels)` or a
+   * query/job object, against the enrolled nodes and running account usage
+   * in this dispatcher. With placement enabled this is the same evaluation
+   * `claimNext` admits by; without it, account status reports `unknown`
+   * (distinctly from a capped zero) rather than inventing a quota. When a
+   * `jobId`/`job` with a grant is named and a Deck grant client is
+   * configured, the grant is checked through Deck and folded in as
+   * `grantStatus` (`allowed`/`denied`/`unknown`).
+   */
+  async capacity(...args) {
+    const query = normalizePlacementQuery(...args);
+    const context = this.#placementContext();
+    const placement = this.#placement ?? new Placement({ now: this.#now });
+    let grantStatus = query.grantStatus;
+    const manager = this.grantManager;
+    if (manager && (query.jobId || query.job) && grantStatus === undefined) {
+      const check = await manager.check({ jobId: query.jobId, job: query.job, grantId: query.grantId });
+      grantStatus = check.status;
+    }
+    return placement.evaluate({
+      ...query,
+      nodes: query.nodes ?? context.nodes,
+      accountUsage: query.accountUsage ?? context.accountUsage,
+      waitingDealerCount: query.waitingDealerCount ?? context.waitingDealerCount,
+      waitingDealerWeight: query.waitingDealerWeight ?? context.waitingDealerWeight,
+      grantStatus,
+      useReservations: false,
+    });
   }
 
   // -- submit / status / list --------------------------------------------------
@@ -1025,7 +1268,10 @@ export class JobDispatcher {
       this.#restoreCapacity(row);
       return this.#record(row, { deduplicated: false, event: appended });
     });
-    if (appended) this.#notify(jobId);
+    if (appended) {
+      this.#notify(jobId);
+      await this.#revokeGrantTerminal(jobId, "canceled");
+    }
     record.snapshot = this.#statusSnapshot(this.#requireJob(jobId));
     return record;
   }
@@ -1075,6 +1321,7 @@ export class JobDispatcher {
       this.#persistJob(row);
       return this.#record(row, { resumed: true, nodeId: resumeTarget, event: appended });
     });
+    this.grantManager?.updateLease(jobId, record.leaseExpiresAt);
     if (appended) this.#notify(jobId);
     record.snapshot = this.#statusSnapshot(this.#requireJob(jobId));
     return record;
@@ -1300,6 +1547,7 @@ export class JobDispatcher {
       return this.#nodeRecord(this.#requireNodeRow(nodeId));
     });
     for (const jobId of lostJobIds) this.#notify(jobId);
+    for (const jobId of lostJobIds) await this.#revokeGrantTerminal(jobId, "lost");
     return { ...record, lostJobIds };
   }
 
@@ -1322,7 +1570,7 @@ export class JobDispatcher {
     }
     this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount });
     const at = this.#now();
-    return this.#tx(() => {
+    const record = this.#tx(() => {
       const row = this.#requireNodeRow(nodeId);
       this.#checkNodeCredential(row, credential);
       const state = this.#isDraining(row) ? "draining" : "active";
@@ -1359,6 +1607,13 @@ export class JobDispatcher {
         ts: at, runningJobIds: [...runningJobIds], renewedJobIds,
       };
     });
+    // Keep tracked Deck-grant leases in step with heartbeat renewals, so
+    // half-TTL renewal only ever fires for a lease that is still live.
+    const manager = this.grantManager;
+    if (manager) {
+      for (const renewedJobId of record.renewedJobIds) manager.updateLease(renewedJobId, at + this.#leaseMs);
+    }
+    return record;
   }
 
   /**
@@ -1406,6 +1661,7 @@ export class JobDispatcher {
       }
     });
     for (const jobId of lostJobIds) this.#notify(jobId);
+    for (const jobId of lostJobIds) await this.#revokeGrantTerminal(jobId, "lost");
     return { at, expiredAt: at, offlineNodeIds, lostJobIds, lostJobs };
   }
 
@@ -1418,10 +1674,150 @@ export class JobDispatcher {
    * (and whose weight fits). Records the original node on first claim.
    */
   async claimNext({ nodeId, credential } = {}) {
-    const run = () => this.#claimNextTx(nodeId, credential);
+    const run = async () => (this.#placement
+      ? this.#claimNextPlaced(nodeId, credential)
+      : this.#claimNextTx(nodeId, credential));
     const result = this.#claimChain.then(run, run);
     this.#claimChain = result.catch(() => {});
     return result;
+  }
+
+  // Authoritative claim-node gate shared by the legacy and placed paths.
+  #requireClaimableNode(nodeId, credential) {
+    if (typeof nodeId !== "string" || nodeId.length === 0) fail("validation", "nodeId must be a non-empty string");
+    const node = this.#requireNodeRow(nodeId);
+    this.#checkNodeCredential(node, credential);
+    if (this.#isDraining(node)) {
+      fail("node_unavailable", `node ${nodeId} is draining; it accepts no new claims`);
+    }
+    if ((node.state ?? "active") === "offline") {
+      fail("node_unavailable", `node ${nodeId} is offline; heartbeat to return before claiming`);
+    }
+    if (node.available !== 1) fail("node_unavailable", `node ${nodeId} is unavailable`);
+    return node;
+  }
+
+  /**
+   * Placed claim: serialized on the claim chain (so the async Deck grant
+   * check cannot interleave with a contending claim), then re-evaluated
+   * and reserved inside one BEGIN IMMEDIATE transaction — the placement
+   * fit check, the job's running transition and the node's weight
+   * decrement commit atomically, so only fitting work starts. Grant
+   * checks run only for jobs that already fit this node: an explicit
+   * denial fails closed (the job stays queued, unstarted) and a Deck
+   * outage reports unknown and likewise leaves it queued — one queued
+   * job, never lost or duplicated, process alive.
+   */
+  async #claimNextPlaced(nodeId, credential) {
+    // Pre-check keeps credential/drain/offline error semantics identical
+    // to the legacy path (a placed no-fit returns null, a bad node throws).
+    this.#requireClaimableNode(nodeId, credential);
+    const manager = this.grantManager;
+    const allowed = new Map();
+    {
+      const context = this.#placementContext();
+      const candidates = this.#db.prepare(
+        "SELECT * FROM jobs WHERE status = 'queued' ORDER BY created_at ASC, job_id ASC",
+      ).all();
+      for (const candidate of candidates) {
+        const job = JSON.parse(candidate.job_json);
+        const evaluation = this.#placementEvaluate({
+          job, jobId: candidate.job_id, nodeId,
+          affinityNodeId: candidate.original_node_id ?? undefined, context,
+        });
+        if (!evaluation.admissible) continue;
+        const grantCheck = manager
+          ? await manager.check({ jobId: candidate.job_id, job, grantId: job.grantId })
+          : { status: "allowed", grant: null };
+        if (grantCheck.status !== "allowed") continue;
+        allowed.set(candidate.job_id, grantCheck);
+      }
+    }
+    if (allowed.size === 0 && manager) return null;
+    let appended = null;
+    let claimOut = null;
+    let planned = null;
+    let grantForClaim = null;
+    const record = this.#tx(() => {
+      const node = this.#requireClaimableNode(nodeId, credential);
+      const capabilities = new Set(JSON.parse(node.capabilities_json));
+      const context = this.#placementContext();
+      const candidates = this.#db.prepare(
+        "SELECT * FROM jobs WHERE status = 'queued' ORDER BY created_at ASC, job_id ASC",
+      ).all();
+      for (const candidate of candidates) {
+        if (manager && !allowed.has(candidate.job_id)) continue;
+        const job = JSON.parse(candidate.job_json);
+        const evaluation = this.#placementEvaluate({
+          job, jobId: candidate.job_id, nodeId,
+          affinityNodeId: candidate.original_node_id ?? undefined, context,
+          grantStatus: "allowed",
+        });
+        if (!evaluation.admissible) continue;
+        const row = { ...candidate };
+        row.fencing_token += 1;
+        row.attempt_id = this.#generateId("attempt");
+        row.lease_id = this.#generateId("lease");
+        const at = this.#now();
+        row.lease_acquired_at = at;
+        row.lease_expires_at = at + this.#leaseMs;
+        row.current_node_id = nodeId;
+        row.original_node_id = row.original_node_id ?? nodeId;
+        row.status = "running";
+        row.status_reason = null;
+        appended = this.#insertEvent(row, {
+          kind: "status", status: "running",
+          attemptId: row.attempt_id, nodeId, fencingToken: row.fencing_token,
+        });
+        this.#persistJob(row);
+        if (node.available_weight !== null) {
+          this.#db.prepare("UPDATE nodes SET available_weight = available_weight - ? WHERE node_id = ?")
+            .run(job.weight, nodeId);
+        }
+        const lease = createLeaseFence({
+          leaseId: row.lease_id, jobId: row.job_id, nodeId,
+          fencingToken: row.fencing_token,
+          acquiredAt: row.lease_acquired_at, expiresAt: row.lease_expires_at,
+        }, { now: this.#now });
+        const enrol = {
+          contractVersion: CONTRACT_VERSION, nodeId,
+          capabilities: [...capabilities],
+          capacity: node.total_weight === null
+            ? { totalWeight: 1_000_000, availableWeight: 1_000_000 }
+            : { totalWeight: node.total_weight, availableWeight: Math.max(node.available_weight, job.weight) },
+          labels: JSON.parse(node.labels_json ?? "{}"),
+          enrolledAt: node.enrolled_at,
+        };
+        claimOut = createClaim({
+          claimId: this.#generateId("claim"), nodeId, jobId: row.job_id,
+          weight: job.weight, lease,
+        }, { job, node: enrol, now: this.#now });
+        planned = {
+          jobId: row.job_id, nodeId,
+          clientId: job.clientId, accountId: job.accountId,
+          grantId: job.grantId ?? null,
+          weight: job.weight, labels: { ...evaluation.labels },
+        };
+        grantForClaim = allowed.get(row.job_id) ?? null;
+        return this.#record(row);
+      }
+      return null;
+    });
+    if (!record || !planned) return null;
+    // Record the reservation and track the Deck grant only after the claim
+    // has committed, still inside this serialized claim step.
+    this.#placement.recordReservation(planned);
+    if (manager) {
+      manager.register({
+        jobId: planned.jobId,
+        grant: grantForClaim?.grant ?? undefined,
+        grantId: planned.grantId ?? grantForClaim?.grantId ?? null,
+        leaseExpiresAt: record.leaseExpiresAt,
+        acquiredAt: record.leaseAcquiredAt,
+      });
+    }
+    if (appended) this.#notify(record.jobId);
+    return { ...record, claim: claimOut, lease: claimOut.lease, reservation: planned, snapshot: this.#statusSnapshot(this.#requireJob(record.jobId)) };
   }
 
   /** Alias for claimNext (outbound pull claim). */
@@ -1432,15 +1828,7 @@ export class JobDispatcher {
     let appended = null;
     let claimOut = null;
     const record = this.#tx(() => {
-      const node = this.#requireNodeRow(nodeId);
-      this.#checkNodeCredential(node, credential);
-      if (this.#isDraining(node)) {
-        fail("node_unavailable", `node ${nodeId} is draining; it accepts no new claims`);
-      }
-      if ((node.state ?? "active") === "offline") {
-        fail("node_unavailable", `node ${nodeId} is offline; heartbeat to return before claiming`);
-      }
-      if (node.available !== 1) fail("node_unavailable", `node ${nodeId} is unavailable`);
+      const node = this.#requireClaimableNode(nodeId, credential);
       const capabilities = new Set(JSON.parse(node.capabilities_json));
       const candidates = this.#db.prepare(
         "SELECT * FROM jobs WHERE status = 'queued' ORDER BY created_at ASC, job_id ASC",
@@ -1556,6 +1944,7 @@ export class JobDispatcher {
       return this.#record(row, { event, artifactRefs });
     });
     this.#notify(jobId);
+    await this.#revokeGrantTerminal(jobId, status);
     record.snapshot = this.#statusSnapshot(this.#requireJob(jobId));
     return record;
   }
@@ -1593,6 +1982,7 @@ export class JobDispatcher {
       }
     });
     for (const jobId of lost) this.#notify(jobId);
+    for (const jobId of lost) await this.#revokeGrantTerminal(jobId, "lost");
     return swept;
   }
 
@@ -1897,6 +2287,22 @@ export class JobDispatcher {
       }
       if (verb === "POST" && segments.length === 2 && segments[0] === "nodes" && segments[1] === "enrol") {
         return { status: 201, body: await this.enrolNodeWithToken(body) };
+      }
+      if (verb === "GET" && segments.length === 1 && segments[0] === "capacity") {
+        let labels = {};
+        if (query.labels) {
+          try { labels = JSON.parse(query.labels); } catch { fail("validation", "labels query must be a JSON object"); }
+        }
+        return {
+          status: 200,
+          body: await this.capacity({
+            clientId: query.clientId,
+            accountId: query.accountId,
+            weight: query.weight !== undefined ? Number(query.weight) : 1,
+            labels,
+            jobId: query.jobId,
+          }),
+        };
       }
       if (verb === "POST" && segments.length === 2 && segments[0] === "leases" && segments[1] === "expire") {
         return { status: 200, body: await this.expireStaleNodes() };

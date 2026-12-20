@@ -129,6 +129,23 @@ export {
   invokeCallbackHook,
 } from "./callback.js";
 export {
+  DEFAULT_PLACEMENT_LABELS,
+  GRANT_RENEW_FRACTION,
+  PLACEMENT_STALE_AFTER_MS,
+  DEFAULT_DEALER_RESERVE_WEIGHT,
+  PlacementError,
+  isDealerWork,
+  normalizePlacementQuery,
+  evaluatePlacement,
+  evaluateCapacity,
+  capacityFor,
+  Placement,
+  createPlacement,
+  computeGrantRetryBackoffMs,
+  DeckGrantManager,
+  createDeckGrantManager,
+} from "./placement.js";
+export {
   WORKERS_SLICE,
   UNIT_MEMORY_BYTES,
   DEFAULT_TOTAL_UNITS,
