@@ -226,7 +226,10 @@ function deniedParentValues(runtime, parentEnv) {
   const values = [];
   for (const [key, value] of Object.entries(parentEnv ?? {})) {
     if (allowed.has(key)) continue;
-    if (DENIED_ENV_RE.test(key) && isNonEmptyString(value)) values.push(value);
+    // Values shorter than 4 chars cannot meaningfully leak and would
+    // false-positive every embedding/redaction substring check (a "1"
+    // flag value would reject any env text containing a digit).
+    if (DENIED_ENV_RE.test(key) && isNonEmptyString(value) && value.length >= 4) values.push(value);
   }
   return values;
 }

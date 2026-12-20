@@ -10,11 +10,17 @@
 // authentication comes from AGENT_RUNNER_GRANT_REFERENCE /
 // AGENT_RUNNER_OWNER_ID (or --owner) and is never printed.
 
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { GOLDEN_VECTORS, PROTOCOL_ID, PROTOCOL_VERSION } from "../src/protocol.js";
 import { createSubmitClient } from "../src/client.js";
 import { createFixtureTransport } from "../src/fixture.js";
 import { serveMcpStdio } from "../src/mcp.js";
+import { createJobDispatcher } from "../src/jobs.js";
+import { createPullNode } from "../src/leases.js";
+import { createLocalWorker } from "../src/node.js";
+import { createLaunchAdapter } from "../src/adapters.js";
+import { createLinuxBudget } from "../src/linux-budget.js";
 
 const FIXTURE_NOW = 1_700_000_000_000;
 
@@ -51,6 +57,8 @@ Commands:
   capacity          Print aggregate node capacity
   drain             Drain a node (default node unless --node)
   mcp               Serve leader MCP tools as JSON-RPC lines on stdio
+  node run-one      Run one local pull worker from claim through cleanup
+  dispatcher <verb> Operate a --db dispatcher file: enrol|claim|heartbeat|drain|undrain|status
 
 Submit options:
   --fixture                     Use the in-memory v1 fixture transport
@@ -62,6 +70,10 @@ Submit options:
   --node <id>                   Node to drain
   --to <ownerId>                New owner for transfer
   --expected-owner <ownerId>    Expected current owner for transfer CAS
+  --db <path>                   Dispatcher SQLite file (node/dispatcher commands)
+  --runtime <runtime>           Launch runtime for node run-one (default claude)
+  --workspace <path>            Authorized workspace for node run-one (default cwd)
+  --credential <ref>            Node credential (env AGENT_RUNNER_NODE_CREDENTIAL)
 
 Owner credential: AGENT_RUNNER_GRANT_REFERENCE selects the grant reference
 for fixture authentication. It is never printed.`;
@@ -76,7 +88,7 @@ class CliError extends Error {
 function parseArgs(argv) {
   const positionals = [];
   const flags = {};
-  const valueFlags = new Set(["--cursor", "--job", "--wake-target", "--owner", "--node", "--to", "--expected-owner"]);
+  const valueFlags = new Set(["--cursor", "--job", "--wake-target", "--owner", "--node", "--to", "--expected-owner", "--db", "--runtime", "--workspace", "--credential"]);
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (valueFlags.has(arg)) {
@@ -142,6 +154,126 @@ function requireJobId(positionals, command) {
   return jobId;
 }
 
+// Fixture CLI for `node run-one`: consumes the Deck skill server binding
+// from the launch plan (MCP config env) and writes a local result file into
+// the launch workspace, then emits one session/message/result stream.
+function fixtureFakeCli(plan) {
+  const skillEnv = plan.mcpConfig?.mcpServers?.["agent-deck"]?.env ?? {};
+  const result = {
+    ok: true,
+    actor: plan.env.LEXICON_ACTOR ?? null,
+    deckId: plan.env.AGENT_DECK_ID ?? null,
+    grantRef: plan.env.AGENT_RUN_GRANT_REF ?? null,
+    skillGrantRef: skillEnv.AGENT_RUN_GRANT_REF ?? null,
+    workspaceRoot: plan.workspaceRoot,
+  };
+  writeFileSync(join(plan.cwd, "result.json"), `${JSON.stringify(result, null, 2)}\n`);
+  const session = "session-node-cli-1";
+  return {
+    exitCode: 0,
+    lines: [
+      `{"type":"system","subtype":"init","session_id":"${session}"}\n`
+      + `{"type":"assistant","message":{"content":[{"type":"text","text":"fixture CLI done"}]},"session_id":"${session}"}\n`
+      + `{"type":"result","subtype":"success","result":"Done.","session_id":"${session}"}\n`,
+    ],
+  };
+}
+
+async function runNodeCommand(rest, flags) {
+  const [sub] = rest;
+  if (sub !== "run-one") throw new CliError("node command requires the run-one subcommand");
+  const runtime = flags.runtime ?? "claude";
+  const workspace = resolve(flags.workspace ?? process.cwd());
+  const nodeId = "node-vps-1";
+  const dispatcher = createJobDispatcher({ path: flags.db ?? ":memory:", now: () => FIXTURE_NOW });
+  try {
+    const token = await dispatcher.createEnrolmentToken({ nodeId });
+    const pull = createPullNode({
+      dispatcher,
+      nodeId,
+      enrolmentToken: token.enrolmentToken,
+      enrol: {
+        capabilities: ["read", "write"],
+        capacity: { totalWeight: 10, availableWeight: 10 },
+        labels: { host: "vps" },
+        os: "linux/x64",
+      },
+    });
+    await pull.enrol();
+    const job = structuredClone(GOLDEN_VECTORS.deckEditJob);
+    job.id = "job-node-cli-1";
+    job.idempotencyKey = "idem-node-cli-1";
+    job.workspace = { ...job.workspace, path: workspace };
+    if (runtime === "muse") job.resumeAffinity = null;
+    await dispatcher.submit({
+      principal: { ownerId: job.owner.id },
+      job,
+      grant: structuredClone(GOLDEN_VECTORS.deckEditGrant),
+    });
+    const adapter = createLaunchAdapter(runtime, { spawnFn: fixtureFakeCli, parentEnv: process.env });
+    const worker = createLocalWorker({
+      pullNode: pull,
+      adapter,
+      dispatcher,
+      budget: createLinuxBudget(),
+      workspaces: [workspace],
+      deck: { url: "https://deck.example.test" },
+      skillServers: [{ name: "agent-deck", command: "deck-mcp" }],
+      grantReferences: { [GOLDEN_VECTORS.deckEditGrant.id]: GOLDEN_VECTORS.deckEditGrant.reference },
+    });
+    const outcome = await worker.runNext();
+    print(outcome ?? { status: null, reason: "no claimable work" });
+    return outcome?.status === "completed" ? 0 : 1;
+  } finally {
+    dispatcher.close();
+  }
+}
+
+async function runDispatcherCommand(rest, flags) {
+  const [sub, nodeId] = rest;
+  const verbs = ["enrol", "claim", "heartbeat", "drain", "undrain", "status"];
+  if (!verbs.includes(sub)) throw new CliError(`dispatcher requires one of: ${verbs.join(", ")}`);
+  if (!nodeId) throw new CliError(`dispatcher ${sub} requires a node id argument`);
+  if (!flags.db) throw new CliError("dispatcher commands require --db <path>");
+  const credential = flags.credential ?? process.env.AGENT_RUNNER_NODE_CREDENTIAL;
+  const dispatcher = createJobDispatcher({ path: flags.db });
+  try {
+    switch (sub) {
+      case "enrol": {
+        const token = await dispatcher.createEnrolmentToken({ nodeId });
+        const enrolled = await dispatcher.enrolNodeWithToken({
+          enrolmentToken: token.enrolmentToken,
+          nodeId,
+          capabilities: ["read", "write"],
+          capacity: { totalWeight: 10, availableWeight: 10 },
+          labels: { host: "vps" },
+        });
+        print({ nodeId, credential: enrolled.credential, state: enrolled.state });
+        return 0;
+      }
+      case "claim":
+        print(await dispatcher.claimNext({ nodeId, credential }) ?? { claim: null, nodeId });
+        return 0;
+      case "heartbeat":
+        print(await dispatcher.heartbeatNode({ nodeId, credential }));
+        return 0;
+      case "drain":
+        print(await dispatcher.drainNode({ nodeId, credential }));
+        return 0;
+      case "undrain":
+        print(await dispatcher.undrainNode({ nodeId, credential }));
+        return 0;
+      case "status":
+        print(await dispatcher.getNode({ nodeId }));
+        return 0;
+      default:
+        return 1;
+    }
+  } finally {
+    dispatcher.close();
+  }
+}
+
 async function main() {
   const { positionals, flags } = parseArgs(process.argv.slice(2));
   const [command, ...rest] = positionals;
@@ -162,6 +294,9 @@ async function main() {
       console.log(USAGE);
       return 0;
   }
+
+  if (command === "node") return runNodeCommand(rest, flags);
+  if (command === "dispatcher") return runDispatcherCommand(rest, flags);
 
   const known = ["submit", "status", "list", "wait", "cancel", "resume", "transfer", "retarget", "capacity", "drain", "mcp"];
   if (!known.includes(command)) {
