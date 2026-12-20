@@ -51,6 +51,8 @@ const {
   renewGrant,
   revokeGrant,
   createCursor,
+  createLeaderGrant,
+  grantDeckIds,
   encodeCursor,
   parseCursor,
   replayEvents,
@@ -382,4 +384,132 @@ test("boundaries reject unknown major, absent scope, stale event shape and secre
   };
   walk(GOLDEN_VECTORS);
   assert.ok(!/sk-live|Bearer\s|password/i.test(JSON.stringify(GOLDEN_VECTORS)));
+});
+
+test("leader grant deckIds: one grant covers the leader deck and listed workers only; legacy deckId normalizes", () => {
+  const v = GOLDEN_VECTORS;
+  const leaderJobOn = (deckId, suffix) => ({
+    ...roundTrip(v.deckEditJob),
+    id: `job-leader-personal-${suffix}`,
+    idempotencyKey: `idem-leader-personal-${suffix}`,
+    owner: { kind: "leader", id: "leader:personal" },
+    grantId: "grant-leader-personal-edit-1",
+    deckId,
+  });
+
+  // One grant provisioned with the leader's own deck first and an
+  // owner-approved worker deck second.
+  const personalGrant = createLeaderGrant("personal", {
+    reference: "grant-ref-leader-personal-edit-1",
+    deckIds: ["leader", "planner"],
+    issuedAt: NOW,
+    expiresAt: NOW + 3_600_000,
+    now,
+  });
+  assert.equal(personalGrant.id, "grant-leader-personal-edit-1", "grant id is unchanged");
+  assert.deepEqual(personalGrant.subject, { kind: "leader", id: "leader:personal" });
+  assert.deepEqual(personalGrant.scopes, ["job.edit"], "scope is unchanged");
+  assert.deepEqual(personalGrant.deckIds, ["leader", "planner"]);
+  assert.equal(personalGrant.deckId, "leader", "deckId keeps the leader's own deck for legacy readers");
+  assert.deepEqual(validateGrantShape(personalGrant), { ok: true, errors: [] });
+  assert.deepEqual(validateGrant(personalGrant, { now }), { ok: true, errors: [] });
+  assert.deepEqual(grantDeckIds(personalGrant), ["leader", "planner"]);
+
+  // Both the leader's own deck and the listed worker deck are admitted
+  // under the same grant, retaining the leader identity.
+  for (const deckId of ["leader", "planner"]) {
+    const job = leaderJobOn(deckId, deckId);
+    assert.deepEqual(validateJobForGrant(job, roundTrip(personalGrant), { now }), { ok: true, errors: [] }, deckId);
+    assert.equal(job.owner.id, "leader:personal");
+  }
+
+  // Changing only the job deck to an unlisted deck is denied: the binding
+  // comes from the grant (trusted provisioning), never from the job.
+  const unlisted = validateJobForGrant(leaderJobOn("unlisted", "unlisted"), roundTrip(personalGrant), { now });
+  assert.equal(unlisted.ok, false);
+  assert.match(unlisted.errors.join("; "), /job\.deckId must match the deck bound to the grant/);
+
+  // Legacy provisioning with a single deckId normalizes to a singleton
+  // deckIds list and keeps the old behavior exactly.
+  const legacyGrant = createLeaderGrant("personal", {
+    reference: "grant-ref-leader-personal-edit-1",
+    deckId: "leader",
+    issuedAt: NOW,
+    expiresAt: NOW + 3_600_000,
+    now,
+  });
+  assert.deepEqual(legacyGrant.deckIds, ["leader"]);
+  assert.equal(legacyGrant.deckId, "leader");
+  assert.deepEqual(grantDeckIds(legacyGrant), ["leader"]);
+  assert.equal(validateJobForGrant(leaderJobOn("leader", "legacy-leader"), roundTrip(legacyGrant), { now }).ok, true);
+  assert.equal(
+    validateJobForGrant(leaderJobOn("planner", "legacy-planner"), roundTrip(legacyGrant), { now }).ok,
+    false,
+    "legacy grant denies the worker deck it does not list",
+  );
+
+  // A hand-built legacy grant (deckId only, no deckIds) validates and
+  // normalizes the same way; a deckIds-only grant validates too.
+  const legacyShape = roundTrip(personalGrant);
+  delete legacyShape.deckIds;
+  legacyShape.deckId = "leader";
+  assert.deepEqual(validateGrantShape(legacyShape), { ok: true, errors: [] });
+  assert.equal(validateJobForGrant(leaderJobOn("leader", "shape-leader"), legacyShape, { now }).ok, true);
+  assert.equal(validateJobForGrant(leaderJobOn("planner", "shape-planner"), legacyShape, { now }).ok, false);
+  const deckIdsOnly = roundTrip(personalGrant);
+  delete deckIdsOnly.deckId;
+  assert.deepEqual(validateGrantShape(deckIdsOnly), { ok: true, errors: [] });
+  assert.equal(validateJobForGrant(leaderJobOn("planner", "ids-planner"), deckIdsOnly, { now }).ok, true);
+  assert.equal(validateJobForGrant(leaderJobOn("unlisted", "ids-unlisted"), deckIdsOnly, { now }).ok, false);
+  assert.deepEqual(grantDeckIds({}), []);
+  assert.deepEqual(grantDeckIds(null), []);
+
+  // Provisioning fails closed without a usable trusted deck list.
+  assert.throws(
+    () => createLeaderGrant("personal", { reference: "ref-1", now }),
+    /invalid leader grant: deckId must be/,
+    "neither deckId nor deckIds fails closed",
+  );
+  assert.throws(
+    () => createLeaderGrant("personal", { reference: "ref-1", deckIds: [], now }),
+    /invalid leader grant: deckIds must be/,
+  );
+  assert.throws(
+    () => createLeaderGrant("personal", { reference: "ref-1", deckIds: ["leader", ""], now }),
+    /invalid leader grant: deckIds must be/,
+    "empty deck entries fail closed",
+  );
+  assert.throws(
+    () => createLeaderGrant("personal", { reference: "ref-1", deckIds: "leader", now }),
+    /invalid leader grant: deckIds must be/,
+    "a bare string is not a deck list",
+  );
+  assert.throws(
+    () => createLeaderGrant("personal", { reference: "ref-1", deckId: "", deckIds: ["leader"], now }),
+    /invalid leader grant: deckId must be/,
+    "an explicitly empty deckId fails even with deckIds present",
+  );
+  assert.equal(validateGrantShape({ ...roundTrip(personalGrant), deckIds: [] }).ok, false);
+  assert.equal(validateGrantShape({ ...roundTrip(personalGrant), deckIds: ["leader", ""] }).ok, false);
+  const leaderUnbound = roundTrip(personalGrant);
+  delete leaderUnbound.deckId;
+  delete leaderUnbound.deckIds;
+  assert.equal(validateGrantShape(leaderUnbound).ok, false, "leader grant without any deck binding fails");
+  // deckIds remains optional-but-validated on ordinary grants.
+  assert.deepEqual(
+    validateGrantShape({ ...roundTrip(v.deckEditGrant), deckIds: ["deck-a", "deck-b"] }),
+    { ok: true, errors: [] },
+  );
+  assert.equal(validateGrantShape({ ...roundTrip(v.deckEditGrant), deckIds: [] }).ok, false);
+
+  // Reference, owner, scope and revocation checks are intact: renewing
+  // keeps the deck list, revoking denies every listed deck.
+  const renewed = renewGrant(roundTrip(personalGrant), { expiresAt: NOW + 7_200_000, now });
+  assert.deepEqual(renewed.deckIds, ["leader", "planner"]);
+  assert.equal(validateJobForGrant(leaderJobOn("planner", "renewed"), renewed, { now }).ok, true);
+  const revoked = revokeGrant(roundTrip(personalGrant), { now });
+  assert.deepEqual(validateGrantShape(revoked), { ok: true, errors: [] });
+  assert.equal(validateGrant(revoked, { now }).ok, false);
+  assert.equal(validateJobForGrant(leaderJobOn("leader", "revoked"), revoked, { now }).ok, false);
+  assert.equal(validateJobForGrant(leaderJobOn("planner", "revoked-worker"), revoked, { now }).ok, false);
 });

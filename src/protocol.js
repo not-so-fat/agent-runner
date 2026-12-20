@@ -302,6 +302,26 @@ function checkStringArray(value, field, errors) {
   }
 }
 
+/**
+ * The decks a grant is provisioned for, normalized to a list: the
+ * provisioned `deckIds` when it is a valid non-empty list, else the
+ * legacy singleton `[deckId]`, else `[]` (unbound). The binding always
+ * comes from the grant record — trusted provisioning configuration —
+ * never from the job being submitted.
+ */
+export function grantDeckIds(grant) {
+  if (!isObject(grant)) return [];
+  if (
+    Array.isArray(grant.deckIds) &&
+    grant.deckIds.length > 0 &&
+    grant.deckIds.every((v) => isNonEmptyString(v))
+  ) {
+    return [...grant.deckIds];
+  }
+  if (isNonEmptyString(grant.deckId)) return [grant.deckId];
+  return [];
+}
+
 function stamp(options) {
   return { now: options.now ?? Date.now, idGenerator: options.idGenerator, id: options.id };
 }
@@ -398,10 +418,15 @@ export function validateJobForGrant(job, grant, { now = Date.now } = {}) {
     }
   }
   // A grant provisioned with a deck binding (every leader grant) authorizes
-  // only jobs for that deck; the binding comes from trusted provisioning
-  // configuration, never from the job being submitted.
-  if (isObject(job) && isObject(grant) && isNonEmptyString(grant.deckId) && job.deckId !== grant.deckId) {
-    errors.push("job.deckId must match the deck bound to the grant");
+  // only jobs for one of its provisioned decks — the leader's own deck
+  // first, then any owner-approved worker decks in `deckIds` (a legacy
+  // `deckId` normalizes to a singleton). The binding comes from trusted
+  // provisioning configuration, never from the job being submitted.
+  if (isObject(job) && isObject(grant)) {
+    const boundDeckIds = grantDeckIds(grant);
+    if (boundDeckIds.length > 0 && !boundDeckIds.includes(job.deckId)) {
+      errors.push("job.deckId must match the deck bound to the grant (one of its provisioned deckIds)");
+    }
   }
   return result(errors);
 }
@@ -448,11 +473,28 @@ export function validateGrantShape(grant) {
   }
   // Optional deck binding on ordinary grants; leader grants must carry one
   // (see createLeaderGrant) so their edit capability cannot be aimed at an
-  // arbitrary deck. The binding is trusted provisioning configuration.
+  // arbitrary deck. The binding is trusted provisioning configuration:
+  // `deckIds`, when present, is the non-empty list of provisioned decks
+  // (the leader's own deck first, then owner-approved workers); a legacy
+  // `deckId` alone normalizes to a singleton list.
   if (grant.deckId !== undefined && !isNonEmptyString(grant.deckId)) {
     errors.push("deckId must be a non-empty string when present");
-  } else if (grant.subject?.kind === "leader" && !isNonEmptyString(grant.deckId)) {
-    errors.push("deckId must be a non-empty string for a leader grant (the leader's provisioned deck)");
+  }
+  if (grant.deckIds !== undefined) {
+    if (
+      !Array.isArray(grant.deckIds) ||
+      grant.deckIds.length === 0 ||
+      grant.deckIds.some((v) => !isNonEmptyString(v))
+    ) {
+      errors.push("deckIds must be a non-empty array of non-empty strings when present");
+    }
+  }
+  if (grant.subject?.kind === "leader" && grantDeckIds(grant).length === 0) {
+    errors.push(
+      "deckId must be a non-empty string for a leader grant (the leader's provisioned deck) " +
+        "or deckIds must be a non-empty array of non-empty strings for a leader grant " +
+        "(provisioned decks, first the leader's own, then owner-approved workers)",
+    );
   }
   if (!Array.isArray(grant.scopes) || grant.scopes.length === 0) {
     errors.push("scopes must be a non-empty array (absent scope fails validation)");
@@ -593,9 +635,12 @@ export function createGrantRevokeMessage(grant, options = {}) {
 // id `grant-leader-<name>-edit-1`, subject `{ kind: "leader", id:
 // "leader:<name>" }`, scopes exactly `[job.edit]` — the same edit
 // capability as the golden deck edit grant, nothing broader — and a
-// `deckId` binding to the leader's provisioned deck, so the grant
-// authorizes edit jobs for that deck only (`validateJobForGrant` and the
-// Runner authentication path reject any other `job.deckId`). The binding
+// `deckIds` binding listing the decks this leader may submit to: its own
+// deck first, then any owner-approved worker decks (a legacy `deckId`
+// normalizes to a singleton list and is kept as the first entry's
+// short-hand, so the grant authorizes edit jobs for those decks only;
+// `validateJobForGrant` and the Runner authentication path reject any
+// other `job.deckId`). The binding
 // is trusted operator configuration supplied at provisioning time; it is
 // never copied from a caller-supplied job at submit time. The opaque
 // `reference` is provisioned by the operator out of band and is never
@@ -634,22 +679,43 @@ export function leaderGrantId(name) {
 /**
  * Provision the scoped Runner grant for one explicitly configured leader.
  * `reference` is the operator-provisioned opaque credential bound to the
- * grant (required, never derived from the name), and `deckId` is the
- * leader's provisioned deck (required trusted configuration, never taken
- * from a submitted job): the grant authorizes edit jobs for that deck
+ * grant (required, never derived from the name), and `deckIds` is the
+ * non-empty list of decks this leader may submit to (required trusted
+ * configuration, never taken from a submitted job): the leader's own
+ * deck first, followed by any owner-approved worker decks. A legacy
+ * `deckId` is accepted instead and normalizes to the singleton list
+ * `[deckId]`; the resulting grant carries both `deckIds` (authoritative)
+ * and `deckId` (its first entry, the leader's own deck) so legacy
+ * readers keep working. The grant authorizes edit jobs for those decks
  * only. The grant is limited to the edit capability (`job.edit`); expiry
  * defaults to one hour after issue, mirroring the golden deck grants.
  * Throws TypeError when the leader name or grant fields are invalid.
  * Returns a new frozen grant; independent revocation uses `revokeGrant`
  * on the result.
  */
-export function createLeaderGrant(name, { reference, deckId, expiresAt, issuedAt, now = Date.now } = {}) {
+export function createLeaderGrant(name, { reference, deckId, deckIds, expiresAt, issuedAt, now = Date.now } = {}) {
   const errors = [...leaderNameErrors(name)];
   if (!isNonEmptyString(reference)) {
     errors.push("reference must be a non-empty string (provisioned out of band, never derived from the leader name)");
   }
-  if (!isNonEmptyString(deckId)) {
-    errors.push("deckId must be a non-empty string (the leader's deck from trusted provisioning configuration, never from a submitted job)");
+  let normalizedDeckIds;
+  if (deckIds !== undefined) {
+    if (
+      !Array.isArray(deckIds) ||
+      deckIds.length === 0 ||
+      deckIds.some((v) => !isNonEmptyString(v))
+    ) {
+      errors.push("deckIds must be a non-empty array of non-empty strings (the leader's provisioned decks from trusted provisioning configuration, never from a submitted job)");
+    } else {
+      normalizedDeckIds = [...deckIds];
+    }
+  } else if (isNonEmptyString(deckId)) {
+    normalizedDeckIds = [deckId];
+  } else {
+    errors.push("deckId must be a non-empty string (the leader's deck from trusted provisioning configuration, never from a submitted job) or deckIds must be a non-empty array of non-empty strings (provisioned decks, first the leader's own, then owner-approved workers)");
+  }
+  if (deckId !== undefined && !isNonEmptyString(deckId)) {
+    errors.push("deckId must be a non-empty string when present (the leader's provisioned deck from trusted provisioning configuration, never from a submitted job)");
   }
   const at = now();
   const issued = issuedAt ?? at;
@@ -661,7 +727,8 @@ export function createLeaderGrant(name, { reference, deckId, expiresAt, issuedAt
     contractVersion: CONTRACT_VERSION,
     id: leaderGrantId(name),
     subject: { kind: "leader", id: leaderOwnerId(name) },
-    deckId,
+    deckId: normalizedDeckIds[0],
+    deckIds: normalizedDeckIds,
     scopes: [SCOPES.JOB_EDIT],
     issuedAt: issued,
     expiresAt: expires,

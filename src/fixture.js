@@ -17,6 +17,7 @@ import {
   PROTOCOL_NAME,
   PROTOCOL_VERSION,
   TERMINAL_JOB_STATUSES,
+  grantDeckIds,
   replayEvents,
   validateAttemptCompletion,
   validateGrant,
@@ -307,9 +308,13 @@ export class FixtureTransport {
         }
       }
       // A deck-bound grant (every leader grant) authorizes only its
-      // provisioned deck; the binding is trusted Runner configuration,
-      // never taken from the submitted job.
-      if (isNonEmptyString(grant.deckId) && job.deckId !== grant.deckId) {
+      // provisioned decks — the leader's own first, then owner-approved
+      // workers (`deckIds`; a legacy `deckId` normalizes to a singleton
+      // via grantDeckIds, the same membership check validateJobForGrant
+      // applies). The binding is trusted Runner configuration, never
+      // taken from the submitted job.
+      const boundDeckIds = grantDeckIds(grant);
+      if (boundDeckIds.length > 0 && !boundDeckIds.includes(job.deckId)) {
         return { code: "owner_unauthorized", message: "grant does not authorize this deck" };
       }
     }

@@ -94,11 +94,16 @@ Submit options:
 
 Owner credential: AGENT_RUNNER_GRANT_REFERENCE selects the grant reference
 for fixture authentication. It is never printed.
-Configured leaders: AGENT_RUNNER_LEADERS lists <name>:<deckId> entries
-(comma-separated, trusted provisioning configuration), each provisioned a
-deck-bound grant (grant-leader-<name>-edit-1 for leader:<name>, authorized
-only for <deckId>); --owner leader:<name> selects that leader's grant, and
-an unconfigured leader fails owner_unauthorized.`;
+Configured leaders: AGENT_RUNNER_LEADERS lists <name>:<deck>[|<deck>...]
+entries (comma-separated leaders, pipe-separated decks, trusted
+provisioning configuration), each provisioned a deck-bound grant
+(grant-leader-<name>-edit-1 for leader:<name>, authorized only for the
+listed decks — first the leader's own deck, then owner-approved worker
+decks); --owner leader:<name> selects that leader's grant, and
+an unconfigured leader fails owner_unauthorized.
+Examples (quote them so shells keep the separators together):
+  AGENT_RUNNER_LEADERS='personal:leader|planner,other:second'
+  AGENT_RUNNER_LEADERS='personal:leader'   (legacy: leader deck only)`;
 
 class CliError extends Error {
   constructor(message, code = "invalid_argument") {
@@ -138,24 +143,32 @@ function parseArgs(argv) {
 }
 
 // Leaders the operator has configured for this process
-// (AGENT_RUNNER_LEADERS, comma-separated `<name>:<deckId>` entries). Only
-// these get a provisioned leader grant, bound to the deckId from this
-// trusted configuration — never to a deck taken from a caller-supplied
-// job. A caller-supplied `--owner leader:<name>` that is not configured
-// here never mints a grant and fails closed, and an entry without its
-// deck binding fails closed rather than falling back to any deck.
+// (AGENT_RUNNER_LEADERS: comma-separated `<name>:<deck>[|<deck>...]`
+// entries — first the leader's own deck, then owner-approved worker
+// decks). Only these get a provisioned leader grant, bound to the
+// deckIds from this trusted configuration — never to a deck taken from
+// a caller-supplied job. A caller-supplied `--owner leader:<name>` that
+// is not configured here never mints a grant and fails closed, and an
+// entry without a complete deck binding (or with an empty deck entry,
+// as in `personal:leader|`) fails closed rather than
+// falling back to any deck. Duplicate leader names are invalid.
 function configuredLeaders() {
   const raw = process.env.AGENT_RUNNER_LEADERS;
   if (!raw) return [];
   const leaders = [];
   for (const part of raw.split(",")) {
     const entry = part.trim();
-    if (!entry) throw new CliError("AGENT_RUNNER_LEADERS must list <name>:<deckId> entries separated by commas");
+    if (!entry) {
+      throw new CliError("AGENT_RUNNER_LEADERS must list <name>:<deck>[|<deck>...] entries separated by commas");
+    }
     const separator = entry.indexOf(":");
     const name = separator > 0 ? entry.slice(0, separator).trim() : "";
-    const deckId = separator > 0 ? entry.slice(separator + 1).trim() : "";
-    if (!name || !deckId) {
-      throw new CliError(`AGENT_RUNNER_LEADERS entry must be <name>:<deckId> with the leader's provisioned deck: ${entry}`);
+    const decksPart = separator > 0 ? entry.slice(separator + 1) : "";
+    const deckIds = decksPart ? decksPart.split("|").map((deck) => deck.trim()) : [];
+    if (!name || deckIds.length === 0 || deckIds.some((deckId) => !deckId)) {
+      throw new CliError(
+        `AGENT_RUNNER_LEADERS entry must be <name>:<deck>[|<deck>...] with the leader's provisioned deck(s) and no empty deck entries: ${entry}`,
+      );
     }
     try {
       leaderOwnerId(name);
@@ -165,7 +178,7 @@ function configuredLeaders() {
     if (leaders.some((leader) => leader.name === name)) {
       throw new CliError(`duplicate leader in AGENT_RUNNER_LEADERS: ${name}`);
     }
-    leaders.push({ name, deckId });
+    leaders.push({ name, deckId: deckIds[0], deckIds });
   }
   return leaders;
 }
@@ -181,9 +194,9 @@ function fixtureClient({ flags }) {
   // fixture reference is a public test double (like the golden grant
   // references); the selected grant's reference is overridden by
   // AGENT_RUNNER_GRANT_REFERENCE on both sides when it is set.
-  const leaderGrants = configuredLeaders().map(({ name, deckId }) => structuredClone(createLeaderGrant(name, {
+  const leaderGrants = configuredLeaders().map(({ name, deckIds }) => structuredClone(createLeaderGrant(name, {
     reference: `grant-ref-leader-${name}-edit-1`,
-    deckId,
+    deckIds,
     issuedAt: FIXTURE_NOW,
     expiresAt: FIXTURE_NOW + 3_600_000,
     now,
