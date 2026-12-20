@@ -215,9 +215,27 @@ export function generateTailnetServerKeys() {
 function stableStringify(value) {
   if (value === undefined) return "undefined";
   if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "undefined";
-  if (Array.isArray(value)) return `[${value.map((entry) => stableStringify(entry)).join(",")}]`;
-  const keys = Object.keys(value).sort();
+  // JSON wire semantics: undefined-valued object properties are
+  // dropped and undefined array entries become null, so the
+  // transcript must canonicalize the same way or a genuine proof
+  // stops verifying after serialization (e.g. a terminal event
+  // completed without an exitCode).
+  if (Array.isArray(value)) {
+    return `[${value.map((entry) => (entry === undefined ? "null" : stableStringify(entry))).join(",")}]`;
+  }
+  const keys = Object.keys(value).filter((key) => value[key] !== undefined).sort();
   return `{${keys.map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(",")}}`;
+}
+
+/**
+ * The exact result representation that survives the wire, via a
+ * JSON round-trip (a top-level `undefined` result canonicalizes to
+ * `null`, matching the transcript). Signer and verifier both
+ * canonicalize through this before signing/verifying.
+ */
+function toWireSafeResult(result) {
+  if (result === undefined) return null;
+  return JSON.parse(JSON.stringify(result));
 }
 
 /**
@@ -365,11 +383,14 @@ export function createTailnetDispatcher({ dispatcher, tailnet, bind, serverId, a
       default:
         fail("forbidden", `tailnet node RPC fence: ${rpc} is refused`);
     }
+    // Sign (and return) the wire-safe canonicalization, so the
+    // proof verifies identically before and after JSON serialization.
+    const wireResult = toWireSafeResult(result);
     const transcript = serverProofTranscript({
-      serverId: config.serverId, rpc, nonce: request.nonce, ok: true, result,
+      serverId: config.serverId, rpc, nonce: request.nonce, ok: true, result: wireResult,
     });
     const proof = cryptoSign(null, Buffer.from(transcript, "utf8"), signingKey).toString("base64");
-    return { ok: true, serverId: config.serverId, result, proof };
+    return { ok: true, serverId: config.serverId, result: wireResult, proof };
   }
 
   return Object.freeze({
@@ -481,7 +502,8 @@ export function createTailnetNodeClient({
         proofValid = cryptoVerify(
           null,
           Buffer.from(serverProofTranscript({
-            serverId: response.serverId, rpc, nonce, ok: response.ok === true, result: response.result,
+            serverId: response.serverId, rpc, nonce, ok: response.ok === true,
+            result: toWireSafeResult(response.result),
           }), "utf8"),
           serverPublicKey,
           Buffer.from(response.proof, "base64"),

@@ -13,7 +13,9 @@
 //       without the remote flag fits nowhere remote.
 //   (3) lease renewal survives a reconnect (fresh client + pull
 //       node, same verified peer and credential) without a second
-//       claim of the running job.
+//       claim of the running job; a JSON-round-tripped transport
+//       (what a real socket does) keeps genuine server proofs
+//       verifying, including a completion without an exitCode.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -605,7 +607,7 @@ test("a healthy labelled Mac gets only matching opt-in work; default and host:vp
 test("lease renewal survives reconnect without a second claim", async () => {
   const { dispatcher: d, tick } = harness({ placement: true });
   try {
-    const { client, sendFor } = tailnetStack(d);
+    const { client, handler, sendFor } = tailnetStack(d);
     const macToken = await d.createEnrolmentToken({ nodeId: "node-mac-1", peerId: PEER_MAC });
     const pull1 = macPullNode(client, macToken.enrolmentToken);
     await pull1.enrol();
@@ -678,6 +680,28 @@ test("lease renewal survives reconnect without a second claim", async () => {
     assert.equal(firstAfter.status, "running");
     assert.equal(firstAfter.attemptId, claimed.attemptId);
     assert.equal(firstAfter.fencingToken, claimed.fencingToken);
+
+    // Over a JSON-round-tripped transport (what a real socket does),
+    // a genuine server proof still verifies when the result carries
+    // undefined-valued properties: completing without an exitCode
+    // yields a terminal event with payload.exitCode undefined in
+    // memory, dropped by JSON in transit. The completion is
+    // accepted, not discarded as wrong_server.
+    const jsonClient = createTailnetNodeClient({
+      send: async (request) => JSON.parse(JSON.stringify(
+        await handler.handle(JSON.parse(JSON.stringify(request)), { peerId: PEER_MAC }),
+      )),
+      peer: { peerId: PEER_MAC }, expectedServerId: SERVER_ID,
+      expectedServerPublicKey: SERVER_KEYS.publicKey,
+      workerMcpEndpoint: MCP_ENDPOINT, remoteOptIn: true, nodeId: "node-mac-1",
+    });
+    const completed = await jsonClient.complete({
+      nodeId: "node-mac-1", credential, jobId: second.jobId,
+      attemptId: second.attemptId, fencingToken: second.fencingToken, status: "completed",
+    });
+    assert.equal(completed.status, "completed");
+    assert.equal(completed.event.payload.exitCode, undefined);
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-mac-live-2" })).status, "completed");
   } finally {
     d.close();
   }
