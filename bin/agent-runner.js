@@ -21,6 +21,7 @@ import { createPullNode } from "../src/leases.js";
 import { createLocalWorker } from "../src/node.js";
 import { createLaunchAdapter } from "../src/adapters.js";
 import { createLinuxBudget, createLinuxUnitLauncher, createSpawnRunner } from "../src/linux-budget.js";
+import { createDarwinBudget, createDarwinLauncher, createMemoryPressureSampler } from "../src/darwin.js";
 
 const FIXTURE_NOW = 1_700_000_000_000;
 
@@ -226,7 +227,7 @@ async function runNodeCommand(rest, flags) {
         "node run-one requires --db <dispatcher file> (or --fixture for the in-memory smoke fixture)",
       );
     }
-    const nodeId = flags.node ?? "node-vps-1";
+    const nodeId = flags.node ?? (process.platform === "darwin" ? "node-mac-1" : "node-vps-1");
     const credential = flags.credential ?? process.env.AGENT_RUNNER_NODE_CREDENTIAL;
     if (!credential) {
       throw new CliError(
@@ -235,8 +236,21 @@ async function runNodeCommand(rest, flags) {
     }
     const dispatcher = createJobDispatcher({ path: flags.db });
     try {
-      const budget = createLinuxBudget();
-      const launcher = createLinuxUnitLauncher({ budget, runner: createSystemdRunner(flags["systemd-runner"] ?? null) });
+      // Darwin hosts use the soft watchdog budget/launcher (weighted
+      // admission, memory-pressure claim pause, 2s process-tree samples,
+      // caffeinate keep-awake lease); Linux hosts keep the transient
+      // systemd-unit launcher. The Darwin budget must carry the
+      // production `memory_pressure` sampler: without one,
+      // refreshPressure() is a no-op, cached pressure stays `normal`,
+      // heartbeats keep advertising capacity, and real claims are
+      // never paused under memory pressure.
+      const isDarwin = process.platform === "darwin";
+      const budget = isDarwin
+        ? createDarwinBudget({ pressureSampler: createMemoryPressureSampler() })
+        : createLinuxBudget();
+      const launcher = isDarwin
+        ? createDarwinLauncher({ budget })
+        : createLinuxUnitLauncher({ budget, runner: createSystemdRunner(flags["systemd-runner"] ?? null) });
       const pull = createPullNode({
         dispatcher,
         nodeId,
@@ -261,12 +275,45 @@ async function runNodeCommand(rest, flags) {
           : [],
         grantRef: (job) => job.grantRef ?? process.env.AGENT_RUNNER_GRANT_REFERENCE ?? undefined,
       });
+      // Keep the cached pressure sample fresh even while idle (no job
+      // running, watchdog stopped) so heartbeat snapshots — which read
+      // the cache synchronously — advertise zero capacity under
+      // pressure instead of a stale `normal`. Launch and watchdog
+      // ticks refresh on their own cadence as well.
+      let pressureTimer = null;
+      if (isDarwin) {
+        // Await the first sample and publish it (zero capacity under
+        // pressure) BEFORE claiming: the dispatcher admits against the
+        // last heartbeated capacity, so a fire-and-forget refresh
+        // would let a startup claim transition a queued job to running
+        // and only then hit the launcher's pressure refusal —
+        // completing it as a setup failure instead of leaving it
+        // queued. The local gate below stops the pull before the
+        // dispatcher transitions anything even if publishing fails.
+        await budget.refreshPressure();
+        pressureTimer = setInterval(() => { void budget.refreshPressure(); }, budget.config.watchdogIntervalMs);
+        pressureTimer.unref?.();
+      }
       worker.start();
       try {
+        if (isDarwin) {
+          try {
+            await worker.heartbeatNow();
+          } catch {
+            // Publishing failed; the local gate below still stops the
+            // pull before the dispatcher can transition a job, and a
+            // later heartbeat resumes advertising capacity.
+          }
+          if (budget.claimsPaused()) {
+            print({ status: null, reason: "memory pressure: claims paused until pressure returns to normal" });
+            return 1;
+          }
+        }
         const outcome = await worker.runNext();
         print(outcome ?? { status: null, reason: "no claimable work" });
         return outcome?.status === "completed" ? 0 : 1;
       } finally {
+        if (pressureTimer !== null) clearInterval(pressureTimer);
         worker.stop();
       }
     } finally {

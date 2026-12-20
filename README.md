@@ -23,6 +23,7 @@ requires SQLite).
 | `@not-so-fat/agent-runner/callback` | Terminal-callback hook invocation: opaque wake target + run id argv, exit-0 acknowledgement, exponential backoff. |
 | `@not-so-fat/agent-runner/leases` | Pull-node client: single-use enrol, identity-bound credential, outbound claim, 15s heartbeat snapshot, 60s fenced lease. |
 | `@not-so-fat/agent-runner/linux-budget` | Per-job and aggregate Linux worker budgets: reservation ledger, systemd slice/unit properties, fail-closed transient-unit launcher over an injected runner. |
+| `@not-so-fat/agent-runner/darwin` | Darwin (Mac) worker budgets: weighted admission ledger paused by memory pressure, a soft 2s process-tree watchdog over injected samples, and a refcounted caffeinate keep-awake lease. |
 | `@not-so-fat/agent-runner/placement` | Weighted placement: `capacity(client, account, weight, labels)`, account quota (manual caps until probes land), atomic reservation, leader/Dealer-slot preference, and Deck grant admission/renewal/revoke over an injected grant client. |
 | `@not-so-fat/agent-runner/fleet` | Fleet snapshot projection (healthy/drained nodes, running jobs, queue reasons, per-account quota counted once) and the deduplicated health-event log (`node_lost` / `login_expired` / `account_capped`) with cursor replay. |
 | `@not-so-fat/agent-runner/outbox` | Fenced node outbox: stage a run's result + transcript under the claim lease with recorded length/SHA-256, then atomically publish to the authorized VPS briefs destination through the dispatcher's pre-terminal hook before any success callback. |
@@ -316,6 +317,31 @@ unit — a failed preflight or launch releases the reservation and never falls
 back to a bare process. `handleOom(jobId)` frees only the affected job's
 reservation. See `test/linux-budget.test.mjs` for the captured-properties
 fixture.
+
+## Darwin (Mac) worker budgets
+
+macOS has no cgroup/systemd equivalent, so Darwin containment is soft.
+`createDarwinBudget` keeps the same weighted ledger shape (`light`/
+`standard`/`heavy` = 1/2/4 units, 8 units by default, one unit = 1 GiB of
+soft cap) and the same `capacitySnapshot()`/`runningJobIds()` heartbeat
+surface, but admission additionally pauses while memory pressure (sync
+sampler for checks, async `memory_pressure` sampler for the refresh loop)
+is not `normal`: `check()` refuses, `reserve()` throws, and the snapshot
+advertises zero fit until pressure returns to normal. Running jobs are
+left alone by pressure.
+
+`createDarwinLauncher` reserves, acquires a keep-awake lease, and spawns
+the command as a tracked child in its own process group. One shared
+`caffeinate -dimsu` handle (refcounted by `KeepAwakeLeaseManager`) exists
+only while leases are live and is released on completion, crash (the
+child's `done` settlement) or cancel/stop. `createDarwinWatchdog` samples
+process trees every 2s (`ps -axo pid=,ppid=,rss=` in production, injected
+samples in tests), aggregates each job tree's RSS with its child count,
+and terminates only a tree strictly over its per-weight soft cap — there
+is no per-process RSS hard limit. The handle mirrors the Linux wait-mode
+handle (`done`/`wait()`/`stop()`), so `LocalWorker` drives it unchanged;
+`node run-one` selects the Darwin backend automatically on macOS. See
+`test/darwin.test.mjs`.
 
 ## Weighted placement, account quota and Deck grants
 
@@ -672,6 +698,7 @@ node --test test/jobs.test.mjs      # durable fenced job queue checks
 node --test test/leases.test.mjs    # pull-node enrol/drain/lease-expiry checks
 node --test test/adapters.test.mjs  # launch-adapter snapshot / boundary checks
 node --test test/linux-budget.test.mjs  # Linux budget / transient-unit checks
+node --test test/darwin.test.mjs        # Darwin budget / watchdog / keep-awake checks
 node --test test/callback.test.mjs      # durable callbacks / owner transfer checks
 node --test test/placement.test.mjs     # weighted placement / quota / Deck-grant checks
 node --test test/node.test.mjs          # local pull worker claim→cleanup checks
