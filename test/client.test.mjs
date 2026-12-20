@@ -41,11 +41,12 @@ const {
 
 const clone = (value) => structuredClone(value);
 
-function runCli(args, { env = {} } = {}) {
+function runCli(args, { env = {}, input } = {}) {
   return spawnSync(process.execPath, [BIN, ...args], {
     cwd: root,
     encoding: "utf8",
     env: { ...process.env, ...env },
+    input,
     timeout: 10_000,
   });
 }
@@ -147,6 +148,17 @@ test("CLI and MCP submit the same fixture to one job; wait blocks without pollin
   assert.equal(mcpWait.result.structuredContent.status, "completed");
   assert.equal(mcpFx.jobCount, 1);
   mcpClient.close();
+
+  // The spawned `mcp` stdio server submits the same fixture to the same run.
+  const stdioRequest = `${JSON.stringify({
+    jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "submit_job", arguments: { job: clone(v.deckEditJob) } },
+  })}\n`;
+  const cliMcp = runCli(["mcp", "--fixture"], { input: stdioRequest });
+  assert.equal(cliMcp.status, 0, cliMcp.stderr);
+  const stdioResponse = JSON.parse(cliMcp.stdout.trim().split("\n")[0]);
+  assert.equal(stdioResponse.result.structuredContent.runId, submitted.runId);
+  assert.equal(stdioResponse.result.structuredContent.reason, "awaiting-capacity");
 
   // CLI: separate processes over the fixture transport print the same run.
   const cliSubmit = runCli(["submit", "--fixture"]);
