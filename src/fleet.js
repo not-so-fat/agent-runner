@@ -34,22 +34,39 @@ export const FLEET_NODE_HEALTH = Object.freeze(["healthy", "drained", "offline",
 
 const KNOWN_HEALTH_TYPES = new Set(FLEET_HEALTH_TYPES);
 const KNOWN_NODE_HEALTH = new Set(FLEET_NODE_HEALTH);
-const FORBIDDEN_KEYS = new Set([
-  "prompt", "wakeTarget", "reference", "authReference", "token", "secret",
-  "password", "credential", "credentials", "credentialHash", "fencingToken",
-  "authorization", "apiKey", "api_key",
+
+// Secret/prompt-bearing key aliases, matched on a normalized form (lowercase,
+// punctuation stripped) so `wake_target`, `WakeTarget`, `ownerPrompt` and
+// `grantReference` are caught alike. This denylist is defense in depth for
+// the extensible maps (node labels, queue-reason counts) that have no fixed
+// key set; every projected object itself is allowlist-validated below, so an
+// unrecognized field of any name is rejected there regardless of spelling.
+const FORBIDDEN_NORMALIZED = new Set([
+  "prompt", "waketarget", "reference", "authreference", "grantreference",
+  "token", "secret", "password", "credential", "credentials",
+  "credentialhash", "fencingtoken", "authorization", "apikey",
 ]);
+const FORBIDDEN_STEMS = [
+  "prompt", "secret", "password", "credential", "apikey", "authorization",
+  "token", "waketarget", "grantreference", "authreference", "fencingtoken",
+];
 
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const isNonEmptyString = (v) => typeof v === "string" && v.length > 0;
 const isFiniteNumber = (v) => typeof v === "number" && Number.isFinite(v);
+
+function isForbiddenKey(key) {
+  const normalized = String(key).toLowerCase().replace(/[^a-z0-9]/g, "");
+  return FORBIDDEN_NORMALIZED.has(normalized)
+    || FORBIDDEN_STEMS.some((stem) => normalized.includes(stem));
+}
 
 function collectForbiddenKeys(value, path, errors) {
   if (Array.isArray(value)) {
     value.forEach((child, i) => collectForbiddenKeys(child, `${path}[${i}]`, errors));
   } else if (isObject(value)) {
     for (const [key, child] of Object.entries(value)) {
-      if (FORBIDDEN_KEYS.has(key)) errors.push(`${path}.${key} must not appear in a fleet snapshot`);
+      if (isForbiddenKey(key)) errors.push(`${path}.${key} must not appear in a fleet snapshot`);
       collectForbiddenKeys(child, `${path}.${key}`, errors);
     }
   }
@@ -303,10 +320,119 @@ export function buildFleetSnapshot({
   };
 }
 
-/** Validate a fleet snapshot projection. Rejects secret/prompt-bearing keys. */
+// The exact projected shape `buildFleetSnapshot` emits. Validation is an
+// allowlist, not a denylist: any field outside these sets — under any
+// spelling, e.g. `grantReference`, `ownerPrompt` or `wake_target` — rejects
+// the snapshot, so a secret/prompt alias cannot cross the client/MCP
+// boundary merely because nobody enumerated it. The two extensible maps
+// (`nodes[].labels`, `queuedByReason`) have no fixed key set and are
+// validated separately: scalar label values, integer reason counts, and no
+// secret/prompt-alias keys (see `collectForbiddenKeys`).
+const SNAPSHOT_KEYS = new Set([
+  "contractVersion", "ts", "nodes", "runningJobs", "queuedJobs",
+  "queuedByReason", "accounts", "summary",
+]);
+const NODE_KEYS = new Set([
+  "nodeId", "health", "state", "draining", "stale", "kind", "labels",
+  "capabilities", "capacity", "os", "freeCpu", "freeRamMb", "freeSlots",
+  "load", "cliLogin", "cliAccount", "cliSignedIn", "enrolledAt",
+  "heartbeatAt", "runningJobIds",
+]);
+const CAPACITY_KEYS = new Set(["totalWeight", "availableWeight"]);
+const JOB_KEYS = new Set([
+  "jobId", "status", "nodeId", "clientId", "accountId", "weight", "reason",
+]);
+const ACCOUNT_KEYS = new Set([
+  "clientId", "accountId", "status", "capWeight", "usedWeight",
+  "remainingWeight", "runningJobCount", "queuedJobCount",
+]);
+const SUMMARY_KEYS = new Set([
+  "nodes", "healthy", "drained", "offline", "removed", "runningJobs",
+  "queuedJobs", "accounts", "cappedAccounts",
+]);
+
+const isStringOrNull = (v) => v === null || typeof v === "string";
+const isFiniteOrNull = (v) => v === null || isFiniteNumber(v);
+const isNonNegativeInteger = (v) => Number.isInteger(v) && v >= 0;
+const isScalar = (v) => v === null || typeof v === "string" || typeof v === "boolean" || isFiniteNumber(v);
+
+function rejectUnknownKeys(obj, allowed, path, errors) {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) errors.push(`${path}.${key} is not an allowed fleet snapshot field`);
+  }
+}
+
+function validateFleetNode(node, i, errors) {
+  const path = `nodes[${i}]`;
+  if (!isObject(node)) { errors.push(`${path} must be an object`); return; }
+  rejectUnknownKeys(node, NODE_KEYS, path, errors);
+  if (!isNonEmptyString(node.nodeId)) errors.push(`${path}.nodeId must be a non-empty string`);
+  if (!KNOWN_NODE_HEALTH.has(node.health)) errors.push(`${path}.health must be one of ${FLEET_NODE_HEALTH.join(", ")}`);
+  if ("state" in node && !isNonEmptyString(node.state)) errors.push(`${path}.state must be a non-empty string`);
+  for (const field of ["draining", "stale", "cliSignedIn"]) {
+    if (field in node && typeof node[field] !== "boolean") errors.push(`${path}.${field} must be a boolean`);
+  }
+  for (const field of ["kind", "os", "cliLogin", "cliAccount"]) {
+    if (field in node && !isStringOrNull(node[field])) errors.push(`${path}.${field} must be a string or null`);
+  }
+  for (const field of ["freeCpu", "freeRamMb", "load", "enrolledAt", "heartbeatAt"]) {
+    if (field in node && !isFiniteOrNull(node[field])) errors.push(`${path}.${field} must be a finite number or null`);
+  }
+  if ("freeSlots" in node && !(node.freeSlots === null || Number.isInteger(node.freeSlots))) {
+    errors.push(`${path}.freeSlots must be an integer or null`);
+  }
+  if ("labels" in node) {
+    if (!isObject(node.labels)) {
+      errors.push(`${path}.labels must be an object`);
+    } else if (Object.values(node.labels).some((v) => !isScalar(v))) {
+      errors.push(`${path}.labels values must be scalars`);
+    }
+  }
+  if ("capabilities" in node
+    && (!Array.isArray(node.capabilities) || node.capabilities.some((c) => typeof c !== "string"))) {
+    errors.push(`${path}.capabilities must be an array of strings`);
+  }
+  if ("capacity" in node && node.capacity !== null) {
+    if (!isObject(node.capacity)) {
+      errors.push(`${path}.capacity must be an object or null`);
+    } else {
+      rejectUnknownKeys(node.capacity, CAPACITY_KEYS, `${path}.capacity`, errors);
+      if ("totalWeight" in node.capacity && !isFiniteNumber(node.capacity.totalWeight)) {
+        errors.push(`${path}.capacity.totalWeight must be a finite number`);
+      }
+      if ("availableWeight" in node.capacity && !isFiniteOrNull(node.capacity.availableWeight)) {
+        errors.push(`${path}.capacity.availableWeight must be a finite number or null`);
+      }
+    }
+  }
+  if ("runningJobIds" in node
+    && (!Array.isArray(node.runningJobIds) || node.runningJobIds.some((id) => !isNonEmptyString(id)))) {
+    errors.push(`${path}.runningJobIds must be an array of non-empty strings`);
+  }
+}
+
+function validateFleetJob(job, path, errors) {
+  if (!isObject(job)) { errors.push(`${path} must be an object`); return; }
+  rejectUnknownKeys(job, JOB_KEYS, path, errors);
+  if (!isNonEmptyString(job.jobId)) errors.push(`${path}.jobId must be a non-empty string`);
+  if ("status" in job && !isNonEmptyString(job.status)) errors.push(`${path}.status must be a non-empty string`);
+  for (const field of ["nodeId", "clientId", "accountId", "reason"]) {
+    if (field in job && !isStringOrNull(job[field])) errors.push(`${path}.${field} must be a string or null`);
+  }
+  if ("weight" in job && !(isFiniteNumber(job.weight) && job.weight > 0)) {
+    errors.push(`${path}.weight must be a positive finite number`);
+  }
+}
+
+/**
+ * Validate a fleet snapshot projection against the allowed projected shape
+ * above. Unknown fields — including every secret/prompt alias spelling —
+ * are rejected, as are wrongly typed known fields.
+ */
 export function validateFleetSnapshot(snapshot) {
   const errors = [];
   if (!isObject(snapshot)) return { ok: false, errors: ["fleet snapshot must be an object"] };
+  rejectUnknownKeys(snapshot, SNAPSHOT_KEYS, "snapshot", errors);
   if (!isSupportedContractVersion(snapshot.contractVersion)) {
     errors.push("contractVersion must be a supported major 1 version");
   }
@@ -315,22 +441,64 @@ export function validateFleetSnapshot(snapshot) {
     if (!Array.isArray(snapshot[field])) errors.push(`${field} must be an array`);
   }
   if (Array.isArray(snapshot.nodes)) {
-    snapshot.nodes.forEach((node, i) => {
-      if (!isObject(node)) { errors.push(`nodes[${i}] must be an object`); return; }
-      if (!isNonEmptyString(node.nodeId)) errors.push(`nodes[${i}].nodeId must be a non-empty string`);
-      if (!KNOWN_NODE_HEALTH.has(node.health)) errors.push(`nodes[${i}].health must be one of ${FLEET_NODE_HEALTH.join(", ")}`);
-    });
+    snapshot.nodes.forEach((node, i) => validateFleetNode(node, i, errors));
+  }
+  if (Array.isArray(snapshot.runningJobs)) {
+    snapshot.runningJobs.forEach((job, i) => validateFleetJob(job, `runningJobs[${i}]`, errors));
+  }
+  if (Array.isArray(snapshot.queuedJobs)) {
+    snapshot.queuedJobs.forEach((job, i) => validateFleetJob(job, `queuedJobs[${i}]`, errors));
+  }
+  if ("queuedByReason" in snapshot) {
+    if (!isObject(snapshot.queuedByReason)) {
+      errors.push("queuedByReason must be an object");
+    } else if (Object.entries(snapshot.queuedByReason)
+      .some(([reason, count]) => reason.length === 0 || !isNonNegativeInteger(count))) {
+      errors.push("queuedByReason values must be non-negative integers");
+    }
   }
   if (Array.isArray(snapshot.accounts)) {
     snapshot.accounts.forEach((account, i) => {
-      if (!isObject(account)) { errors.push(`accounts[${i}] must be an object`); return; }
+      const path = `accounts[${i}]`;
+      if (!isObject(account)) { errors.push(`${path} must be an object`); return; }
+      rejectUnknownKeys(account, ACCOUNT_KEYS, path, errors);
       if (!isNonEmptyString(account.clientId) && !isNonEmptyString(account.accountId)) {
-        errors.push(`accounts[${i}] must carry a clientId and/or accountId`);
+        errors.push(`${path} must carry a clientId and/or accountId`);
       }
       if (!["active", "capped", "unknown"].includes(account.status)) {
-        errors.push(`accounts[${i}].status must be active, capped or unknown`);
+        errors.push(`${path}.status must be active, capped or unknown`);
+      }
+      for (const field of ["clientId", "accountId"]) {
+        if (field in account && !isStringOrNull(account[field])) {
+          errors.push(`${path}.${field} must be a string or null`);
+        }
+      }
+      for (const field of ["capWeight", "remainingWeight"]) {
+        if (field in account && !(account[field] === null || (isFiniteNumber(account[field]) && account[field] >= 0))) {
+          errors.push(`${path}.${field} must be a non-negative finite number or null`);
+        }
+      }
+      if ("usedWeight" in account && !(isFiniteNumber(account.usedWeight) && account.usedWeight >= 0)) {
+        errors.push(`${path}.usedWeight must be a non-negative finite number`);
+      }
+      for (const field of ["runningJobCount", "queuedJobCount"]) {
+        if (field in account && !isNonNegativeInteger(account[field])) {
+          errors.push(`${path}.${field} must be a non-negative integer`);
+        }
       }
     });
+  }
+  if ("summary" in snapshot) {
+    if (!isObject(snapshot.summary)) {
+      errors.push("summary must be an object");
+    } else {
+      rejectUnknownKeys(snapshot.summary, SUMMARY_KEYS, "summary", errors);
+      for (const field of SUMMARY_KEYS) {
+        if (field in snapshot.summary && !isNonNegativeInteger(snapshot.summary[field])) {
+          errors.push(`summary.${field} must be a non-negative integer`);
+        }
+      }
+    }
   }
   collectForbiddenKeys(snapshot, "snapshot", errors);
   return errors.length > 0 ? { ok: false, errors } : { ok: true, errors: [] };
@@ -456,10 +624,16 @@ export function fleetIncidentConditions(snapshot, previouslySignedIn = {}) {
   return { conditions, signedInByNode };
 }
 
-/** Validate one fleet health event. */
+const HEALTH_EVENT_KEYS = new Set([
+  "contractVersion", "eventId", "seq", "ts", "type", "reason",
+  "nodeId", "clientId", "accountId",
+]);
+
+/** Validate one fleet health event against its allowed projected shape. */
 export function validateFleetHealthEvent(event) {
   const errors = [];
   if (!isObject(event)) return { ok: false, errors: ["fleet health event must be an object"] };
+  rejectUnknownKeys(event, HEALTH_EVENT_KEYS, "event", errors);
   if (!isSupportedContractVersion(event.contractVersion)) {
     errors.push("contractVersion must be a supported major 1 version");
   }
@@ -476,6 +650,11 @@ export function validateFleetHealthEvent(event) {
   if (event.type === "account_capped") {
     if (!isNonEmptyString(event.clientId) && !isNonEmptyString(event.accountId)) {
       errors.push("account_capped must carry a clientId and/or accountId");
+    }
+  }
+  for (const field of ["nodeId", "clientId", "accountId"]) {
+    if (field in event && !isNonEmptyString(event[field])) {
+      errors.push(`${field} must be a non-empty string when present`);
     }
   }
   collectForbiddenKeys(event, "event", errors);

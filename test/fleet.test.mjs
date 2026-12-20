@@ -25,6 +25,7 @@ import {
   buildFleetSnapshot,
   encodeFleetCursor,
   parseFleetCursor,
+  validateFleetHealthEvent,
   validateFleetSnapshot,
 } from "../src/fleet.js";
 import { createFleetFixtureSnapshot } from "../src/fixture.js";
@@ -338,6 +339,38 @@ test("client, MCP and fleet --json over the fixture return the same snapshot and
   assert.equal(api.createFleetFixtureSnapshot, createFleetFixtureSnapshot);
   const expected = createFleetFixtureSnapshot({ now });
   assert.deepEqual(validateFleetSnapshot(expected), { ok: true, errors: [] });
+  // Boundary: validation is an allowlist over each projected object, so a
+  // secret/prompt alias under any spelling — or any other unrecognized
+  // field, or a wrongly typed known field — rejects the snapshot instead
+  // of reaching client/MCP callers.
+  const augmented = [
+    (s) => { s.nodes[0].grantReference = "GRANT-SECRET"; },
+    (s) => { s.runningJobs[0].ownerPrompt = "PROMPT-SECRET"; },
+    (s) => { s.nodes[0].wake_target = "WAKE-SECRET"; },
+    (s) => { s.queuedJobs[0].Prompt = "PROMPT-SECRET"; },
+    (s) => { s.nodes[0].capacity.secret = "SECRET"; },
+    (s) => { s.accounts[0].apiSecretValue = "SECRET"; },
+    (s) => { s.summary.extra = 1; },
+    (s) => { s.extraTopLevel = true; },
+    (s) => { s.nodes[0].labels.ownerPrompt = "PROMPT-SECRET"; },
+    (s) => { s.nodes[0].labels = { nested: { prompt: "PROMPT-SECRET" } }; },
+    (s) => { s.queuedByReason["awaiting-capacity"] = "two"; },
+    (s) => { s.nodes[0].freeCpu = "lots"; },
+    (s) => { delete s.runningJobs[0].jobId; },
+  ];
+  for (const mutate of augmented) {
+    const variant = clone(expected);
+    mutate(variant);
+    assert.equal(validateFleetSnapshot(variant).ok, false);
+  }
+  // The same allowlist guards health events crossing the client boundary.
+  const healthEvent = {
+    contractVersion: "1.0.0", eventId: "evt-1", seq: 1, ts: NOW,
+    type: "node_lost", nodeId: "node-dealer-1", reason: "node heartbeat expired",
+  };
+  assert.deepEqual(validateFleetHealthEvent(healthEvent), { ok: true, errors: [] });
+  assert.equal(validateFleetHealthEvent({ ...healthEvent, ownerPrompt: "PROMPT-SECRET" }).ok, false);
+  assert.equal(validateFleetHealthEvent({ ...healthEvent, wake_target: "WAKE-SECRET" }).ok, false);
   assert.deepEqual(expected.nodes.map((n) => [n.nodeId, n.health]), [
     ["node-dealer-1", "healthy"],
     ["node-vps-2", "drained"],
@@ -356,6 +389,13 @@ test("client, MCP and fleet --json over the fixture return the same snapshot and
   });
   const snapshot = await client.fleet();
   assert.deepEqual(snapshot, expected);
+  // The fixture transport refuses to publish an augmented snapshot, so the
+  // client/MCP boundary never sees the secret-bearing variant either.
+  const leaked = clone(expected);
+  leaked.nodes[0].grantReference = "GRANT-SECRET";
+  leaked.runningJobs[0].ownerPrompt = "PROMPT-SECRET";
+  leaked.nodes[0].wake_target = "WAKE-SECRET";
+  assert.throws(() => fx.setFleetSnapshot(leaked), TypeError);
   const serialized = JSON.stringify(snapshot);
   for (const secret of [
     api.GOLDEN_VECTORS.deckEditJob.prompt,
