@@ -500,26 +500,45 @@ export function createGrant(fields, { now = Date.now } = {}) {
   return deepFreeze(grant);
 }
 
-/** Renew a grant to a later expiry. Returns a new grant; input is untouched. */
+/**
+ * Renew a grant to a later expiry. Returns a new grant; input is untouched.
+ * Throws TypeError when the grant is malformed, revoked, or the new expiry
+ * is not in the future and after the current one. The result is re-checked
+ * against the grant shape before it is returned.
+ */
 export function renewGrant(grant, { expiresAt, now = Date.now } = {}) {
-  const errors = [];
-  if (grant?.status === "revoked") errors.push("cannot renew a revoked grant");
+  const errors = [...validateGrantShape(grant).errors];
+  if (isObject(grant) && grant.status === "revoked") errors.push("cannot renew a revoked grant");
   if (!isFiniteNumber(expiresAt)) errors.push("expiresAt must be a finite number");
   else if (expiresAt <= now()) errors.push("expiresAt must be in the future");
   else if (isFiniteNumber(grant?.expiresAt) && expiresAt <= grant.expiresAt) {
     errors.push("expiresAt must be after the current expiresAt");
   }
   if (errors.length > 0) throw fail(errors.map((e) => `invalid grant renewal: ${e}`));
-  return deepFreeze({ ...structuredClone(grant), expiresAt, status: "active", revokedAt: null });
+  const renewed = { ...structuredClone(grant), expiresAt, status: "active", revokedAt: null };
+  const check = validateGrantShape(renewed);
+  if (!check.ok) throw fail(check.errors.map((e) => `invalid grant renewal: ${e}`));
+  return deepFreeze(renewed);
 }
 
-/** Revoke a grant. Returns a new frozen grant; input is untouched. */
+/**
+ * Revoke a grant. Returns a new frozen grant; input is untouched. Throws
+ * TypeError when the grant is malformed or already revoked. The result is
+ * re-checked against the grant shape before it is returned.
+ */
 export function revokeGrant(grant, { reason, now = Date.now } = {}) {
-  if (!isObject(grant)) throw new TypeError("invalid grant revocation: grant must be an object");
+  const errors = [...validateGrantShape(grant).errors];
+  if (isObject(grant) && grant.status === "revoked") errors.push("cannot revoke a revoked grant");
+  if (reason !== undefined && !isNonEmptyString(reason)) {
+    errors.push("reason must be a non-empty string when present");
+  }
+  if (errors.length > 0) throw fail(errors.map((e) => `invalid grant revocation: ${e}`));
   const revoked = structuredClone(grant);
   revoked.status = "revoked";
   revoked.revokedAt = now();
   if (reason !== undefined) revoked.revokeReason = reason;
+  const check = validateGrantShape(revoked);
+  if (!check.ok) throw fail(check.errors.map((e) => `invalid grant revocation: ${e}`));
   return deepFreeze(revoked);
 }
 
@@ -991,17 +1010,81 @@ function attemptCommon(attempt, errors) {
   }
 }
 
-export function validateAttemptSubmit(attempt) {
+// A lease may be supplied either directly or as an options bag
+// `{ lease, now }`; both forms bind the attempt to the current fence.
+function leaseFromArg(arg) {
+  if (arg === undefined) return { lease: undefined, now: undefined };
+  if (
+    isObject(arg) &&
+    !("leaseId" in arg) &&
+    !("fencingToken" in arg) &&
+    !("contractVersion" in arg)
+  ) {
+    return { lease: arg.lease, now: arg.now };
+  }
+  return { lease: arg, now: undefined };
+}
+
+function checkAttemptAgainstLease(attempt, lease, errors, { now = Date.now } = {}) {
+  if (lease === undefined) return;
+  errors.push(...validateLeaseFence(lease, { now }).errors.map((e) => `lease: ${e}`));
+  if (!isObject(lease)) return;
+  for (const field of ["leaseId", "jobId", "nodeId"]) {
+    if (attempt[field] !== lease[field]) {
+      errors.push(
+        `attempt ${field} ${JSON.stringify(attempt[field] ?? null)} does not match lease ${field} ${JSON.stringify(lease[field] ?? null)}`,
+      );
+    }
+  }
+  if (
+    isPositiveInt(attempt.fencingToken) &&
+    isPositiveInt(lease.fencingToken) &&
+    attempt.fencingToken !== lease.fencingToken
+  ) {
+    errors.push(
+      attempt.fencingToken < lease.fencingToken
+        ? `stale fencing token ${attempt.fencingToken}; current fence is ${lease.fencingToken}`
+        : `fencing token ${attempt.fencingToken} does not match lease fence ${lease.fencingToken}`,
+    );
+  }
+}
+
+/**
+ * Validate an attempt submit. When a current lease is supplied — directly
+ * or as `{ lease, now }` — the attempt's leaseId, jobId, nodeId and
+ * fencingToken must match it exactly, so a stale fence fails validation.
+ */
+export function validateAttemptSubmit(attempt, leaseOrOptions) {
+  const { lease, now } = leaseFromArg(leaseOrOptions);
   if (!isObject(attempt)) return result(["attempt submit must be an object"]);
   const errors = [];
   checkContractVersion(attempt, errors);
   collectSecretKeys(attempt, "attemptSubmit", errors);
   attemptCommon(attempt, errors);
   if (!isFiniteNumber(attempt.submittedAt)) errors.push("submittedAt must be a finite number");
+  checkAttemptAgainstLease(attempt, lease, errors, { now: now ?? Date.now });
   return result(errors);
 }
 
-export function validateAttemptCompletion(completion, submit) {
+/**
+ * Validate an attempt completion. When `submit` is supplied the completion
+ * must match it field for field; when a current lease is supplied —
+ * directly or as `{ lease, now }` — the completion (and the submit, when
+ * present) must match the lease fence exactly, so a matching pair carrying
+ * an arbitrary stale leaseId/fencingToken still fails.
+ */
+export function validateAttemptCompletion(completion, submit, leaseOrOptions) {
+  // Allow (completion, { lease, now }) when no submit is supplied.
+  if (
+    leaseOrOptions === undefined &&
+    isObject(submit) &&
+    !("attemptId" in submit) &&
+    ("lease" in submit || "now" in submit)
+  ) {
+    leaseOrOptions = submit;
+    submit = undefined;
+  }
+  const { lease, now } = leaseFromArg(leaseOrOptions);
   if (!isObject(completion)) return result(["attempt completion must be an object"]);
   const errors = [];
   checkContractVersion(completion, errors);
@@ -1020,8 +1103,11 @@ export function validateAttemptCompletion(completion, submit) {
   if (!isFiniteNumber(completion.completedAt)) {
     errors.push("completedAt must be a finite number");
   }
+  checkAttemptAgainstLease(completion, lease, errors, { now: now ?? Date.now });
   if (submit !== undefined) {
-    errors.push(...validateAttemptSubmit(submit).errors.map((e) => `submit: ${e}`));
+    errors.push(
+      ...validateAttemptSubmit(submit, { lease, now: now ?? Date.now }).errors.map((e) => `submit: ${e}`),
+    );
     if (isObject(submit)) {
       for (const field of ["attemptId", "jobId", "nodeId", "leaseId", "fencingToken"]) {
         if (completion[field] !== submit[field]) {
@@ -1033,41 +1119,51 @@ export function validateAttemptCompletion(completion, submit) {
   return result(errors);
 }
 
-/** Build a validated, frozen attempt submit. */
-export function createAttemptSubmit(fields, { now = Date.now } = {}) {
+/**
+ * Build a validated, frozen attempt submit. Pass `lease` (with `now`) to
+ * also bind the submit to the current lease fence.
+ */
+export function createAttemptSubmit(fields, { now = Date.now, lease } = {}) {
   const attempt = structuredClone(fields ?? {});
   attempt.contractVersion = CONTRACT_VERSION;
   attempt.submittedAt = attempt.submittedAt ?? now();
-  const check = validateAttemptSubmit(attempt);
+  const check = validateAttemptSubmit(attempt, { lease, now });
   if (!check.ok) throw fail(check.errors.map((e) => `invalid attempt submit: ${e}`));
   return deepFreeze(attempt);
 }
 
-/** Wrap an attempt submit in an `attempt.submit` message. */
+/**
+ * Wrap an attempt submit in an `attempt.submit` message. Pass `options.lease`
+ * to also enforce the current lease fence binding.
+ */
 export function createAttemptSubmitMessage(attempt, options = {}) {
-  const check = validateAttemptSubmit(attempt);
+  const check = validateAttemptSubmit(attempt, { lease: options.lease, now: options.now });
   if (!check.ok) throw fail(check.errors.map((e) => `invalid attempt submit: ${e}`));
   return wrapMessage(MESSAGE_TYPES.ATTEMPT_SUBMIT, attempt, options);
 }
 
-/** Build a validated, frozen attempt completion, bound to its submit. */
-export function createAttemptCompletion(fields, submit, { now = Date.now } = {}) {
+/**
+ * Build a validated, frozen attempt completion, bound to its submit. Pass
+ * `lease` (with `now`) to also bind it to the current lease fence.
+ */
+export function createAttemptCompletion(fields, submit, { now = Date.now, lease } = {}) {
   const completion = structuredClone(fields ?? {});
   completion.contractVersion = CONTRACT_VERSION;
   completion.completedAt = completion.completedAt ?? now();
   completion.artifactRefs = completion.artifactRefs ?? [];
-  const check = validateAttemptCompletion(completion, submit);
+  const check = validateAttemptCompletion(completion, submit, { lease, now });
   if (!check.ok) throw fail(check.errors.map((e) => `invalid attempt completion: ${e}`));
   return deepFreeze(completion);
 }
 
 /**
  * Wrap an attempt completion in an `attempt.complete` message. Pass the
- * matching submit as `options.submit` to also enforce the submit binding.
+ * matching submit as `options.submit` to also enforce the submit binding,
+ * and `options.lease` to enforce the current lease fence binding.
  */
 export function createAttemptCompletionMessage(completion, options = {}) {
-  const { submit, ...stampOptions } = options;
-  const check = validateAttemptCompletion(completion, submit);
+  const { submit, lease, ...stampOptions } = options;
+  const check = validateAttemptCompletion(completion, submit, { lease, now: options.now });
   if (!check.ok) throw fail(check.errors.map((e) => `invalid attempt completion: ${e}`));
   return wrapMessage(MESSAGE_TYPES.ATTEMPT_COMPLETE, completion, stampOptions);
 }

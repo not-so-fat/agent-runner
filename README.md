@@ -51,7 +51,10 @@ accepted, any other major fails validation):
   cursor encoding and replay (`createCursor`, `replayEvents`). Statuses are
   `queued` (reason required), `running`, `completed`, `failed`, `canceled`
   and `lost`.
-- **Attempts** — Dealer attempt submit/completion bound to the lease fence.
+- **Attempts** — Dealer attempt submit/completion. When a current lease is
+  supplied (`{ lease, now }`), `leaseId`, `jobId`, `nodeId` and
+  `fencingToken` are cross-checked against the lease fence; stale fences
+  fail.
 
 Golden Deck (readonly/edit) and Dealer (submit/completion, enrol, heartbeat,
 claim, sequenced events) vectors ship as `GOLDEN_VECTORS` from the protocol

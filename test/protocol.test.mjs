@@ -5,8 +5,8 @@
 // golden vectors round-trip through the public exports, (2) lifecycle
 // fixtures cover queued (with reason), running, completed, failed, canceled
 // and lost, with sequenced cursor replay, (3) boundary validation rejects
-// unknown contract major, absent scope, stale event shape and secret-bearing
-// payloads.
+// unknown contract major, absent scope, stale event shape, stale lease
+// fences, malformed grant transitions and secret-bearing payloads.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -40,6 +40,8 @@ const {
   createEnrolMessage,
   createHeartbeatMessage,
   createClaimMessage,
+  createAttemptSubmit,
+  createAttemptCompletion,
   createAttemptSubmitMessage,
   createAttemptCompletionMessage,
   createGrantIssueMessage,
@@ -117,16 +119,22 @@ test("Deck readonly/edit and Dealer attempt vectors round-trip through public ex
   assert.equal(createClaimMessage(roundTrip(v.claim), { now }).type, "node.claim");
 
   // Dealer attempt submit -> completion, bound by the same lease fence.
-  assert.deepEqual(validateAttemptSubmit(roundTrip(v.dealerAttemptSubmit)), { ok: true, errors: [] });
-  assert.deepEqual(
-    validateAttemptCompletion(roundTrip(v.dealerAttemptCompletion), roundTrip(v.dealerAttemptSubmit)),
-    { ok: true, errors: [] },
-  );
-  const mismatched = { ...roundTrip(v.dealerAttemptCompletion), fencingToken: 99 };
-  assert.equal(validateAttemptCompletion(mismatched, roundTrip(v.dealerAttemptSubmit)).ok, false);
-  assert.equal(createAttemptSubmitMessage(roundTrip(v.dealerAttemptSubmit), { now }).type, "attempt.submit");
+  const lease = roundTrip(v.leaseFence);
+  const submit = roundTrip(v.dealerAttemptSubmit);
+  const completion = roundTrip(v.dealerAttemptCompletion);
+  assert.deepEqual(validateAttemptSubmit(submit), { ok: true, errors: [] });
+  assert.deepEqual(validateAttemptSubmit(submit, { lease, now }), { ok: true, errors: [] });
+  assert.match(validateAttemptSubmit(submit, lease).errors.join("; "), /expired/, "positional lease form is checked");
+  assert.deepEqual(validateAttemptCompletion(completion, submit), { ok: true, errors: [] });
+  assert.deepEqual(validateAttemptCompletion(completion, submit, { lease, now }), { ok: true, errors: [] });
+  assert.deepEqual(validateAttemptCompletion(completion, undefined, { lease, now }), { ok: true, errors: [] });
+  const mismatched = { ...completion, fencingToken: 99 };
+  assert.equal(validateAttemptCompletion(mismatched, submit).ok, false);
+  assert.equal(createAttemptSubmit(roundTrip(submit), { lease, now }).attemptId, submit.attemptId);
+  assert.equal(createAttemptCompletion(roundTrip(completion), submit, { lease, now }).attemptId, completion.attemptId);
+  assert.equal(createAttemptSubmitMessage(submit, { lease, now }).type, "attempt.submit");
   assert.equal(
-    createAttemptCompletionMessage(roundTrip(v.dealerAttemptCompletion), { now }).type,
+    createAttemptCompletionMessage(completion, { submit: roundTrip(submit), lease, now }).type,
     "attempt.complete",
   );
 
@@ -136,10 +144,12 @@ test("Deck readonly/edit and Dealer attempt vectors round-trip through public ex
   assert.equal(createGrantIssueMessage(roundTrip(v.deckEditGrant), { now }).type, "grant.issue");
   const renewed = renewGrant(roundTrip(v.deckEditGrant), { expiresAt: NOW + 7_200_000, now });
   assert.equal(renewed.expiresAt, NOW + 7_200_000);
+  assert.deepEqual(validateGrantShape(renewed), { ok: true, errors: [] });
   assert.equal(validateGrant(renewed, { now }).ok, true);
   assert.equal(createGrantRenewMessage(renewed, { now }).type, "grant.renew");
   const revoked = revokeGrant(roundTrip(v.deckEditGrant), { reason: "rotated", now });
   assert.equal(revoked.status, "revoked");
+  assert.deepEqual(validateGrantShape(revoked), { ok: true, errors: [] });
   assert.equal(validateGrant(revoked, { now }).ok, false);
   assert.equal(createGrantRevokeMessage(revoked, { now }).type, "grant.revoke");
 });
@@ -249,6 +259,40 @@ test("boundaries reject unknown major, absent scope, stale event shape and secre
   assert.equal(createGrantRevokeMessage(revokedGrant, { now }).type, "grant.revoke");
   assert.throws(() => createGrantRevokeMessage(roundTrip(v.deckEditGrant), { now }), /invalid grant/);
 
+  // Grant transition builders (renewGrant/revokeGrant) reject malformed
+  // inputs instead of returning incomplete grants: missing fields, unknown
+  // scopes, non-objects and already-revoked grants all throw, and valid
+  // transitions return grants that pass validateGrantShape.
+  assert.throws(
+    () => renewGrant({ expiresAt: NOW + 7_200_000 }, { expiresAt: NOW + 7_200_000, now }),
+    /invalid grant renewal/,
+  );
+  assert.throws(() => revokeGrant({}, { now }), /invalid grant revocation/);
+  assert.throws(() => revokeGrant(null, { now }), /invalid grant revocation/);
+  assert.throws(() => renewGrant(null, { expiresAt: NOW + 7_200_000, now }), /invalid grant renewal/);
+  for (const field of ["id", "subject", "scopes", "reference", "issuedAt", "expiresAt", "status", "revokedAt"]) {
+    const incomplete = roundTrip(v.deckEditGrant);
+    delete incomplete[field];
+    assert.throws(
+      () => renewGrant(incomplete, { expiresAt: NOW + 7_200_000, now }),
+      /invalid grant renewal/,
+      `renew missing ${field}`,
+    );
+    assert.throws(() => revokeGrant(incomplete, { now }), /invalid grant revocation/, `revoke missing ${field}`);
+  }
+  assert.throws(() => renewGrant(unknownScopeGrant, { expiresAt: NOW + 7_200_000, now }), /unknown scope/);
+  assert.throws(() => revokeGrant(unknownScopeGrant, { now }), /unknown scope/);
+  assert.throws(
+    () => renewGrant(revokedGrant, { expiresAt: NOW + 7_200_000, now }),
+    /cannot renew a revoked grant/,
+  );
+  assert.throws(() => revokeGrant(revokedGrant, { now }), /cannot revoke a revoked grant/);
+  assert.deepEqual(
+    validateGrantShape(renewGrant(roundTrip(v.deckEditGrant), { expiresAt: NOW + 7_200_000, now })),
+    { ok: true, errors: [] },
+  );
+  assert.deepEqual(validateGrantShape(revokeGrant(roundTrip(v.deckEditGrant), { now })), { ok: true, errors: [] });
+
   // Stale event shapes fail: missing seq/fencing token, pre-v1 bare status, bad terminal status.
   const stale = roundTrip(v.events[2]);
   delete stale.seq;
@@ -259,6 +303,59 @@ test("boundaries reject unknown major, absent scope, stale event shape and secre
   badTerminal.payload = { ...badTerminal.payload, status: "done" };
   assert.equal(validateEvent(badTerminal).ok, false);
   assert.throws(() => assertLeaseFenceCurrent(roundTrip(v.leaseFence), 6, { now }), /stale/);
+
+  // Dealer attempts are bound to the current lease fence: a stale
+  // fencingToken, or any leaseId/jobId/nodeId mismatch against the current
+  // lease, fails validation even when submit and completion match each
+  // other, and the builders throw instead of publishing the stale pair.
+  const currentLease = roundTrip(v.leaseFence);
+  const attemptSubmit = roundTrip(v.dealerAttemptSubmit);
+  const attemptCompletion = roundTrip(v.dealerAttemptCompletion);
+  const staleSubmit = { ...attemptSubmit, leaseId: "lease-stale", fencingToken: 6 };
+  const staleCompletion = { ...attemptCompletion, leaseId: "lease-stale", fencingToken: 6 };
+  assert.equal(
+    validateAttemptCompletion(staleCompletion, staleSubmit).ok,
+    true,
+    "matching pair alone is shape-valid without a lease check",
+  );
+  const stalePair = validateAttemptCompletion(staleCompletion, staleSubmit, { lease: currentLease, now });
+  assert.equal(stalePair.ok, false);
+  assert.match(stalePair.errors.join("; "), /stale fencing token 6/);
+  assert.match(
+    validateAttemptSubmit(staleSubmit, { lease: currentLease, now }).errors.join("; "),
+    /stale fencing token 6/,
+  );
+  assert.equal(validateAttemptSubmit({ ...attemptSubmit, fencingToken: 8 }, { lease: currentLease, now }).ok, false);
+  assert.equal(
+    validateAttemptSubmit({ ...attemptSubmit, leaseId: "lease-other" }, { lease: currentLease, now }).ok,
+    false,
+  );
+  assert.equal(
+    validateAttemptSubmit({ ...attemptSubmit, jobId: "job-other" }, { lease: currentLease, now }).ok,
+    false,
+  );
+  assert.equal(
+    validateAttemptSubmit({ ...attemptSubmit, nodeId: "node-other" }, { lease: currentLease, now }).ok,
+    false,
+  );
+  assert.equal(
+    validateAttemptSubmit(attemptSubmit, { lease: currentLease, now: () => NOW + 999_000_000 }).ok,
+    false,
+    "expired lease fails",
+  );
+  assert.throws(() => createAttemptSubmit(staleSubmit, { lease: currentLease, now }), /invalid attempt submit/);
+  assert.throws(
+    () => createAttemptSubmitMessage(staleSubmit, { lease: currentLease, now }),
+    /invalid attempt submit/,
+  );
+  assert.throws(
+    () => createAttemptCompletion(staleCompletion, staleSubmit, { lease: currentLease, now }),
+    /invalid attempt completion/,
+  );
+  assert.throws(
+    () => createAttemptCompletionMessage(staleCompletion, { submit: staleSubmit, lease: currentLease, now }),
+    /invalid attempt completion/,
+  );
 
   // No reusable secrets: forbidden keys fail validation and appear nowhere in the fixtures.
   const secretJob = roundTrip(v.deckEditJob);
