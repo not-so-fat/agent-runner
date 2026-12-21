@@ -11,7 +11,10 @@
 // is held back from non-Dealer work — per node: only a waiting Dealer
 // job that actually fits that node holds its last slot there. Account
 // caps are manual inputs (a
-// static map or a provider function) until live probes land; a missing or
+// static map or a provider function) or live readings from the
+// centralized quota registry (src/quota.js, whose synchronous
+// `accountProvider` deduplicates probes per account with a 60s
+// freshness window); a missing or
 // unknown account/probe is reported as `unknown` — distinctly from a known
 // zero (a capped account yields 0 across every node) and from `no_fit`.
 //
@@ -214,33 +217,41 @@ export function normalizePlacementQuery(...args) {
 
 function normalizeAccountEntry(entry) {
   if (entry === undefined || entry === null) return null;
-  if (entry === true) return { status: "active", capWeight: null, rawStatus: "active" };
-  if (entry === false) return { status: "capped", capWeight: 0, rawStatus: "disabled" };
+  if (entry === true) return { status: "active", capWeight: null, usedWeight: null, observedAt: null, rawStatus: "active" };
+  if (entry === false) return { status: "capped", capWeight: 0, usedWeight: null, observedAt: null, rawStatus: "disabled" };
   if (isFiniteNumber(entry)) {
-    if (entry < 0) return { status: "unknown", capWeight: null, rawStatus: "unknown" };
+    if (entry < 0) return { status: "unknown", capWeight: null, usedWeight: null, observedAt: null, rawStatus: "unknown" };
     // A zero manual cap is a capped account (known zero), not an active
     // account that happens to have no headroom left.
     return entry === 0
-      ? { status: "capped", capWeight: 0, rawStatus: "capped" }
-      : { status: "active", capWeight: entry, rawStatus: "active" };
+      ? { status: "capped", capWeight: 0, usedWeight: null, observedAt: null, rawStatus: "capped" }
+      : { status: "active", capWeight: entry, usedWeight: null, observedAt: null, rawStatus: "active" };
   }
-  if (!isObject(entry)) return { status: "unknown", capWeight: null, rawStatus: "unknown" };
+  if (!isObject(entry)) return { status: "unknown", capWeight: null, usedWeight: null, observedAt: null, rawStatus: "unknown" };
   const rawStatus = typeof entry.status === "string" ? entry.status.toLowerCase() : "active";
   const capWeight = entry.capWeight ?? entry.maxWeight ?? entry.weightCap
     ?? entry.maxRunningWeight ?? entry.limitWeight ?? entry.capacityWeight ?? null;
+  // Observed consumption reported alongside the cap (e.g. by the quota
+  // registry), with the instant it was observed: effective usage adds
+  // only grants made at/after that instant on top of it (see
+  // effectiveAccountUsage), so the observed remainder is spent once.
+  const rawUsed = entry.usedWeight ?? entry.runningWeight ?? entry.currentWeight ?? entry.used ?? null;
+  const usedWeight = isFiniteNumber(rawUsed) && rawUsed >= 0 ? rawUsed : null;
+  const rawObservedAt = entry.probedAt ?? entry.observedAt ?? entry.ts ?? null;
+  const observedAt = isFiniteNumber(rawObservedAt) && rawObservedAt >= 0 ? rawObservedAt : null;
   if (["capped", "disabled", "suspended", "blocked", "denied", "revoked"].includes(rawStatus)) {
-    return { status: "capped", capWeight: 0, rawStatus };
+    return { status: "capped", capWeight: 0, usedWeight, observedAt, rawStatus };
   }
   if (["unknown", "unavailable", "outage"].includes(rawStatus)) {
-    return { status: "unknown", capWeight: null, rawStatus };
+    return { status: "unknown", capWeight: null, usedWeight: null, observedAt, rawStatus };
   }
   if (rawStatus === "active" || rawStatus === "ok" || rawStatus === "enabled" || rawStatus === "allowed") {
     const cap = isFiniteNumber(capWeight) && capWeight >= 0 ? capWeight : null;
     return cap === 0
-      ? { status: "capped", capWeight: 0, rawStatus: "capped" }
-      : { status: "active", capWeight: cap, rawStatus };
+      ? { status: "capped", capWeight: 0, usedWeight, observedAt, rawStatus: "capped" }
+      : { status: "active", capWeight: cap, usedWeight, observedAt, rawStatus };
   }
-  return { status: "unknown", capWeight: null, rawStatus };
+  return { status: "unknown", capWeight: null, usedWeight: null, observedAt, rawStatus };
 }
 
 function lookupInMap(mapLike, keys) {
@@ -267,8 +278,7 @@ function accountKeys(clientId, accountId) {
 }
 
 function resolveAccount(config, clientId, accountId) {
-  // Manual caps win: until live account probes land, an explicitly supplied
-  // cap is the input. A synchronous provider function
+  // Manual caps win: an explicitly supplied cap is the input. A synchronous provider function
   // `(clientId, accountId) => entry` is consulted only when no manual
   // entry matches; a provider that throws reports unknown, not a silent 0.
   const manual = lookupInMap(config.manualCapsMap, accountKeys(clientId, accountId));
@@ -283,7 +293,7 @@ function resolveAccount(config, clientId, accountId) {
       const normalized = normalizeAccountEntry(provided);
       if (normalized) return { ...normalized, source: "provider" };
     } catch {
-      return { status: "unknown", capWeight: null, rawStatus: "unknown", source: "provider" };
+      return { status: "unknown", capWeight: null, usedWeight: null, observedAt: null, rawStatus: "unknown", source: "provider" };
     }
   }
   if (!clientId && !accountId) return { status: "unknown", capWeight: null, rawStatus: "unknown", source: "none" };
@@ -301,6 +311,60 @@ function usageWeightOf(value) {
 
 function lookupUsage(usage, clientId, accountId) {
   return usageWeightOf(lookupInMap(usage, accountKeys(clientId, accountId)));
+}
+
+function usageEntryWeight(entry) {
+  const weight = entry.weight ?? entry.usedWeight ?? entry.runningWeight ?? entry.currentWeight ?? 0;
+  return isFiniteNumber(weight) && weight >= 0 ? weight : null;
+}
+
+function usageEntryAt(entry) {
+  const at = entry.startedAt ?? entry.claimedAt ?? entry.reservedAt ?? entry.acquiredAt ?? entry.at ?? entry.ts ?? null;
+  return isFiniteNumber(at) && at >= 0 ? at : null;
+}
+
+/**
+ * Local weight granted at/after `observedAt` for one account, from the
+ * caller's `accountUsageEntries` (`{ clientId, accountId, weight,
+ * startedAt }`, e.g. the dispatcher's running jobs) or, failing that,
+ * the reservation overlay's entries. Returns null when no timed split
+ * is available (no observation instant, no entries, or an untimed
+ * matching entry), so the caller can fall back conservatively.
+ */
+function accountUsageAfterObserved(query, overlay, clientId, accountId, observedAt) {
+  if (!isFiniteNumber(observedAt)) return null;
+  const entries = Array.isArray(query?.accountUsageEntries) ? query.accountUsageEntries
+    : Array.isArray(overlay?.accountUsageEntries) ? overlay.accountUsageEntries : null;
+  if (!entries) return null;
+  let total = 0;
+  for (const entry of entries) {
+    if (!isObject(entry)) continue;
+    const entryClientId = isNonEmptyString(entry.clientId) ? entry.clientId : null;
+    const entryAccountId = isNonEmptyString(entry.accountId) ? entry.accountId : null;
+    if (entryClientId !== (clientId ?? null) || entryAccountId !== (accountId ?? null)) continue;
+    const at = usageEntryAt(entry);
+    const weight = usageEntryWeight(entry);
+    if (at === null || weight === null) return null;
+    if (at >= observedAt) total += weight;
+  }
+  return total;
+}
+
+/**
+ * Effective account usage against one shared allowance. The observed
+ * reading already counts local work granted before it was taken, so
+ * only grants made at/after the observation add on top of it — a
+ * plain max would re-spend the same observed remainder on every new
+ * grant. Without a timed split, every local grant is assumed to post
+ * date the reading (observed + local): conservative, never over the
+ * allowance. The result never drops below local usage.
+ */
+function effectiveAccountUsage(localUsageWeight, grantedAfterObservedWeight, observedUsageWeight) {
+  if (!isFiniteNumber(observedUsageWeight)) return localUsageWeight;
+  if (isFiniteNumber(grantedAfterObservedWeight)) {
+    return Math.max(localUsageWeight, observedUsageWeight + Math.max(0, grantedAfterObservedWeight));
+  }
+  return observedUsageWeight + localUsageWeight;
 }
 
 // -- per-node evaluation -----------------------------------------------------
@@ -380,7 +444,7 @@ function evaluateNode(node, query, config, nowValue, reservedByNode, reservedSlo
   const capabilities = new Set(Array.isArray(node?.capabilities) ? node.capabilities : []);
   if (!query.capabilities.every((cap) => capabilities.has(cap))) hard("capability_missing");
 
-  // Signed-in CLI (manual/probe snapshot until live probes land).
+  // Signed-in CLI (node snapshot field; quota readings live in src/quota.js).
   const cliLogin = node?.cliLogin ?? null;
   if (cliLogin === null || cliLogin === undefined) unknown("cli_login_unknown");
   else if (cliLogin === "") hard("cli_not_signed_in");
@@ -513,6 +577,11 @@ function dealerEligibleNodeIdsFor(query, config, nowValue, overlay, rawNodes, re
       && dealerQuery.clientId === query.clientId && dealerQuery.accountId === query.accountId) {
       usedWeight += overlay.ledgerUsageWeight;
     }
+    usedWeight = effectiveAccountUsage(
+      usedWeight,
+      accountUsageAfterObserved(query, overlay, dealerQuery.clientId, dealerQuery.accountId, accountInfo.observedAt),
+      accountInfo.usedWeight,
+    );
     if (accountInfo.capWeight !== null && accountInfo.capWeight - usedWeight < dealerQuery.weight) continue;
     dealerQuery.waitingDealer = false;
     dealerQuery.waitingDealerJobs = undefined;
@@ -570,6 +639,15 @@ function buildEvaluation(query, config, overlay) {
   const accountInfo = resolveAccount(config, query.clientId, query.accountId);
   let usedWeight = lookupUsage(query.accountUsage, query.clientId, query.accountId);
   if (overlay?.ledgerUsageWeight !== undefined) usedWeight += overlay.ledgerUsageWeight;
+  // Observed account consumption (quota registry) counts against the
+  // one shared allowance exactly once: grants made at/after the reading
+  // add on top of it, earlier local grants are already inside it (and
+  // with no timed split, observed + local is the conservative sum).
+  usedWeight = effectiveAccountUsage(
+    usedWeight,
+    accountUsageAfterObserved(query, overlay, query.clientId, query.accountId, accountInfo.observedAt),
+    accountInfo.usedWeight,
+  );
   let remainingWeight = null;
   if (accountInfo.status === "active") {
     remainingWeight = accountInfo.capWeight === null ? null : Math.max(0, accountInfo.capWeight - usedWeight);
@@ -741,7 +819,7 @@ export class Placement {
     return this;
   }
 
-  /** Set/replace one manual account cap (until live probes land). */
+  /** Set/replace one manual account cap (manual caps override quota-registry readings). */
   setAccountCap(clientId, accountId, entry) {
     if (clientId && typeof clientId === "object") {
       const c = clientId;
@@ -757,6 +835,20 @@ export class Placement {
   /** Alias for setAccountCap. */
   setManualCap(...args) { return this.setAccountCap(...args); }
 
+  /**
+   * Set/replace the synchronous account provider (or clear it with
+   * `null`). The durable dispatcher uses this to wire a quota registry
+   * into a caller-supplied Placement instance, mirroring the config
+   * shorthand applied to instances it creates itself.
+   */
+  setAccountProvider(provider) {
+    if (provider !== null && provider !== undefined && typeof provider !== "function") {
+      throw new TypeError("accountProvider must be a function or null");
+    }
+    this.#config.accountProvider = provider ?? undefined;
+    return this;
+  }
+
   #normalize(args) {
     const query = normalizePlacementQuery(...args);
     if (query.nodes === undefined) query.nodes = this.#nodes;
@@ -769,6 +861,7 @@ export class Placement {
     const reservedByNode = new Map();
     const reservedSlotsByNode = new Map();
     const accountUsageByKey = {};
+    const accountUsageEntries = [];
     let ledgerUsageWeight = 0;
     for (const reservation of this.#reservations.values()) {
       if (query.jobId && reservation.jobId === query.jobId) continue;
@@ -779,11 +872,17 @@ export class Placement {
       const usageKey = reservation.clientId && reservation.accountId
         ? `${reservation.clientId}:${reservation.accountId}` : (reservation.accountId ?? reservation.clientId);
       if (usageKey) accountUsageByKey[usageKey] = (accountUsageByKey[usageKey] ?? 0) + reservation.weight;
+      accountUsageEntries.push({
+        clientId: reservation.clientId ?? null,
+        accountId: reservation.accountId ?? null,
+        weight: reservation.weight,
+        startedAt: reservation.reservedAt ?? null,
+      });
       if (reservation.clientId === query.clientId && reservation.accountId === query.accountId) {
         ledgerUsageWeight += reservation.weight;
       }
     }
-    return { reservedByNode, reservedSlotsByNode, accountUsageByKey, ledgerUsageWeight };
+    return { reservedByNode, reservedSlotsByNode, accountUsageByKey, accountUsageEntries, ledgerUsageWeight };
   }
 
   /**
@@ -843,6 +942,7 @@ export class Placement {
       accountId: query.accountId,
       weight: query.weight,
       labels: { ...evaluation.labels },
+      reservedAt: resolveNowValue(query.now) ?? resolveNowValue(this.#config.now) ?? null,
     });
     return { reservation, evaluation };
   }
@@ -872,6 +972,8 @@ export class Placement {
     const existing = this.#reservations.get(reservation.jobId);
     if (existing) return existing;
     this.#seq += 1;
+    const rawReservedAt = reservation.reservedAt ?? reservation.acquiredAt ?? reservation.at
+      ?? resolveNowValue(this.#config.now) ?? null;
     const stored = Object.freeze({
       jobId: reservation.jobId,
       nodeId: reservation.nodeId,
@@ -879,6 +981,7 @@ export class Placement {
       accountId: reservation.accountId ?? null,
       weight: reservation.weight,
       labels: reservation.labels ? { ...reservation.labels } : {},
+      reservedAt: isFiniteNumber(rawReservedAt) && rawReservedAt >= 0 ? rawReservedAt : null,
       seq: this.#seq,
     });
     this.#reservations.set(stored.jobId, stored);

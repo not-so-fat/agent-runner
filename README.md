@@ -24,7 +24,8 @@ requires SQLite).
 | `@not-so-fat/agent-runner/leases` | Pull-node client: single-use enrol, identity-bound credential, outbound claim, 15s heartbeat snapshot, 60s fenced lease. |
 | `@not-so-fat/agent-runner/linux-budget` | Per-job and aggregate Linux worker budgets: reservation ledger, systemd slice/unit properties, fail-closed transient-unit launcher over an injected runner. |
 | `@not-so-fat/agent-runner/darwin` | Darwin (Mac) worker budgets: weighted admission ledger paused by memory pressure, a soft 2s process-tree watchdog over injected samples, and a refcounted caffeinate keep-awake lease. |
-| `@not-so-fat/agent-runner/placement` | Weighted placement: `capacity(client, account, weight, labels)`, account quota (manual caps until probes land), atomic reservation, leader/Dealer-slot preference, and Deck grant admission/renewal/revoke over an injected grant client. |
+| `@not-so-fat/agent-runner/placement` | Weighted placement: `capacity(client, account, weight, labels)`, account quota (manual caps or live quota-registry readings), atomic reservation, leader/Dealer-slot preference, and Deck grant admission/renewal/revoke over an injected grant client. |
+| `@not-so-fat/agent-runner/quota` | Centralized runtime quota probes by provider account: one deduplicated allowance per (client, account) across every machine sharing it, 60s freshness, reset propagation, `unknown` on stale/failed probes, credentials kept local and out of diagnostics. |
 | `@not-so-fat/agent-runner/fleet` | Fleet snapshot projection (healthy/drained nodes, running jobs, queue reasons, per-account quota counted once) and the deduplicated health-event log (`node_lost` / `login_expired` / `account_capped`) with cursor replay. |
 | `@not-so-fat/agent-runner/outbox` | Fenced node outbox: stage a run's result + transcript under the claim lease with recorded length/SHA-256, then atomically publish to the authorized VPS briefs destination through the dispatcher's pre-terminal hook before any success callback. |
 | `@not-so-fat/agent-runner/tailnet` | Authenticated tailnet transport for remote Mac pull nodes: explicit dispatcher bind, verified-peer-bound enrolment/credentials, server authentication, the node-RPC fence, and the outbound-only worker client. |
@@ -471,11 +472,41 @@ affinity, capabilities, health, CPU/memory, slots and weight — and, once
 checked, a grant Deck has not denied) holds its last slot there, so an
 ineligible Dealer job blocks no admissible work anywhere.
 
-Account quota is a manual cap input until live probes land: a static
+Account quota is a manual cap input or a live reading: a static
 `manualCaps`/`accounts` map (keyed `client:account`, account, or client;
 value a cap weight or `{ capWeight|maxWeight, status }`), a synchronous
 `accountProvider(clientId, accountId)`, or `setAccountCap(...)` at runtime.
-Manual entries win over the provider. The overall status is reported
+Manual entries win over the provider.
+
+Live probes are centralized per provider account by
+`createAccountQuotaRegistry` (`@not-so-fat/agent-runner/quota`). The
+injected local `probe({ clientId, accountId })` holds credentials in its
+closure wherever the login lives; the registry deduplicates it —
+concurrent calls share one in-flight probe and calls inside the 60s
+freshness window (`QUOTA_FRESH_AFTER_MS`) reuse the cached reading — and
+merges per-node account observations (`observeNode`) into the same
+single allowance per `(clientId, accountId)`: two machines sharing an
+account read one cap with usage counted once, and a cap reported by
+either machine blocks new grants on both (`canGrant`) without
+terminating work already running. A reading's `resetAt` propagates the
+provider window reset (at that instant a capped allowance is fresh
+capacity again, usage 0, no new probe needed); a stale (≥60s) or failed
+probe propagates `unknown`, cached for the window so an outage fails
+closed without probe hammering. Readings are allowlist-projected at
+ingestion, so `observation(...)` and `diagnostics()` never carry login
+names, tokens or other credential data. The registry's synchronous
+`accountProvider(clientId, accountId)` is the placement/dispatcher
+entry point (fresh active → cap plus observed usage and probe time,
+capped → 0, otherwise unknown); placement spends the observed remainder
+exactly once — local grants made at/after the reading add on top of the
+observed usage, earlier local work is already inside it (with no timed
+split, observed plus local) — so consumption outside the dispatcher's
+ledger counts against the one shared allowance without being re-spent
+by every new grant. A cap is sticky across
+machines: another node's later active reading does not clear it — only
+the cap's `resetAt` (or the reporting source superseding a reset-less
+cap) renews capacity.
+Focused evidence: `node --test test/quota.test.mjs`. The overall status is reported
 distinctly: `capped` is a known zero (`availableWeight: 0` on every node,
 `fittingNodeIds: []`), `unknown` means the account is unconfigured or a
 needed probe field (CLI, CPU, memory, slots, weight, heartbeat) is absent
@@ -499,7 +530,9 @@ off exponentially instead of killing anything. On terminal or lost,
 in-memory only.
 
 In `JobDispatcher` placement is opt-in — pass a `Placement` instance or
-config as `placement`, manual caps as `accountCaps`/`manualCaps`, and/or a
+config as `placement`, manual caps as `accountCaps`/`manualCaps`, a live
+quota registry as `quotaRegistry` (consumed as the placement account
+provider unless an explicit `accountProvider` is given), and/or a
 Deck client as `deckGrants` — and the legacy claim path is unchanged
 without it. When enabled, `claimNext` checks Deck grants only for jobs
 that already fit the claiming node, then re-evaluates inside the

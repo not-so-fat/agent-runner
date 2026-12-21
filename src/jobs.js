@@ -117,7 +117,9 @@
 //
 // Weighted placement (src/placement.js) is opt-in — pass a `Placement`
 // instance or placement config as `placement`, manual account caps as
-// `accountCaps`/`manualCaps`, and/or a Deck grant client as `deckGrants`.
+// `accountCaps`/`manualCaps`, a live quota registry as `quotaRegistry`
+// (src/quota.js: deduplicated per-account probes consumed here as the
+// placement account provider), and/or a Deck grant client as `deckGrants`.
 // When enabled, `claimNext` admits work only where placement fits (health,
 // signed-in CLI, affinity, labels defaulting to host:vps, CPU, memory,
 // free slot/weight and account quota), prefers leaders, holds one slot
@@ -405,6 +407,7 @@ export class JobDispatcher {
   #waiters = new Map();
   #closed = false;
   #placement = null;
+  #quotaRegistry = null;
   #grantManager = null;
   #preTerminalHook = null;
   #recoverDeferredPublication = null;
@@ -435,6 +438,7 @@ export class JobDispatcher {
     manualCaps,
     accounts,
     accountProvider,
+    quotaRegistry = null,
     grantTtlMs,
     grantRetryBaseMs,
     grantRetryMaxMs,
@@ -502,8 +506,35 @@ export class JobDispatcher {
     if (manualCaps !== undefined) shorthand.manualCaps = manualCaps;
     if (accounts !== undefined) shorthand.accounts = accounts;
     if (accountProvider !== undefined) shorthand.accountProvider = accountProvider;
+    // Centralized live quota (src/quota.js): the registry's synchronous
+    // per-account provider feeds placement unless an explicit provider
+    // was supplied; manual caps still win over it (placement resolves
+    // manual entries first).
+    if (quotaRegistry !== null && quotaRegistry !== undefined) {
+      if (typeof quotaRegistry.accountProvider !== "function" || typeof quotaRegistry.diagnostics !== "function") {
+        throw new TypeError("quotaRegistry must provide accountProvider()/diagnostics() (see AccountQuotaRegistry)");
+      }
+      this.#quotaRegistry = quotaRegistry;
+      if (accountProvider === undefined) {
+        shorthand.accountProvider = (clientId, accountId) => quotaRegistry.accountProvider(clientId, accountId);
+      }
+    }
     if (placement instanceof Placement) {
       this.#placement = placement;
+      // Dispatcher shorthand (manual caps / explicit provider / quota
+      // registry) applies to a supplied instance exactly as it does to
+      // one created below — otherwise `placement: new Placement(...)`
+      // plus `quotaRegistry` would silently leave the instance's
+      // account provider unset and capacity forever unknown.
+      const shorthandProvider = shorthand.accountProvider
+        ?? (typeof shorthand.accounts === "function" ? shorthand.accounts : undefined);
+      if (shorthandProvider) placement.setAccountProvider(shorthandProvider);
+      const manualSource = shorthand.manualCaps
+        ?? (shorthand.accounts && typeof shorthand.accounts === "object" ? shorthand.accounts : undefined);
+      if (manualSource) {
+        const entries = manualSource instanceof Map ? manualSource.entries() : Object.entries(manualSource);
+        for (const [key, entry] of entries) placement.setAccountCap(key, undefined, entry);
+      }
       if ((deckClient || suppliedGrantManager) && !placement.grantManager && !suppliedGrantManager) {
         placement.grantManager = new DeckGrantManager({
           client: deckClient,
@@ -561,6 +592,9 @@ export class JobDispatcher {
 
   /** The configured Placement, or null when placement is not enabled. */
   get placement() { return this.#placement; }
+
+  /** The centralized quota registry feeding placement, or null when none was supplied. */
+  get quotaRegistry() { return this.#quotaRegistry; }
 
   /** The Deck grant manager, or null when no grant client is configured. */
   get grantManager() { return this.#grantManager ?? this.#placement?.grantManager ?? null; }
@@ -1238,10 +1272,20 @@ export class JobDispatcher {
     const nodes = this.#db.prepare("SELECT * FROM nodes ORDER BY enrolled_at ASC, node_id ASC")
       .all().map((row) => this.#nodeRecord(row));
     const accountUsage = {};
-    for (const row of this.#db.prepare("SELECT job_json FROM jobs WHERE status = 'running'").all()) {
+    const accountUsageEntries = [];
+    for (const row of this.#db.prepare("SELECT job_json, lease_acquired_at FROM jobs WHERE status = 'running'").all()) {
       const job = JSON.parse(row.job_json);
       const key = `${job.clientId}:${job.accountId}`;
       accountUsage[key] = (accountUsage[key] ?? 0) + (job.weight ?? 0);
+      // Timed split for placement: a quota reading already counts work
+      // granted before it was taken, so placement adds only grants at/
+      // after the reading on top of the observed usage.
+      accountUsageEntries.push({
+        clientId: job.clientId ?? null,
+        accountId: job.accountId ?? null,
+        weight: job.weight ?? 0,
+        startedAt: row.lease_acquired_at ?? null,
+      });
     }
     let waitingDealerCount = 0;
     let waitingDealerWeight = 0;
@@ -1262,7 +1306,7 @@ export class JobDispatcher {
         waitingDealerJobs.push(dealerJob);
       }
     }
-    return { nodes, accountUsage, waitingDealerCount, waitingDealerWeight, waitingDealerJobs };
+    return { nodes, accountUsage, accountUsageEntries, waitingDealerCount, waitingDealerWeight, waitingDealerJobs };
   }
 
   #placementEvaluate({ job, jobId, nodeId, affinityNodeId, context, grantStatus, waitingDealerJobs }) {
@@ -1273,6 +1317,7 @@ export class JobDispatcher {
       affinityNodeId: affinityNodeId ?? null,
       nodes: context.nodes,
       accountUsage: context.accountUsage,
+      accountUsageEntries: context.accountUsageEntries,
       waitingDealerCount: context.waitingDealerCount,
       waitingDealerWeight: context.waitingDealerWeight,
       waitingDealerJobs: waitingDealerJobs ?? context.waitingDealerJobs,
@@ -1337,6 +1382,7 @@ export class JobDispatcher {
       ...query,
       nodes: query.nodes ?? context.nodes,
       accountUsage: query.accountUsage ?? context.accountUsage,
+      accountUsageEntries: query.accountUsageEntries ?? context.accountUsageEntries,
       waitingDealerCount: query.waitingDealerCount ?? context.waitingDealerCount,
       waitingDealerWeight: query.waitingDealerWeight ?? context.waitingDealerWeight,
       waitingDealerJobs,
@@ -1397,6 +1443,14 @@ export class JobDispatcher {
         }
       }
     }
+    // Accounts known only to the quota registry (probed/observed, with
+    // no job naming them yet) still project once, resolved through the
+    // same placement evaluation below.
+    if (this.#quotaRegistry) {
+      for (const entry of this.#quotaRegistry.diagnostics().accounts) {
+        addPair(entry.clientId, entry.accountId);
+      }
+    }
     const accounts = [];
     for (const [clientId, accountId] of pairs.values()) {
       const evaluation = placement.evaluate({
@@ -1405,6 +1459,7 @@ export class JobDispatcher {
         weight: 1,
         nodes: context.nodes,
         accountUsage: context.accountUsage,
+        accountUsageEntries: context.accountUsageEntries,
         useReservations: false,
       });
       accounts.push({
@@ -2427,6 +2482,7 @@ export class JobDispatcher {
           clientId: job.clientId, accountId: job.accountId,
           grantId: job.grantId ?? null,
           weight: job.weight, labels: { ...evaluation.labels },
+          reservedAt: at,
         };
         grantForClaim = allowed.get(row.job_id) ?? null;
         return this.#record(row);
