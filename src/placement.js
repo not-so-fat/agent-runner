@@ -5,7 +5,8 @@
 // which enrolled nodes could take it right now. A node only fits when every
 // known dimension fits: health (active, not draining/offline, heartbeat not
 // stale), a signed-in CLI whose account matches the job account,
-// capabilities, label affinity (default `host:vps`), resume affinity, CPU,
+// capabilities, label affinity (explicit job labels always win; see the
+// pool modes below), resume affinity, CPU,
 // memory, a free slot, free weight, and the account's remaining quota.
 // Leaders are preferred, and when Dealer work is waiting one eligible slot
 // is held back from non-Dealer work — per node: only a waiting Dealer
@@ -42,16 +43,39 @@
 // service: the client, clock, account provider and revoke store are all
 // injected, so tests run on doubles and virtual time.
 //
-// Remote (tailnet Mac) nodes are placement opt-in only: a `tailnet-mac`
-// node fits only explicitly remote-opted-in work (`constraints.remote`
-// or `constraints.allowRemote`) whose labels match the node (e.g.
-// `host:mac`). Default work and `host:vps` work keep the `host:vps`
-// default and therefore never land on a Mac; a Mac-labelled job without
-// the remote flag fits no Mac either (`remote_not_opted_in`).
+// Placement pools (NOT-1311). The default pool is now the fleet: an
+// unlabelled job carries no required labels, so every healthy eligible
+// node fits it — local VPS nodes and, once a successful remote
+// rehearsal has been attested (`remoteRehearsal: true` in the placement
+// config, required before remote nodes join the default pool outside
+// fixtures), tailnet Mac nodes too. Explicit labels are preserved in
+// both pools: `host:vps` work fits only VPS-labelled nodes and
+// `host:mac` work only Mac-labelled nodes. A tailnet Mac still fits
+// explicitly remote-opted-in work (`constraints.remote` or
+// `constraints.allowRemote`) with matching labels in either pool, and
+// a Mac-labelled job without that flag fits no Mac
+// (`remote_not_opted_in`); unlabelled fleet work to an unrehearsed Mac
+// is `remote_rehearsal_required`. In fleet mode the last slots/weight
+// of a VPS node are held for waiting explicitly `host:vps` work that
+// actually fits that node (`vpsReserveSlots`, default 1, and
+// `vpsReserveWeight`), so unlabelled work spills to other healthy
+// nodes while pinned capacity stays available. The migration override
+// `legacyOptIn: true` (or `pool: "legacy"`) restores the pre-fleet
+// default: unlabelled work defaults to `host:vps` and Macs fit only
+// explicitly opted-in work. Same-node resume affinity is honoured in
+// both pools: a resume target needs no label/remote re-opt-in.
 
 import { TAILNET_NODE_KIND } from "./protocol.js";
 
 export const DEFAULT_PLACEMENT_LABELS = Object.freeze({ host: "vps" });
+/** Default pool: unlabelled work fits every healthy eligible node. */
+export const PLACEMENT_POOL_FLEET = "fleet";
+/** Legacy pool: unlabelled work defaults to `host:vps` (opt-in setting). */
+export const PLACEMENT_POOL_LEGACY = "legacy";
+/** VPS slots held for waiting pinned `host:vps` work in fleet mode. */
+export const DEFAULT_VPS_RESERVE_SLOTS = 1;
+/** VPS weight held for waiting pinned `host:vps` work in fleet mode. */
+export const DEFAULT_VPS_RESERVE_WEIGHT = 0;
 export const GRANT_RENEW_FRACTION = 0.5;
 /** Heartbeat silence after which a node snapshot is stale for placement. */
 export const PLACEMENT_STALE_AFTER_MS = 60_000;
@@ -63,7 +87,7 @@ const HARD_REASONS = new Set([
   "affinity_mismatch", "cli_not_signed_in", "cli_account_mismatch",
   "insufficient_cpu", "insufficient_memory", "insufficient_slots",
   "insufficient_weight", "load_too_high", "dealer_reserve", "leader_preferred",
-  "remote_not_opted_in",
+  "remote_not_opted_in", "remote_rehearsal_required", "vps_reserve",
 ]);
 const UNKNOWN_REASONS = new Set([
   "health_unknown", "cli_login_unknown", "cli_account_unknown",
@@ -120,6 +144,71 @@ export function isDealerWork(input) {
   if (job.source === "dealer" || job.constraints?.source === "dealer") return true;
   if (input.dealer === true) return true;
   return typeof job.clientId === "string" && /(^|[-_:])dealer($|[-_:])/i.test(job.clientId);
+}
+
+/**
+ * Resolve the placement pool for a query/config pair: `"fleet"` (the
+ * default — unlabelled work fits every healthy eligible node) or
+ * `"legacy"` (unlabelled work defaults to `host:vps`, Macs fit only
+ * explicitly opted-in work). The migration override `legacyOptIn: true`
+ * (or `fleetByDefault: false`) forces the legacy pool on either a query
+ * or the config, restoring the pre-fleet VPS default.
+ */
+export function resolvePlacementPool(query, config) {
+  const rawPool = query?.pool ?? query?.placementPool ?? config?.pool ?? config?.placementPool;
+  let pool = rawPool === undefined || rawPool === null ? null : String(rawPool).toLowerCase();
+  if (query?.legacyOptIn === true || config?.legacyOptIn === true) pool = PLACEMENT_POOL_LEGACY;
+  if (query?.fleetByDefault === false || config?.fleetByDefault === false) pool = PLACEMENT_POOL_LEGACY;
+  if (pool === null) return PLACEMENT_POOL_FLEET;
+  if (pool !== PLACEMENT_POOL_FLEET && pool !== PLACEMENT_POOL_LEGACY) {
+    throw new TypeError(`placement pool must be "${PLACEMENT_POOL_FLEET}" or "${PLACEMENT_POOL_LEGACY}", got ${JSON.stringify(rawPool)}`);
+  }
+  return pool;
+}
+
+/**
+ * Whether a successful remote rehearsal has been attested for this
+ * query/config (`remoteRehearsal: true`, alias
+ * `remoteRehearsalPassed`). Required before tailnet Mac nodes join the
+ * fleet default pool; explicit remote opt-in work needs no rehearsal.
+ */
+export function remoteRehearsalPassed(query, config) {
+  return query?.remoteRehearsal === true || query?.remoteRehearsalPassed === true
+    || config?.remoteRehearsal === true || config?.remoteRehearsalPassed === true;
+}
+
+/** Whether the query carries an explicit `host` label (pinned work). */
+export function hasExplicitHostLabel(query) {
+  return isObject(query?.labels) && query.labels.host !== undefined;
+}
+
+/**
+ * Effective required labels for a query: explicit job labels always
+ * win. Unlabelled fleet work requires no labels; unlabelled legacy work
+ * defaults to `config.defaultLabels ?? DEFAULT_PLACEMENT_LABELS`. An
+ * unlabelled resume (affinity) pins placement to its recorded node, so
+ * no host default is layered over it in either pool.
+ */
+export function effectiveLabelsFor(query, config, pool = resolvePlacementPool(query, config)) {
+  const explicit = isObject(query?.labels) ? query.labels : {};
+  let defaults = {};
+  if (Object.keys(explicit).length === 0 && query?.affinityNodeId) {
+    defaults = {};
+  } else if (isObject(config?.defaultLabels)) {
+    defaults = config.defaultLabels;
+  } else if (pool === PLACEMENT_POOL_LEGACY) {
+    defaults = DEFAULT_PLACEMENT_LABELS;
+  }
+  return { ...defaults, ...explicit };
+}
+
+function poolContextFor(query, config, pinnedEligibleNodeIds) {
+  return {
+    pool: resolvePlacementPool(query, config),
+    remoteRehearsal: remoteRehearsalPassed(query, config),
+    explicitHost: hasExplicitHostLabel(query),
+    pinnedEligibleNodeIds: pinnedEligibleNodeIds ?? null,
+  };
 }
 
 function idOf(value) {
@@ -206,6 +295,14 @@ export function normalizePlacementQuery(...args) {
     || (isFiniteNumber(raw.waitingDealerCount) && raw.waitingDealerCount > 0)
     || (isFiniteNumber(raw.waitingDealerWeight) && raw.waitingDealerWeight > 0)
     || (Array.isArray(raw.waitingDealerJobs) && raw.waitingDealerJobs.length > 0);
+  if (raw.waitingPinnedJobs !== undefined && !Array.isArray(raw.waitingPinnedJobs)) {
+    throw new TypeError("waitingPinnedJobs must be an array when present");
+  }
+  query.waitingPinnedJobs = raw.waitingPinnedJobs;
+  query.waitingPinned = raw.waitingPinned === true || raw.hasWaitingPinned === true
+    || (isFiniteNumber(raw.waitingPinnedCount) && raw.waitingPinnedCount > 0)
+    || (isFiniteNumber(raw.waitingPinnedWeight) && raw.waitingPinnedWeight > 0)
+    || (Array.isArray(raw.waitingPinnedJobs) && raw.waitingPinnedJobs.length > 0);
   query.dealer = raw.dealer === true || isDealerWork(job ?? raw);
   query.remote = raw.remote === true || raw.allowRemote === true
     || constraints.remote === true || constraints.allowRemote === true
@@ -399,7 +496,10 @@ function requiredRamMb(query) {
   return isFiniteNumber(value) && value > 0 ? value : null;
 }
 
-function evaluateNode(node, query, config, nowValue, reservedByNode, reservedSlotsByNode, dealerEligibleNodeIds) {
+function evaluateNode(node, query, config, nowValue, reservedByNode, reservedSlotsByNode, dealerEligibleNodeIds, poolCtx) {
+  const pool = poolCtx?.pool ?? PLACEMENT_POOL_FLEET;
+  const rehearsal = poolCtx?.remoteRehearsal === true;
+  const explicitHost = poolCtx?.explicitHost === true;
   const reasons = [];
   const unknownReasons = [];
   const hard = (reason) => { if (HARD_REASONS.has(reason)) reasons.push(reason); };
@@ -428,12 +528,19 @@ function evaluateNode(node, query, config, nowValue, reservedByNode, reservedSlo
     else if (nowValue - heartbeatAt >= staleAfterMs) hard("node_stale");
   }
 
-  // Kind: local VPS nodes are placed by default (host:vps). Remote
-  // tailnet Mac nodes fit only explicitly remote-opted-in work; the
-  // label check below then decides which labelled node matches.
+  // Kind: local VPS nodes are placed by default. Remote tailnet Mac
+  // nodes fit explicitly remote-opted-in work in either pool, a
+  // same-node resume target, and — in the fleet pool only — unlabelled
+  // work once a remote rehearsal has been attested; the label check
+  // below then decides which labelled node matches.
   const kind = node?.kind ?? "local-vps";
+  const affinityHere = Boolean(query.affinityNodeId) && nodeId === query.affinityNodeId;
   if (kind === TAILNET_NODE_KIND) {
-    if (!query.remote) hard("remote_not_opted_in");
+    if (!affinityHere && !query.remote) {
+      if (pool === PLACEMENT_POOL_FLEET && !explicitHost) {
+        if (!rehearsal) hard("remote_rehearsal_required");
+      } else hard("remote_not_opted_in");
+    }
   } else if (kind !== "local-vps") hard("kind_unsupported");
 
   // Affinity, then labels and capabilities.
@@ -505,6 +612,24 @@ function evaluateNode(node, query, config, nowValue, reservedByNode, reservedSlo
     else if (availableWeight !== null && availableWeight - query.weight < reserveWeight) hard("dealer_reserve");
   }
 
+  // Fleet pool: hold the configured pinned VPS capacity for waiting
+  // explicitly `host:vps` work that actually fits this node (the same
+  // per-node shape as the Dealer hold above). Explicitly pinned work,
+  // Dealer work and a same-node resume are exempt: they are the
+  // beneficiaries, not the spillover.
+  if (pool === PLACEMENT_POOL_FLEET && kind === "local-vps" && !query.dealer
+    && !explicitHost && !affinityHere) {
+    const pinnedHolds = poolCtx?.pinnedEligibleNodeIds
+      ? poolCtx.pinnedEligibleNodeIds.has(nodeId)
+      : query.waitingPinned === true;
+    if (pinnedHolds) {
+      const reserveSlots = config.vpsReserveSlots ?? DEFAULT_VPS_RESERVE_SLOTS;
+      const reserveWeight = config.vpsReserveWeight ?? DEFAULT_VPS_RESERVE_WEIGHT;
+      if (isFiniteNumber(freeSlots) && freeSlots <= reserveSlots) hard("vps_reserve");
+      else if (availableWeight !== null && availableWeight - query.weight < reserveWeight) hard("vps_reserve");
+    }
+  }
+
   const eligible = reasons.length === 0;
   return {
     nodeId,
@@ -553,7 +678,6 @@ function normalizeGrantStatus(value) {
  */
 function dealerEligibleNodeIdsFor(query, config, nowValue, overlay, rawNodes, reservedByNode, reservedSlotsByNode) {
   if (!Array.isArray(query.waitingDealerJobs)) return null;
-  const defaults = config.defaultLabels ?? DEFAULT_PLACEMENT_LABELS;
   const eligibleNodeIds = new Set();
   for (const entry of query.waitingDealerJobs) {
     let dealerQuery;
@@ -585,11 +709,66 @@ function dealerEligibleNodeIdsFor(query, config, nowValue, overlay, rawNodes, re
     if (accountInfo.capWeight !== null && accountInfo.capWeight - usedWeight < dealerQuery.weight) continue;
     dealerQuery.waitingDealer = false;
     dealerQuery.waitingDealerJobs = undefined;
+    dealerQuery.waitingPinned = false;
+    dealerQuery.waitingPinnedJobs = undefined;
     dealerQuery.dealer = true;
     if (dealerQuery.now === undefined) dealerQuery.now = query.now ?? config.now;
-    dealerQuery.effectiveLabels = { ...defaults, ...dealerQuery.labels };
+    dealerQuery.effectiveLabels = effectiveLabelsFor(dealerQuery, config);
     for (const node of rawNodes) {
-      if (evaluateNode(node, dealerQuery, config, nowValue, reservedByNode, reservedSlotsByNode, null).eligible) {
+      if (evaluateNode(node, dealerQuery, config, nowValue, reservedByNode, reservedSlotsByNode, null, poolContextFor(dealerQuery, config, null)).eligible) {
+        eligibleNodeIds.add(nodeIdOf(node));
+      }
+    }
+  }
+  return eligibleNodeIds;
+}
+
+/**
+ * Node ids for which at least one waiting explicitly `host:vps` (pinned)
+ * job actually fits — the fleet-pool analogue of the Dealer hold.
+ * Returns null when no job list was supplied (the caller then falls
+ * back to a bare `waitingPinned` flag), else a Set, possibly empty.
+ * A pinned job whose account is unknown/capped fits nowhere and
+ * therefore holds no VPS capacity, exactly like an ineligible Dealer
+ * job holds no slot.
+ */
+function pinnedEligibleNodeIdsFor(query, config, nowValue, overlay, rawNodes, reservedByNode, reservedSlotsByNode) {
+  if (!Array.isArray(query.waitingPinnedJobs)) return null;
+  const eligibleNodeIds = new Set();
+  for (const entry of query.waitingPinnedJobs) {
+    let pinnedQuery;
+    try {
+      pinnedQuery = normalizePlacementQuery(
+        isObject(entry) && isObject(entry.job) ? entry : { job: entry },
+      );
+    } catch {
+      continue; // a malformed waiting job fits nowhere
+    }
+    if (pinnedQuery.labels?.host !== "vps") continue;
+    if (pinnedQuery.jobId && query.jobId && pinnedQuery.jobId === query.jobId) continue;
+    const accountInfo = resolveAccount(config, pinnedQuery.clientId, pinnedQuery.accountId);
+    if (accountInfo.status !== "active") continue;
+    let usedWeight = lookupUsage(query.accountUsage, pinnedQuery.clientId, pinnedQuery.accountId);
+    if (overlay?.accountUsageByKey) {
+      usedWeight += lookupUsage(overlay.accountUsageByKey, pinnedQuery.clientId, pinnedQuery.accountId);
+    } else if (overlay?.ledgerUsageWeight !== undefined
+      && pinnedQuery.clientId === query.clientId && pinnedQuery.accountId === query.accountId) {
+      usedWeight += overlay.ledgerUsageWeight;
+    }
+    usedWeight = effectiveAccountUsage(
+      usedWeight,
+      accountUsageAfterObserved(query, overlay, pinnedQuery.clientId, pinnedQuery.accountId, accountInfo.observedAt),
+      accountInfo.usedWeight,
+    );
+    if (accountInfo.capWeight !== null && accountInfo.capWeight - usedWeight < pinnedQuery.weight) continue;
+    pinnedQuery.waitingDealer = false;
+    pinnedQuery.waitingDealerJobs = undefined;
+    pinnedQuery.waitingPinned = false;
+    pinnedQuery.waitingPinnedJobs = undefined;
+    if (pinnedQuery.now === undefined) pinnedQuery.now = query.now ?? config.now;
+    pinnedQuery.effectiveLabels = effectiveLabelsFor(pinnedQuery, config);
+    for (const node of rawNodes) {
+      if (evaluateNode(node, pinnedQuery, config, nowValue, reservedByNode, reservedSlotsByNode, null, poolContextFor(pinnedQuery, config, null)).eligible) {
         eligibleNodeIds.add(nodeIdOf(node));
       }
     }
@@ -599,9 +778,10 @@ function dealerEligibleNodeIdsFor(query, config, nowValue, overlay, rawNodes, re
 
 function buildEvaluation(query, config, overlay) {
   const nowValue = resolveNowValue(query.now) ?? resolveNowValue(config.now);
-  const defaults = config.defaultLabels ?? DEFAULT_PLACEMENT_LABELS;
-  validateLabels(defaults, "defaultLabels");
-  const effectiveLabels = { ...defaults, ...query.labels };
+  const pool = resolvePlacementPool(query, config);
+  if (config.defaultLabels !== undefined) validateLabels(config.defaultLabels, "defaultLabels");
+  const effectiveLabels = effectiveLabelsFor(query, config, pool);
+  validateLabels(effectiveLabels, "labels");
   query.effectiveLabels = effectiveLabels;
 
   const reservedByNode = overlay?.reservedByNode ?? new Map();
@@ -610,8 +790,12 @@ function buildEvaluation(query, config, overlay) {
   const dealerEligibleNodeIds = dealerEligibleNodeIdsFor(
     query, config, nowValue, overlay, rawNodes, reservedByNode, reservedSlotsByNode,
   );
+  const pinnedEligibleNodeIds = pool === PLACEMENT_POOL_FLEET
+    ? pinnedEligibleNodeIdsFor(query, config, nowValue, overlay, rawNodes, reservedByNode, reservedSlotsByNode)
+    : null;
+  const poolCtx = poolContextFor(query, config, pinnedEligibleNodeIds);
   const nodes = rawNodes.map((node) => evaluateNode(
-    node, query, config, nowValue, reservedByNode, reservedSlotsByNode, dealerEligibleNodeIds,
+    node, query, config, nowValue, reservedByNode, reservedSlotsByNode, dealerEligibleNodeIds, poolCtx,
   ));
 
   // Leader preference: a specific non-leader claim node yields to a fitting
@@ -703,7 +887,9 @@ function buildEvaluation(query, config, overlay) {
     capabilities: [...query.capabilities],
     dealer: query.dealer,
     remote: query.remote === true,
+    pool,
     waitingDealer: query.waitingDealer,
+    waitingPinned: query.waitingPinned === true,
     affinityNodeId: query.affinityNodeId,
     account,
     grantStatus: grantStatus ?? "allowed",
@@ -722,7 +908,8 @@ function buildEvaluation(query, config, overlay) {
  * Pure capacity evaluation over a supplied node snapshot. Accepts the same
  * inputs as `Placement#capacity`, plus an optional config object
  * (`{ accounts|manualCaps, accountProvider, defaultLabels, now,
- * staleAfterMs, reserveForDealer, dealerReserveWeight, preferLeaders }`).
+ * staleAfterMs, reserveForDealer, dealerReserveWeight, preferLeaders,
+ * pool|legacyOptIn, remoteRehearsal, vpsReserveSlots, vpsReserveWeight }`).
  * Returns unknown distinctly: `status: "unknown"` with
  * `availableWeight: null`, never a silent zero.
  */
@@ -730,7 +917,7 @@ export function evaluatePlacement(...args) {
   let config = {};
   let queryArgs = args;
   const last = args[args.length - 1];
-  if (args.length > 1 && isObject(last) && !Array.isArray(last) && (last.manualCaps || last.accounts || last.accountProvider || last.defaultLabels || last.now || last.staleAfterMs)) {
+  if (args.length > 1 && isObject(last) && !Array.isArray(last) && (last.manualCaps || last.accounts || last.accountProvider || last.defaultLabels || last.now || last.staleAfterMs || last.pool || last.placementPool || last.legacyOptIn !== undefined || last.remoteRehearsal !== undefined || last.remoteRehearsalPassed !== undefined || last.vpsReserveSlots !== undefined || last.vpsReserveWeight !== undefined)) {
     config = last;
     queryArgs = args.slice(0, -1);
   }
@@ -760,6 +947,12 @@ function normalizeConfig(config = {}) {
   addAll(config.accounts);
   addAll(config.manualCaps);
   if (config.manualCapsMap instanceof Map) for (const [k, v] of config.manualCapsMap) manual.set(k, v);
+  if (config.defaultLabels !== undefined) validateLabels(config.defaultLabels, "defaultLabels");
+  resolvePlacementPool({}, config); // validate the pool spelling eagerly
+  for (const [field, fallback] of [["vpsReserveSlots", DEFAULT_VPS_RESERVE_SLOTS], ["vpsReserveWeight", DEFAULT_VPS_RESERVE_WEIGHT]]) {
+    const value = config[field] ?? fallback;
+    if (!isFiniteNumber(value) || value < 0) throw new TypeError(`${field} must be a non-negative finite number`);
+  }
   return {
     ...config,
     manualCapsMap: manual,
@@ -771,6 +964,14 @@ function normalizeConfig(config = {}) {
     reserveForDealer: config.reserveForDealer,
     dealerReserveWeight: config.dealerReserveWeight,
     preferLeaders: config.preferLeaders,
+    pool: config.pool,
+    placementPool: config.placementPool,
+    legacyOptIn: config.legacyOptIn,
+    fleetByDefault: config.fleetByDefault,
+    remoteRehearsal: config.remoteRehearsal,
+    remoteRehearsalPassed: config.remoteRehearsalPassed,
+    vpsReserveSlots: config.vpsReserveSlots ?? DEFAULT_VPS_RESERVE_SLOTS,
+    vpsReserveWeight: config.vpsReserveWeight ?? DEFAULT_VPS_RESERVE_WEIGHT,
   };
 }
 

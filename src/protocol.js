@@ -763,13 +763,14 @@ export function validateCapacity(capacity) {
 /**
  * Node kinds supported by this build: local VPS pull nodes (the default)
  * and tailnet Mac pull nodes, which enrol and claim only through the
- * authenticated tailnet transport (see src/tailnet.js) and only for
- * explicitly remote-opted-in work (see src/placement.js). Any other kind
- * fails validation.
+ * authenticated tailnet transport (see src/tailnet.js). Placement
+ * admits Mac nodes for explicitly remote-opted-in work and, in the
+ * fleet pool, for unlabelled work after a remote rehearsal is attested
+ * (see src/placement.js). Any other kind fails validation.
  */
 export const NODE_KINDS = Object.freeze(["local-vps", "tailnet-mac"]);
 export const DEFAULT_NODE_KIND = "local-vps";
-/** Remote Mac pull-node kind admitted only for explicit remote opt-in work. */
+/** Remote Mac pull-node kind reached over the authenticated tailnet transport. */
 export const TAILNET_NODE_KIND = "tailnet-mac";
 
 function checkLabels(labels, errors) {
