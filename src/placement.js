@@ -11,7 +11,10 @@
 // is held back from non-Dealer work — per node: only a waiting Dealer
 // job that actually fits that node holds its last slot there. Account
 // caps are manual inputs (a
-// static map or a provider function) until live probes land; a missing or
+// static map or a provider function) or live readings from the
+// centralized quota registry (src/quota.js, whose synchronous
+// `accountProvider` deduplicates probes per account with a 60s
+// freshness window); a missing or
 // unknown account/probe is reported as `unknown` — distinctly from a known
 // zero (a capped account yields 0 across every node) and from `no_fit`.
 //
@@ -267,8 +270,7 @@ function accountKeys(clientId, accountId) {
 }
 
 function resolveAccount(config, clientId, accountId) {
-  // Manual caps win: until live account probes land, an explicitly supplied
-  // cap is the input. A synchronous provider function
+  // Manual caps win: an explicitly supplied cap is the input. A synchronous provider function
   // `(clientId, accountId) => entry` is consulted only when no manual
   // entry matches; a provider that throws reports unknown, not a silent 0.
   const manual = lookupInMap(config.manualCapsMap, accountKeys(clientId, accountId));
@@ -380,7 +382,7 @@ function evaluateNode(node, query, config, nowValue, reservedByNode, reservedSlo
   const capabilities = new Set(Array.isArray(node?.capabilities) ? node.capabilities : []);
   if (!query.capabilities.every((cap) => capabilities.has(cap))) hard("capability_missing");
 
-  // Signed-in CLI (manual/probe snapshot until live probes land).
+  // Signed-in CLI (node snapshot field; quota readings live in src/quota.js).
   const cliLogin = node?.cliLogin ?? null;
   if (cliLogin === null || cliLogin === undefined) unknown("cli_login_unknown");
   else if (cliLogin === "") hard("cli_not_signed_in");
@@ -741,7 +743,7 @@ export class Placement {
     return this;
   }
 
-  /** Set/replace one manual account cap (until live probes land). */
+  /** Set/replace one manual account cap (manual caps override quota-registry readings). */
   setAccountCap(clientId, accountId, entry) {
     if (clientId && typeof clientId === "object") {
       const c = clientId;

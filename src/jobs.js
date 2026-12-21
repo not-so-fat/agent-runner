@@ -117,7 +117,9 @@
 //
 // Weighted placement (src/placement.js) is opt-in — pass a `Placement`
 // instance or placement config as `placement`, manual account caps as
-// `accountCaps`/`manualCaps`, and/or a Deck grant client as `deckGrants`.
+// `accountCaps`/`manualCaps`, a live quota registry as `quotaRegistry`
+// (src/quota.js: deduplicated per-account probes consumed here as the
+// placement account provider), and/or a Deck grant client as `deckGrants`.
 // When enabled, `claimNext` admits work only where placement fits (health,
 // signed-in CLI, affinity, labels defaulting to host:vps, CPU, memory,
 // free slot/weight and account quota), prefers leaders, holds one slot
@@ -405,6 +407,7 @@ export class JobDispatcher {
   #waiters = new Map();
   #closed = false;
   #placement = null;
+  #quotaRegistry = null;
   #grantManager = null;
   #preTerminalHook = null;
   #recoverDeferredPublication = null;
@@ -435,6 +438,7 @@ export class JobDispatcher {
     manualCaps,
     accounts,
     accountProvider,
+    quotaRegistry = null,
     grantTtlMs,
     grantRetryBaseMs,
     grantRetryMaxMs,
@@ -502,6 +506,19 @@ export class JobDispatcher {
     if (manualCaps !== undefined) shorthand.manualCaps = manualCaps;
     if (accounts !== undefined) shorthand.accounts = accounts;
     if (accountProvider !== undefined) shorthand.accountProvider = accountProvider;
+    // Centralized live quota (src/quota.js): the registry's synchronous
+    // per-account provider feeds placement unless an explicit provider
+    // was supplied; manual caps still win over it (placement resolves
+    // manual entries first).
+    if (quotaRegistry !== null && quotaRegistry !== undefined) {
+      if (typeof quotaRegistry.accountProvider !== "function" || typeof quotaRegistry.diagnostics !== "function") {
+        throw new TypeError("quotaRegistry must provide accountProvider()/diagnostics() (see AccountQuotaRegistry)");
+      }
+      this.#quotaRegistry = quotaRegistry;
+      if (accountProvider === undefined) {
+        shorthand.accountProvider = (clientId, accountId) => quotaRegistry.accountProvider(clientId, accountId);
+      }
+    }
     if (placement instanceof Placement) {
       this.#placement = placement;
       if ((deckClient || suppliedGrantManager) && !placement.grantManager && !suppliedGrantManager) {
@@ -561,6 +578,9 @@ export class JobDispatcher {
 
   /** The configured Placement, or null when placement is not enabled. */
   get placement() { return this.#placement; }
+
+  /** The centralized quota registry feeding placement, or null when none was supplied. */
+  get quotaRegistry() { return this.#quotaRegistry; }
 
   /** The Deck grant manager, or null when no grant client is configured. */
   get grantManager() { return this.#grantManager ?? this.#placement?.grantManager ?? null; }
@@ -1395,6 +1415,14 @@ export class JobDispatcher {
           else if (byClient) addPair(byClient.clientId, byClient.accountId);
           else addPair(null, key);
         }
+      }
+    }
+    // Accounts known only to the quota registry (probed/observed, with
+    // no job naming them yet) still project once, resolved through the
+    // same placement evaluation below.
+    if (this.#quotaRegistry) {
+      for (const entry of this.#quotaRegistry.diagnostics().accounts) {
+        addPair(entry.clientId, entry.accountId);
       }
     }
     const accounts = [];
