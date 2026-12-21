@@ -496,7 +496,13 @@ closed without probe hammering. Readings are allowlist-projected at
 ingestion, so `observation(...)` and `diagnostics()` never carry login
 names, tokens or other credential data. The registry's synchronous
 `accountProvider(clientId, accountId)` is the placement/dispatcher
-entry point (fresh active → cap, capped → 0, otherwise unknown).
+entry point (fresh active → cap plus observed usage, capped → 0,
+otherwise unknown); placement floors local running usage at the observed
+usage (max, never the sum), so consumption outside the dispatcher's
+ledger counts against the one shared allowance. A cap is sticky across
+machines: another node's later active reading does not clear it — only
+the cap's `resetAt` (or the reporting source superseding a reset-less
+cap) renews capacity.
 Focused evidence: `node --test test/quota.test.mjs`. The overall status is reported
 distinctly: `capped` is a known zero (`availableWeight: 0` on every node,
 `fittingNodeIds: []`), `unknown` means the account is unconfigured or a

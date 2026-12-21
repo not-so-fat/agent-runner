@@ -7,9 +7,12 @@
 // newest reading wins (ties merge conservatively: capped status, the
 // smaller cap, the larger usage), usage is counted once (max, never the
 // per-node sum), and a cap reported by any machine blocks new grants
-// account-wide. A cap only gates new grants — it never terminates work
-// already running; recorded usage stands until a reset or a fresher
-// reading replaces it.
+// account-wide. A cap is sticky across machines: a later active reading
+// from another node (or a probe) does not clear it — only the cap's own
+// `resetAt` being reached, or the reporting source itself superseding it
+// after that reset, renews capacity. A cap only gates new grants — it
+// never terminates work already running; recorded usage stands until a
+// reset or a fresher reading replaces it.
 //
 // Freshness is 60s (`QUOTA_FRESH_AFTER_MS`, the same convention as the
 // fleet/placement staleness windows): a reading is fresh while its age
@@ -87,28 +90,56 @@ export function quotaAccountKey(clientId, accountId) {
   return JSON.stringify([clientId ?? null, accountId ?? null]);
 }
 
+const PROBE_SOURCE = "__probe__";
+
 function emptyEntry(clientId, accountId) {
   return {
     clientId, accountId,
     status: "unknown", capWeight: null, usedWeight: 0,
     resetAt: null, probedAt: null,
+    cappedSource: null,
     nodeIds: new Set(),
   };
 }
 
 function mergeReading(entry, reading, nodeId) {
   if (isNonEmptyString(nodeId)) entry.nodeIds.add(nodeId);
+  const source = isNonEmptyString(nodeId) ? nodeId : PROBE_SOURCE;
   if (entry.probedAt !== null) {
     if (reading.probedAt < entry.probedAt) return entry; // older reading: newest wins
     if (reading.probedAt === entry.probedAt) {
       // Tie: one account read twice — merge conservatively, never sum.
+      const wasCapped = entry.status === "capped";
       if (entry.capWeight === null) entry.capWeight = reading.capWeight;
       else if (reading.capWeight !== null) entry.capWeight = Math.min(entry.capWeight, reading.capWeight);
       entry.usedWeight = Math.max(entry.usedWeight, reading.usedWeight);
       if ((STATUS_RANK[reading.status] ?? 0) > (STATUS_RANK[entry.status] ?? 0)) entry.status = reading.status;
+      if (entry.status === "capped" && !wasCapped) entry.cappedSource = source;
+      if (entry.status !== "capped") entry.cappedSource = null;
       if (reading.resetAt !== null) {
         entry.resetAt = entry.resetAt === null ? reading.resetAt : Math.min(entry.resetAt, reading.resetAt);
       }
+      return entry;
+    }
+  }
+  if (entry.status === "capped" && entry.probedAt !== null) {
+    // A cap on either machine blocks both: a newer reading clears it only
+    // once the cap's own reset has been reached, or when the reporting
+    // source itself supersedes a reset-less cap. Until then the cap
+    // stands (with the fresher reading merged conservatively), so node
+    // B reporting active can never erase node A's cap.
+    const resetReached = entry.resetAt !== null && reading.probedAt >= entry.resetAt;
+    const sameSourceClears = entry.resetAt === null
+      && entry.cappedSource === source && reading.status !== "capped";
+    if (!resetReached && !sameSourceClears) {
+      if (reading.status === "capped") {
+        if (reading.resetAt !== null) entry.resetAt = reading.resetAt;
+        entry.cappedSource = source;
+      }
+      if (entry.capWeight === null) entry.capWeight = reading.capWeight;
+      else if (reading.capWeight !== null) entry.capWeight = Math.min(entry.capWeight, reading.capWeight);
+      entry.usedWeight = Math.max(entry.usedWeight, reading.usedWeight);
+      entry.probedAt = reading.probedAt;
       return entry;
     }
   }
@@ -117,6 +148,7 @@ function mergeReading(entry, reading, nodeId) {
   entry.usedWeight = reading.usedWeight;
   entry.resetAt = reading.resetAt;
   entry.probedAt = reading.probedAt;
+  entry.cappedSource = reading.status === "capped" ? source : null;
   return entry;
 }
 
@@ -297,13 +329,18 @@ export class AccountQuotaRegistry {
 
   /**
    * Placement-shaped synchronous account entry for the dispatcher:
-   * fresh active → its cap, capped → known zero, stale/unknown/none →
-   * unknown (fail closed, distinctly from capped).
+   * fresh active → its cap and observed usage, capped → known zero,
+   * stale/unknown/none → unknown (fail closed, distinctly from capped).
+   * `usedWeight` travels with the cap so placement consumes the
+   * observed remainder (cap − observed usage), not the full cap;
+   * placement floors its local running usage at this observed value
+   * (max, never the sum), so capacity consumed outside the dispatcher's
+   * ledger still counts against the one shared allowance.
    */
   accountProvider(clientId, accountId) {
     const view = this.observation(clientId, accountId);
-    if (view.status === "active") return { status: "active", capWeight: view.capWeight };
-    if (view.status === "capped") return { status: "capped", capWeight: 0 };
+    if (view.status === "active") return { status: "active", capWeight: view.capWeight, usedWeight: view.usedWeight };
+    if (view.status === "capped") return { status: "capped", capWeight: 0, usedWeight: view.usedWeight };
     return { status: "unknown", capWeight: null };
   }
 

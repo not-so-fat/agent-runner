@@ -20,7 +20,7 @@ import {
   QUOTA_FRESH_AFTER_MS,
   createAccountQuotaRegistry,
 } from "../src/quota.js";
-import { evaluatePlacement } from "../src/placement.js";
+import { Placement, evaluatePlacement } from "../src/placement.js";
 
 const NOW = 1_700_000_000_000;
 const CLIENT = "client-deck-1";
@@ -112,7 +112,47 @@ test("probes dedupe per account and two machines share one allowance; a cap on e
   assert.equal(capped.usedWeight, 10);
   assert.deepEqual(capped.nodeIds, ["node-vps-1", "node-vps-2"]);
   assert.equal(registry.canGrant(CLIENT, ACCOUNT, 1), false);
-  assert.deepEqual(registry.accountProvider(CLIENT, ACCOUNT), { status: "capped", capWeight: 0 });
+
+  // The cap is sticky across machines: the other node's later active
+  // reading (rosier usage, before the reset) does not clear node-vps-2's
+  // cap — only the reset renews capacity.
+  t += 1_000;
+  registry.observeNode("node-vps-1", {
+    clientId: CLIENT, accountId: ACCOUNT, status: "active",
+    capWeight: 10, usedWeight: 2,
+  });
+  const stillCapped = registry.observation(CLIENT, ACCOUNT);
+  assert.equal(stillCapped.status, "capped");
+  assert.equal(stillCapped.remainingWeight, 0);
+  assert.equal(registry.canGrant(CLIENT, ACCOUNT, 1), false);
+  assert.deepEqual(registry.accountProvider(CLIENT, ACCOUNT), { status: "capped", capWeight: 0, usedWeight: 10 });
+
+  // At/after the reset a fresh active reading supersedes the cap, and
+  // placement consumes the observed remainder: cap 10 with 9 already
+  // consumed leaves 1, so weight 2 is capped and weight 1 fits — the
+  // full cap must not be re-spent by placement.
+  t = NOW + 120_000;
+  registry.observeNode("node-vps-1", {
+    clientId: CLIENT, accountId: ACCOUNT, status: "active",
+    capWeight: 10, usedWeight: 9,
+  });
+  assert.equal(registry.canGrant(CLIENT, ACCOUNT, 2), false);
+  assert.equal(registry.canGrant(CLIENT, ACCOUNT, 1), true);
+  assert.deepEqual(registry.accountProvider(CLIENT, ACCOUNT), { status: "active", capWeight: 10, usedWeight: 9 });
+  const providerFor = (c, a) => registry.accountProvider(c, a);
+  const overObserved = evaluatePlacement(
+    { clientId: CLIENT, accountId: ACCOUNT, weight: 2, nodes: [] },
+    { accountProvider: providerFor },
+  );
+  assert.equal(overObserved.account.remainingWeight, 1);
+  assert.equal(overObserved.status, "capped");
+  assert.equal(overObserved.availableWeight, 0);
+  const withinObserved = evaluatePlacement(
+    { clientId: CLIENT, accountId: ACCOUNT, weight: 1, nodes: [] },
+    { accountProvider: providerFor },
+  );
+  assert.equal(withinObserved.account.remainingWeight, 1);
+  assert.notEqual(withinObserved.status, "capped");
 });
 
 function makeJob(id, { prompt = "quota fixture prompt", weight = 1 } = {}) {
@@ -159,6 +199,7 @@ test("dispatcher: a cap blocks new claims on both nodes without terminating runn
   const d = createJobDispatcher({
     now: () => t,
     idGenerator: () => `id-${++n}`,
+    placement: new Placement({ now: () => t }),
     quotaRegistry: registry,
   });
   try {
@@ -179,6 +220,26 @@ test("dispatcher: a cap blocks new claims on both nodes without terminating runn
     assert.equal(claimed.status, "running");
     await d.submit({ principal: OWNER_A, job: makeJob("job-quota-2", { weight: 1 }) });
 
+    // Observed consumption counts against the one allowance in placement:
+    // cap 10 with 9 already consumed (mostly outside this dispatcher's
+    // ledger, whose running usage is only the weight-2 job) leaves 1 —
+    // weight 2 is capped, weight 1 still fits.
+    t += 1_000;
+    registry.observeNode("node-vps-2", {
+      clientId: CLIENT, accountId: ACCOUNT, status: "active",
+      capWeight: 10, usedWeight: 9,
+    });
+    assert.equal(registry.canGrant(CLIENT, ACCOUNT, 2), false);
+    assert.equal(registry.canGrant(CLIENT, ACCOUNT, 1), true);
+    const tight = await d.capacity({ clientId: CLIENT, accountId: ACCOUNT, weight: 2 });
+    assert.equal(tight.status, "capped");
+    assert.equal(tight.availableWeight, 0);
+    assert.equal(tight.account.usedWeight, 9);
+    assert.equal(tight.account.remainingWeight, 1);
+    const fitsObserved = await d.capacity({ clientId: CLIENT, accountId: ACCOUNT, weight: 1 });
+    assert.equal(fitsObserved.account.remainingWeight, 1);
+    assert.equal(fitsObserved.status, "ok");
+
     // The second machine observes the account capped (with a fake reset
     // 30s out). New claims stop on BOTH nodes; the running job keeps
     // running — a cap gates grants, it never terminates current work.
@@ -197,13 +258,30 @@ test("dispatcher: a cap blocks new claims on both nodes without terminating runn
     assert.deepEqual(snapshot.runningJobs.map((j) => j.jobId), ["job-quota-1"]);
     assert.deepEqual(snapshot.queuedJobs.map((j) => j.jobId), ["job-quota-2"]);
     // Fleet quota counts the shared account once, capped at a known
-    // zero through placement (running usage 2 retained, not summed).
+    // zero through placement (observed usage 10 retained, not summed
+    // with the dispatcher's local running usage 2).
     assert.deepEqual(snapshot.accounts, [{
       clientId: CLIENT, accountId: ACCOUNT, status: "capped",
-      capWeight: 0, usedWeight: 2, remainingWeight: 0,
+      capWeight: 0, usedWeight: 10, remainingWeight: 0,
       runningJobCount: 1, queuedJobCount: 1,
     }]);
     assertNoSecrets(snapshot.accounts, "fleet accounts");
+
+    // A later active reading from the other machine does not clear the
+    // cap before its reset: grants stay blocked on both nodes, and the
+    // running job is still untouched. Only the reset renews capacity.
+    t += 1_000;
+    registry.observeNode("node-vps-1", {
+      clientId: CLIENT, accountId: ACCOUNT, status: "active",
+      capWeight: 10, usedWeight: 2,
+    });
+    assert.equal(registry.canGrant(CLIENT, ACCOUNT, 1), false);
+    const stillCappedEval = await d.capacity({ clientId: CLIENT, accountId: ACCOUNT, weight: 1 });
+    assert.equal(stillCappedEval.status, "capped");
+    assert.equal(await d.claimNext({ nodeId: "node-vps-1", credential: node1.credential }), null);
+    assert.equal(await d.claimNext({ nodeId: "node-vps-2", credential: node2.credential }), null);
+    snapshot = await d.fleetSnapshot({ principal: OWNER_A });
+    assert.deepEqual(snapshot.runningJobs.map((j) => j.jobId), ["job-quota-1"]);
 
     // At the fake reset the allowance is fresh again without any new
     // probe: the queued job claims normally on either node.
@@ -217,6 +295,8 @@ test("dispatcher: a cap blocks new claims on both nodes without terminating runn
     assert.equal(claimed2.status, "running");
     snapshot = await d.fleetSnapshot({ principal: OWNER_A });
     assert.deepEqual(snapshot.runningJobs.map((j) => j.jobId).sort(), ["job-quota-1", "job-quota-2"]);
+    // The registry fed the caller-supplied Placement instance throughout.
+    assert.equal(typeof d.placement.config.accountProvider, "function");
     assertNoSecrets(registry.diagnostics(), "diagnostics");
   } finally {
     d.close?.();
@@ -247,7 +327,6 @@ test("boundaries: reset instant, 60s freshness to unknown, failed probe unknown,
   assert.equal(capped.status, "capped");
   assert.equal(capped.remainingWeight, 0);
   assert.equal(registry.canGrant(CLIENT, ACCOUNT, 1), false);
-  assert.deepEqual(registry.accountProvider(CLIENT, ACCOUNT), { status: "capped", capWeight: 0 });
   const cappedEval = evaluatePlacement(
     { clientId: CLIENT, accountId: ACCOUNT, weight: 1, nodes: [] },
     { accountProvider: (c, a) => registry.accountProvider(c, a) },
@@ -308,4 +387,27 @@ test("boundaries: reset instant, 60s freshness to unknown, failed probe unknown,
     "accountId", "capWeight", "clientId", "fresh", "nodeIds", "probedAt",
     "remainingWeight", "resetAt", "status", "usedWeight",
   ]);
+
+  // A cap from either machine stands until its own reset: another node's
+  // active reading before the reset does not renew capacity; at the
+  // reset fresh capacity returns, and the provider shape follows suit.
+  registry.observeNode("node-vps-2", {
+    clientId: CLIENT, accountId: ACCOUNT, status: "capped",
+    capWeight: 10, usedWeight: 10, resetAt: t + 30_000, cliLogin: LOGIN_SENTINEL,
+  });
+  t += 1_000;
+  registry.observeNode("node-vps-1", {
+    clientId: CLIENT, accountId: ACCOUNT, status: "active",
+    capWeight: 10, usedWeight: 1, cliLogin: LOGIN_SENTINEL,
+  });
+  assert.equal(registry.observation(CLIENT, ACCOUNT).status, "capped");
+  assert.equal(registry.canGrant(CLIENT, ACCOUNT, 1), false);
+  assert.deepEqual(registry.accountProvider(CLIENT, ACCOUNT), { status: "capped", capWeight: 0, usedWeight: 10 });
+  t += 29_000;
+  const renewed = registry.observation(CLIENT, ACCOUNT);
+  assert.equal(renewed.status, "active");
+  assert.equal(renewed.usedWeight, 0);
+  assert.equal(renewed.remainingWeight, 10);
+  assert.deepEqual(registry.accountProvider(CLIENT, ACCOUNT), { status: "active", capWeight: 10, usedWeight: 0 });
+  assertNoSecrets(registry.diagnostics(), "diagnostics");
 });

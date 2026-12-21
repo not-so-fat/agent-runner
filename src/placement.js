@@ -217,33 +217,38 @@ export function normalizePlacementQuery(...args) {
 
 function normalizeAccountEntry(entry) {
   if (entry === undefined || entry === null) return null;
-  if (entry === true) return { status: "active", capWeight: null, rawStatus: "active" };
-  if (entry === false) return { status: "capped", capWeight: 0, rawStatus: "disabled" };
+  if (entry === true) return { status: "active", capWeight: null, usedWeight: null, rawStatus: "active" };
+  if (entry === false) return { status: "capped", capWeight: 0, usedWeight: null, rawStatus: "disabled" };
   if (isFiniteNumber(entry)) {
-    if (entry < 0) return { status: "unknown", capWeight: null, rawStatus: "unknown" };
+    if (entry < 0) return { status: "unknown", capWeight: null, usedWeight: null, rawStatus: "unknown" };
     // A zero manual cap is a capped account (known zero), not an active
     // account that happens to have no headroom left.
     return entry === 0
-      ? { status: "capped", capWeight: 0, rawStatus: "capped" }
-      : { status: "active", capWeight: entry, rawStatus: "active" };
+      ? { status: "capped", capWeight: 0, usedWeight: null, rawStatus: "capped" }
+      : { status: "active", capWeight: entry, usedWeight: null, rawStatus: "active" };
   }
-  if (!isObject(entry)) return { status: "unknown", capWeight: null, rawStatus: "unknown" };
+  if (!isObject(entry)) return { status: "unknown", capWeight: null, usedWeight: null, rawStatus: "unknown" };
   const rawStatus = typeof entry.status === "string" ? entry.status.toLowerCase() : "active";
   const capWeight = entry.capWeight ?? entry.maxWeight ?? entry.weightCap
     ?? entry.maxRunningWeight ?? entry.limitWeight ?? entry.capacityWeight ?? null;
+  // Observed consumption reported alongside the cap (e.g. by the quota
+  // registry): floored into effective usage as a max, never added on top
+  // of local running usage, so outside consumption counts once.
+  const rawUsed = entry.usedWeight ?? entry.runningWeight ?? entry.currentWeight ?? entry.used ?? null;
+  const usedWeight = isFiniteNumber(rawUsed) && rawUsed >= 0 ? rawUsed : null;
   if (["capped", "disabled", "suspended", "blocked", "denied", "revoked"].includes(rawStatus)) {
-    return { status: "capped", capWeight: 0, rawStatus };
+    return { status: "capped", capWeight: 0, usedWeight, rawStatus };
   }
   if (["unknown", "unavailable", "outage"].includes(rawStatus)) {
-    return { status: "unknown", capWeight: null, rawStatus };
+    return { status: "unknown", capWeight: null, usedWeight: null, rawStatus };
   }
   if (rawStatus === "active" || rawStatus === "ok" || rawStatus === "enabled" || rawStatus === "allowed") {
     const cap = isFiniteNumber(capWeight) && capWeight >= 0 ? capWeight : null;
     return cap === 0
-      ? { status: "capped", capWeight: 0, rawStatus: "capped" }
-      : { status: "active", capWeight: cap, rawStatus };
+      ? { status: "capped", capWeight: 0, usedWeight, rawStatus: "capped" }
+      : { status: "active", capWeight: cap, usedWeight, rawStatus };
   }
-  return { status: "unknown", capWeight: null, rawStatus };
+  return { status: "unknown", capWeight: null, usedWeight: null, rawStatus };
 }
 
 function lookupInMap(mapLike, keys) {
@@ -515,6 +520,7 @@ function dealerEligibleNodeIdsFor(query, config, nowValue, overlay, rawNodes, re
       && dealerQuery.clientId === query.clientId && dealerQuery.accountId === query.accountId) {
       usedWeight += overlay.ledgerUsageWeight;
     }
+    usedWeight = Math.max(usedWeight, accountInfo.usedWeight ?? 0);
     if (accountInfo.capWeight !== null && accountInfo.capWeight - usedWeight < dealerQuery.weight) continue;
     dealerQuery.waitingDealer = false;
     dealerQuery.waitingDealerJobs = undefined;
@@ -572,6 +578,10 @@ function buildEvaluation(query, config, overlay) {
   const accountInfo = resolveAccount(config, query.clientId, query.accountId);
   let usedWeight = lookupUsage(query.accountUsage, query.clientId, query.accountId);
   if (overlay?.ledgerUsageWeight !== undefined) usedWeight += overlay.ledgerUsageWeight;
+  // Observed account consumption (quota registry) floors local usage:
+  // effective usage is the max, never the sum, so one shared allowance
+  // is spent once however much of it this dispatcher's ledger sees.
+  usedWeight = Math.max(usedWeight, accountInfo.usedWeight ?? 0);
   let remainingWeight = null;
   if (accountInfo.status === "active") {
     remainingWeight = accountInfo.capWeight === null ? null : Math.max(0, accountInfo.capWeight - usedWeight);
@@ -758,6 +768,20 @@ export class Placement {
 
   /** Alias for setAccountCap. */
   setManualCap(...args) { return this.setAccountCap(...args); }
+
+  /**
+   * Set/replace the synchronous account provider (or clear it with
+   * `null`). The durable dispatcher uses this to wire a quota registry
+   * into a caller-supplied Placement instance, mirroring the config
+   * shorthand applied to instances it creates itself.
+   */
+  setAccountProvider(provider) {
+    if (provider !== null && provider !== undefined && typeof provider !== "function") {
+      throw new TypeError("accountProvider must be a function or null");
+    }
+    this.#config.accountProvider = provider ?? undefined;
+    return this;
+  }
 
   #normalize(args) {
     const query = normalizePlacementQuery(...args);

@@ -521,6 +521,20 @@ export class JobDispatcher {
     }
     if (placement instanceof Placement) {
       this.#placement = placement;
+      // Dispatcher shorthand (manual caps / explicit provider / quota
+      // registry) applies to a supplied instance exactly as it does to
+      // one created below — otherwise `placement: new Placement(...)`
+      // plus `quotaRegistry` would silently leave the instance's
+      // account provider unset and capacity forever unknown.
+      const shorthandProvider = shorthand.accountProvider
+        ?? (typeof shorthand.accounts === "function" ? shorthand.accounts : undefined);
+      if (shorthandProvider) placement.setAccountProvider(shorthandProvider);
+      const manualSource = shorthand.manualCaps
+        ?? (shorthand.accounts && typeof shorthand.accounts === "object" ? shorthand.accounts : undefined);
+      if (manualSource) {
+        const entries = manualSource instanceof Map ? manualSource.entries() : Object.entries(manualSource);
+        for (const [key, entry] of entries) placement.setAccountCap(key, undefined, entry);
+      }
       if ((deckClient || suppliedGrantManager) && !placement.grantManager && !suppliedGrantManager) {
         placement.grantManager = new DeckGrantManager({
           client: deckClient,
