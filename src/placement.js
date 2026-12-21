@@ -167,14 +167,19 @@ export function resolvePlacementPool(query, config) {
 }
 
 /**
- * Whether a successful remote rehearsal has been attested for this
- * query/config (`remoteRehearsal: true`, alias
- * `remoteRehearsalPassed`). Required before tailnet Mac nodes join the
- * fleet default pool; explicit remote opt-in work needs no rehearsal.
+ * Whether a successful remote rehearsal has been attested in the
+ * trusted placement configuration (`remoteRehearsal: true` in the
+ * placement config, alias `remoteRehearsalPassed`). Required before
+ * tailnet Mac nodes join the fleet default pool; explicit remote
+ * opt-in work needs no rehearsal. The query/job boundary can never
+ * attest a rehearsal: any `remoteRehearsal` flag carried by a query
+ * or job is ignored, so only the operator-configured placement
+ * service can enable remote nodes outside fixtures. The `query`
+ * parameter is retained for call-site compatibility and is not read.
  */
 export function remoteRehearsalPassed(query, config) {
-  return query?.remoteRehearsal === true || query?.remoteRehearsalPassed === true
-    || config?.remoteRehearsal === true || config?.remoteRehearsalPassed === true;
+  void query;
+  return config?.remoteRehearsal === true || config?.remoteRehearsalPassed === true;
 }
 
 /** Whether the query carries an explicit `host` label (pinned work). */
@@ -614,10 +619,12 @@ function evaluateNode(node, query, config, nowValue, reservedByNode, reservedSlo
 
   // Fleet pool: hold the configured pinned VPS capacity for waiting
   // explicitly `host:vps` work that actually fits this node (the same
-  // per-node shape as the Dealer hold above). Explicitly pinned work,
-  // Dealer work and a same-node resume are exempt: they are the
-  // beneficiaries, not the spillover.
-  if (pool === PLACEMENT_POOL_FLEET && kind === "local-vps" && !query.dealer
+  // per-node shape as the Dealer hold above). Explicitly pinned work
+  // and a same-node resume are exempt: they are the beneficiaries, not
+  // the spillover. Dealer work is NOT exempt: Dealer priority holds
+  // its own reserve above, but an unlabelled Dealer job never consumes
+  // capacity reserved for pinned `host:vps` work.
+  if (pool === PLACEMENT_POOL_FLEET && kind === "local-vps"
     && !explicitHost && !affinityHere) {
     const pinnedHolds = poolCtx?.pinnedEligibleNodeIds
       ? poolCtx.pinnedEligibleNodeIds.has(nodeId)
@@ -678,6 +685,14 @@ function normalizeGrantStatus(value) {
  */
 function dealerEligibleNodeIdsFor(query, config, nowValue, overlay, rawNodes, reservedByNode, reservedSlotsByNode) {
   if (!Array.isArray(query.waitingDealerJobs)) return null;
+  // A Dealer job that the pinned-VPS reserve keeps off a VPS node's
+  // reserved slots does not actually fit that node, so it holds no
+  // Dealer reserve there either — the pinned beneficiary is never
+  // blocked by a Dealer hold on capacity reserved for it. Null (no
+  // pinned job list supplied) keeps the legacy bare-flag fallback.
+  const pinnedEligibleNodeIds = resolvePlacementPool(query, config) === PLACEMENT_POOL_FLEET
+    ? pinnedEligibleNodeIdsFor(query, config, nowValue, overlay, rawNodes, reservedByNode, reservedSlotsByNode)
+    : null;
   const eligibleNodeIds = new Set();
   for (const entry of query.waitingDealerJobs) {
     let dealerQuery;
@@ -715,7 +730,7 @@ function dealerEligibleNodeIdsFor(query, config, nowValue, overlay, rawNodes, re
     if (dealerQuery.now === undefined) dealerQuery.now = query.now ?? config.now;
     dealerQuery.effectiveLabels = effectiveLabelsFor(dealerQuery, config);
     for (const node of rawNodes) {
-      if (evaluateNode(node, dealerQuery, config, nowValue, reservedByNode, reservedSlotsByNode, null, poolContextFor(dealerQuery, config, null)).eligible) {
+      if (evaluateNode(node, dealerQuery, config, nowValue, reservedByNode, reservedSlotsByNode, null, poolContextFor(dealerQuery, config, pinnedEligibleNodeIds)).eligible) {
         eligibleNodeIds.add(nodeIdOf(node));
       }
     }
