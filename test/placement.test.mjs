@@ -1,6 +1,7 @@
 // Focused checks for weighted placement, account quota and Deck grants
-// (NOT-1271). Deterministic cases, doubles and virtual time only,
-// no live service calls:
+// (NOT-1271, NOT-1311). Deterministic cases, doubles and virtual time
+// only, no live service calls. Three top-level cases (the frozen
+// budget for this file); each case carries labelled phase blocks:
 //   (1) two contending claims — only fitting weighted work starts; node
 //       filters (health, signed-in CLI + account, labels, CPU, memory,
 //       affinity, free weight/slots), leader preference and the reserved
@@ -13,18 +14,21 @@
 //   (2) the fleet default pool (NOT-1311 criterion 1): unlabelled work
 //       lands on a rehearsed Mac while the reserved VPS slot stays for
 //       pinned `host:vps` work (an unlabelled Dealer job included in the
-//       spillover), and a capped account bypasses nothing,
-//   (3) pool boundaries (NOT-1311 criterion 2): an absent resume node is
-//       `node_unavailable`, `legacyOptIn` restores the VPS default, an
-//       unrehearsed Mac stays out of the fleet pool, and a query/job
-//       `remoteRehearsal` flag cannot self-attest the rehearsal,
-//   (4) a capped account yields zero across nodes, while an unknown
-//       account / unknown probe snapshot is reported distinctly (never
-//       a silent zero),
-//   (5) Deck grants: an outage leaves the one job queued (process
-//       alive), explicit denial fails closed, renewal fires at exactly
-//       half TTL only for a live lease, and terminal/lost revoke with a
-//       durable retry while freeing capacity immediately.
+//       spillover), a capped account bypasses nothing, and a configured
+//       `defaultLabels: { host: "vps" }` does not disable the fleet
+//       default,
+//   (3) pool boundaries (NOT-1311 criterion 2), consolidated quota and
+//       grant phases: an absent resume node is `node_unavailable`,
+//       `legacyOptIn` restores the VPS default (including a configured
+//       `defaultLabels` host default), an unrehearsed Mac stays out of
+//       the fleet pool, a query/job `remoteRehearsal` flag cannot
+//       self-attest the rehearsal; a capped account yields zero across
+//       nodes while an unknown account / unknown probe snapshot is
+//       reported distinctly (never a silent zero); Deck grants: an
+//       outage leaves the one job queued (process alive), explicit
+//       denial fails closed, renewal fires at exactly half TTL only for
+//       a live lease, and terminal/lost revoke with a durable retry
+//       while freeing capacity immediately.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -138,7 +142,7 @@ async function addMacNode(d, nodeId, opts = {}) {
   });
 }
 
-function makeFleetDispatcher({ clock = makeClock(), caps, remoteRehearsal = false, legacyOptIn = false } = {}) {
+function makeFleetDispatcher({ clock = makeClock(), caps, remoteRehearsal = false, legacyOptIn = false, defaultLabels } = {}) {
   let n = 0;
   const dispatcher = createJobDispatcher({
     now: clock.now,
@@ -148,6 +152,7 @@ function makeFleetDispatcher({ clock = makeClock(), caps, remoteRehearsal = fals
       manualCaps: caps ?? { [`${CLIENT}:${ACCOUNT}`]: 100 },
       ...(remoteRehearsal ? { remoteRehearsal: true } : {}),
       ...(legacyOptIn ? { legacyOptIn: true } : {}),
+      ...(defaultLabels !== undefined ? { defaultLabels } : {}),
     },
   });
   return { dispatcher, clock };
@@ -616,9 +621,32 @@ test("fleet pool: unlabelled job lands on rehearsed Mac, reserved VPS slot stays
       assert.equal((await d.claimNext({ nodeId: "node-j2-mac", peerId: "peer-mac-1" })).jobId, "job-j2-dealer-1");
     } finally { d.close(); }
   }
+
+  // Repair regression (configured defaults): a previously supported
+  // `defaultLabels: { host: "vps" }` placement config must not silently
+  // disable the fleet default — the pool stays fleet, unlabelled work
+  // carries no host label, and the rehearsed Mac fits it. Host defaults
+  // apply only under the legacy override (asserted in case 3).
+  {
+    const { dispatcher: d } = makeFleetDispatcher({
+      remoteRehearsal: true, defaultLabels: { host: "vps" },
+    });
+    try {
+      await addNode(d, "node-j3-vps", { freeSlots: 2 });
+      await addMacNode(d, "node-j3-mac", { freeSlots: 2 });
+      const unlabelled = makeJob("job-j3-unlabelled-1", { weight: 1 });
+      await d.submit({ principal: OWNER, job: unlabelled });
+      const evaluation = await d.capacity({ job: unlabelled });
+      assert.equal(evaluation.pool, "fleet");
+      assert.deepEqual(evaluation.labels, {});
+      assert.equal(evaluation.chosenNodeId, "node-j3-mac");
+      assert.equal(nodeEval(evaluation, "node-j3-mac").eligible, true);
+      assert.equal((await d.claimNext({ nodeId: "node-j3-mac", peerId: "peer-mac-1" })).jobId, "job-j3-unlabelled-1");
+    } finally { d.close(); }
+  }
 });
 
-test("pool boundaries: absent resume node is node_unavailable, legacyOptIn restores VPS default, query cannot self-attest rehearsal", async () => {
+test("pool boundaries, capped/unknown quota and Deck grants: absent resume node is node_unavailable, legacyOptIn restores VPS default, query cannot self-attest rehearsal", async () => {
   // Acceptance criterion 2 (NOT-1311), asserted first so this case
   // fails on its own criterion against the pre-fleet base: resuming
   // work with no recorded node fails `node_unavailable` and assigns
@@ -651,6 +679,26 @@ test("pool boundaries: absent resume node is node_unavailable, legacyOptIn resto
       assert.ok(nodeEval(evaluation, "node-k2-mac").reasons.includes("remote_not_opted_in"));
       assert.equal((await d.claimNext({ nodeId: "node-k2-mac", peerId: "peer-mac-1" })), null);
       assert.equal((await d.claimNext({ nodeId: "node-k2-vps" })).jobId, "job-k-legacy-1");
+    } finally { d.close(); }
+  }
+
+  // Repair regression (configured defaults): under `legacyOptIn` a
+  // configured `defaultLabels: { host: "vps" }` is the intended host
+  // default — unlabelled work stays pinned to VPS and fits no Mac.
+  {
+    const { dispatcher: d } = makeFleetDispatcher({
+      remoteRehearsal: true, legacyOptIn: true, defaultLabels: { host: "vps" },
+    });
+    try {
+      await addNode(d, "node-k3-vps", { freeSlots: 2 });
+      await addMacNode(d, "node-k3-mac", { freeSlots: 2 });
+      const unlabelled = makeJob("job-k3-legacy-default-1", { weight: 1 });
+      await d.submit({ principal: OWNER, job: unlabelled });
+      const evaluation = await d.capacity({ job: unlabelled });
+      assert.equal(evaluation.pool, "legacy");
+      assert.deepEqual(evaluation.labels, { host: "vps" });
+      assert.equal(evaluation.chosenNodeId, "node-k3-vps");
+      assert.ok(nodeEval(evaluation, "node-k3-mac").reasons.includes("remote_not_opted_in"));
     } finally { d.close(); }
   }
 
@@ -740,9 +788,10 @@ test("pool boundaries: absent resume node is node_unavailable, legacyOptIn resto
     });
     assert.equal(reservation.nodeId, "node-k-pure-vps");
   }
-});
 
-test("a capped account yields zero across nodes; unknown account and unknown probes are reported distinctly", async () => {
+  // Capped/unknown quota phases, consolidated into this case to stay
+  // within the frozen three-case budget.
+  {
   const cappedCaps = {
     [`${CLIENT}:acct-capped`]: 0,
     [`${CLIENT}:${ACCOUNT}`]: 4,
@@ -901,9 +950,11 @@ test("a capped account yields zero across nodes; unknown account and unknown pro
       /placement refused/,
     );
   }
-});
+  }
 
-test("Deck grants: outage queues, denial fails closed, half-TTL renewal needs a live lease, terminal/lost revoke retries durably and frees capacity", async () => {
+  // Deck-grant phases, consolidated into this case to stay within the
+  // frozen three-case budget.
+  {
   const dir = mkdtempSync(join(tmpdir(), "agent-runner-placement-"));
   const dbPath = join(dir, "placement.sqlite");
   const clock = makeClock();
@@ -1059,5 +1110,6 @@ test("Deck grants: outage queues, denial fails closed, half-TTL renewal needs a 
     renewClock.tick(60_000);
     await manager.renewDue();
     assert.equal(renewDeck.calls.renew.length, before);
+  }
   }
 });

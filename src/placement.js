@@ -189,20 +189,27 @@ export function hasExplicitHostLabel(query) {
 
 /**
  * Effective required labels for a query: explicit job labels always
- * win. Unlabelled fleet work requires no labels; unlabelled legacy work
- * defaults to `config.defaultLabels ?? DEFAULT_PLACEMENT_LABELS`. An
- * unlabelled resume (affinity) pins placement to its recorded node, so
- * no host default is layered over it in either pool.
+ * win. Unlabelled fleet work requires no labels — a configured
+ * `defaultLabels` host entry is a host default and applies only in the
+ * legacy pool (the intended legacy/explicit override semantics), so
+ * `defaultLabels: { host: "vps" }` cannot silently disable the fleet
+ * default; non-host configured defaults still apply in both pools.
+ * Unlabelled legacy work defaults to
+ * `config.defaultLabels ?? DEFAULT_PLACEMENT_LABELS`. An unlabelled
+ * resume (affinity) pins placement to its recorded node, so no host
+ * default is layered over it in either pool.
  */
 export function effectiveLabelsFor(query, config, pool = resolvePlacementPool(query, config)) {
   const explicit = isObject(query?.labels) ? query.labels : {};
   let defaults = {};
   if (Object.keys(explicit).length === 0 && query?.affinityNodeId) {
     defaults = {};
-  } else if (isObject(config?.defaultLabels)) {
-    defaults = config.defaultLabels;
   } else if (pool === PLACEMENT_POOL_LEGACY) {
-    defaults = DEFAULT_PLACEMENT_LABELS;
+    defaults = isObject(config?.defaultLabels) ? config.defaultLabels : DEFAULT_PLACEMENT_LABELS;
+  } else if (isObject(config?.defaultLabels)) {
+    for (const [key, value] of Object.entries(config.defaultLabels)) {
+      if (key !== "host") defaults[key] = value;
+    }
   }
   return { ...defaults, ...explicit };
 }
