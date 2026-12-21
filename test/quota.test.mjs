@@ -410,4 +410,34 @@ test("boundaries: reset instant, 60s freshness to unknown, failed probe unknown,
   assert.equal(renewed.remainingWeight, 10);
   assert.deepEqual(registry.accountProvider(CLIENT, ACCOUNT), { status: "active", capWeight: 10, usedWeight: 0 });
   assertNoSecrets(registry.diagnostics(), "diagnostics");
+
+  // A failed probe before the cap's reset propagates `unknown`,
+  // distinctly from a capped zero: sticky-cap merging must not swallow
+  // the failure into a fresh capped reading.
+  {
+    let t2 = NOW;
+    let fail2 = false;
+    let calls2 = 0;
+    const registry2 = createAccountQuotaRegistry({
+      now: () => t2,
+      probe: async () => {
+        calls2 += 1;
+        if (fail2) throw new Error("provider outage");
+        return { status: "capped", capWeight: 10, usedWeight: 10, resetAt: NOW + 120_000 };
+      },
+    });
+    const capped2 = await registry2.refresh(CLIENT, ACCOUNT);
+    assert.equal(capped2.status, "capped");
+    assert.equal(capped2.remainingWeight, 0);
+    t2 = NOW + QUOTA_FRESH_AFTER_MS;
+    assert.equal(registry2.observation(CLIENT, ACCOUNT).status, "unknown");
+    fail2 = true;
+    const failed2 = await registry2.refresh(CLIENT, ACCOUNT);
+    assert.equal(failed2.status, "unknown");
+    assert.equal(failed2.remainingWeight, null);
+    assert.equal(failed2.fresh, true);
+    assert.equal(registry2.canGrant(CLIENT, ACCOUNT, 1), false);
+    assert.deepEqual(registry2.accountProvider(CLIENT, ACCOUNT), { status: "unknown", capWeight: null });
+    assert.equal(calls2, 2);
+  }
 });

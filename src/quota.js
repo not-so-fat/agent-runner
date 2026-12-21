@@ -10,7 +10,8 @@
 // account-wide. A cap is sticky across machines: a later active reading
 // from another node (or a probe) does not clear it — only the cap's own
 // `resetAt` being reached, or the reporting source itself superseding it
-// after that reset, renews capacity. A cap only gates new grants — it
+// after that reset, renews capacity (unknown/failure readings bypass the
+// stickiness and propagate as unknown). A cap only gates new grants — it
 // never terminates work already running; recorded usage stands until a
 // reset or a fresher reading replaces it.
 //
@@ -122,12 +123,14 @@ function mergeReading(entry, reading, nodeId) {
       return entry;
     }
   }
-  if (entry.status === "capped" && entry.probedAt !== null) {
+  if (entry.status === "capped" && entry.probedAt !== null && reading.status !== "unknown") {
     // A cap on either machine blocks both: a newer reading clears it only
     // once the cap's own reset has been reached, or when the reporting
     // source itself supersedes a reset-less cap. Until then the cap
     // stands (with the fresher reading merged conservatively), so node
-    // B reporting active can never erase node A's cap.
+    // B reporting active can never erase node A's cap. Unknown readings
+    // (failed probes, outage reports) bypass this stickiness below and
+    // propagate as unknown, distinctly from a known capped zero.
     const resetReached = entry.resetAt !== null && reading.probedAt >= entry.resetAt;
     const sameSourceClears = entry.resetAt === null
       && entry.cappedSource === source && reading.status !== "capped";
