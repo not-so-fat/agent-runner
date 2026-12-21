@@ -1,6 +1,7 @@
 // Focused checks for weighted placement, account quota and Deck grants
-// (NOT-1271). Three deterministic cases, doubles and virtual time only,
-// no live service calls:
+// (NOT-1271, NOT-1311). Deterministic cases, doubles and virtual time
+// only, no live service calls. Three top-level cases (the frozen
+// budget for this file); each case carries labelled phase blocks:
 //   (1) two contending claims — only fitting weighted work starts; node
 //       filters (health, signed-in CLI + account, labels, CPU, memory,
 //       affinity, free weight/slots), leader preference and the reserved
@@ -10,13 +11,24 @@
 //       snapshots, and only a Dealer job eligible for that node holds its
 //       last slot — unknown-account, capability-mismatched, or
 //       other-node-affinity Dealer jobs reserve nothing there,
-//   (2) a capped account yields zero across nodes, while an unknown
-//       account / unknown probe snapshot is reported distinctly (never
-//       a silent zero),
-//   (3) Deck grants: an outage leaves the one job queued (process
-//       alive), explicit denial fails closed, renewal fires at exactly
-//       half TTL only for a live lease, and terminal/lost revoke with a
-//       durable retry while freeing capacity immediately.
+//   (2) the fleet default pool (NOT-1311 criterion 1): unlabelled work
+//       lands on a rehearsed Mac while the reserved VPS slot stays for
+//       pinned `host:vps` work (an unlabelled Dealer job included in the
+//       spillover), a capped account bypasses nothing, and a configured
+//       `defaultLabels: { host: "vps" }` does not disable the fleet
+//       default,
+//   (3) pool boundaries (NOT-1311 criterion 2), consolidated quota and
+//       grant phases: an absent resume node is `node_unavailable`,
+//       `legacyOptIn` restores the VPS default (including a configured
+//       `defaultLabels` host default), an unrehearsed Mac stays out of
+//       the fleet pool, a query/job `remoteRehearsal` flag cannot
+//       self-attest the rehearsal; a capped account yields zero across
+//       nodes while an unknown account / unknown probe snapshot is
+//       reported distinctly (never a silent zero); Deck grants: an
+//       outage leaves the one job queued (process alive), explicit
+//       denial fails closed, renewal fires at exactly half TTL only for
+//       a live lease, and terminal/lost revoke with a durable retry
+//       while freeing capacity immediately.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -103,6 +115,49 @@ async function addNode(d, nodeId, opts = {}) {
   });
 }
 
+async function addMacNode(d, nodeId, opts = {}) {
+  const pick = (key, fallback) => (Object.hasOwn(opts, key) ? opts[key] : fallback);
+  const freeCpu = pick("freeCpu", 4);
+  const freeRamMb = pick("freeRamMb", 8192);
+  const freeSlots = pick("freeSlots", 2);
+  const cliLogin = pick("cliLogin", "mac-user");
+  const cliAccount = pick("cliAccount", ACCOUNT);
+  return d.enrollNode({
+    nodeId,
+    kind: "tailnet-mac",
+    peerId: "peer-mac-1",
+    mcpEndpoint: "https://mac-1.tailnet.example.test/mcp",
+    capabilities: opts.capabilities ?? ["read", "write"],
+    capacity: {
+      totalWeight: opts.totalWeight ?? 10,
+      availableWeight: opts.availableWeight ?? 10,
+    },
+    labels: opts.labels ?? { host: "mac" },
+    os: "darwin/arm64",
+    ...(freeCpu !== undefined ? { freeCpu } : {}),
+    ...(freeRamMb !== undefined ? { freeRamMb } : {}),
+    ...(freeSlots !== undefined ? { freeSlots } : {}),
+    ...(cliLogin !== undefined ? { cliLogin } : {}),
+    ...(cliAccount !== undefined ? { cliAccount } : {}),
+  });
+}
+
+function makeFleetDispatcher({ clock = makeClock(), caps, remoteRehearsal = false, legacyOptIn = false, defaultLabels } = {}) {
+  let n = 0;
+  const dispatcher = createJobDispatcher({
+    now: clock.now,
+    idGenerator: () => `id-${++n}`,
+    tailnet: { bind: "100.64.1.2:8443", serverId: "dispatcher-vps-1", allowRemote: true },
+    placement: {
+      manualCaps: caps ?? { [`${CLIENT}:${ACCOUNT}`]: 100 },
+      ...(remoteRehearsal ? { remoteRehearsal: true } : {}),
+      ...(legacyOptIn ? { legacyOptIn: true } : {}),
+      ...(defaultLabels !== undefined ? { defaultLabels } : {}),
+    },
+  });
+  return { dispatcher, clock };
+}
+
 const nodeEval = (evaluation, nodeId) => evaluation.nodes.find((n) => n.nodeId === nodeId);
 
 function deckDouble(mode, clock) {
@@ -185,9 +240,12 @@ test("contending claims reserve atomically: only fitting work starts; filters, l
       await addNode(d, "node-low-mem", { freeRamMb: 512 });
       await addNode(d, "node-wrong-label", { labels: { host: "other" } });
       await addNode(d, "node-good");
+      // Explicitly pinned: in the fleet pool an unlabelled job carries
+      // no host requirement, so the label filter is exercised with an
+      // explicit `host:vps` pin (explicit labels pin in both pools).
       const job = makeJob("job-filter-1", {
         weight: 2,
-        constraints: { minFreeCpu: 2, minRamMb: 2048 },
+        constraints: { minFreeCpu: 2, minRamMb: 2048, labels: { host: "vps" } },
       });
       await d.submit({ principal: OWNER, job });
       const evaluation = await d.capacity({ job });
@@ -491,9 +549,249 @@ test("contending claims reserve atomically: only fitting work starts; filters, l
       assert.equal(restored.capacity.availableWeight, 10);
     } finally { d.close(); }
   }
+
 });
 
-test("a capped account yields zero across nodes; unknown account and unknown probes are reported distinctly", async () => {
+test("fleet pool: unlabelled job lands on rehearsed Mac, reserved VPS slot stays for pinned work, capped account bypasses nothing", async () => {
+  // Acceptance criterion 1 (NOT-1311): an unlabelled job lands on the
+  // fitting rehearsed Mac while the VPS node's last slot stays reserved
+  // for the waiting explicitly `host:vps` job; the pinned job then
+  // claims that reserved slot. A capped account admits nothing on
+  // either node — the fleet pool never bypasses the quota gate.
+  {
+    const { dispatcher: d } = makeFleetDispatcher({
+      caps: { [`${CLIENT}:${ACCOUNT}`]: 100, [`${CLIENT}:acct-capped`]: 0 },
+      remoteRehearsal: true,
+    });
+    try {
+      await addNode(d, "node-j-vps", { freeSlots: 1, availableWeight: 10, totalWeight: 10 });
+      await addMacNode(d, "node-j-mac", { freeSlots: 2 });
+      const pinned = makeJob("job-j-pinned-1", {
+        weight: 1, constraints: { labels: { host: "vps" } },
+      });
+      const unlabelled = makeJob("job-j-unlabelled-1", { weight: 1 });
+      await d.submit({ principal: OWNER, job: pinned });
+      await d.submit({ principal: OWNER, job: unlabelled });
+
+      const evaluation = await d.capacity({ job: unlabelled });
+      assert.equal(evaluation.pool, "fleet");
+      assert.deepEqual(evaluation.labels, {});
+      assert.equal(evaluation.chosenNodeId, "node-j-mac");
+      assert.equal(nodeEval(evaluation, "node-j-mac").eligible, true);
+      assert.ok(nodeEval(evaluation, "node-j-vps").reasons.includes("vps_reserve"));
+
+      assert.equal((await d.claimNext({ nodeId: "node-j-mac", peerId: "peer-mac-1" })).jobId, "job-j-unlabelled-1");
+      assert.equal((await d.claimNext({ nodeId: "node-j-vps" })).jobId, "job-j-pinned-1");
+      assert.equal((await d.status({ principal: OWNER, jobId: "job-j-unlabelled-1" })).currentNodeId, "node-j-mac");
+      assert.equal((await d.status({ principal: OWNER, jobId: "job-j-pinned-1" })).currentNodeId, "node-j-vps");
+
+      const capped = makeJob("job-j-capped-1", { weight: 1, accountId: "acct-capped" });
+      await d.submit({ principal: OWNER, job: capped });
+      const cappedEval = await d.capacity({ job: capped });
+      assert.equal(cappedEval.status, "capped");
+      assert.equal(cappedEval.availableWeight, 0);
+      assert.equal(cappedEval.chosenNodeId, null);
+      assert.deepEqual(cappedEval.fittingNodeIds, []);
+      assert.equal(await d.claimNext({ nodeId: "node-j-mac", peerId: "peer-mac-1" }), null);
+      assert.equal((await d.status({ principal: OWNER, jobId: "job-j-capped-1" })).status, "queued");
+    } finally { d.close(); }
+  }
+
+  // Repair regression: an unlabelled Dealer job never consumes the
+  // pinned VPS reserve. Dealer priority holds its own reserve, but the
+  // reserved slot remains for the waiting `host:vps` job — the Dealer
+  // job spills to the rehearsed Mac and the pinned job claims the VPS.
+  {
+    const { dispatcher: d } = makeFleetDispatcher({ remoteRehearsal: true });
+    try {
+      await addNode(d, "node-j2-vps", { freeSlots: 1, availableWeight: 10, totalWeight: 10 });
+      await addMacNode(d, "node-j2-mac", { freeSlots: 2 });
+      const pinned = makeJob("job-j2-pinned-1", {
+        weight: 1, constraints: { labels: { host: "vps" } },
+      });
+      const dealer = makeJob("job-j2-dealer-1", {
+        weight: 1, constraints: { dealer: true },
+      });
+      await d.submit({ principal: OWNER, job: pinned });
+      await d.submit({ principal: OWNER, job: dealer });
+      const dealerEval = await d.capacity({ job: dealer });
+      assert.ok(nodeEval(dealerEval, "node-j2-vps").reasons.includes("vps_reserve"));
+      assert.equal(dealerEval.chosenNodeId, "node-j2-mac");
+      assert.equal((await d.claimNext({ nodeId: "node-j2-vps" })).jobId, "job-j2-pinned-1");
+      assert.equal((await d.claimNext({ nodeId: "node-j2-mac", peerId: "peer-mac-1" })).jobId, "job-j2-dealer-1");
+    } finally { d.close(); }
+  }
+
+  // Repair regression (configured defaults): a previously supported
+  // `defaultLabels: { host: "vps" }` placement config must not silently
+  // disable the fleet default — the pool stays fleet, unlabelled work
+  // carries no host label, and the rehearsed Mac fits it. Host defaults
+  // apply only under the legacy override (asserted in case 3).
+  {
+    const { dispatcher: d } = makeFleetDispatcher({
+      remoteRehearsal: true, defaultLabels: { host: "vps" },
+    });
+    try {
+      await addNode(d, "node-j3-vps", { freeSlots: 2 });
+      await addMacNode(d, "node-j3-mac", { freeSlots: 2 });
+      const unlabelled = makeJob("job-j3-unlabelled-1", { weight: 1 });
+      await d.submit({ principal: OWNER, job: unlabelled });
+      const evaluation = await d.capacity({ job: unlabelled });
+      assert.equal(evaluation.pool, "fleet");
+      assert.deepEqual(evaluation.labels, {});
+      assert.equal(evaluation.chosenNodeId, "node-j3-mac");
+      assert.equal(nodeEval(evaluation, "node-j3-mac").eligible, true);
+      assert.equal((await d.claimNext({ nodeId: "node-j3-mac", peerId: "peer-mac-1" })).jobId, "job-j3-unlabelled-1");
+    } finally { d.close(); }
+  }
+});
+
+test("pool boundaries, capped/unknown quota and Deck grants: absent resume node is node_unavailable, legacyOptIn restores VPS default, query cannot self-attest rehearsal", async () => {
+  // Acceptance criterion 2 (NOT-1311), asserted first so this case
+  // fails on its own criterion against the pre-fleet base: resuming
+  // work with no recorded node fails `node_unavailable` and assigns
+  // nothing, and `legacyOptIn` restores the `host:vps` default.
+  {
+    const { dispatcher: d } = makeFleetDispatcher();
+    try {
+      await addNode(d, "node-k-vps", { freeSlots: 2 });
+      await addMacNode(d, "node-k-mac", { freeSlots: 2 });
+      const neverClaimed = makeJob("job-k-resume-absent-1", { weight: 1 });
+      await d.submit({ principal: OWNER, job: neverClaimed });
+      await assert.rejects(
+        d.resume({ principal: OWNER, jobId: "job-k-resume-absent-1" }),
+        (error) => error.code === "node_unavailable",
+      );
+      assert.equal((await d.status({ principal: OWNER, jobId: "job-k-resume-absent-1" })).status, "queued");
+    } finally { d.close(); }
+  }
+  {
+    const { dispatcher: d } = makeFleetDispatcher({ remoteRehearsal: true, legacyOptIn: true });
+    try {
+      await addNode(d, "node-k2-vps", { freeSlots: 2 });
+      await addMacNode(d, "node-k2-mac", { freeSlots: 2 });
+      const unlabelled = makeJob("job-k-legacy-1", { weight: 1 });
+      await d.submit({ principal: OWNER, job: unlabelled });
+      const evaluation = await d.capacity({ job: unlabelled });
+      assert.equal(evaluation.pool, "legacy");
+      assert.deepEqual(evaluation.labels, { host: "vps" });
+      assert.equal(evaluation.chosenNodeId, "node-k2-vps");
+      assert.ok(nodeEval(evaluation, "node-k2-mac").reasons.includes("remote_not_opted_in"));
+      assert.equal((await d.claimNext({ nodeId: "node-k2-mac", peerId: "peer-mac-1" })), null);
+      assert.equal((await d.claimNext({ nodeId: "node-k2-vps" })).jobId, "job-k-legacy-1");
+    } finally { d.close(); }
+  }
+
+  // Repair regression (configured defaults): under `legacyOptIn` a
+  // configured `defaultLabels: { host: "vps" }` is the intended host
+  // default — unlabelled work stays pinned to VPS and fits no Mac.
+  {
+    const { dispatcher: d } = makeFleetDispatcher({
+      remoteRehearsal: true, legacyOptIn: true, defaultLabels: { host: "vps" },
+    });
+    try {
+      await addNode(d, "node-k3-vps", { freeSlots: 2 });
+      await addMacNode(d, "node-k3-mac", { freeSlots: 2 });
+      const unlabelled = makeJob("job-k3-legacy-default-1", { weight: 1 });
+      await d.submit({ principal: OWNER, job: unlabelled });
+      const evaluation = await d.capacity({ job: unlabelled });
+      assert.equal(evaluation.pool, "legacy");
+      assert.deepEqual(evaluation.labels, { host: "vps" });
+      assert.equal(evaluation.chosenNodeId, "node-k3-vps");
+      assert.ok(nodeEval(evaluation, "node-k3-mac").reasons.includes("remote_not_opted_in"));
+    } finally { d.close(); }
+  }
+
+  // Remaining boundaries: without an attested remote rehearsal a Mac
+  // stays out of the unlabelled fleet pool (explicit remote opt-in
+  // work still reaches it), and a query/job can never self-attest the
+  // rehearsal — only the trusted placement config can.
+  {
+    const { dispatcher: d } = makeFleetDispatcher();
+    try {
+      await addNode(d, "node-k-vps", { freeSlots: 2 });
+      await addMacNode(d, "node-k-mac", { freeSlots: 2 });
+      const unlabelled = makeJob("job-k-unlabelled-1", { weight: 1 });
+      await d.submit({ principal: OWNER, job: unlabelled });
+      const evaluation = await d.capacity({ job: unlabelled });
+      assert.equal(evaluation.pool, "fleet");
+      assert.equal(evaluation.chosenNodeId, "node-k-vps");
+      assert.ok(nodeEval(evaluation, "node-k-mac").reasons.includes("remote_rehearsal_required"));
+
+      // Repair regression: `remoteRehearsal` flags on the query do not
+      // admit the unrehearsed Mac through the dispatcher either.
+      const sneakyEval = await d.capacity({
+        job: makeJob("job-k-sneaky-1", { weight: 1 }), remoteRehearsal: true,
+      });
+      assert.equal(sneakyEval.chosenNodeId, "node-k-vps");
+      assert.ok(nodeEval(sneakyEval, "node-k-mac").reasons.includes("remote_rehearsal_required"));
+      const sneakyAliasEval = await d.capacity({
+        job: makeJob("job-k-sneaky-2", { weight: 1 }), remoteRehearsalPassed: true,
+      });
+      assert.ok(nodeEval(sneakyAliasEval, "node-k-mac").reasons.includes("remote_rehearsal_required"));
+
+      const macOptIn = makeJob("job-k-mac-optin-1", {
+        weight: 1, constraints: { remote: true, labels: { host: "mac" } },
+      });
+      await d.submit({ principal: OWNER, job: macOptIn });
+      assert.equal((await d.capacity({ job: macOptIn })).chosenNodeId, "node-k-mac");
+
+      const absentAffinity = await d.capacity({
+        job: makeJob("job-k-affinity-absent-1", {
+          weight: 1, constraints: { affinityNodeId: "node-k-absent" },
+        }),
+      });
+      assert.equal(absentAffinity.chosenNodeId, null);
+      assert.equal(absentAffinity.status, "no_fit");
+      assert.ok(absentAffinity.nodes.every((n) => n.reasons.includes("affinity_mismatch")));
+      await assert.rejects(
+        d.claimNext({ nodeId: "node-k-absent" }),
+        (error) => error.code === "not_found",
+      );
+      // Same-node resume affinity still pins placement to present nodes.
+      const macAffinity = await d.capacity({
+        job: makeJob("job-k-affinity-mac-1", {
+          weight: 1, constraints: { affinityNodeId: "node-k-mac" },
+        }),
+      });
+      assert.equal(macAffinity.chosenNodeId, "node-k-mac");
+    } finally { d.close(); }
+  }
+
+  // Repair regression (pure Placement): evaluate/reserve with a query
+  // `remoteRehearsal` flag still cannot place unlabelled work on a Mac
+  // when the placement config has no attested rehearsal.
+  {
+    const clock = makeClock();
+    const placement = createPlacement({
+      now: clock.now,
+      manualCaps: { [`${CLIENT}:${ACCOUNT}`]: 100 },
+    });
+    const pureNode = (nodeId, kind, labels) => ({
+      nodeId, state: "active", kind, labels,
+      capabilities: ["read", "write"],
+      capacity: { totalWeight: 10, availableWeight: 10 },
+      freeCpu: 4, freeRamMb: 4096, freeSlots: 2,
+      cliLogin: "runner", cliAccount: ACCOUNT, heartbeatAt: NOW,
+    });
+    placement.setNodes([
+      pureNode("node-k-pure-vps", "local-vps", { host: "vps" }),
+      pureNode("node-k-pure-mac", "tailnet-mac", { host: "mac" }),
+    ]);
+    const pureEval = placement.evaluate({
+      job: makeJob("job-k-pure-1", { weight: 1 }), remoteRehearsal: true,
+    });
+    assert.equal(pureEval.chosenNodeId, "node-k-pure-vps");
+    assert.ok(nodeEval(pureEval, "node-k-pure-mac").reasons.includes("remote_rehearsal_required"));
+    const reservation = placement.reserve({
+      job: makeJob("job-k-pure-2", { weight: 1 }), remoteRehearsal: true,
+    });
+    assert.equal(reservation.nodeId, "node-k-pure-vps");
+  }
+
+  // Capped/unknown quota phases, consolidated into this case to stay
+  // within the frozen three-case budget.
+  {
   const cappedCaps = {
     [`${CLIENT}:acct-capped`]: 0,
     [`${CLIENT}:${ACCOUNT}`]: 4,
@@ -652,9 +950,11 @@ test("a capped account yields zero across nodes; unknown account and unknown pro
       /placement refused/,
     );
   }
-});
+  }
 
-test("Deck grants: outage queues, denial fails closed, half-TTL renewal needs a live lease, terminal/lost revoke retries durably and frees capacity", async () => {
+  // Deck-grant phases, consolidated into this case to stay within the
+  // frozen three-case budget.
+  {
   const dir = mkdtempSync(join(tmpdir(), "agent-runner-placement-"));
   const dbPath = join(dir, "placement.sqlite");
   const clock = makeClock();
@@ -810,5 +1110,6 @@ test("Deck grants: outage queues, denial fails closed, half-TTL renewal needs a 
     renewClock.tick(60_000);
     await manager.renewDue();
     assert.equal(renewDeck.calls.renew.length, before);
+  }
   }
 });

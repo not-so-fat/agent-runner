@@ -458,8 +458,11 @@ and node weight already reserved count against later evaluations until
 A node fits only when every known dimension fits: health (active, not
 draining/offline, heartbeat within 60s), a signed-in CLI
 (`cliLogin` present, `cliAccount` matching the job account), capabilities,
-labels (required labels default to `host:vps`, merged with the query/job
-labels), resume/affinity node, CPU (`freeCpu` cores against
+labels (explicit query/job labels always pin; the default pool is now
+the fleet, so unlabelled work requires no labels and fits every healthy
+eligible node, while the migration override `legacyOptIn: true` — or
+`pool: "legacy"` — restores the old `host:vps` default for unlabelled
+work), resume/affinity node, CPU (`freeCpu` cores against
 `constraints.minFreeCpu`/`cpuMilliCores`), memory (`freeRamMb` against
 `minRamMb`), a free slot, and free weight (`capacity.availableWeight`).
 Leaders (`leader: true`, `role: "leader"`, or a `role=leader` label) rank
@@ -471,6 +474,19 @@ Dealer job that actually fits the node (known account with quota left,
 affinity, capabilities, health, CPU/memory, slots and weight — and, once
 checked, a grant Deck has not denied) holds its last slot there, so an
 ineligible Dealer job blocks no admissible work anywhere.
+
+In the fleet pool, tailnet Mac nodes join the default pool for
+unlabelled work only once a successful remote rehearsal has been
+attested (`remoteRehearsal: true` in the placement config; without it
+they report `remote_rehearsal_required`), and the configured pinned
+VPS capacity (`vpsReserveSlots`, default 1, plus `vpsReserveWeight`)
+is held on each VPS node for waiting explicitly `host:vps` work that
+actually fits that node — unlabelled work spills to other healthy
+nodes while the reserved slot stays available for pinned work.
+Explicit `host:vps`/`host:mac` labels pin in both pools, a Mac-labelled
+job without the remote flag still fits no Mac, account quota gates
+every pool identically (a capped account admits nothing anywhere), and
+same-node resume affinity is honoured without re-opt-in.
 
 Account quota is a manual cap input or a live reading: a static
 `manualCaps`/`accounts` map (keyed `client:account`, account, or client;
@@ -713,10 +729,12 @@ RPCs without that context fail closed — they belong on the fenced
 tailnet transport, which talks only to the node-RPC allowlist
 (submit, enrolment issuance, node removal and fleet traffic are
 refused there before dispatch). Placement completes the boundary: a `tailnet-mac`
-node fits only work with `constraints.remote`/`allowRemote` whose
-labels match (e.g. `host:mac`) — enforced on the legacy claim path
-too, so the boundary holds without Placement configured — so default
-and `host:vps` work stays on the VPS and lease renewal after a
+node fits work with `constraints.remote`/`allowRemote` whose
+labels match (e.g. `host:mac`), and — in the default fleet pool, after
+a remote rehearsal is attested in the placement config — unlabelled
+work as well, while `host:vps` work stays pinned to the VPS (whose
+reserved slot the fleet pool holds for it); the legacy claim path
+keeps the explicit opt-in boundary, and lease renewal after a
 reconnect (same peer, same credential) extends the running job's
 lease without a second claim.
 
