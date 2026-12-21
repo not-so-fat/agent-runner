@@ -496,10 +496,13 @@ closed without probe hammering. Readings are allowlist-projected at
 ingestion, so `observation(...)` and `diagnostics()` never carry login
 names, tokens or other credential data. The registry's synchronous
 `accountProvider(clientId, accountId)` is the placement/dispatcher
-entry point (fresh active → cap plus observed usage, capped → 0,
-otherwise unknown); placement floors local running usage at the observed
-usage (max, never the sum), so consumption outside the dispatcher's
-ledger counts against the one shared allowance. A cap is sticky across
+entry point (fresh active → cap plus observed usage and probe time,
+capped → 0, otherwise unknown); placement spends the observed remainder
+exactly once — local grants made at/after the reading add on top of the
+observed usage, earlier local work is already inside it (with no timed
+split, observed plus local) — so consumption outside the dispatcher's
+ledger counts against the one shared allowance without being re-spent
+by every new grant. A cap is sticky across
 machines: another node's later active reading does not clear it — only
 the cap's `resetAt` (or the reporting source superseding a reset-less
 cap) renews capacity.

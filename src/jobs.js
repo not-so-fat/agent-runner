@@ -1272,10 +1272,20 @@ export class JobDispatcher {
     const nodes = this.#db.prepare("SELECT * FROM nodes ORDER BY enrolled_at ASC, node_id ASC")
       .all().map((row) => this.#nodeRecord(row));
     const accountUsage = {};
-    for (const row of this.#db.prepare("SELECT job_json FROM jobs WHERE status = 'running'").all()) {
+    const accountUsageEntries = [];
+    for (const row of this.#db.prepare("SELECT job_json, lease_acquired_at FROM jobs WHERE status = 'running'").all()) {
       const job = JSON.parse(row.job_json);
       const key = `${job.clientId}:${job.accountId}`;
       accountUsage[key] = (accountUsage[key] ?? 0) + (job.weight ?? 0);
+      // Timed split for placement: a quota reading already counts work
+      // granted before it was taken, so placement adds only grants at/
+      // after the reading on top of the observed usage.
+      accountUsageEntries.push({
+        clientId: job.clientId ?? null,
+        accountId: job.accountId ?? null,
+        weight: job.weight ?? 0,
+        startedAt: row.lease_acquired_at ?? null,
+      });
     }
     let waitingDealerCount = 0;
     let waitingDealerWeight = 0;
@@ -1296,7 +1306,7 @@ export class JobDispatcher {
         waitingDealerJobs.push(dealerJob);
       }
     }
-    return { nodes, accountUsage, waitingDealerCount, waitingDealerWeight, waitingDealerJobs };
+    return { nodes, accountUsage, accountUsageEntries, waitingDealerCount, waitingDealerWeight, waitingDealerJobs };
   }
 
   #placementEvaluate({ job, jobId, nodeId, affinityNodeId, context, grantStatus, waitingDealerJobs }) {
@@ -1307,6 +1317,7 @@ export class JobDispatcher {
       affinityNodeId: affinityNodeId ?? null,
       nodes: context.nodes,
       accountUsage: context.accountUsage,
+      accountUsageEntries: context.accountUsageEntries,
       waitingDealerCount: context.waitingDealerCount,
       waitingDealerWeight: context.waitingDealerWeight,
       waitingDealerJobs: waitingDealerJobs ?? context.waitingDealerJobs,
@@ -1371,6 +1382,7 @@ export class JobDispatcher {
       ...query,
       nodes: query.nodes ?? context.nodes,
       accountUsage: query.accountUsage ?? context.accountUsage,
+      accountUsageEntries: query.accountUsageEntries ?? context.accountUsageEntries,
       waitingDealerCount: query.waitingDealerCount ?? context.waitingDealerCount,
       waitingDealerWeight: query.waitingDealerWeight ?? context.waitingDealerWeight,
       waitingDealerJobs,
@@ -1447,6 +1459,7 @@ export class JobDispatcher {
         weight: 1,
         nodes: context.nodes,
         accountUsage: context.accountUsage,
+        accountUsageEntries: context.accountUsageEntries,
         useReservations: false,
       });
       accounts.push({
@@ -2469,6 +2482,7 @@ export class JobDispatcher {
           clientId: job.clientId, accountId: job.accountId,
           grantId: job.grantId ?? null,
           weight: job.weight, labels: { ...evaluation.labels },
+          reservedAt: at,
         };
         grantForClaim = allowed.get(row.job_id) ?? null;
         return this.#record(row);

@@ -11,7 +11,9 @@
 // from another node (or a probe) does not clear it — only the cap's own
 // `resetAt` being reached, or the reporting source itself superseding it
 // after that reset, renews capacity (unknown/failure readings bypass the
-// stickiness and propagate as unknown). A cap only gates new grants — it
+// stickiness and propagate as unknown — exhaustion-derived capping
+// applies only to active readings, so an unknown reading with exhausted
+// counters stays unknown). A cap only gates new grants — it
 // never terminates work already running; recorded usage stands until a
 // reset or a fresher reading replaces it.
 //
@@ -159,8 +161,9 @@ function mergeReading(entry, reading, nodeId) {
  * The effective view of one entry at `at`: stale readings read
  * `unknown` with a null remainder (last-known numbers retained for
  * diagnostics); a capped allowance whose `resetAt` has been reached
- * reads active with usage reset to 0; a known cap fully consumed
- * reads capped even when the supplier still says active.
+ * reads active with usage reset to 0; a known cap fully consumed by
+ * an active reading reads capped even when the supplier still says
+ * active — an unknown reading is never reclassified by exhaustion.
  */
 function effectiveView(entry, at, freshAfterMs) {
   if (!entry) {
@@ -175,7 +178,7 @@ function effectiveView(entry, at, freshAfterMs) {
   let { status } = entry;
   let usedWeight = entry.usedWeight;
   const { capWeight, resetAt, probedAt } = entry;
-  if (fresh && capWeight !== null && usedWeight >= capWeight) status = "capped";
+  if (fresh && status === "active" && capWeight !== null && usedWeight >= capWeight) status = "capped";
   if (fresh && status === "capped" && resetAt !== null && at >= resetAt) {
     status = "active";
     usedWeight = 0;
@@ -334,16 +337,17 @@ export class AccountQuotaRegistry {
    * Placement-shaped synchronous account entry for the dispatcher:
    * fresh active → its cap and observed usage, capped → known zero,
    * stale/unknown/none → unknown (fail closed, distinctly from capped).
-   * `usedWeight` travels with the cap so placement consumes the
-   * observed remainder (cap − observed usage), not the full cap;
-   * placement floors its local running usage at this observed value
-   * (max, never the sum), so capacity consumed outside the dispatcher's
-   * ledger still counts against the one shared allowance.
+   * `usedWeight` and `probedAt` travel with the cap so placement spends
+   * the observed remainder (cap − observed usage) exactly once: local
+   * grants made at/after `probedAt` add on top of the observed usage,
+   * while local work the reading already counted does not, so capacity
+   * consumed outside the dispatcher's ledger counts against the one
+   * shared allowance without being re-spent by every new grant.
    */
   accountProvider(clientId, accountId) {
     const view = this.observation(clientId, accountId);
-    if (view.status === "active") return { status: "active", capWeight: view.capWeight, usedWeight: view.usedWeight };
-    if (view.status === "capped") return { status: "capped", capWeight: 0, usedWeight: view.usedWeight };
+    if (view.status === "active") return { status: "active", capWeight: view.capWeight, usedWeight: view.usedWeight, probedAt: view.probedAt };
+    if (view.status === "capped") return { status: "capped", capWeight: 0, usedWeight: view.usedWeight, probedAt: view.probedAt };
     return { status: "unknown", capWeight: null };
   }
 
