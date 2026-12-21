@@ -1,3 +1,11 @@
+## v0.2.0
+
+Let one Runner leader grant cover its own and approved worker decks, centralize quota probes by provider account and default placement to healthy eligible nodes.
+
+- NOT-1311: Make healthy eligible nodes the default placement pool (#23)
+- NOT-1304: Centralize runtime quota probes by provider account (#22)
+- NOT-1333: Allow one Runner leader grant to cover its own and approved worker decks (#21)
+
 ## v0.1.0
 
 Ship the first private Runner tarball with the standalone scheduler, worker runtime, submit client and CLI.
