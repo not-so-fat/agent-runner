@@ -689,9 +689,12 @@ function dealerEligibleNodeIdsFor(query, config, nowValue, overlay, rawNodes, re
   // reserved slots does not actually fit that node, so it holds no
   // Dealer reserve there either — the pinned beneficiary is never
   // blocked by a Dealer hold on capacity reserved for it. Null (no
-  // pinned job list supplied) keeps the legacy bare-flag fallback.
+  // pinned job list supplied) keeps the legacy bare-flag fallback. The
+  // pinned set is computed with no self-exclusion: relative to a
+  // Dealer job every waiting pinned job counts, including the pinned
+  // candidate whose own evaluation triggered this Dealer check.
   const pinnedEligibleNodeIds = resolvePlacementPool(query, config) === PLACEMENT_POOL_FLEET
-    ? pinnedEligibleNodeIdsFor(query, config, nowValue, overlay, rawNodes, reservedByNode, reservedSlotsByNode)
+    ? pinnedEligibleNodeIdsFor({ ...query, jobId: null }, config, nowValue, overlay, rawNodes, reservedByNode, reservedSlotsByNode)
     : null;
   const eligibleNodeIds = new Set();
   for (const entry of query.waitingDealerJobs) {
