@@ -1,3 +1,9 @@
+## v0.5.2
+
+Jobs no longer get a Linux unit budget, memory floor or per-job CPUQuota
+
+- agent-runner: drop the Linux unit budget, memory floor and per-job CPUQuota (#35)
+
 ## v0.5.1
 
 Memory-admission refusal keeps a job queued instead of failing it
