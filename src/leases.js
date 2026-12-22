@@ -57,11 +57,22 @@ export class PullNode {
   #clearIntervalFn;
   #timer = null;
   #running = new Set();
+  // Memory-wait gate (production node loop claims through PullNode
+  // directly, bypassing LocalWorker.claimNext): after a claim is
+  // released back to queued for insufficient memory, claimNext claims
+  // nothing while the injected `memoryShortfall(weight)` checker still
+  // reports a memory-only shortfall for that weight. The checker
+  // re-runs on every claim attempt (poll interval / completion wake),
+  // so claiming resumes as soon as headroom recovers. Without a
+  // checker the gate never blocks.
+  #memoryShortfall = null;
+  #memoryWaitWeight = null;
 
   constructor({
     dispatcher, nodeId, credential, enrolmentToken, enrol, snapshot, peerId, mcpEndpoint,
     heartbeatIntervalMs = HEARTBEAT_INTERVAL_MS,
     setIntervalFn = setInterval, clearIntervalFn = clearInterval,
+    memoryShortfall = null,
   } = {}) {
     if (!dispatcher || typeof dispatcher.heartbeatNode !== "function"
       || typeof dispatcher.claimNext !== "function") {
@@ -73,6 +84,10 @@ export class PullNode {
     if (!Number.isFinite(heartbeatIntervalMs) || heartbeatIntervalMs <= 0) {
       throw new TypeError("heartbeatIntervalMs must be a positive finite number");
     }
+    if (memoryShortfall !== null && memoryShortfall !== undefined && typeof memoryShortfall !== "function") {
+      throw new TypeError("memoryShortfall must be a function (weight) => boolean when present");
+    }
+    this.#memoryShortfall = typeof memoryShortfall === "function" ? memoryShortfall : null;
     this.#dispatcher = dispatcher;
     this.#nodeId = nodeId;
     this.#credential = credential;
@@ -153,6 +168,14 @@ export class PullNode {
 
   /** Outbound pull claim. Tracks the claimed job for heartbeat renewal. */
   async claimNext() {
+    if (this.#memoryWaitWeight !== null) {
+      let waiting = false;
+      if (this.#memoryShortfall) {
+        try { waiting = Boolean(this.#memoryShortfall(this.#memoryWaitWeight)); } catch { waiting = false; }
+      }
+      if (waiting) return null;
+      this.#memoryWaitWeight = null;
+    }
     const claim = await this.#dispatcher.claimNext({
       nodeId: this.#nodeId,
       credential: this.#credential,
@@ -193,6 +216,29 @@ export class PullNode {
   forgetRunning(jobId) {
     return this.#running.delete(jobId);
   }
+
+  /**
+   * Release a claimed job back to the dispatcher queue (memory-floor
+   * refusal): the job returns to `queued` with the wait reason, no
+   * terminal record and no wake. Stops heartbeat-renewing it locally.
+   */
+  async releaseClaim({ jobId, attemptId, fencingToken, reason, weight } = {}) {
+    if (typeof this.#dispatcher.releaseClaim !== "function") {
+      throw new TypeError("dispatcher does not support releaseClaim");
+    }
+    const record = await this.#dispatcher.releaseClaim({
+      jobId, nodeId: this.#nodeId, credential: this.#credential, peerId: this.#peerId,
+      attemptId, fencingToken, reason,
+    });
+    if (jobId) this.#running.delete(jobId);
+    // Arm the memory gate: claimNext stays idle (re-checking on each
+    // poll/completion wake) until the checker reports headroom back.
+    if (weight !== undefined && weight !== null) this.#memoryWaitWeight = weight;
+    return record;
+  }
+
+  /** Alias for releaseClaim. */
+  async requeueClaim(args) { return this.releaseClaim(args); }
 
   /** Complete a claimed job under its fence; stops heartbeat renewal. */
   async complete(completion = {}) {

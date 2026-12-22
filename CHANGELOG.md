@@ -1,3 +1,9 @@
+## Unreleased
+
+Memory-admission refusals now delay work instead of failing it
+
+- A claim refused solely for insufficient measured memory (slice headroom / host MemAvailable below the 2 GiB floor, or Darwin memory pressure) releases the job back to `queued` with an `awaiting memory: …` reason visible in job status — no `failed` event, no callback wake, queue order and the shared 4 GiB slice unchanged. The worker re-checks headroom on its bounded poll interval and when a running job completes, and claims the job once headroom recovers. CPU-only refusals still fail, and `lost`/`failed` keep meaning real failures.
+
 ## v0.5.0
 
 Drop the per-job memory limit; jobs share the worker slice and claims wait for available memory

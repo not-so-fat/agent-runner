@@ -362,3 +362,75 @@ test("resume does not resurrect a job canceled between its pre-check and transac
     d.close();
   }
 });
+
+test("releaseClaim returns a claimed job to queued with the wait reason, no terminal/callback, and it can be reclaimed", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  const reason = "awaiting memory: slice headroom 2000000000 bytes below the 2147483648-byte floor";
+  try {
+    await d.submit({ principal: owner, job: makeJob("job-rel-1", "idem-rel-1", "owner-a") });
+    await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"] });
+    const claimed = await d.claimNext({ nodeId: "node-1" });
+    assert.equal(claimed.status, "running");
+
+    // A stale fence cannot release the claim.
+    await assert.rejects(
+      d.releaseClaim({
+        jobId: claimed.jobId, nodeId: "node-1", attemptId: claimed.attemptId,
+        fencingToken: claimed.fencingToken + 9, reason,
+      }),
+      isCode("stale_fence"),
+    );
+
+    tick();
+    const released = await d.releaseClaim({
+      jobId: claimed.jobId, nodeId: "node-1", attemptId: claimed.attemptId,
+      fencingToken: claimed.fencingToken, reason,
+    });
+    assert.equal(released.status, "queued");
+    assert.equal(released.snapshot.status, "queued");
+    assert.match(released.snapshot.reason, /awaiting memory: slice headroom 2000000000 bytes below the 2147483648-byte floor/);
+    assert.deepEqual(validateJobStatus(released.snapshot), { ok: true, errors: [] });
+    assert.equal(released.nodeId, null);
+    assert.equal(released.leaseId, null);
+
+    const events = (await d.readEvents({ principal: owner, jobId: claimed.jobId })).events;
+    assert.deepEqual(
+      events.map((e) => `${e.kind}:${e.payload.status}`),
+      ["status:queued", "status:running", "status:queued"],
+    );
+    assert.equal(events.filter((e) => e.kind === "terminal").length, 0, "no terminal event on release");
+    assert.deepEqual(await d.listCallbacks({ principal: owner }), [], "no wake queued on release");
+
+    // A late worker write under the released fence fails stale.
+    await assert.rejects(
+      d.appendLog({
+        jobId: claimed.jobId, nodeId: "node-1", attemptId: claimed.attemptId,
+        fencingToken: claimed.fencingToken, stream: "stdout", text: "late\n",
+      }),
+      isCode("stale_fence"),
+    );
+
+    // The same job is reclaimable (queue order kept) and completable.
+    const reclaimed = await d.claimNext({ nodeId: "node-1" });
+    assert.equal(reclaimed.jobId, claimed.jobId);
+    assert.ok(reclaimed.fencingToken > claimed.fencingToken);
+    tick();
+    const done = await d.complete({
+      jobId: reclaimed.jobId, nodeId: "node-1", attemptId: reclaimed.attemptId,
+      fencingToken: reclaimed.fencingToken, status: "completed", exitCode: 0,
+    });
+    assert.equal(done.status, "completed");
+
+    // A terminal job cannot be released back to queued.
+    await assert.rejects(
+      d.releaseClaim({
+        jobId: reclaimed.jobId, nodeId: "node-1", attemptId: reclaimed.attemptId,
+        fencingToken: reclaimed.fencingToken, reason,
+      }),
+      isCode("already_terminal"),
+    );
+  } finally {
+    d.close();
+  }
+});

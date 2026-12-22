@@ -441,6 +441,23 @@ Admission is gated on two things only, both checked at claim time:
   `check`/`reserve`/`capacitySnapshot()` measures fresh,
   fail-closed.
 
+The floor only ever **delays** work, never fails it. When a claim is
+refused solely for the memory floor (CPU still fits), the worker
+releases the claim back to the dispatcher queue instead of completing
+the job `failed`: the job returns to `queued` — same queue position,
+lease and holding node cleared, any placed slot/weight reservation
+restored — with a wait reason such as `awaiting memory: slice headroom
+2000000000 bytes below the 2147483648-byte floor`, visible in
+`runner-client status` and the dispatcher status snapshot. No terminal
+event is appended and no callback wake is queued for the refusal.
+While a job awaits memory the node claims nothing new; it re-checks
+headroom on every claim attempt — the node loop's bounded poll
+interval and immediately when a running job completes — and claims
+the queued job as soon as headroom recovers. A refusal that also
+includes CPU units/millicores is not a memory-only refusal and keeps
+the previous behaviour. (Darwin memory-pressure pauses requeue the
+same way.)
+
 | Setting | Units | Default |
 | --- | --- | --- |
 | `minAvailableMemoryBytes` (alias `memoryFloorBytes`) | bytes | `2147483648` (2 GiB) |

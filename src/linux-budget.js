@@ -703,9 +703,16 @@ export class LinuxBudget {
     }
     const fitting = memory === undefined ? this.check(weight) : this.check(weight, { memory });
     if (!fitting.ok) {
-      throw new TypeError(
+      const error = new TypeError(
         `refused claim for job ${jobId} (${fitting.weight ?? JSON.stringify(weight)}): ${fitting.errors.join("; ")}`,
       );
+      // A refusal solely for the measured-memory floor is a wait, not a
+      // failure: tag it so callers (the worker) can requeue the job
+      // instead of failing it. The message is unchanged.
+      if (fitting.errors.length > 0 && fitting.errors.every((e) => e.startsWith("insufficient memory:"))) {
+        error.code = "insufficient_memory";
+      }
+      throw error;
     }
     this.#seq += 1;
     const reservation = Object.freeze({
