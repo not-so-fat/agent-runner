@@ -243,10 +243,97 @@ function assertNoDeniedValues(label, text, deniedValues) {
   }
 }
 
+// -- Meta-served models on the Claude runtime --------------------------------
+//
+// Agent Dealer's "Ember Dev" runs Claude Code against Meta's
+// Anthropic-compatible API with a Meta model (`muse-ember-*`). The model id
+// alone means nothing to Anthropic (`[claude-code:unrecognized_model]`), so
+// the node routes such a launch itself: base URL, auth token, model aliases
+// and a per-run Claude config dir that keeps the operator's Anthropic login
+// out of the child. The Meta key is node-local — `META_API_KEY` in the node
+// environment or the operator's Muse login
+// (`$XDG_CONFIG_HOME/muse/auth.json` → `providers.meta.api_key`) — and is
+// never carried on the job.
+
+export const META_CLAUDE_BASE_URL = "https://api.meta.ai";
+export const META_API_KEY_ENV = "META_API_KEY";
+const META_CLAUDE_MODEL_RE = /^muse-ember-[A-Za-z0-9._-]+$/;
+// Subdirectory of the run's scratch dir used as CLAUDE_CONFIG_DIR.
+export const META_CLAUDE_CONFIG_SUBDIR = ".claude-meta";
+
+/** True when a Claude launch names a Meta-served model. */
+export function isMetaClaudeModel(runtime, model) {
+  return runtime === "claude" && typeof model === "string" && META_CLAUDE_MODEL_RE.test(model);
+}
+
+/** Operator Muse login file: `$XDG_CONFIG_HOME/muse/auth.json` or `~/.config/muse/auth.json`. */
+export function metaAuthFilePath(env = process.env) {
+  const configHome = env?.XDG_CONFIG_HOME?.trim() || join(env?.HOME || process.env.HOME || "", ".config");
+  return join(configHome, "muse", "auth.json");
+}
+
+/**
+ * The node-local Meta API key, or null. `META_API_KEY` in `env` wins;
+ * otherwise `providers.meta.api_key` from the Muse login. Never throws and
+ * never logs.
+ */
+export function readMetaApiKey(env = process.env, { readFile = readFileSync } = {}) {
+  const fromEnv = env?.[META_API_KEY_ENV]?.trim();
+  if (fromEnv) return fromEnv;
+  try {
+    const parsed = JSON.parse(readFile(metaAuthFilePath(env), "utf8"));
+    const key = parsed?.providers?.meta?.api_key;
+    if (typeof key === "string" && key.trim()) return key.trim();
+  } catch {
+    // Missing or malformed login: the launch fails closed in buildChildEnv.
+  }
+  return null;
+}
+
+/**
+ * The parent environment a launch is built from, with the node-local Meta
+ * key resolved into `META_API_KEY` when (and only when) the spec is a
+ * Claude launch on a Meta-served model. Every other launch gets
+ * `parentEnv` unchanged, so no file is read for it.
+ */
+export function resolveLaunchParentEnv(runtime, spec, parentEnv = process.env, options = {}) {
+  if (!isMetaClaudeModel(runtime, spec?.model)) return parentEnv;
+  if (isNonEmptyString(parentEnv?.[META_API_KEY_ENV]?.trim())) return parentEnv;
+  const key = readMetaApiKey(parentEnv, options);
+  return key ? { ...parentEnv, [META_API_KEY_ENV]: key } : parentEnv;
+}
+
+function applyMetaClaudeRoute(env, spec, parentEnv) {
+  const key = parentEnv?.[META_API_KEY_ENV]?.trim();
+  if (!key) {
+    fail([
+      `claude model ${spec.model} is served by Meta and this node has no Meta API key ` +
+        `(set ${META_API_KEY_ENV} for the node or log in with Muse: ~/.config/muse/auth.json providers.meta.api_key)`,
+    ]);
+  }
+  if (!isNonEmptyString(spec?.scratchDir)) {
+    fail([`claude model ${spec.model} is served by Meta and needs a scratchDir for its isolated Claude config`]);
+  }
+  // Never route a Meta session through the operator's Anthropic login.
+  for (const authKey of RUNTIME_INFO.claude.authEnv) delete env[authKey];
+  Object.assign(env, {
+    ANTHROPIC_BASE_URL: META_CLAUDE_BASE_URL,
+    ANTHROPIC_AUTH_TOKEN: key,
+    ANTHROPIC_MODEL: spec.model,
+    ANTHROPIC_DEFAULT_OPUS_MODEL: spec.model,
+    ANTHROPIC_DEFAULT_SONNET_MODEL: spec.model,
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: spec.model,
+    CLAUDE_CODE_SUBAGENT_MODEL: spec.model,
+    ENABLE_TOOL_SEARCH: "true",
+    CLAUDE_CONFIG_DIR: join(spec.scratchDir, META_CLAUDE_CONFIG_SUBDIR),
+  });
+}
+
 /**
  * Construct the explicit child environment for a launch. Only allowlisted
  * parent variables, the runtime's own auth variables, validated spec.env
- * additions, the scratch TMPDIR and the Deck binding are present.
+ * additions, the scratch TMPDIR and the Deck binding are present. A Claude
+ * launch on a Meta-served model is routed to Meta instead (see above).
  */
 export function buildChildEnv(runtime, spec, parentEnv = process.env) {
   if (!RUNTIME_INFO[runtime]) fail([`unsupported runtime: ${JSON.stringify(runtime ?? null)}`]);
@@ -260,6 +347,7 @@ export function buildChildEnv(runtime, spec, parentEnv = process.env) {
     if (typeof value !== "string") fail([`env.${key} must be a string`]);
     env[key] = value;
   }
+  if (isMetaClaudeModel(runtime, spec?.model)) applyMetaClaudeRoute(env, spec, parentEnv);
   if (isNonEmptyString(spec?.scratchDir)) env.TMPDIR = spec.scratchDir;
   if (isNonEmptyString(spec?.workspaceRoot)) env.AGENT_DECK_WORKSPACE_ROOT = spec.workspaceRoot;
   const deck = spec?.deck ?? {};
@@ -1510,6 +1598,7 @@ async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv, signal, abo
   }
   // Building the plan first is the fail-before-spawn gate: an unsupported
   // combination throws here and the spawner is never invoked.
+  parentEnv = resolveLaunchParentEnv(runtime, spec, parentEnv);
   const plan = buildLaunchPlan({ ...spec, runtime }, { parentEnv });
   // Credential values the child was given (provider auth env, the grant
   // reference and any Deck run token): they must never survive into
@@ -1523,6 +1612,7 @@ async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv, signal, abo
       .filter(isNonEmptyString),
     ...(isNonEmptyString(plan.env?.AGENT_RUN_GRANT_REF) ? [plan.env.AGENT_RUN_GRANT_REF] : []),
     ...(isNonEmptyString(plan.env?.AGENT_DECK_RUN_TOKEN) ? [plan.env.AGENT_DECK_RUN_TOKEN] : []),
+    ...(isNonEmptyString(plan.env?.ANTHROPIC_AUTH_TOKEN) ? [plan.env.ANTHROPIC_AUTH_TOKEN] : []),
   ];
   const redactValues = credentialValues;
   const tailSecretValues = [...credentialValues, ...secretEnvValues(spec.env)];
@@ -1744,7 +1834,10 @@ export function createLaunchAdapter(runtime, { spawnFn, parentEnv = process.env,
     name: runtime,
     binary: RUNTIME_INFO[runtime].binary,
     buildLaunch(spec, options = {}) {
-      return buildLaunchPlan(checkedSpec(spec), { parentEnv: options.parentEnv ?? parentEnv });
+      const checked = checkedSpec(spec);
+      return buildLaunchPlan(checked, {
+        parentEnv: resolveLaunchParentEnv(runtime, checked, options.parentEnv ?? parentEnv),
+      });
     },
     parseLine(line, options) {
       return parseRuntimeLine(runtime, line, options);
