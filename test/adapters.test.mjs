@@ -110,7 +110,7 @@ test("snapshots argv, MCP and parsed events for claude, codex, cursor and muse",
     { parentEnv: PARENT_ENV },
   );
   assert.deepEqual(codex.argv, [
-    "codex", "exec", "resume", "--json",
+    "codex", "exec", "resume", "--json", "--skip-git-repo-check",
     "--model", "gpt-fixture",
     "-c", 'model_reasoning_effort="high"',
     "-c", 'mcp_servers.agent-deck.command="/usr/bin/deck-mcp"',
@@ -187,7 +187,7 @@ test("snapshots argv, MCP and parsed events for claude, codex, cursor and muse",
     { parentEnv: PARENT_ENV },
   );
   assert.deepEqual(codexReadonly.argv, [
-    "codex", "exec", "--json",
+    "codex", "exec", "--json", "--skip-git-repo-check",
     "--model", "gpt-fixture",
     "--sandbox", "read-only",
     "-C", "/workspaces/fixture",
@@ -284,6 +284,43 @@ test("snapshots argv, MCP and parsed events for claude, codex, cursor and muse",
     ...parser.flush(),
   ];
   assert.deepEqual(chunked, expected.claude.slice(0, 3));
+});
+
+test("codex launches outside a git repo and cursor drops its sandbox where the host blocks it", () => {
+  // Codex refuses an untrusted, non-git workspace (e.g. ~/work) unless told otherwise.
+  const codex = buildLaunchPlan(
+    baseSpec({ runtime: "codex", resumeId: undefined, workspaceRoot: "/home/fixture/work" }),
+    { parentEnv: PARENT_ENV },
+  );
+  assert.equal(codex.argv.indexOf("--skip-git-repo-check"), 3);
+
+  const sandboxFlag = (plan) => plan.argv[plan.argv.indexOf("--sandbox") + 1];
+  const cursorSpec = baseSpec({ runtime: "cursor", resumeId: undefined });
+  assert.equal(sandboxFlag(buildLaunchPlan(cursorSpec, { parentEnv: PARENT_ENV })), "enabled");
+  const blocked = buildLaunchPlan(cursorSpec, { parentEnv: PARENT_ENV, cursorSandboxAvailable: false });
+  assert.equal(sandboxFlag(blocked), "disabled");
+  assert.equal(blocked.sandbox, "workspace-write", "requested sandbox mode is still reported");
+  const readonlyBlocked = buildLaunchPlan(
+    baseSpec({ runtime: "cursor", mode: "readonly", resumeId: undefined }),
+    { parentEnv: PARENT_ENV, cursorSandboxAvailable: false },
+  );
+  assert.ok(readonlyBlocked.argv.includes("plan") && !readonlyBlocked.argv.includes("--force"), "readonly stays in plan mode");
+
+  const { cursorSandboxAvailable, APPARMOR_USERNS_SYSCTL } = adaptersModule;
+  const reads = [];
+  const sysctl = (value) => (path) => {
+    reads.push(path);
+    return value;
+  };
+  assert.equal(cursorSandboxAvailable({ platform: "linux", readFile: sysctl("1\n") }), false);
+  assert.equal(cursorSandboxAvailable({ platform: "linux", readFile: sysctl("0\n") }), true);
+  assert.deepEqual(reads, [APPARMOR_USERNS_SYSCTL, APPARMOR_USERNS_SYSCTL]);
+  const missing = () => {
+    throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+  };
+  assert.equal(cursorSandboxAvailable({ platform: "linux", readFile: missing }), true);
+  assert.equal(cursorSandboxAvailable({ platform: "darwin", readFile: sysctl("1") }), true);
+  assert.equal(reads.length, 2, "no sysctl read off Linux");
 });
 
 test("run and send execute through spawn doubles behind the registry interface", async () => {

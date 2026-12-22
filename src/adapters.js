@@ -296,6 +296,25 @@ export function readMetaApiKey(env = process.env, { readFile = readFileSync } = 
  * Claude launch on a Meta-served model. Every other launch gets
  * `parentEnv` unchanged, so no file is read for it.
  */
+// Cursor's Linux sandbox needs unprivileged user namespaces. Ubuntu 23.10+
+// blocks them through AppArmor (kernel.apparmor_restrict_unprivileged_userns
+// = 1), and cursor-agent then exits at startup with "Sandbox mode is enabled
+// but not available on this system".
+export const APPARMOR_USERNS_SYSCTL = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
+
+/** Whether cursor-agent's sandbox can start on this host. Reads one sysctl, on Linux only. */
+export function cursorSandboxAvailable({ platform = process.platform, readFile = readFileSync } = {}) {
+  if (platform !== "linux") return true;
+  try {
+    return String(readFile(APPARMOR_USERNS_SYSCTL, "utf8")).trim() !== "1";
+  } catch {
+    return true;
+  }
+}
+
+const hostLaunchOptions = (runtime) =>
+  runtime === "cursor" ? { cursorSandboxAvailable: cursorSandboxAvailable() } : {};
+
 export function resolveLaunchParentEnv(runtime, spec, parentEnv = process.env, options = {}) {
   if (!isMetaClaudeModel(runtime, spec?.model)) return parentEnv;
   if (isNonEmptyString(parentEnv?.[META_API_KEY_ENV]?.trim())) return parentEnv;
@@ -718,14 +737,17 @@ function argsForClaude(n) {
 
 function argsForCodex(n) {
   if (n.resumeId) {
-    const args = ["exec", "resume", "--json"];
+    const args = ["exec", "resume", "--json", "--skip-git-repo-check"];
     if (n.model) args.push("--model", n.model);
     if (n.pins.effort) args.push("-c", `model_reasoning_effort=${tomlString(n.pins.effort)}`);
     args.push(...codexMcpArgs(n.extraMcpServers));
     args.push(n.resumeId, n.prompt);
     return args;
   }
-  const args = ["exec", "--json"];
+  // Runner already isolates every job (its own workspace, scratch dir and
+  // sandbox flag), so Codex's "trusted git directory" gate adds nothing and
+  // refuses plain workspaces such as ~/work outright.
+  const args = ["exec", "--json", "--skip-git-repo-check"];
   if (n.model) args.push("--model", n.model);
   args.push("--sandbox", n.sandbox);
   args.push("-C", n.cwd);
@@ -742,7 +764,11 @@ function argsForCursor(n) {
   if (n.model) args.push("--model", n.model);
   if (n.resumeId) args.push("--resume", n.resumeId);
   if (n.mode === "readonly") args.push("--mode", "plan");
-  args.push("--sandbox", n.sandbox === "danger-full-access" ? "disabled" : "enabled");
+  // Cursor's sandbox cannot start on hosts that block unprivileged user
+  // namespaces (see cursorSandboxAvailable); there the Runner node's own
+  // service unit is the isolation. A readonly run stays in plan mode.
+  const sandboxOn = n.sandbox !== "danger-full-access" && n.cursorSandboxAvailable !== false;
+  args.push("--sandbox", sandboxOn ? "enabled" : "disabled");
   if (n.mode === "edit") args.push("--force");
   args.push("--trust", "--workspace", n.workspaceRoot);
   if (n.scratchDir) args.push("--add-dir", n.scratchDir);
@@ -800,8 +826,8 @@ const ARGS_FOR = { claude: argsForClaude, codex: argsForCodex, cursor: argsForCu
  * failures are redacted before propagation: `execFile` errors embed the
  * full command line, whose `add-json` argument carries the run token.
  */
-export function buildLaunchPlan(spec, { parentEnv = process.env } = {}) {
-  const n = normalizeSpec(spec, parentEnv);
+export function buildLaunchPlan(spec, { parentEnv = process.env, cursorSandboxAvailable: cursorSandbox = true } = {}) {
+  const n = { ...normalizeSpec(spec, parentEnv), cursorSandboxAvailable: cursorSandbox };
   const args = ARGS_FOR[n.runtime](n);
   const plan = {
     runtime: n.runtime,
@@ -1599,7 +1625,7 @@ async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv, signal, abo
   // Building the plan first is the fail-before-spawn gate: an unsupported
   // combination throws here and the spawner is never invoked.
   parentEnv = resolveLaunchParentEnv(runtime, spec, parentEnv);
-  const plan = buildLaunchPlan({ ...spec, runtime }, { parentEnv });
+  const plan = buildLaunchPlan({ ...spec, runtime }, { parentEnv, ...hostLaunchOptions(runtime) });
   // Credential values the child was given (provider auth env, the grant
   // reference and any Deck run token): they must never survive into
   // parsed events or into the stored failure tail.
@@ -1837,6 +1863,7 @@ export function createLaunchAdapter(runtime, { spawnFn, parentEnv = process.env,
       const checked = checkedSpec(spec);
       return buildLaunchPlan(checked, {
         parentEnv: resolveLaunchParentEnv(runtime, checked, options.parentEnv ?? parentEnv),
+        ...hostLaunchOptions(runtime),
       });
     },
     parseLine(line, options) {
