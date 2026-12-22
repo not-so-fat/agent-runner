@@ -809,7 +809,11 @@ export class LocalWorker {
               ?? (typeof res?.stdout === "string" && res.stdout ? [res.stdout] : undefined);
           return {
             exitCode: Number.isInteger(res?.exitCode) ? res.exitCode : 1,
-            ...(typeof res?.signal === "string" && res.signal ? { signal: res.signal } : {}),
+            ...((typeof res?.signal === "string" && res.signal)
+              ? { signal: res.signal }
+              : typeof res?.closeSignal === "string" && res.closeSignal
+                ? { signal: res.closeSignal }
+                : {}),
             ...(typeof res?.stdoutTail === "string" ? { stdoutTail: res.stdoutTail } : {}),
             ...(typeof res?.stderrTail === "string" ? { stderrTail: res.stderrTail } : {}),
             ...(lines !== undefined ? { lines } : {}),

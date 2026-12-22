@@ -30,7 +30,9 @@ import { createPullNode } from "../src/leases.js";
 import { createLocalWorker } from "../src/node.js";
 import { createLaunchAdapter } from "../src/adapters.js";
 import { createSubmitClient } from "../src/client.js";
-import { createLinuxBudget, createLinuxUnitLauncher, unitNameForJobId } from "../src/linux-budget.js";
+import { createLinuxBudget, createLinuxUnitLauncher, createSpawnRunner, unitNameForJobId } from "../src/linux-budget.js";
+import { createDarwinBudget, createDarwinLauncher, createDarwinSpawnChild } from "../src/darwin.js";
+import { FAILURE_TAIL_MAX_BYTES, buildFailure, capFailureTail, scrubFailureSecrets } from "../src/failure.js";
 import { startDispatcherService } from "../src/service.js";
 
 const NOW = 1_700_000_000_000;
@@ -917,6 +919,7 @@ test("failed adapter keeps a capped, redacted stdout/stderr tail in the job fail
     '  writeSync(2, `flood-${i}-${"x".repeat(280)}\\n`);',
     "}",
     'writeSync(2, `leaks provider ${process.env.ANTHROPIC_API_KEY ?? ""}\\n`);',
+    'for (let i = 0; i < 250; i += 1) { writeSync(2, "\\u20ac".repeat(300) + "\\n"); }',
     'writeSync(2, `leaks grant ${process.env.AGENT_RUN_GRANT_REF ?? ""}\\n`);',
     'writeSync(2, `leaks run-token ${process.env.AGENT_DECK_RUN_TOKEN ?? ""}\\n`);',
     'writeSync(2, "Authorization: Bearer abcdefghij0123456789\\n");',
@@ -948,7 +951,7 @@ test("failed adapter keeps a capped, redacted stdout/stderr tail in the job fail
     run: (spec, options) => launch.run({ ...spec, binary: stubBin }, options),
   };
   try {
-    const { worker } = await setupWorker({
+    const { worker, pull } = await setupWorker({
       dispatcher: d, intervals, adapter, workspaces: [root], scratchRoot, runToken: "z9q",
     });
     const job = makeJob("job-fail-stub-1", "idem-fail-stub-1", workspace);
@@ -982,6 +985,39 @@ test("failed adapter keeps a capped, redacted stdout/stderr tail in the job fail
       "stderr tail is capped at 200 lines",
     );
     assert.ok(!outcome.failure.stderrTail.includes("flood-0-"), "tail keeps only the last lines");
+    assert.ok(!outcome.failure.stderrTail.includes("�"), "multibyte byte cut invents no replacement character");
+
+    // Folded helper cases (same fixture test; no extra suite): known
+    // secret values of ANY length are redacted, every Authorization
+    // scheme's credential is redacted, and the retained tail never
+    // exceeds the byte cap even when the cut lands mid-character.
+    assert.equal(scrubFailureSecrets("leak z9q and abc done", ["z9q", "abc"]), "leak [redacted] and [redacted] done");
+    assert.equal(scrubFailureSecrets("xy x xy", ["xy"]), "[redacted] x [redacted]");
+    assert.equal(buildFailure({ exitCode: 1, stderrTail: "run-token z9q failed" }, ["z9q"]).stderrTail, "run-token [redacted] failed");
+    for (const [raw, label] of [
+      ["Authorization: Basic c2VjcmV0dmFsdWUxMjM0NTY=", "basic"],
+      ["Authorization: Bearer abcdefghij0123456789", "bearer"],
+      ["Authorization: Token abcdef123456", "token scheme"],
+      ["authorization: basic dXNlcjpwYXNzd29yZA==", "lowercase"],
+      ["Authorization: abcdef123456", "schemeless"],
+      ['Authorization: "Basic abc123456"', "quoted"],
+    ]) {
+      assert.equal(scrubFailureSecrets(raw), "Authorization: [redacted]", label);
+    }
+    const digest = scrubFailureSecrets('Authorization: Digest username="alice", response="deadbeefcafe123456"');
+    assert.ok(!digest.includes("alice") && !digest.includes("deadbeefcafe123456"), `digest params leaked: ${digest}`);
+    for (const [label, text, tailChar] of [
+      ["euro signs", "€".repeat(30_000), "€"],
+      ["two-byte letters", "é".repeat(40_000), "é"],
+      ["four-byte emoji", "😀".repeat(20_000), "😀"],
+      ["mixed widths", "a€é😀".repeat(20_000), "😀"],
+      ["ascii flood", "x".repeat(70_000), "x"],
+    ]) {
+      const tail = capFailureTail(text);
+      assert.ok(Buffer.byteLength(tail, "utf8") <= FAILURE_TAIL_MAX_BYTES, `${label} over cap`);
+      assert.ok(!tail.includes("�"), `${label}: replacement character`);
+      assert.ok(tail.endsWith(tailChar), `${label}: keeps last characters`);
+    }
 
     // Status API: the durable job record and its snapshot carry the failure.
     const status = await d.status({ principal: LEADER, jobId: "job-fail-stub-1" });
@@ -1074,6 +1110,116 @@ test("failed adapter keeps a capped, redacted stdout/stderr tail in the job fail
     } finally {
       await service.close();
     }
+
+    // Signal-killed adapter (same fixture test): production contained
+    // child runners must propagate the close signal, not collapse a
+    // null code to a bare exit 1. Direct probes of both runners, then
+    // contained-launcher propagation, then a full worker run whose
+    // persisted failure carries the killing signal.
+    const killSelf = "process.kill(process.pid, 'SIGTERM'); setTimeout(() => {}, 5000);";
+    const linuxRunnerResult = await createSpawnRunner()([process.execPath, "-e", killSelf]);
+    assert.equal(linuxRunnerResult.code, 1);
+    assert.equal(linuxRunnerResult.signal, "SIGTERM", "Linux spawn runner propagates closeSignal");
+    const darwinChild = createDarwinSpawnChild()([process.execPath, "-e", killSelf]);
+    const darwinResult = await darwinChild.done;
+    assert.equal(darwinResult.exitCode, 1);
+    assert.equal(darwinResult.signal, "SIGTERM", "Darwin spawn child propagates closeSignal");
+
+    // Linux contained launcher over the real spawn runner: systemctl
+    // doubles answer preflight/stop; the systemd-run payload is the
+    // real runner spawning the signal-killed stub binary.
+    const realSpawnRunner = createSpawnRunner();
+    const linuxBudget = createLinuxBudget();
+    const linuxLauncher = createLinuxUnitLauncher({
+      budget: linuxBudget,
+      runner: async (argv, callbacks) => {
+        if (argv[0] === "systemctl" && argv.includes("show")) {
+          return { code: 0, stdout: "LoadState=loaded\nCPUWeight=10\nMemoryMax=4G\n", stderr: "" };
+        }
+        if (argv[0] === "systemd-run") return realSpawnRunner(argv.slice(argv.indexOf("--") + 1), callbacks);
+        if (argv[0] === "systemctl" && argv.includes("stop")) return { code: 0, stdout: "", stderr: "" };
+        return { code: 1, stdout: "", stderr: `unexpected argv: ${argv.join(" ")}` };
+      },
+    });
+    const linuxHandle = await linuxLauncher.launch({
+      jobId: "job-fail-signal-linux", weight: "light", wait: true,
+      command: [process.execPath, "-e", killSelf],
+    });
+    const linuxDone = await linuxHandle.done;
+    assert.equal(linuxDone.exitCode, 1);
+    assert.equal(linuxDone.signal, "SIGTERM", "LinuxUnitLauncher done carries the signal");
+    await linuxHandle.stop();
+
+    // Darwin contained launcher over the real spawn child (fake
+    // watchdog/keep-awake so no caffeinate/timers are needed).
+    const darwinBudget = createDarwinBudget({ totalUnits: 4, pressureSampler: () => ({ freePercent: 60 }) });
+    const darwinLauncher = createDarwinLauncher({
+      budget: darwinBudget,
+      watchdog: { track() {}, untrack() {}, start() {}, stop() {}, sampleOnce: async () => null },
+      keepAwake: { acquire: () => ({ release() {} }) },
+      autoStartWatchdog: false,
+    });
+    const darwinHandle = await darwinLauncher.launch({
+      jobId: "job-fail-signal-darwin", weight: "light", wait: true,
+      command: [process.execPath, "-e", killSelf],
+    });
+    const darwinDone = await darwinHandle.done;
+    assert.equal(darwinDone.exitCode, 1);
+    assert.equal(darwinDone.signal, "SIGTERM", "DarwinLauncher done carries the signal");
+    await darwinHandle.stop();
+
+    // Full worker, contained through the Darwin launcher + real spawn
+    // child: a stub adapter that writes its line then kills itself
+    // with SIGTERM. The persisted failure must name the signal.
+    const signalStubBin = join(root, "stub-adapter-signal.mjs");
+    writeFileSync(signalStubBin, [
+      `#!${process.execPath}`,
+      'import { writeSync } from "node:fs";',
+      'writeSync(2, "stub-adapter: signalled-boom\\n");',
+      "process.kill(process.pid, 'SIGTERM');",
+      "setTimeout(() => {}, 5000);",
+      "",
+    ].join("\n"));
+    chmodSync(signalStubBin, 0o755);
+    const signalLaunch = createLaunchAdapter("claude", { parentEnv: PARENT_ENV });
+    const signalAdapter = {
+      runtime: "claude",
+      buildLaunch: (spec) => signalLaunch.buildLaunch({ ...spec, binary: signalStubBin }),
+      run: (spec, options) => signalLaunch.run({ ...spec, binary: signalStubBin }, options),
+    };
+    const signalBudget = createDarwinBudget({ totalUnits: 4, pressureSampler: () => ({ freePercent: 60 }) });
+    const signalLauncher = createDarwinLauncher({
+      budget: signalBudget,
+      watchdog: { track() {}, untrack() {}, start() {}, stop() {}, sampleOnce: async () => null },
+      keepAwake: { acquire: () => ({ release() {} }) },
+      autoStartWatchdog: false,
+    });
+    const signalWorker = createLocalWorker({
+      pullNode: pull,
+      adapter: signalAdapter,
+      dispatcher: d,
+      budget: signalBudget,
+      launcher: signalLauncher,
+      workspaces: [root],
+      scratchRoot,
+      deck: { url: "https://deck.example.test", runToken: "z9q" },
+      skillServers: [{ name: "agent-deck", command: "deck-mcp" }],
+      grantReferences: { "grant-deck-edit-1": "grant-ref-deck-edit-1" },
+      setIntervalFn: intervals.setIntervalFn,
+      clearIntervalFn: intervals.clearIntervalFn,
+      cancelPollMs: 1_000,
+    });
+    const signalJob = makeJob("job-fail-signal-1", "idem-fail-signal-1", workspace);
+    signalJob.owner = { kind: "leader", id: "leader:personal" };
+    await d.submit({ principal: LEADER, job: signalJob });
+    const signalOutcome = await signalWorker.runNext();
+    assert.equal(signalOutcome.status, "failed");
+    assert.equal(signalOutcome.failure?.signal, "SIGTERM", "persisted failure carries the killing signal");
+    assert.match(signalOutcome.reason ?? "", /signal SIGTERM/, "reason names the signal");
+    assert.match(signalOutcome.failure?.stderrTail ?? "", /stub-adapter: signalled-boom/);
+    const signalStatus = await d.status({ principal: LEADER, jobId: "job-fail-signal-1" });
+    assert.equal(signalStatus.failure?.signal, "SIGTERM", "status API carries the killing signal");
+    assert.equal(signalStatus.snapshot.failure?.signal, "SIGTERM");
   } finally {
     d.close();
     rmSync(root, { recursive: true, force: true });

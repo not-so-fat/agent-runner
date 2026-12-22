@@ -1078,8 +1078,13 @@ export function createDarwinSpawnChild({ spawn = defaultSpawn } = {}) {
     });
     const done = new Promise((resolvePromise, rejectPromise) => {
       child.on("error", rejectPromise);
-      child.on("close", (code) => {
-        resolvePromise(Object.freeze({ exitCode: Number.isInteger(code) ? code : 1, stdout, stderr }));
+      child.on("close", (code, closeSignal) => {
+        resolvePromise(Object.freeze({
+          exitCode: Number.isInteger(code) ? code : 1,
+          stdout,
+          stderr,
+          ...(typeof closeSignal === "string" && closeSignal ? { signal: closeSignal } : {}),
+        }));
       });
     });
     done.catch(() => {});
@@ -1196,6 +1201,11 @@ export class DarwinLauncher {
               : Number.isInteger(outcome?.code) ? outcome.code : 1,
             stdout: String(outcome?.stdout ?? ""),
             stderr: String(outcome?.stderr ?? ""),
+            ...(typeof outcome?.signal === "string" && outcome.signal
+              ? { signal: outcome.signal }
+              : typeof outcome?.closeSignal === "string" && outcome.closeSignal
+                ? { signal: outcome.closeSignal }
+                : {}),
           }));
         done.catch(() => {});
         return { pid: null, done };
@@ -1325,6 +1335,11 @@ export class DarwinLauncher {
               : Number.isInteger(res?.code) ? res.code : 1,
             stdout: String(res?.stdout ?? ""),
             stderr: String(res?.stderr ?? ""),
+            ...(typeof res?.signal === "string" && res.signal
+              ? { signal: res.signal }
+              : typeof res?.closeSignal === "string" && res.closeSignal
+                ? { signal: res.closeSignal }
+                : {}),
           });
         },
         (error) => {
