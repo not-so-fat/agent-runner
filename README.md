@@ -29,6 +29,9 @@ requires SQLite).
 | `@not-so-fat/agent-runner/fleet` | Fleet snapshot projection (healthy/drained nodes, running jobs, queue reasons, per-account quota counted once) and the deduplicated health-event log (`node_lost` / `login_expired` / `account_capped`) with cursor replay. |
 | `@not-so-fat/agent-runner/outbox` | Fenced node outbox: stage a run's result + transcript under the claim lease with recorded length/SHA-256, then atomically publish to the authorized VPS briefs destination through the dispatcher's pre-terminal hook before any success callback. |
 | `@not-so-fat/agent-runner/tailnet` | Authenticated tailnet transport for remote Mac pull nodes: explicit dispatcher bind, verified-peer-bound enrolment/credentials, server authentication, the node-RPC fence, and the outbound-only worker client. |
+| `@not-so-fat/agent-runner/http` | Production loopback HTTP transport: dispatcher server, SubmitClient transport and node RPC client. |
+| `@not-so-fat/agent-runner/grants` | Durable leader grant registry (hashed references, registry-bound decks). |
+| `@not-so-fat/agent-runner/service` | Dispatcher and pull-node daemons behind `dispatcher --bind` and `node --name`. |
 | `@not-so-fat/agent-runner/workspace` | Disposable GitHub checkouts with per-run credentials: exact repository/ref grant validation, job-scoped git transport, checkout-SHA verification, authorized-branch push, and cleanup on failure/cancel/dispose. |
 
 The package also installs an `agent-runner` binary:
@@ -118,7 +121,9 @@ agent-runner mcp --fixture               # MCP tools over stdio JSON-RPC
 ```
 
 `--fixture` selects the in-memory v1 fixture transport
-(`createFixtureTransport`, golden vectors, virtual time, no service). MCP
+(`createFixtureTransport`, golden vectors, virtual time, no service);
+without it the commands use the dispatcher daemon (see "Production
+transport" below). MCP
 tools mirror the typed operations: `submit_job`, `job_status`, `list_jobs`,
 `wait_job`, `cancel_job`, `resume_job`, `transfer_job`,
 `retarget_job_callback`, `job_capacity`, `drain_jobs`, `fleet_snapshot`,
@@ -608,6 +613,57 @@ binding and writes a local result with ordered replay and one completion
 after cleanup; cancel terminates the launch, releases the unit, and
 leaves no grant file; drain holds new work while the current run
 finishes in isolated scratch.
+
+## Production transport: dispatcher and node daemons
+
+Without `--fixture`, every client command (`submit`, `status`, `list`,
+`wait`, `cancel`, `resume`, `transfer`, `retarget`, `fleet`, `mcp`) talks
+to the dispatcher daemon over loopback HTTP (`src/http.js`). The daemon
+fronts the durable SQLite queue (`src/jobs.js`) and a leader grant
+registry (`src/grants.js`).
+
+```sh
+# dispatcher (state in $AGENT_RUNNER_STATE_DIR, else ~/.local/state/agent-runner)
+RUNNER_WAKE_HOOK=/path/to/wake-hook agent-runner dispatcher --bind 127.0.0.1:2210
+
+# one grant per leader: own deck first, then approved worker decks
+agent-runner grant issue --owner leader:personal --deck leader --deck planner \
+  --out ~/.config/agent-box/runner/personal.json   # {"deckId","reference"}, 0600
+
+# pull node: enrols once through the local admin token, then claims, runs
+# and completes jobs (up to --max-jobs / RUNNER_NODE_MAX_JOBS, default 2)
+agent-runner node --name vps
+
+# leader client
+AGENT_RUNNER_LEADERS='personal:leader|planner' AGENT_RUNNER_OWNER_ID=leader:personal \
+AGENT_RUNNER_GRANT_ID=grant-leader-personal-edit-1 AGENT_RUNNER_GRANT_REFERENCE=<reference> \
+  agent-runner list
+```
+
+- Address: clients use `--dispatcher`, else `AGENT_RUNNER_DISPATCHER`,
+  else `127.0.0.1:2210`. The node also reads `RUNNER_DISPATCHER_ENDPOINT`
+  and `RUNNER_DISPATCHER_BIND`.
+- Owner auth: every request carries the owner, grant ID and opaque
+  reference. The dispatcher compares the reference with the SHA-256 kept
+  in the registry and rebuilds the deck binding from the registry, never
+  from the request. `grant issue` rotates the reference, so re-run it (and
+  re-render the leader env) when the deck list changes.
+- Node auth: the node gets a single-use enrolment token with the admin
+  token in the state dir (same user and host), enrols, and keeps its
+  credential in `nodes/<name>.credential`. Remote tailnet nodes keep the
+  signed tailnet transport. Set `AGENT_RUNNER_NODE_CREDENTIAL` or
+  `AGENT_RUNNER_ENROLMENT_TOKEN` to skip the admin-token path.
+- Jobs launch through the adapter for the job's `clientId`. On Linux each
+  job runs in a transient unit in `agent-deck-workers.slice`, which must
+  pass the isolation preflight (`CPUWeight=10` and a 4G `MemoryMax`).
+  Authorized workspaces: `RUNNER_NODE_WORKSPACES` (colon-separated), else
+  `$HOME`. `~/.local/bin` is put first on `PATH` for the CLIs.
+- Terminal callbacks run `RUNNER_WAKE_HOOK <wakeTarget> <runId>` from the
+  dispatcher's sweep every 5 s, which also marks silent nodes' jobs `lost`.
+
+Focused evidence: `node --test test/http.test.mjs` starts both daemons
+from the CLI and checks registry auth, deck binding, rotation, cancel,
+node enrolment, a full claim-run-complete cycle, `wait` and the wake hook.
 
 ## Fenced outbox for remote results and transcripts
 

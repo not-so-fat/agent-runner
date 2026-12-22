@@ -40,7 +40,8 @@ function ensurePrivateDir(dir) {
 
 /** Write a secret file atomically with mode 0600. */
 export function writePrivateFile(path, text) {
-  ensurePrivateDir(dirname(path));
+  // Create a missing parent privately; never re-mode an existing one.
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const tmp = `${path}.${process.pid}.tmp`;
   writeFileSync(tmp, text, { mode: 0o600 });
   chmodSync(tmp, 0o600);
@@ -200,6 +201,12 @@ export async function runNodeService({
     throw new TypeError("node --name must match [A-Za-z0-9][A-Za-z0-9_-]*");
   }
   ensurePrivateDir(stateDir);
+  // A systemd user unit's PATH omits ~/.local/bin, where the runtime CLIs
+  // (claude, codex, cursor-agent, muse) and agent-deck are installed for
+  // the service user; put it first so launches resolve them.
+  const localBin = join(env.HOME || homedir(), ".local", "bin");
+  const pathParts = (env.PATH ?? "").split(":").filter(Boolean);
+  if (!pathParts.includes(localBin)) env.PATH = [localBin, ...pathParts].join(":");
   const isDarwin = process.platform === "darwin";
   let pressureTimer = null;
   if (!budget) {

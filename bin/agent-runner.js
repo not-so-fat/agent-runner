@@ -5,7 +5,8 @@
 // commands (submit, status, list, wait, cancel, resume, transfer,
 // retarget, capacity, drain, fleet)
 // and the `mcp` stdio server all run through the typed SubmitClient over
-// an injected transport. This zero-dependency build ships the v1 fixture
+// an injected transport: the loopback HTTP transport to the dispatcher
+// daemon (`dispatcher --bind`, src/http.js) by default, or the v1 fixture
 // transport (`--fixture`, built from the golden consumer vectors); owner
 // authentication comes from AGENT_RUNNER_GRANT_REFERENCE /
 // AGENT_RUNNER_OWNER_ID (or --owner) and is never printed.
@@ -18,6 +19,7 @@ import {
   PROTOCOL_ID,
   PROTOCOL_VERSION,
   createLeaderGrant,
+  leaderGrantId,
   leaderOwnerId,
 } from "../src/protocol.js";
 import { createSubmitClient } from "../src/client.js";
@@ -29,6 +31,15 @@ import { createLocalWorker } from "../src/node.js";
 import { createLaunchAdapter } from "../src/adapters.js";
 import { createLinuxBudget, createLinuxUnitLauncher, createSpawnRunner } from "../src/linux-budget.js";
 import { createDarwinBudget, createDarwinLauncher, createMemoryPressureSampler } from "../src/darwin.js";
+import { DEFAULT_DISPATCHER_ENDPOINT, createHttpTransport } from "../src/http.js";
+import { createGrantStore } from "../src/grants.js";
+import {
+  defaultStateDir,
+  dispatcherDbPath,
+  runNodeService,
+  startDispatcherService,
+  writePrivateFile,
+} from "../src/service.js";
 
 const FIXTURE_NOW = 1_700_000_000_000;
 
@@ -48,7 +59,7 @@ const VERSION = packageVersion();
 const USAGE = `agent-runner ${VERSION}
 
 Usage: agent-runner [--version] [--help]
-       agent-runner <command> [options] --fixture
+       agent-runner <command> [options] [--fixture]
 
 Commands:
   --version, -v     Print the agent-runner version
@@ -72,6 +83,25 @@ Commands:
                     claims queued work with the real adapter + unit launcher.
                     --fixture: in-memory smoke fixture (golden job + fake CLI).
   dispatcher <verb> Operate a --db dispatcher file: enrol|claim|heartbeat|drain|undrain|status
+  dispatcher --bind <host:port>
+                    Run the dispatcher daemon (HTTP; state in
+                    $AGENT_RUNNER_STATE_DIR or ~/.local/state/agent-runner;
+                    RUNNER_WAKE_HOOK is the terminal-callback hook)
+  node --name <node>
+                    Run the pull-node daemon against the dispatcher
+                    (--dispatcher, AGENT_RUNNER_DISPATCHER,
+                    RUNNER_DISPATCHER_ENDPOINT or RUNNER_DISPATCHER_BIND;
+                    default 127.0.0.1:2210); enrols once via the local
+                    admin token and keeps its credential in the state dir
+  grant issue --owner leader:<name> --deck <deck> [--deck <worker>...] [--out <file>]
+                    Mint (or rotate) a leader grant on the dispatcher
+                    database; --out writes {"deckId","reference"} (0600)
+  grant list | grant revoke --owner leader:<name>
+
+Without --fixture, client commands talk to the dispatcher daemon
+(--dispatcher <host:port>, AGENT_RUNNER_DISPATCHER, default 127.0.0.1:2210)
+and authenticate with AGENT_RUNNER_OWNER_ID + AGENT_RUNNER_GRANT_REFERENCE
+(+ AGENT_RUNNER_GRANT_ID / AGENT_RUNNER_LEADERS).
 
 Submit options:
   --fixture                     Use the in-memory v1 fixture transport
@@ -115,10 +145,15 @@ class CliError extends Error {
 function parseArgs(argv) {
   const positionals = [];
   const flags = {};
-  const valueFlags = new Set(["--cursor", "--job", "--wake-target", "--owner", "--node", "--to", "--expected-owner", "--db", "--runtime", "--workspace", "--credential", "--systemd-runner"]);
+  const valueFlags = new Set(["--cursor", "--job", "--wake-target", "--owner", "--node", "--to", "--expected-owner", "--db", "--runtime", "--workspace", "--credential", "--systemd-runner", "--bind", "--name", "--dispatcher", "--out", "--max-jobs"]);
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (valueFlags.has(arg)) {
+    if (arg === "--deck") {
+      const value = argv[i + 1];
+      if (value === undefined) throw new CliError(`missing value for ${arg}`);
+      (flags.deck ??= []).push(value);
+      i += 1;
+    } else if (valueFlags.has(arg)) {
       const value = argv[i + 1];
       if (value === undefined) throw new CliError(`missing value for ${arg}`);
       flags[arg.slice(2)] = value;
@@ -224,14 +259,135 @@ function fixtureClient({ flags }) {
   });
 }
 
-function submitClient({ flags }) {
-  if (!flags.fixture && process.env.AGENT_RUNNER_TRANSPORT !== "fixture") {
-    throw new CliError(
-      "no transport configured: pass --fixture to use the v1 fixture transport",
-      "transport_not_configured",
-    );
+function dispatcherEndpoint(flags) {
+  return flags.dispatcher
+    ?? process.env.AGENT_RUNNER_DISPATCHER
+    ?? DEFAULT_DISPATCHER_ENDPOINT;
+}
+
+// Production client: the HTTP transport to the dispatcher daemon
+// (--dispatcher, else AGENT_RUNNER_DISPATCHER, else 127.0.0.1:2210).
+// A configured leader (AGENT_RUNNER_LEADERS) authenticates with its full
+// deck-bound grant, so deck mismatches fail locally first; any other owner
+// presents the opaque AGENT_RUNNER_GRANT_ID + AGENT_RUNNER_GRANT_REFERENCE
+// credential. The dispatcher verifies the reference against its grant
+// registry either way and rebuilds the deck binding from it.
+function httpClient({ flags }) {
+  const ownerId = flags.owner ?? process.env.AGENT_RUNNER_OWNER_ID ?? undefined;
+  const reference = process.env.AGENT_RUNNER_GRANT_REFERENCE;
+  if (!ownerId) throw new CliError("owner authentication required: set AGENT_RUNNER_OWNER_ID or --owner", "owner_unauthorized");
+  if (!reference) throw new CliError("owner authentication required: AGENT_RUNNER_GRANT_REFERENCE is not set", "owner_unauthorized");
+  const transport = createHttpTransport({ endpoint: dispatcherEndpoint(flags) });
+  if (ownerId.startsWith(LEADER_OWNER_PREFIX)) {
+    const name = ownerId.slice(LEADER_OWNER_PREFIX.length);
+    const configured = configuredLeaders().find((leader) => leader.name === name);
+    if (configured) {
+      const grant = createLeaderGrant(name, { reference, deckIds: configured.deckIds });
+      const envGrantId = process.env.AGENT_RUNNER_GRANT_ID;
+      if (envGrantId && envGrantId !== grant.id) throw new CliError("owner authentication failed", "owner_unauthorized");
+      return createSubmitClient({ transport, grant, ownerId });
+    }
   }
-  return fixtureClient({ flags });
+  const grantId = process.env.AGENT_RUNNER_GRANT_ID
+    ?? (ownerId.startsWith(LEADER_OWNER_PREFIX) ? leaderGrantId(ownerId.slice(LEADER_OWNER_PREFIX.length)) : undefined);
+  if (!grantId) throw new CliError("owner authentication required: AGENT_RUNNER_GRANT_ID is not set", "owner_unauthorized");
+  return createSubmitClient({ transport, ownerId, grantId, authReference: reference });
+}
+
+function submitClient({ flags }) {
+  if (flags.fixture || process.env.AGENT_RUNNER_TRANSPORT === "fixture") return fixtureClient({ flags });
+  return httpClient({ flags });
+}
+
+function stateDir() {
+  return defaultStateDir(process.env);
+}
+
+function untilSignal() {
+  const controller = new AbortController();
+  for (const sig of ["SIGTERM", "SIGINT"]) process.once(sig, () => controller.abort());
+  return controller.signal;
+}
+
+async function runDispatcherDaemon(flags) {
+  let service;
+  try {
+    service = await startDispatcherService({
+      bind: flags.bind,
+      stateDir: stateDir(),
+      dbPath: flags.db,
+    });
+  } catch (error) {
+    if (error instanceof TypeError) throw new CliError(error.message);
+    throw error;
+  }
+  const signal = untilSignal();
+  await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+  await service.close();
+  return 0;
+}
+
+async function runNodeDaemon(flags) {
+  const signal = untilSignal();
+  const maxJobs = Number(flags["max-jobs"] ?? process.env.RUNNER_NODE_MAX_JOBS ?? 2);
+  if (!Number.isInteger(maxJobs) || maxJobs < 1) throw new CliError("--max-jobs must be a positive integer");
+  try {
+    await runNodeService({
+      name: flags.name,
+      endpoint: flags.dispatcher
+        ?? process.env.AGENT_RUNNER_DISPATCHER
+        ?? process.env.RUNNER_DISPATCHER_ENDPOINT
+        ?? process.env.RUNNER_DISPATCHER_BIND
+        ?? DEFAULT_DISPATCHER_ENDPOINT,
+      stateDir: stateDir(),
+      workspaces: flags.workspace ? [resolve(flags.workspace)] : undefined,
+      maxJobs,
+      defaultRuntime: flags.runtime ?? "claude",
+      signal,
+    });
+  } catch (error) {
+    if (error instanceof TypeError) throw new CliError(error.message);
+    throw error;
+  }
+  return 0;
+}
+
+// Operator grant registry on the dispatcher database.
+function runGrantCommand(rest, flags) {
+  const [sub] = rest;
+  const store = createGrantStore({ path: flags.db ?? dispatcherDbPath(stateDir()) });
+  try {
+    switch (sub) {
+      case "issue": {
+        if (!flags.owner) throw new CliError("grant issue requires --owner leader:<name>");
+        let issued;
+        try {
+          issued = store.issue({ ownerId: flags.owner, deckIds: flags.deck ?? [] });
+        } catch (error) {
+          throw new CliError(error.message);
+        }
+        const config = { deckId: issued.deckId, reference: issued.reference };
+        if (flags.out) {
+          writePrivateFile(resolve(flags.out), `${JSON.stringify(config)}\n`);
+          print({ ownerId: issued.ownerId, grantId: issued.grantId, deckIds: issued.deckIds, out: resolve(flags.out) });
+        } else {
+          print({ ownerId: issued.ownerId, grantId: issued.grantId, deckIds: issued.deckIds, ...config });
+        }
+        return 0;
+      }
+      case "list":
+        print({ grants: store.list() });
+        return 0;
+      case "revoke":
+        if (!flags.owner) throw new CliError("grant revoke requires --owner leader:<name>");
+        print({ ownerId: flags.owner, revoked: store.revoke({ ownerId: flags.owner }) });
+        return 0;
+      default:
+        throw new CliError("grant requires one of: issue, list, revoke");
+    }
+  } finally {
+    store.close();
+  }
 }
 
 function loadJob(spec) {
@@ -517,8 +673,11 @@ async function main() {
       return 0;
   }
 
+  if (command === "node" && rest.length === 0 && flags.name !== undefined) return runNodeDaemon(flags);
   if (command === "node") return runNodeCommand(rest, flags);
+  if (command === "dispatcher" && rest.length === 0 && flags.bind !== undefined) return runDispatcherDaemon(flags);
   if (command === "dispatcher") return runDispatcherCommand(rest, flags);
+  if (command === "grant") return runGrantCommand(rest, flags);
 
   const known = ["submit", "status", "list", "wait", "cancel", "resume", "transfer", "retarget", "capacity", "drain", "fleet", "mcp"];
   if (!known.includes(command)) {
