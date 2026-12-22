@@ -281,6 +281,22 @@ async function submitAndClaim({ dispatcher, pull, job, grant }) {
   return claim;
 }
 
+async function waitForTerminalStatuses(service, jobs, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
+  const statuses = {};
+  while (Date.now() < deadline) {
+    let done = true;
+    for (const job of jobs) {
+      const record = await service.dispatcher.status({ principal: { ownerId: job.owner.id }, jobId: job.id }).catch(() => null);
+      statuses[job.id] = record?.status ?? record?.snapshot?.status ?? null;
+      if (!["completed", "failed", "canceled"].includes(statuses[job.id])) done = false;
+    }
+    if (done) break;
+    await sleep(50);
+  }
+  return statuses;
+}
+
 function scanTreeForToken(dir, token) {
   const hits = [];
   const walk = (current) => {
@@ -430,8 +446,10 @@ test("production node service without agent-deck on PATH reads a permitted skill
         PATH: emptyBin, // no agent-deck (and no runtime CLI) on PATH
         AGENT_DECK_WORKER_MCP_URL: fixture.url,
         AGENT_DECK_MCP_COMMAND: "agent-deck",
-        AGENT_RUNNER_GRANT_REFERENCE: TOKEN_A,
+        // No AGENT_RUNNER_GRANT_REFERENCE node-wide fallback: HTTP mode
+        // requires this run's claim-scoped credential (provider below).
       },
+      runGrantCredentialFor: (claim) => (claim.jobId === job.id ? TOKEN_A : null),
       budget: createLinuxBudget(),
       spawnFn,
       signal: controller.signal,
@@ -484,7 +502,7 @@ test("production node service without agent-deck on PATH reads a permitted skill
   }
 });
 
-test("production node service resolves distinct per-grant credentials for two concurrent jobs", async () => {
+test("production node service runs two concurrent same-grant jobs on distinct per-run credentials", async () => {
   const root = tempRoot("prod-concurrent");
   const wsA = join(root, "ws-a");
   const wsB = join(root, "ws-b");
@@ -507,8 +525,11 @@ test("production node service resolves distinct per-grant credentials for two co
   try {
     const now = Date.now();
     const jobs = [
-      { ...makeJob("job-prod-conc-a", "grant-a", wsA), createdAt: now },
-      { ...makeJob("job-prod-conc-b", "grant-b", wsB), createdAt: now },
+      // Same grantId for both jobs: grants are reusable across jobs, so a
+      // per-grant credential would hand both concurrent runs one bearer.
+      // Only per-run (claim/job-scoped) credentials may authenticate them.
+      { ...makeJob("job-prod-conc-a", "grant-shared", wsA), createdAt: now },
+      { ...makeJob("job-prod-conc-b", "grant-shared", wsB), createdAt: now },
     ];
     for (const job of jobs) {
       const grant = {
@@ -545,11 +566,17 @@ test("production node service resolves distinct per-grant credentials for two co
         HOME: root,
         PATH: emptyBin, // no agent-deck on PATH
         AGENT_DECK_WORKER_MCP_URL: fixture.url,
-        // Per-grant credentials keyed by job.grantId — deliberately NOT the
-        // node-wide AGENT_RUNNER_GRANT_REFERENCE, which would hand both
-        // concurrent runs the same bearer.
-        AGENT_RUNNER_GRANT_REFERENCES: JSON.stringify({ "grant-a": TOKEN_A, "grant-b": TOKEN_B }),
+        // Deliberately NO AGENT_RUNNER_GRANT_REFERENCES per-grant map and
+        // NO node-wide AGENT_RUNNER_GRANT_REFERENCE: both are reusable
+        // across jobs and must never authenticate an HTTP-mode run.
       },
+      // Per-run credentials keyed by the claimed job (attempt), distinct
+      // even though both jobs share one grantId.
+      runGrantCredentialFor: (claim) => (
+        claim.jobId === "job-prod-conc-a" ? TOKEN_A
+          : claim.jobId === "job-prod-conc-b" ? TOKEN_B
+            : null
+      ),
       budget: createLinuxBudget(),
       spawnFn: wrapped,
       signal: controller.signal,
@@ -576,7 +603,7 @@ test("production node service resolves distinct per-grant credentials for two co
     assert.equal(JSON.parse(readFileSync(join(wsB, "result.json"), "utf8")).skillText, "SKILL-FOR-B");
     assert.deepEqual(seen.map((s) => s.token).sort(), [TOKEN_A, TOKEN_B].sort(), "each concurrent run carried only its own bearer");
     const initLabels = fixture.records.filter((r) => r.rpc === "initialize").map((r) => r.tokenLabel).sort();
-    assert.deepEqual([...new Set(initLabels)], ["A", "B"], "preflight authenticated each run with its distinct per-grant credential");
+    assert.deepEqual([...new Set(initLabels)], ["A", "B"], "preflight authenticated each run with its distinct per-run credential");
     assert.equal(fixture.sessions.size, 0, "every session cleaned up");
     assert.deepEqual(scanTreeForToken(wsA, TOKEN_B), []);
     assert.deepEqual(scanTreeForToken(wsB, TOKEN_A), []);
@@ -618,6 +645,142 @@ test("worker honors a per-claim grant credential carried on the authenticated cl
     assert.equal(fixture.sessions.size, 0);
     dispatcher.close();
   } finally {
+    await fixture.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("production HTTP mode rejects the shared node-wide and per-grant fallbacks with no claim-scoped credential", async () => {
+  const root = tempRoot("prod-shared-fallback");
+  const workspace = join(root, "ws");
+  mkdirSync(workspace, { recursive: true });
+  const emptyBin = join(root, "empty-bin");
+  mkdirSync(emptyBin, { recursive: true });
+  // TOKEN_A would be fully valid over HTTP — if either shared fallback
+  // (node-wide AGENT_RUNNER_GRANT_REFERENCE, or the per-grant
+  // AGENT_RUNNER_GRANT_REFERENCES map) were consulted, this run would
+  // authenticate and spawn. HTTP mode must fail closed instead.
+  const tokens = new Map([[TOKEN_A, { label: "A", deckId: DECK_ID, workspaceRoot: realpathSync(workspace), playbookId: "pb-shared", body: "SHARED-SKILL" }]]);
+  const fixture = await startWorkerMcpFixture(tokens);
+  const service = await startDispatcherService({
+    bind: "127.0.0.1:0",
+    stateDir: join(root, "state"),
+    log: () => {},
+  });
+  const controller = new AbortController();
+  let nodePromise = null;
+  let spawns = 0;
+  try {
+    const now = Date.now();
+    const job = { ...makeJob("job-prod-shared-1", "grant-shared", workspace), createdAt: now };
+    const grant = { ...makeGrant("grant-shared"), issuedAt: now, expiresAt: now + 3_600_000 };
+    await service.dispatcher.submit({ principal: { ownerId: job.owner.id }, job, grant });
+    nodePromise = runNodeService({
+      name: "node-vps-1",
+      endpoint: `127.0.0.1:${service.address.port}`,
+      stateDir: join(root, "state"),
+      workspaces: [root],
+      pollMs: 25,
+      env: {
+        HOME: root,
+        PATH: emptyBin,
+        AGENT_DECK_WORKER_MCP_URL: fixture.url,
+        AGENT_RUNNER_GRANT_REFERENCE: TOKEN_A,
+        AGENT_RUNNER_GRANT_REFERENCES: JSON.stringify({ "grant-shared": TOKEN_A }),
+        AGENT_DECK_WORKER_MCP_TOKEN: TOKEN_A,
+      },
+      // No runGrantCredentialFor, and the production claim carries no
+      // credential: nothing run-scoped exists to authenticate with.
+      budget: createLinuxBudget(),
+      spawnFn: async () => { spawns += 1; return { exitCode: 0, lines: [] }; },
+      signal: controller.signal,
+      log: () => {},
+    });
+    nodePromise.catch(() => {});
+    const statuses = await waitForTerminalStatuses(service, [job]);
+    controller.abort();
+    await nodePromise;
+    assert.equal(statuses[job.id], "failed", "shared fallbacks must not authenticate an HTTP-mode run");
+    assert.equal(spawns, 0, "no spawn when only shared credentials exist");
+    assert.equal(fixture.records.filter((r) => r.rpc === "initialize").length, 0, "endpoint never contacted with a shared bearer");
+    assert.equal(fixture.sessions.size, 0);
+    assert.equal(existsSync(join(workspace, "result.json")), false);
+  } finally {
+    controller.abort();
+    if (nodePromise) await nodePromise.catch(() => {});
+    await service.close();
+    await fixture.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("production HTTP mode fails a concurrent run whose per-run credential duplicates another live run", async () => {
+  const root = tempRoot("prod-dup-cred");
+  const wsA = join(root, "ws-a");
+  const wsB = join(root, "ws-b");
+  mkdirSync(wsA, { recursive: true });
+  mkdirSync(wsB, { recursive: true });
+  const emptyBin = join(root, "empty-bin");
+  mkdirSync(emptyBin, { recursive: true });
+  const tokens = new Map([[TOKEN_A, { label: "A", deckId: DECK_ID, workspaceRoot: realpathSync(wsA), playbookId: "pb-a", body: "SKILL-FOR-A" }]]);
+  const fixture = await startWorkerMcpFixture(tokens);
+  const service = await startDispatcherService({
+    bind: "127.0.0.1:0",
+    stateDir: join(root, "state"),
+    log: () => {},
+  });
+  const controller = new AbortController();
+  let nodePromise = null;
+  try {
+    const now = Date.now();
+    const jobs = [
+      { ...makeJob("job-prod-dup-a", "grant-shared", wsA), createdAt: now },
+      { ...makeJob("job-prod-dup-b", "grant-shared", wsB), createdAt: now },
+    ];
+    for (const job of jobs) {
+      const grant = { ...makeGrant("grant-shared"), issuedAt: now, expiresAt: now + 3_600_000 };
+      await service.dispatcher.submit({ principal: { ownerId: job.owner.id }, job, grant });
+    }
+    const plans = [];
+    nodePromise = runNodeService({
+      name: "node-vps-1",
+      endpoint: `127.0.0.1:${service.address.port}`,
+      stateDir: join(root, "state"),
+      workspaces: [root],
+      pollMs: 25,
+      env: {
+        HOME: root,
+        PATH: emptyBin,
+        AGENT_DECK_WORKER_MCP_URL: fixture.url,
+      },
+      // Misprovisioned provider: both same-grant runs would share one
+      // bearer. The daemon must let only the first live run use it.
+      runGrantCredentialFor: () => TOKEN_A,
+      budget: createLinuxBudget(),
+      spawnFn: httpRuntimeDouble({
+        playbookByDeck: { [DECK_ID]: "pb-a" },
+        barrier: async () => { await sleep(300); },
+        onPlan: (plan) => plans.push(plan),
+      }),
+      signal: controller.signal,
+      log: () => {},
+    });
+    nodePromise.catch(() => {});
+    const statuses = await waitForTerminalStatuses(service, jobs);
+    controller.abort();
+    await nodePromise;
+    assert.deepEqual(
+      Object.values(statuses).sort(),
+      ["completed", "failed"],
+      `exactly one live run may hold a given bearer, got ${JSON.stringify(statuses)}`,
+    );
+    assert.equal(plans.length, 1, "the duplicate-credential run never spawned");
+    assert.equal(fixture.records.filter((r) => r.rpc === "initialize").length, 2, "only the winning run initialized (preflight + runtime)");
+    assert.equal(fixture.sessions.size, 0, "every session cleaned up");
+  } finally {
+    controller.abort();
+    if (nodePromise) await nodePromise.catch(() => {});
+    await service.close();
     await fixture.close();
     rmSync(root, { recursive: true, force: true });
   }

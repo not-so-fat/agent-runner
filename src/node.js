@@ -464,10 +464,10 @@ export class LocalWorker {
   }
 
   #grantRefFor(job, claim = {}) {
-    if (job?.grantId && this.#grantReferences[job.grantId]) return this.#grantReferences[job.grantId];
     // A credential carried on the authenticated claim itself is scoped
     // to this run only, so concurrent runs cannot reuse each other's
-    // bearer; it outranks any node-wide fallback below.
+    // bearer; it outranks every reusable source below (the per-grant
+    // map is keyed by grantId, which jobs reuse across runs).
     for (const candidate of [
       claim?.grantRef,
       claim?.claim?.grantRef,
@@ -478,6 +478,7 @@ export class LocalWorker {
     ]) {
       if (isNonEmptyStringValue(candidate)) return candidate;
     }
+    if (job?.grantId && this.#grantReferences[job.grantId]) return this.#grantReferences[job.grantId];
     return typeof this.#grantRefOption === "function"
       ? this.#grantRefOption(job)
       : this.#grantRefOption;

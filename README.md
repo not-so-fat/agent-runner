@@ -707,21 +707,21 @@ AGENT_DECK_WORKER_MCP_URL=http://100.64.1.2:2211/mcp agent-runner node --name vp
   `AGENT_DECK_URL` is set, skills come from the local stdio command
   (`AGENT_DECK_MCP_COMMAND`, default `agent-deck`). When the HTTP
   endpoint is set it wins, and no local Deck CLI is ever invoked.
-- Authentication is per run: the bearer is the job's resolved grant
-  reference, resolved in order as (1) a credential carried on the
-  authenticated claim for that run, (2) the node-configured per-grant
-  map `grantReferences[job.grantId]` (the `grantReferences` option of
-  `runNodeService`, or `AGENT_RUNNER_GRANT_REFERENCES` as a JSON object
-  — sanitized example
-  `AGENT_RUNNER_GRANT_REFERENCES='{"grant-leader-<name>-edit-1":"<scoped-reference>"}'`;
-  job contracts carry only `grantId`, and the dispatcher registry
-  stores only a hash of each reference, so distinct references are
-  provisioned to the node out of band), then (3) the node's
-  `AGENT_RUNNER_GRANT_REFERENCE` legacy fallback for jobs whose
-  `grantId` has no map entry, then an explicit
-  `AGENT_DECK_WORKER_MCP_TOKEN` for single-run injection. Concurrent
-  runs therefore authenticate with distinct scoped credentials.
-  Missing, expired
+- Authentication is per run, and HTTP mode accepts ONLY a credential
+  scoped to the run itself: one carried on the authenticated
+  claim/job for that run, or supplied by the node's per-claim
+  `runGrantCredentialFor(claim)` provider (keyed by the claimed
+  job/attempt, e.g.
+  `runGrantCredentialFor: (claim) => credentialsByJobId[claim.jobId] ?? null`).
+  A grantId is reusable across jobs, so HTTP mode never authenticates
+  with the per-grant map (`grantReferences[job.grantId]` /
+  `AGENT_RUNNER_GRANT_REFERENCES` — still used for the grant file in
+  default local mode) or with the node-wide
+  `AGENT_RUNNER_GRANT_REFERENCE` / `AGENT_DECK_WORKER_MCP_TOKEN`
+  fallbacks: either would let concurrent runs share one bearer.
+  The daemon also refuses a second live run presenting a bearer
+  already authenticating another run. With no run-scoped credential
+  the run fails closed before any spawn. Missing, expired
   or revoked credentials, cross-origin redirects, and unavailable
   endpoints fail the run closed with a sanitized `worker_skill_*` reason
   before any spawn — never a fallback to broad Deck access.
@@ -737,9 +737,9 @@ AGENT_DECK_WORKER_MCP_URL=http://100.64.1.2:2211/mcp agent-runner node --name vp
 Focused evidence: `node --test test/worker-skills.test.mjs` drives a
 fake contract server (loopback, sanitized tokens) through the production
 node service and the worker — endpoint validation, per-run auth, skill
-reads, fail-closed cases, concurrent scoped credentials (including two
-concurrent jobs through `runNodeService` itself, resolved from the
-per-grant map), and session
+reads, fail-closed cases, concurrent same-grant runs on distinct
+per-run credentials, rejection of the shared per-grant/node-wide
+fallbacks and of a duplicated live bearer, and session
 cleanup after exit and cancellation. `test/adapters.test.mjs` covers
 the per-runtime template encodings.
 

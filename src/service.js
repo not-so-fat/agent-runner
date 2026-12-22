@@ -50,10 +50,14 @@ export { resolveWorkerSkillBinding } from "./worker-skills.js";
  * `AGENT_RUNNER_GRANT_REFERENCES` env var as a JSON object (sanitized
  * example: `{"grant-leader-alice-edit-1":"<reference>"}`). The option
  * wins per grantId over the env. Without a map entry the legacy
- * node-wide `AGENT_RUNNER_GRANT_REFERENCE` fallback still applies (see
- * the worker wiring in runNodeService). Invalid input fails node
- * startup with a sanitized error — the raw value is never echoed (it
- * carries credentials).
+ * node-wide `AGENT_RUNNER_GRANT_REFERENCE` fallback still applies in
+ * default local mode (see the worker wiring in runNodeService) — but
+ * neither source may authenticate a Deck worker HTTP run: a grantId is
+ * reusable across jobs, so a per-grant (or node-wide) bearer would be
+ * shared by concurrent runs. HTTP mode requires a claim/job-scoped
+ * credential instead (see `runGrantCredentialFor`). Invalid input fails
+ * node startup with a sanitized error — the raw value is never echoed
+ * (it carries credentials).
  */
 export function resolveNodeGrantReferences({ env = process.env, grantReferences = null } = {}) {
   const fromEnv = {};
@@ -97,10 +101,12 @@ function validateGrantReferenceMap(value, label) {
 /**
  * The per-run credential carried on an authenticated claim, when the
  * dispatcher attaches one (`grantRef` on the claim record / claim, a
- * `grantReference`, or `grant.reference`): the scoped credential issued
- * for this claim's job only, so concurrent runs never share a bearer.
- * Returns null when the claim carries none (the node-configured
- * per-grant map then applies).
+ * `grantReference`, or `grant.reference`), or on the claimed job itself
+ * (`job.grantRef`): the scoped credential issued for this claim's job
+ * only, so concurrent runs never share a bearer. Returns null when the
+ * claim/job carries none — in HTTP mode the run then fails closed
+ * unless a `runGrantCredentialFor` provider supplies a per-claim
+ * credential; reusable per-grant/node-wide references never qualify.
  */
 export function claimGrantCredential(claim) {
   for (const candidate of [
@@ -110,6 +116,8 @@ export function claimGrantCredential(claim) {
     claim?.claim?.grantReference,
     claim?.grant?.reference,
     claim?.claim?.grant?.reference,
+    claim?.job?.grantRef,
+    claim?.job?.grantReference,
   ]) {
     if (typeof candidate === "string" && candidate.length > 0) return candidate;
   }
@@ -933,8 +941,13 @@ export async function runNodeService({
   launcher,
   spawnFn,
   grantReferences,
+  runGrantCredentialFor,
   log = (line) => process.stderr.write(`${line}\n`),
 } = {}) {
+  if (runGrantCredentialFor !== undefined && runGrantCredentialFor !== null
+    && typeof runGrantCredentialFor !== "function") {
+    throw new TypeError("runGrantCredentialFor must be a function (claim) => per-run credential or null");
+  }
   if (typeof name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name)) {
     throw new TypeError("node --name must match [A-Za-z0-9][A-Za-z0-9_-]*");
   }
@@ -948,12 +961,12 @@ export async function runNodeService({
   if (skillBinding) {
     log(`agent-runner node ${name}: Deck worker skills over HTTP at ${skillBinding.origin}/mcp (per-run bearer, no local agent-deck CLI)`);
   }
-  // Per-grant scoped credentials, distinct per run: job contracts carry
-  // only grantId, so the daemon resolves each claim's bearer from this
-  // map (option, else AGENT_RUNNER_GRANT_REFERENCES) keyed by that
-  // grantId — never from the single node-wide reference alone, which
-  // would hand concurrent runs the same bearer. An invalid map fails
-  // startup sanitized, with no fallback.
+  // Per-grant scoped credentials for default local mode: job contracts
+  // carry only grantId, so the daemon resolves each claim's grant
+  // reference from this map (option, else AGENT_RUNNER_GRANT_REFERENCES)
+  // keyed by that grantId. An invalid map fails startup sanitized, with
+  // no fallback. This map never authenticates a Deck worker HTTP run
+  // (see workerFor): grantIds are reusable across jobs.
   const nodeGrantReferences = resolveNodeGrantReferences({ env, grantReferences });
   // A systemd user unit's PATH omits ~/.local/bin, where the runtime CLIs
   // (claude, codex, cursor-agent, muse) are installed for the service
@@ -1007,20 +1020,49 @@ export async function runNodeService({
     ? env.RUNNER_NODE_WORKSPACES.split(":").filter(Boolean)
     : [env.HOME || homedir()]);
   const deckUrl = env.AGENT_DECK_URL;
+  // Bearers held by live HTTP-mode runs, for the claim loop below: a
+  // credential may authenticate at most one concurrent run, even if a
+  // provider is misprovisioned to hand the same value to two claims.
+  const liveRunCredentials = new Map();
   const workerFor = (runtime, claim) => {
-    // Per-claim grant credential: when the authenticated claim carries
-    // this run's scoped credential, wire it into this run's worker
-    // keyed by the claimed job's grantId (LocalWorker resolves
-    // grantReferences[job.grantId] first), so concurrent runs each
-    // authenticate with their own bearer. Otherwise the node-configured
-    // per-grant map applies.
-    const perClaimGrantReferences = { ...nodeGrantReferences };
-    const claimCredential = claimGrantCredential(claim);
+    // Run-scoped credential for this claim only: carried on the
+    // authenticated claim/job, or supplied by the node's
+    // `runGrantCredentialFor(claim)` provider keyed by the claimed
+    // job/attempt. HTTP mode accepts ONLY this — never the per-grant
+    // map (grantIds are reusable across jobs) and never the node-wide
+    // AGENT_RUNNER_GRANT_REFERENCE / AGENT_DECK_WORKER_MCP_TOKEN
+    // fallbacks, either of which would let concurrent runs share one
+    // bearer and could carry broader Deck access than this run's
+    // grant. Without a run-scoped credential the run fails closed at
+    // skill preflight (worker_skill_auth_missing) before any spawn.
+    let claimCredential = claimGrantCredential(claim);
+    if (!claimCredential && typeof runGrantCredentialFor === "function") {
+      try {
+        const provided = runGrantCredentialFor(claim);
+        if (typeof provided === "string" && provided.length > 0) claimCredential = provided;
+      } catch { claimCredential = null; }
+    }
+    let liveCredential = null;
+    if (skillBinding && claimCredential) {
+      if (liveRunCredentials.has(claimCredential)) {
+        // Already authenticating another live run: refuse this one
+        // rather than letting two concurrent runs reuse one bearer.
+        claimCredential = null;
+      } else {
+        liveRunCredentials.set(claimCredential, claim?.jobId ?? null);
+        liveCredential = claimCredential;
+      }
+    }
+    const perClaimGrantReferences = skillBinding
+      ? {}
+      : { ...nodeGrantReferences };
     const claimedGrantId = claim?.job?.grantId;
     if (claimCredential && typeof claimedGrantId === "string" && claimedGrantId.length > 0) {
       perClaimGrantReferences[claimedGrantId] = claimCredential;
     }
-    return createLocalWorker({
+    let worker;
+    try {
+      worker = createLocalWorker({
     pullNode: pull,
     adapter: createLaunchAdapter(runtime, { parentEnv: env, ...(spawnFn ? { spawnFn } : {}) }),
     dispatcher,
@@ -1034,20 +1076,27 @@ export async function runNodeService({
     // AGENT_DECK_MCP_COMMAND, exactly as before.
     deck: skillBinding ? { url: skillBinding.origin } : deckUrl ? { url: deckUrl } : undefined,
     deckRunToken: skillBinding
-      ? (job, ctx) => ctx?.grantRef ?? skillBinding.tokenFor(job)
+      ? (job, ctx) => ctx?.grantRef ?? undefined
       : undefined,
     skillServers: skillBinding
       ? [skillBinding.serverFor]
       : deckUrl ? [{ name: "agent-deck", command: env.AGENT_DECK_MCP_COMMAND ?? "agent-deck" }] : [],
     skillPreflightFor: skillBinding ? (ctx) => skillBinding.clientFor(ctx) : undefined,
     outbox: remoteOutbox,
-    // Per-grant credentials first (LocalWorker resolves
-    // grantReferences[job.grantId]: the claim-carried credential above,
-    // else the node-configured map); the resolver below is only the
-    // legacy fallback for jobs whose grantId has no map entry.
+    // Default local mode: per-grant map, then the legacy node-wide
+    // fallback. HTTP mode: only this claim's run-scoped credential
+    // (claim/job-carried or provider-supplied above) — the per-grant
+    // map and node-wide reference are never consulted as bearers.
     grantReferences: perClaimGrantReferences,
-    grantRef: (job) => job.grantRef ?? env.AGENT_RUNNER_GRANT_REFERENCE ?? undefined,
+    grantRef: skillBinding
+      ? () => claimCredential ?? undefined
+      : (job) => job.grantRef ?? env.AGENT_RUNNER_GRANT_REFERENCE ?? undefined,
     });
+    } catch (error) {
+      if (liveCredential) liveRunCredentials.delete(liveCredential);
+      throw error;
+    }
+    return { worker, liveCredential };
   };
 
   const running = new Map();
@@ -1090,10 +1139,14 @@ export async function runNodeService({
       const requested = claim.job?.clientId;
       const runtime = LAUNCH_RUNTIMES.includes(requested) ? requested : defaultRuntime;
       log(`agent-runner node ${name}: claimed ${claim.jobId} (${runtime})`);
-      const task = workerFor(runtime, claim).runClaimed(claim)
+      const { worker, liveCredential } = workerFor(runtime, claim);
+      const task = worker.runClaimed(claim)
         .then((outcome) => log(`agent-runner node ${name}: ${claim.jobId} ${outcome?.status ?? "done"}${outcome?.reason ? ` (${outcome.reason})` : ""}`))
         .catch((error) => log(`agent-runner node ${name}: ${claim.jobId} failed: ${error?.message ?? error}`))
-        .finally(() => { running.delete(claim.jobId); wake(); });
+        .finally(() => {
+          if (liveCredential) liveRunCredentials.delete(liveCredential);
+          running.delete(claim.jobId); wake();
+        });
       running.set(claim.jobId, task);
     }
   } finally {

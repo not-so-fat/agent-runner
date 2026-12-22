@@ -138,14 +138,20 @@ export function workerSkillServerSpec({ url, deckId, workspaceRoot } = {}) {
 }
 
 /**
- * Per-run credential resolution for HTTP mode: the job's own grant
- * reference first (distinct per run, so concurrent runs cannot reuse each
- * other's bearer), then the node-level grant reference, then an explicit
- * operator-injected token (single-run node commands / fixtures). Returns
- * null when nothing scoped is configured — callers must fail closed.
+ * Per-run credential resolution for HTTP mode: only a credential scoped
+ * to this job/run itself qualifies (the job's own grant reference,
+ * distinct per run, so concurrent runs cannot reuse each other's
+ * bearer). Node-wide credentials — `AGENT_RUNNER_GRANT_REFERENCE` and
+ * `AGENT_DECK_WORKER_MCP_TOKEN` — are deliberately NOT consulted here:
+ * a grant (and any node-configured reference for it) is reusable across
+ * jobs, so either would hand concurrent runs the same bearer and could
+ * carry broader Deck access than this run's grant. Returns null when
+ * the job carries no run-scoped credential — callers must fail closed
+ * (a claim-carried credential, resolved by the node daemon per claim,
+ * is the other run-scoped source; see src/service.js).
  */
-export function resolveWorkerSkillToken({ job, env = process.env } = {}) {
-  for (const candidate of [job?.grantRef, env.AGENT_RUNNER_GRANT_REFERENCE, env.AGENT_DECK_WORKER_MCP_TOKEN]) {
+export function resolveWorkerSkillToken({ job } = {}) {
+  for (const candidate of [job?.grantRef, job?.grantReference]) {
     if (isNonEmptyString(candidate)) return candidate;
   }
   return null;
@@ -173,10 +179,11 @@ export function resolveWorkerSkillBinding(env = process.env) {
     clientFor: (ctx = {}) =>
       createWorkerSkillClient({
         url: endpoint.href,
-        // ctx.grantRef is the worker's per-job resolved grant reference
-        // (grantReferences[job.grantId] ?? grantRef option), so concurrent
-        // runs each authenticate with their own scoped credential.
-        token: ctx.token ?? ctx.grantRef ?? resolveWorkerSkillToken({ job: ctx.job, env }),
+        // ctx.grantRef is the worker's per-run resolved credential
+        // (claim/job-scoped only in HTTP mode — never a per-grant or
+        // node-wide shared reference), so concurrent runs each
+        // authenticate with their own scoped credential.
+        token: ctx.token ?? ctx.grantRef ?? resolveWorkerSkillToken({ job: ctx.job }),
         deckId: ctx.deckId ?? ctx.job?.deckId,
         workspaceRoot: ctx.workspaceRoot,
       }),
