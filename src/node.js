@@ -838,7 +838,7 @@ export class LocalWorker {
         // A memory-only refusal at reservation time is a wait, not a
         // setup failure: nothing launched, so the job is released back
         // to queued below instead of completing failed.
-        if (isMemoryOnlyRefusal(error) && typeof this.#pull.releaseClaim === "function") {
+        if (isMemoryOnlyRefusal(error)) {
           memoryWait = awaitingMemoryReason(error);
         } else {
           reason = `run setup failed: ${error?.message ?? String(error)}`;
@@ -1091,7 +1091,7 @@ export class LocalWorker {
         // A contained launch refused only for insufficient memory never
         // started a unit (no handle): that is a memory wait, not an
         // adapter failure — the job is requeued below.
-        if (!handle && isMemoryOnlyRefusal(runError) && typeof this.#pull.releaseClaim === "function") {
+        if (!handle && isMemoryOnlyRefusal(runError)) {
           memoryWait = awaitingMemoryReason(runError);
         }
       } else if (runResult?.exitCode === 0) {
@@ -1398,6 +1398,11 @@ export class LocalWorker {
     if (memoryWait !== null) {
       outcome.completedAfterCleanup = true;
       try {
+        if (typeof this.#pull.releaseClaim !== "function") {
+          const unavailable = new TypeError("pull node does not support releaseClaim; withholding completion so the job is not failed for memory");
+          unavailable.code = "release_claim_unavailable";
+          throw unavailable;
+        }
         const record = await this.#pull.releaseClaim({ ...fence, reason: memoryWait, weight });
         outcome.status = record?.status ?? "queued";
         outcome.seq = record?.seq ?? record?.lastSeq ?? null;
