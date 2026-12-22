@@ -300,3 +300,19 @@ export {
   workspaceNeedsGit,
   validateRepositoryCredential,
 } from "./workspace.js";
+export {
+  WORKER_MCP_PATH,
+  WORKER_MCP_DEFAULT_PORT,
+  WORKER_SKILL_SERVER_NAME,
+  WORKER_TOKEN_ENV,
+  WORKER_TOKEN_TEMPLATE,
+  WORKER_SKILL_TOOL,
+  WorkerSkillError,
+  isTailnetHost,
+  isLoopbackHost,
+  normalizeWorkerMcpUrl,
+  workerSkillServerSpec,
+  resolveWorkerSkillToken,
+  resolveWorkerSkillBinding,
+  createWorkerSkillClient,
+} from "./worker-skills.js";

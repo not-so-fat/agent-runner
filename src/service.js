@@ -22,6 +22,9 @@ import { DEFAULT_DISPATCHER_ENDPOINT, createHttpNodeDispatcher, createRunnerHttp
 import { createPullNode } from "./leases.js";
 import { createLocalWorker } from "./node.js";
 import { LAUNCH_RUNTIMES, createLaunchAdapter } from "./adapters.js";
+import { resolveWorkerSkillBinding } from "./worker-skills.js";
+
+export { resolveWorkerSkillBinding } from "./worker-skills.js";
 
 export function defaultStateDir(env = process.env) {
   if (env.AGENT_RUNNER_STATE_DIR) return env.AGENT_RUNNER_STATE_DIR;
@@ -201,9 +204,19 @@ export async function runNodeService({
     throw new TypeError("node --name must match [A-Za-z0-9][A-Za-z0-9_-]*");
   }
   ensurePrivateDir(stateDir);
+  // Opt-in Deck worker HTTP skills (AGENT_DECK_WORKER_MCP_URL, e.g.
+  // http://<vps-tailnet-ip>:2211/mcp): remote nodes without a local Deck
+  // CLI consume skills over streamable HTTP with a per-run bearer. An
+  // invalid endpoint fails node startup here, sanitized, with no
+  // fallback; unset keeps the default local stdio configuration.
+  const skillBinding = resolveWorkerSkillBinding(env);
+  if (skillBinding) {
+    log(`agent-runner node ${name}: Deck worker skills over HTTP at ${skillBinding.origin}/mcp (per-run bearer, no local agent-deck CLI)`);
+  }
   // A systemd user unit's PATH omits ~/.local/bin, where the runtime CLIs
-  // (claude, codex, cursor-agent, muse) and agent-deck are installed for
-  // the service user; put it first so launches resolve them.
+  // (claude, codex, cursor-agent, muse) are installed for the service
+  // user (and, in default local skill mode, agent-deck); put it first so
+  // launches resolve them. HTTP worker-skill mode needs no local Deck CLI.
   const localBin = join(env.HOME || homedir(), ".local", "bin");
   const pathParts = (env.PATH ?? "").split(":").filter(Boolean);
   if (!pathParts.includes(localBin)) env.PATH = [localBin, ...pathParts].join(":");
@@ -253,8 +266,19 @@ export async function runNodeService({
     budget,
     launcher,
     workspaces: roots,
-    deck: deckUrl ? { url: deckUrl } : undefined,
-    skillServers: deckUrl ? [{ name: "agent-deck", command: env.AGENT_DECK_MCP_COMMAND ?? "agent-deck" }] : [],
+    // HTTP mode (opt-in): streamable HTTP skill server at the configured
+    // Deck worker endpoint, per-run bearer resolved per job, preflight
+    // verified before spawn — and no local agent-deck invocation at all.
+    // Default local mode stays the stdio command named by
+    // AGENT_DECK_MCP_COMMAND, exactly as before.
+    deck: skillBinding ? { url: skillBinding.origin } : deckUrl ? { url: deckUrl } : undefined,
+    deckRunToken: skillBinding
+      ? (job, ctx) => ctx?.grantRef ?? skillBinding.tokenFor(job)
+      : undefined,
+    skillServers: skillBinding
+      ? [skillBinding.serverFor]
+      : deckUrl ? [{ name: "agent-deck", command: env.AGENT_DECK_MCP_COMMAND ?? "agent-deck" }] : [],
+    skillPreflightFor: skillBinding ? (ctx) => skillBinding.clientFor(ctx) : undefined,
     grantRef: (job) => job.grantRef ?? env.AGENT_RUNNER_GRANT_REFERENCE ?? undefined,
   });
 

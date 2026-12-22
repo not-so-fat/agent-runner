@@ -222,6 +222,8 @@ export function actorForJob(job, claim = {}) {
   return `${owner}:${claim.jobId ?? job?.id ?? "unknown"}`;
 }
 
+const isNonEmptyStringValue = (v) => typeof v === "string" && v.length > 0;
+
 /** Map a job weight (named, unit count, or arbitrary number) to a budget weight. */
 export function budgetWeightFor(weight) {
   try {
@@ -317,6 +319,8 @@ export class LocalWorker {
   #scratchRoot;
   #deck;
   #skillServers;
+  #deckRunToken;
+  #skillPreflightFor;
   #grantReferences;
   #grantRefOption;
   #actorForJob;
@@ -331,6 +335,7 @@ export class LocalWorker {
   constructor({
     pullNode, adapter, dispatcher = null, budget = null, launcher = null,
     workspaces = [], workspacePreparer = null, scratchRoot = tmpdir(), deck, skillServers = [],
+    deckRunToken = null, skillPreflightFor = null,
     grantReferences = {}, grantRef, actorForJob: actorFn,
     setIntervalFn = setInterval, clearIntervalFn = clearInterval,
     cancelPollMs = 1_000, resultFileName = "result.json", outbox = null,
@@ -376,6 +381,8 @@ export class LocalWorker {
     this.#scratchRoot = scratchRoot;
     this.#deck = deck;
     this.#skillServers = [...skillServers];
+    this.#deckRunToken = deckRunToken;
+    this.#skillPreflightFor = skillPreflightFor;
     this.#grantReferences = { ...grantReferences };
     this.#grantRefOption = grantRef;
     this.#actorForJob = typeof actorFn === "function" ? actorFn : actorForJob;
@@ -533,6 +540,7 @@ export class LocalWorker {
       cleanupErrors: [],
       completionError: null,
       heartbeatError: null,
+      skillPreflight: null,
     };
 
     let handle = null;
@@ -654,8 +662,30 @@ export class LocalWorker {
     }
 
     let spec = null;
+    let skillCtx = null;
     if (reason === null) {
       try {
+        // Per-run skill resolution: skill server entries may be factories
+        // `(ctx) => server | null` (the Deck worker HTTP binding builds
+        // its URL/scope headers from this job), and the Deck run token may
+        // be a per-job resolver, so concurrent runs never share a bearer.
+        skillCtx = {
+          job,
+          claim,
+          jobId,
+          workspaceRoot,
+          deckId: job.deckId ?? this.#deck?.deckId ?? undefined,
+          grantRef,
+          signal: controller.signal,
+        };
+        const resolvedSkillServers = [];
+        for (const entry of this.#skillServers) {
+          const server = typeof entry === "function" ? await entry(skillCtx) : entry;
+          if (server) resolvedSkillServers.push(server);
+        }
+        const resolvedRunToken = typeof this.#deckRunToken === "function"
+          ? this.#deckRunToken(job, skillCtx)
+          : this.#deckRunToken;
         spec = {
           runtime: this.#adapter.runtime,
           prompt: job.prompt,
@@ -667,9 +697,13 @@ export class LocalWorker {
           deckId: job.deckId,
           grantRef,
           deck: this.#deck
-            ? { ...this.#deck, deckId: this.#deck.deckId ?? job.deckId }
+            ? {
+              ...this.#deck,
+              deckId: this.#deck.deckId ?? job.deckId,
+              ...(isNonEmptyStringValue(resolvedRunToken) ? { runToken: resolvedRunToken } : {}),
+            }
             : undefined,
-          extraMcpServers: this.#skillServers.length ? [...this.#skillServers] : undefined,
+          extraMcpServers: resolvedSkillServers.length ? resolvedSkillServers : undefined,
           env: { [LEXICON_ACTOR_ENV]: actor },
         };
         // Values handed to this job from credentials/grants, scrubbed
@@ -677,6 +711,7 @@ export class LocalWorker {
         // own capture too; this layer covers custom adapters).
         failureSecrets = [
           grantRef,
+          resolvedRunToken,
           this.#deck?.runToken,
           ...Object.values(this.#grantReferences ?? {}),
           ...Object.entries(spec.env ?? {})
@@ -825,24 +860,62 @@ export class LocalWorker {
       };
 
       let runError = null;
+      // Worker skill preflight (opt-in Deck worker HTTP mode): initialize
+      // the endpoint with this run's scoped bearer and confirm the
+      // permitted skill is advertised BEFORE any spawn; the session is
+      // closed on every path (success, failure, cancellation). A failed
+      // preflight fails the run closed — never a fallback to a local
+      // Deck CLI or broader access.
+      let skillClient = null;
       try {
-        runResult = await this.#adapter.run(spec, {
-          signal: controller.signal,
-          onEvent: queueEvent,
-          ...(this.#launcher ? { spawnFn: spawnViaLauncher } : {}),
-        });
+        if (this.#skillPreflightFor && skillCtx) {
+          skillClient = await this.#skillPreflightFor(skillCtx);
+          if (skillClient) {
+            const verified = await skillClient.verify({ signal: controller.signal });
+            outcome.skillPreflight = {
+              status: "ok",
+              tools: Array.isArray(verified?.tools) ? verified.tools : [],
+            };
+          }
+        }
       } catch (error) {
         runError = error;
-        // Same recoverable-handle discipline as setup: a contained launch
-        // that failed after starting its unit retains a handle cleanup
-        // must stop (and thereby free the reservation) before completion.
-        if (!handle) {
-          try { handle = error?.handle ?? this.#launcher?.getHandle?.(jobId) ?? null; } catch { handle = null; }
-          if (handle?.reservation) reservation = handle.reservation;
-          if (handle?.unitName) outcome.unitName = handle.unitName;
+        let message = error?.message ?? String(error);
+        for (const secret of failureSecrets) {
+          if (isNonEmptyStringValue(secret)) message = message.split(secret).join("[REDACTED]");
         }
+        outcome.skillPreflight = {
+          status: "failed",
+          code: error?.code ?? "worker_skill_failed",
+          message: message.slice(0, 500),
+        };
       } finally {
-        if (pollTimer !== null) this.#clearIntervalFn(pollTimer);
+        if (skillClient) {
+          try { await skillClient.close(); } catch { /* session cleanup is best-effort */ }
+        }
+      }
+      if (!runError) {
+        try {
+          runResult = await this.#adapter.run(spec, {
+            signal: controller.signal,
+            onEvent: queueEvent,
+            ...(this.#launcher ? { spawnFn: spawnViaLauncher } : {}),
+          });
+        } catch (error) {
+          runError = error;
+          // Same recoverable-handle discipline as setup: a contained launch
+          // that failed after starting its unit retains a handle cleanup
+          // must stop (and thereby free the reservation) before completion.
+          if (!handle) {
+            try { handle = error?.handle ?? this.#launcher?.getHandle?.(jobId) ?? null; } catch { handle = null; }
+            if (handle?.reservation) reservation = handle.reservation;
+            if (handle?.unitName) outcome.unitName = handle.unitName;
+          }
+        } finally {
+          if (pollTimer !== null) this.#clearIntervalFn(pollTimer);
+        }
+      } else if (pollTimer !== null) {
+        this.#clearIntervalFn(pollTimer);
       }
 
       // Flush: append any events the adapter returned without streaming,
