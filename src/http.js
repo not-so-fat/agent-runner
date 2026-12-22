@@ -53,6 +53,7 @@ export const NODE_RPC_METHODS = Object.freeze([
   "claimNext",
   "appendLog",
   "appendArtifact",
+  "stageOutboxArtifact",
   "complete",
   "drainNode",
   "undrainNode",

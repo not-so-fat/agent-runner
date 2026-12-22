@@ -1,0 +1,459 @@
+// Production-service fixture matrix for the portable outbox return
+// path (src/service.js): a job declaring `outboxReturn` runs on a
+// node with NO access to the VPS filesystem (separate node root /
+// state / workspaces), its exact result bytes are uploaded over the
+// authenticated node transport under the claim fence, and they land
+// once at the authorized VPS briefs destination — staged before the
+// worker's cleanup removes its scratch dir, published before the
+// completion reports success. The same matrix pins the failures:
+// mismatched destination, wrong (stale) fence, conflicting retry
+// bytes, post-terminal retry, missing result, symlink result, and a
+// traversal `resultFileName` — none of which may write outside the
+// allowed roots or report a successful delivery. Ordinary jobs
+// without `outboxReturn` keep the legacy completion path.
+//
+// Everything is an isolated tmp fixture: real dispatcher + node
+// services over loopback HTTP, a fake CLI/launcher standing in for
+// the agent runtime and containment unit. No live services.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import {
+  existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync,
+  statSync, symlinkSync, writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+
+import { createHttpNodeDispatcher } from "../src/http.js";
+import { createLinuxBudget, unitNameForJobId } from "../src/linux-budget.js";
+import { RESULT_KIND, TRANSCRIPT_KIND } from "../src/outbox.js";
+import {
+  createRemoteOutboxClient, runNodeService, startDispatcherService, writePrivateFile,
+} from "../src/service.js";
+
+const OWNER = "leader-personal";
+const PRINCIPAL = { ownerId: OWNER };
+const RESULT_BYTES = '{  "portable" : true,\n  "note" : "verbatim bytes"\n}\n';
+const RESULT_BYTES_A = `${JSON.stringify({ phase: "A", ok: true })}\n`;
+const SECRET = "SECRET-LEDGER-BYTES-DO-NOT-DELIVER";
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+function makeJob(id, workspacePath, { outboxReturn } = {}) {
+  const job = {
+    contractVersion: "1.0.0",
+    id,
+    idempotencyKey: `idem-${id}`,
+    owner: { kind: "leader", id: OWNER },
+    clientId: "claude",
+    accountId: "agent-box",
+    prompt: "Say done.",
+    mode: "edit",
+    deckId: "leader",
+    profileId: "edit",
+    workspace: { ref: workspacePath, path: workspacePath },
+    weight: 1,
+    constraints: { capabilities: ["read", "write"] },
+    resumeAffinity: null,
+    outbox: [`job-events:${id}`],
+    callback: { ref: id },
+    requiredScopes: ["job.edit"],
+    grantId: "grant-leader-personal-edit-1",
+    createdAt: Date.now(),
+  };
+  if (outboxReturn !== undefined) job.outboxReturn = outboxReturn;
+  return job;
+}
+
+async function until(check, { timeoutMs = 15_000, label = "condition" } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+function walkFiles(dir) {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(dir, entry.name);
+    return entry.isDirectory() ? walkFiles(path) : [path];
+  });
+}
+
+// Fake CLI keyed by workspace directory name; writes its result into
+// the launch cwd (the authorized workspace), exactly like the real
+// adapter's child would.
+function fakeCli({ nodeRoot }) {
+  return async (plan) => {
+    const lines = [
+      `{"type":"system","subtype":"init","session_id":"session-portable-1"}\n`,
+      `{"type":"result","subtype":"success","result":"Done.","session_id":"session-portable-1"}\n`,
+    ];
+    switch (basename(plan.cwd)) {
+      case "ok":
+      case "mismatch":
+        writeFileSync(join(plan.cwd, "result.json"), RESULT_BYTES);
+        break;
+      case "ordinary":
+        writeFileSync(join(plan.cwd, "ran.txt"), "ran\n");
+        break;
+      case "missing":
+        break;
+      case "symlink":
+        writeFileSync(join(nodeRoot, "secret.txt"), SECRET);
+        symlinkSync(join(nodeRoot, "secret.txt"), join(plan.cwd, "result.json"));
+        break;
+      default:
+        break;
+    }
+    return { exitCode: 0, lines };
+  };
+}
+
+function fakeLauncher(budget, spawnFn, observe) {
+  return {
+    async launch({ jobId, weight, plan, helpers }) {
+      const reservation = budget.reserve({ jobId, weight });
+      const handle = {
+        jobId, weight, reservation, unitName: unitNameForJobId(jobId),
+        stopped: false,
+        async stop() {
+          observe?.(jobId);
+          this.stopped = true;
+          budget.release(jobId);
+          return true;
+        },
+      };
+      handle.done = (async () => spawnFn(plan, helpers))();
+      handle.done.catch(() => {});
+      return handle;
+    },
+  };
+}
+
+test("production services: portable job returns exact result bytes to the VPS outbox once; failures never deliver", { timeout: 60_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-service-outbox-"));
+  const vpsRoot = join(root, "vps");
+  const nodeRoot = join(root, "node");
+  const vpsState = join(vpsRoot, "state");
+  const nodeState = join(nodeRoot, "state");
+  const briefsRoot = join(vpsRoot, "briefs");
+  const vpsOutboxRoot = join(vpsRoot, "outbox");
+  const workspacesRoot = join(nodeRoot, "workspaces");
+  mkdirSync(join(vpsRoot, "ledger"), { recursive: true });
+  mkdirSync(workspacesRoot, { recursive: true });
+  const ws = (name) => { const dir = join(workspacesRoot, name); mkdirSync(dir, { recursive: true }); return dir; };
+
+  const service = await startDispatcherService({
+    bind: "127.0.0.1:0",
+    stateDir: vpsState,
+    log: () => {},
+    briefsRoot,
+    outboxRoot: vpsOutboxRoot,
+    outboxForbiddenRoots: [join(vpsRoot, "ledger")],
+  });
+  assert.ok(service.outbox, "dispatcher service exposes the configured VPS outbox");
+  const endpoint = `127.0.0.1:${service.address.port}`;
+  const d = service.dispatcher;
+  const controller = new AbortController();
+  let nodePromise = null;
+
+  const destDir = (jobId) => join(briefsRoot, OWNER, jobId);
+  const statusOf = async (jobId) => (await d.status({ principal: PRINCIPAL, jobId })).status;
+  const waitTerminal = async (jobId) => until(
+    async () => {
+      const status = await statusOf(jobId);
+      return ["completed", "failed", "canceled", "lost"].includes(status) ? status : null;
+    },
+    { label: `job ${jobId} terminal` },
+  );
+
+  try {
+    // -- Phase A: manual claim over the authenticated transport ----
+    // Enrol the portable node exactly as production enrolment does,
+    // claim a declared job, and drive the remote outbox client
+    // against the real VPS staging receiver.
+    const adminToken = readFileSync(join(vpsState, "admin-token"), "utf8").trim();
+    const adminProxy = createHttpNodeDispatcher({ endpoint, adminToken });
+    const proxy = createHttpNodeDispatcher({ endpoint });
+    const token = await adminProxy.createEnrolmentToken({ nodeId: "portable-node" });
+    const enrolled = await proxy.enrolNodeWithToken({
+      enrolmentToken: token.enrolmentToken,
+      nodeId: "portable-node",
+      capabilities: ["read", "write"],
+      capacity: { totalWeight: 10, availableWeight: 10 },
+      labels: { host: "vps" },
+      os: "linux/x64",
+    });
+    const credential = enrolled.credential;
+    assert.equal(typeof credential, "string");
+    writePrivateFile(join(nodeState, "nodes", "portable-node.credential"), `${credential}\n`);
+
+    await d.submit({
+      principal: PRINCIPAL,
+      job: makeJob("job-phase-a", ws("phaseA"), { outboxReturn: { destination: "briefs", resultFileName: "result.json" } }),
+    });
+    const claim = await proxy.claimNext({ nodeId: "portable-node", credential });
+    assert.equal(claim.jobId, "job-phase-a");
+    const fence = {
+      jobId: claim.jobId, nodeId: "portable-node",
+      attemptId: claim.attemptId, fencingToken: claim.fencingToken,
+      leaseExpiresAt: claim.leaseExpiresAt ?? claim.lease?.expiresAt ?? null,
+    };
+    const srcDir = join(nodeRoot, "srcs");
+    mkdirSync(srcDir, { recursive: true });
+    const resultSrc = join(srcDir, "result-src.json");
+    writeFileSync(resultSrc, RESULT_BYTES_A);
+    const transcriptSrc = join(srcDir, "transcript-src.log");
+    writeFileSync(transcriptSrc, "transcript-a\n");
+
+    const client = createRemoteOutboxClient({
+      dispatcher: proxy, nodeId: "portable-node", credential, retryDelayMs: 1,
+    });
+    const rejectsCode = (promise, code) => assert.rejects(promise, (error) => error.code === code);
+
+    // Mismatched destination: refused, nothing staged.
+    await rejectsCode(client.stage({
+      jobId: claim.jobId, leaderId: OWNER, fence, kind: RESULT_KIND,
+      sourcePath: resultSrc, destination: "evil", resultFileName: "result.json",
+    }), "forbidden_destination");
+    assert.equal(service.outbox.inspect({ jobId: claim.jobId }), null, "mismatched destination staged nothing");
+
+    // Stale fence (wrong token): refused, nothing staged.
+    await rejectsCode(client.stage({
+      jobId: claim.jobId, leaderId: OWNER,
+      fence: { ...fence, fencingToken: fence.fencingToken + 99 },
+      kind: RESULT_KIND, sourcePath: resultSrc, destination: "briefs", resultFileName: "result.json",
+    }), "stale_fence");
+    assert.equal(service.outbox.inspect({ jobId: claim.jobId }), null, "stale fence staged nothing");
+
+    // Correct staging; an identical retry deduplicates to the first entry.
+    const entry1 = await client.stage({
+      jobId: claim.jobId, leaderId: OWNER, fence, kind: RESULT_KIND,
+      sourcePath: resultSrc, destination: "briefs", resultFileName: "result.json",
+    });
+    assert.equal(entry1.stagedRef, `outbox:${claim.jobId}:result`);
+    assert.equal(entry1.sha256, sha256(RESULT_BYTES_A));
+    const entry2 = await client.stage({
+      jobId: claim.jobId, leaderId: OWNER, fence, kind: RESULT_KIND,
+      sourcePath: resultSrc, destination: "briefs", resultFileName: "result.json",
+    });
+    assert.equal(entry2.deduplicated, true, "identical retry deduplicates");
+    assert.equal(entry2.seq, entry1.seq);
+    const transcriptEntry = await client.stage({
+      jobId: claim.jobId, leaderId: OWNER, fence, kind: TRANSCRIPT_KIND,
+      sourcePath: transcriptSrc, mediaType: "text/plain", destination: "briefs",
+    });
+    // Different bytes for the staged kind conflict without overwriting.
+    const resultSrc2 = join(srcDir, "result-src-2.json");
+    writeFileSync(resultSrc2, RESULT_BYTES_A.replace("true", "false"));
+    await rejectsCode(client.stage({
+      jobId: claim.jobId, leaderId: OWNER, fence, kind: RESULT_KIND,
+      sourcePath: resultSrc2, destination: "briefs", resultFileName: "result.json",
+    }), "outbox_conflict");
+    const stagedView = service.outbox.inspect({ jobId: claim.jobId });
+    assert.equal(stagedView.artifacts.filter((a) => a.kind === RESULT_KIND).length, 1);
+    assert.equal(
+      stagedView.artifacts.find((a) => a.kind === RESULT_KIND).sha256, entry1.sha256,
+      "conflicting retry did not overwrite the accepted bytes",
+    );
+
+    const completedA = await proxy.complete({
+      jobId: claim.jobId, nodeId: "portable-node", credential,
+      attemptId: fence.attemptId, fencingToken: fence.fencingToken,
+      status: "completed", exitCode: 0,
+      artifactRefs: [entry1.stagedRef, transcriptEntry.stagedRef],
+    });
+    assert.equal(completedA.status, "completed");
+    assert.equal(readFileSync(join(destDir("job-phase-a"), "result.json"), "utf8"), RESULT_BYTES_A);
+    assert.equal(readFileSync(join(destDir("job-phase-a"), "transcript.log"), "utf8"), "transcript-a\n");
+    const publishedA = service.outbox.inspect({ jobId: "job-phase-a" });
+    assert.equal(publishedA.status, "published");
+    assert.ok(publishedA.destination.startsWith(briefsRoot), "destination resolved inside the VPS briefs root");
+
+    // Post-terminal retry: refused, accepted bundle untouched.
+    const beforeRetry = statSync(join(destDir("job-phase-a"), "result.json"));
+    await rejectsCode(client.stage({
+      jobId: claim.jobId, leaderId: OWNER, fence, kind: RESULT_KIND,
+      sourcePath: resultSrc, destination: "briefs", resultFileName: "result.json",
+    }), "already_terminal");
+    const afterRetry = statSync(join(destDir("job-phase-a"), "result.json"));
+    assert.equal(afterRetry.mtimeMs, beforeRetry.mtimeMs, "retry did not rewrite the accepted result");
+    assert.equal(readFileSync(join(destDir("job-phase-a"), "result.json"), "utf8"), RESULT_BYTES_A);
+
+    // -- Phase B: the production node daemon end to end -------------
+    const stopObserved = {};
+    const cli = fakeCli({ nodeRoot });
+    const budget = createLinuxBudget();
+    nodePromise = runNodeService({
+      name: "portable-node",
+      endpoint,
+      stateDir: nodeState,
+      workspaces: [workspacesRoot],
+      maxJobs: 1,
+      pollMs: 50,
+      budget,
+      launcher: fakeLauncher(budget, cli, (jobId) => {
+        // Cleanup-time evidence: staging (the uploaded bytes on the
+        // VPS) must already have landed before the worker stops its
+        // containment / removes scratch — for the ok job.
+        try {
+          stopObserved[jobId] = readFileSync(join(vpsOutboxRoot, "staging", jobId, "result.json"), "utf8");
+        } catch {
+          stopObserved[jobId] = null;
+        }
+      }),
+      spawnFn: cli,
+      env: { ...process.env, NODE_NO_WARNINGS: "1" },
+      signal: controller.signal,
+      log: () => {},
+    });
+
+    // Happy portable job through the daemon.
+    await d.submit({
+      principal: PRINCIPAL,
+      job: makeJob("job-ok", ws("ok"), { outboxReturn: { destination: "briefs", resultFileName: "result.json" } }),
+    });
+    assert.equal(await waitTerminal("job-ok"), "completed");
+    assert.equal(readFileSync(join(destDir("job-ok"), "result.json"), "utf8"), RESULT_BYTES, "exact result bytes at the VPS path");
+    assert.match(readFileSync(join(destDir("job-ok"), "transcript.log"), "utf8"), /session-portable-1/);
+    assert.equal(stopObserved["job-ok"], RESULT_BYTES, "bytes arrived at the VPS staging root before cleanup");
+    const manifestOk = JSON.parse(readFileSync(join(destDir("job-ok"), "manifest.json"), "utf8"));
+    assert.equal(manifestOk.artifacts.result.sha256, sha256(RESULT_BYTES));
+    assert.equal(manifestOk.artifacts.result.sizeBytes, Buffer.byteLength(RESULT_BYTES));
+
+    // Ordinary job without outbox metadata: legacy completion path.
+    await d.submit({ principal: PRINCIPAL, job: makeJob("job-ordinary", ws("ordinary")) });
+    assert.equal(await waitTerminal("job-ordinary"), "completed");
+    assert.ok(existsSync(join(workspacesRoot, "ordinary", "ran.txt")));
+    assert.equal(existsSync(destDir("job-ordinary")), false, "ordinary job published no outbox bundle");
+
+    // Declared result missing: failed completion, never a success.
+    await d.submit({
+      principal: PRINCIPAL,
+      job: makeJob("job-missing", ws("missing"), { outboxReturn: { destination: "briefs", resultFileName: "result.json" } }),
+    });
+    assert.equal(await waitTerminal("job-missing"), "failed");
+    const missingStatus = await d.status({ principal: PRINCIPAL, jobId: "job-missing" });
+    assert.match(missingStatus.reason ?? "", /required result unavailable/);
+    assert.equal(existsSync(destDir("job-missing")), false, "missing result published nothing");
+
+    // Symlinked result: refused, secret bytes never delivered.
+    await d.submit({
+      principal: PRINCIPAL,
+      job: makeJob("job-symlink", ws("symlink"), { outboxReturn: { destination: "briefs", resultFileName: "result.json" } }),
+    });
+    assert.equal(await waitTerminal("job-symlink"), "failed");
+    assert.equal(existsSync(destDir("job-symlink")), false, "symlink result published nothing");
+    for (const file of walkFiles(briefsRoot)) {
+      assert.ok(!readFileSync(file, "utf8").includes(SECRET), `secret bytes must not appear under the briefs root (${file})`);
+    }
+
+    // Mismatched declared destination: delivery refused, job failed.
+    await d.submit({
+      principal: PRINCIPAL,
+      job: makeJob("job-mismatch", ws("mismatch"), { outboxReturn: { destination: "evil", resultFileName: "result.json" } }),
+    });
+    assert.equal(await waitTerminal("job-mismatch"), "failed");
+    assert.equal(existsSync(destDir("job-mismatch")), false);
+    assert.equal(existsSync(join(briefsRoot, "evil")), false, "nothing written to the mismatched destination");
+
+    // Traversal declaration: rejected at submit, nothing escapes.
+    await rejectsCode(d.submit({
+      principal: PRINCIPAL,
+      job: makeJob("job-traversal", ws("traversal"), { outboxReturn: { destination: "briefs", resultFileName: "../escape.json" } }),
+    }), "validation");
+    assert.equal(existsSync(join(nodeRoot, "escape.json")), false);
+    assert.equal(existsSync(join(workspacesRoot, "escape.json")), false);
+  } finally {
+    controller.abort();
+    if (nodePromise) await nodePromise.catch(() => {});
+    await service.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("remote outbox client: bounded retry on transient failures, redacted errors, no retry on stale fence, symlink sources refused locally", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-remote-outbox-"));
+  try {
+    const src = join(root, "result.json");
+    const bytes = '{"retry":true}\n';
+    writeFileSync(src, bytes);
+    const fence = { attemptId: "attempt-1", fencingToken: 7 };
+    const coded = (code, message) => Object.assign(new Error(message), { code });
+
+    // Transient failures then success: exactly the attempts used.
+    let calls = 0;
+    const flaky = {
+      async stageOutboxArtifact(args) {
+        calls += 1;
+        if (calls < 3) throw coded("service_error", "transient");
+        return {
+          kind: "result", seq: 1, filename: "result.json", mediaType: "application/json",
+          sha256: args.sha256, sizeBytes: args.sizeBytes, stagedRef: "outbox:job-x:result",
+        };
+      },
+    };
+    const client = createRemoteOutboxClient({
+      dispatcher: flaky, nodeId: "node-1", credential: "cred-secret-value", retryDelayMs: 1,
+    });
+    const entry = await client.stage({
+      jobId: "job-x", leaderId: OWNER, fence, kind: RESULT_KIND, sourcePath: src,
+    });
+    assert.equal(calls, 3);
+    assert.equal(entry.stagedRef, "outbox:job-x:result");
+    assert.equal(entry.sha256, sha256(bytes));
+
+    // Persistent transient failure: bounded attempts, redacted error.
+    let calls2 = 0;
+    const alwaysDown = {
+      async stageOutboxArtifact(args) {
+        calls2 += 1;
+        throw coded("service_error", `down cred-secret-value ${args.dataBase64}`);
+      },
+    };
+    const client2 = createRemoteOutboxClient({
+      dispatcher: alwaysDown, nodeId: "node-1", credential: "cred-secret-value",
+      retryDelayMs: 1, maxAttempts: 3,
+    });
+    await assert.rejects(
+      client2.stage({ jobId: "job-x", leaderId: OWNER, fence, kind: RESULT_KIND, sourcePath: src }),
+      (error) => {
+        assert.equal(error.code, "service_error");
+        assert.ok(!error.message.includes("cred-secret-value"), "credential redacted from the surfaced error");
+        assert.ok(!error.message.includes(Buffer.from(bytes).toString("base64")), "payload never echoed in the error");
+        return true;
+      },
+    );
+    assert.equal(calls2, 3, "retry is bounded at maxAttempts");
+
+    // Deterministic refusal (stale fence): no retry.
+    let calls3 = 0;
+    const stale = {
+      async stageOutboxArtifact() { calls3 += 1; throw coded("stale_fence", "stale"); },
+    };
+    const client3 = createRemoteOutboxClient({
+      dispatcher: stale, nodeId: "node-1", credential: "cred-secret-value", retryDelayMs: 1,
+    });
+    await assert.rejects(
+      client3.stage({ jobId: "job-x", leaderId: OWNER, fence, kind: RESULT_KIND, sourcePath: src }),
+      (error) => error.code === "stale_fence",
+    );
+    assert.equal(calls3, 1);
+
+    // Symlink source: refused locally, dispatcher never called.
+    const link = join(root, "result-link.json");
+    symlinkSync(src, link);
+    await assert.rejects(
+      client.stage({ jobId: "job-x", leaderId: OWNER, fence, kind: RESULT_KIND, sourcePath: link }),
+      (error) => error.code === "symlink_rejected",
+    );
+    assert.equal(calls, 3, "symlink source never reached the transport");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

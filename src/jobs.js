@@ -85,6 +85,16 @@
 //
 // Fenced-outbox publication (src/outbox.js) is opt-in — pass
 // `preTerminalHook`, e.g. `createOutboxPreTerminalHook(outbox)`. The
+// portable-node staging receiver is likewise opt-in: pass `outbox`
+// (a FencedOutbox on this host) and nodes on hosts without this
+// filesystem upload artifact bytes through `stageOutboxArtifact`
+// under their claim fence + node credential, staged here on the VPS
+// (leader and destination derived from the job row, never from node
+// input); supplying `outbox` without explicit hooks wires the gated
+// publication hook/recoverer (jobs declaring `outboxReturn` only).
+// A completed completion for an `outboxReturn` job fails
+// `outbox_unavailable` when no outbox is configured, so success is
+// never reported without delivery. The
 // hook runs inside worker `complete()` after the fence/credential
 // check and before the terminal transaction commits (and therefore
 // before the callback outbox row is enqueued): a hook that publishes
@@ -142,6 +152,8 @@
 
 import { createRequire } from "node:module";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 import {
   CONTRACT_VERSION,
@@ -181,6 +193,13 @@ import {
   parseFleetCursor,
 } from "./fleet.js";
 import { normalizeFailure } from "./failure.js";
+import {
+  RESULT_KIND,
+  TRANSCRIPT_KIND,
+  createOutboxPreTerminalHook,
+  createOutboxPublicationRecoverer,
+  sha256Hex,
+} from "./outbox.js";
 
 /** Pull-node heartbeat cadence in milliseconds (15s). */
 export const HEARTBEAT_INTERVAL_MS = 15_000;
@@ -427,6 +446,8 @@ export class JobDispatcher {
   // descriptor. Restart recovery uses the persisted descriptors.
   #heldDeferred = new Map();
   #tailnet = null;
+  #outbox = null;
+  #outboxDestination = "briefs";
 
   constructor({
     path = ":memory:",
@@ -454,6 +475,8 @@ export class JobDispatcher {
     revokeStore,
     grantManager: suppliedGrantManager = null,
     tailnet = null,
+    outbox = null,
+    outboxDestination = "briefs",
   } = {}) {
     if (typeof now !== "function") throw new TypeError("now must be a function");
     if (!Number.isFinite(leaseMs) || leaseMs <= 0) throw new TypeError("leaseMs must be a positive finite number");
@@ -496,6 +519,40 @@ export class JobDispatcher {
     this.#callbackTimeoutMs = callbackTimeoutMs;
     this.#preTerminalHook = preTerminalHook;
     this.#recoverDeferredPublication = recoverDeferredPublication;
+    // Portable outbox return (src/outbox.js): passing `outbox` (a
+    // FencedOutbox rooted on this VPS) enables the node staging RPC
+    // (`stageOutboxArtifact`): a remote node uploads artifact bytes
+    // over the authenticated node transport under its claim fence,
+    // and the bytes are staged into the VPS outbox here — final
+    // destination resolution (`<briefsRoot>/<leaderId>/<jobId>/`,
+    // leader derived from the job row) never leaves the VPS.
+    // Supplying `outbox` without explicit hooks wires the standard
+    // gated publication hook/recoverer: they act only for jobs that
+    // declare `outboxReturn`, so ordinary jobs keep the legacy
+    // completion path even on an outbox-enabled dispatcher. A
+    // caller-supplied hook/recoverer is used as-is.
+    if (outbox !== null && outbox !== undefined) {
+      if (
+        typeof outbox.stage !== "function" ||
+        typeof outbox.publish !== "function" ||
+        typeof outbox.root !== "string" ||
+        outbox.root.length === 0
+      ) {
+        throw new TypeError("outbox must be a FencedOutbox (stage/publish with a root)");
+      }
+      if (typeof outboxDestination !== "string" || outboxDestination.length === 0) {
+        throw new TypeError("outboxDestination must be a non-empty string");
+      }
+      this.#outbox = outbox;
+      this.#outboxDestination = outboxDestination;
+      if (this.#preTerminalHook === null) {
+        const innerHook = createOutboxPreTerminalHook(outbox);
+        this.#preTerminalHook = async (ctx) => (ctx?.job?.outboxReturn ? innerHook(ctx) : null);
+      }
+      if (this.#recoverDeferredPublication === null) {
+        this.#recoverDeferredPublication = createOutboxPublicationRecoverer(outbox);
+      }
+    }
     this.#db = new (loadDatabaseSync())(path);
     this.#db.exec("PRAGMA journal_mode = WAL");
     this.#db.exec("PRAGMA foreign_keys = ON");
@@ -613,6 +670,9 @@ export class JobDispatcher {
 
   /** The configured deferred-publication recoverer, or null when none. */
   get recoverDeferredPublication() { return this.#recoverDeferredPublication; }
+
+  /** The configured VPS fenced outbox (portable staging receiver), or null. */
+  get outbox() { return this.#outbox; }
 
   /** Resolved tailnet listener config, or null when remote access is off. */
   get tailnet() { return this.#tailnet; }
@@ -2680,6 +2740,118 @@ export class JobDispatcher {
       this.#insertEvent(row, { kind: "artifact", artifactRef, mediaType, sizeBytes, attemptId: row.attempt_id, nodeId: row.current_node_id, fencingToken: row.fencing_token }));
   }
 
+  /**
+   * Portable-outbox staging receiver (VPS side). A remote node that has
+   * no access to this filesystem uploads one artifact's bytes
+   * (base64) under its claim fence; the authenticated node transport
+   * carries the node's credential, checked exactly like every other
+   * fenced worker write, and the fence (token, holding node, attempt,
+   * unexpired lease) is re-checked against the job row here — a stale
+   * or expired lease stages nothing. Final destination resolution
+   * stays on the VPS: the leader is the job-row owner (a caller-
+   * supplied mismatching leader is refused `other_leader`), the
+   * logical destination must match both the destination declared on
+   * the job (`outboxReturn.destination`, default `briefs`) and this
+   * dispatcher's configured `outboxDestination`, and the filesystem
+   * destination is derived by the outbox as
+   * `<briefsRoot>/<leaderId>/<jobId>/` — never from node input.
+   *
+   * Decoded bytes are length/hash-checked against the caller's
+   * declaration, written once to a private upload temp file inside
+   * the outbox root, and handed to `FencedOutbox.stage` (which
+   * records length/SHA-256, sequences the kind, and deduplicates an
+   * identical re-upload without rewriting). The temp file is always
+   * removed afterwards; only the outbox's own staged copy remains.
+   * Nothing is published here — publication still happens through
+   * the dispatcher's deferred pre-terminal hook at `complete()`.
+   * Requires the dispatcher to have been constructed with `outbox`.
+   */
+  async stageOutboxArtifact({
+    jobId, nodeId, credential, peerId, attemptId, fencingToken,
+    kind, mediaType, dataBase64, sha256, sizeBytes,
+    leaderId, destination, resultFileName,
+  } = {}) {
+    if (!this.#outbox) {
+      fail("outbox_unavailable", "this dispatcher has no fenced outbox configured; portable staging is disabled");
+    }
+    if (typeof jobId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(jobId) || jobId.includes("..")) {
+      fail("validation", "jobId must be a single safe path segment");
+    }
+    if (kind !== RESULT_KIND && kind !== TRANSCRIPT_KIND) {
+      fail("validation", `kind must be one of ${RESULT_KIND}, ${TRANSCRIPT_KIND}`);
+    }
+    if (typeof dataBase64 !== "string" || dataBase64.length === 0) {
+      fail("validation", "dataBase64 must be a non-empty base64 string");
+    }
+    const row = this.#requireJob(jobId);
+    this.#checkFence(row, { nodeId, attemptId, fencingToken });
+    this.#checkWorkerCredential(row, credential, peerId);
+    let job;
+    try { job = JSON.parse(row.job_json); } catch { fail("validation", `job ${jobId} has unreadable stored job JSON`); }
+    const declared = job?.outboxReturn;
+    if (!declared || typeof declared !== "object") {
+      fail("outbox_not_declared", `job ${jobId} does not declare an outbox return (outboxReturn); refusing portable staging`);
+    }
+    const declaredDestination = declared.destination ?? "briefs";
+    if (declaredDestination !== this.#outboxDestination) {
+      fail("forbidden_destination", `job ${jobId} declares destination ${JSON.stringify(declaredDestination)}; this dispatcher only accepts ${JSON.stringify(this.#outboxDestination)}`);
+    }
+    if (destination !== undefined && destination !== declaredDestination) {
+      fail("forbidden_destination", `staged destination ${JSON.stringify(destination)} does not match the destination declared on job ${jobId}`);
+    }
+    const leader = row.owner_id;
+    if (leaderId !== undefined && leaderId !== leader) {
+      fail("other_leader", `job ${jobId} belongs to leader ${leader}; leader ${leaderId} may not stage its outbox artifacts`);
+    }
+    if (kind === RESULT_KIND) {
+      const declaredResult = declared.resultFileName ?? "result.json";
+      if (resultFileName !== undefined && resultFileName !== declaredResult) {
+        fail("validation", `staged resultFileName ${JSON.stringify(resultFileName)} does not match the exact result path declared on job ${jobId}`);
+      }
+    }
+    const bytes = Buffer.from(dataBase64, "base64");
+    // Buffer.from tolerates malformed base64; a round-trip mismatch
+    // means the payload was not the base64 the caller declared.
+    if (bytes.length === 0 || bytes.toString("base64").replace(/=+$/, "") !== dataBase64.replace(/=+$/, "")) {
+      fail("validation", "dataBase64 is not well-formed base64");
+    }
+    const cap = this.#outbox.maxBytes ?? 32 * 1024 * 1024;
+    if (bytes.length > cap) {
+      fail("artifact_too_large", `staged ${kind} for job ${jobId} is ${bytes.length} bytes, over the ${cap}-byte outbox cap`);
+    }
+    const actualSha = sha256Hex(bytes);
+    if (
+      (sizeBytes !== undefined && sizeBytes !== bytes.length) ||
+      (sha256 !== undefined && sha256 !== actualSha)
+    ) {
+      fail("integrity_mismatch", `declared length/hash does not match the uploaded bytes for job ${jobId} kind ${kind}`);
+    }
+    const uploadDir = join(this.#outbox.root, "uploads", jobId);
+    mkdirSync(uploadDir, { recursive: true, mode: 0o700 });
+    const tmpPath = join(uploadDir, `${kind}-${randomUUID()}.upload`);
+    try {
+      writeFileSync(tmpPath, bytes, { flag: "wx", mode: 0o600 });
+      return this.#outbox.stage({
+        jobId,
+        leaderId: leader,
+        fence: {
+          jobId,
+          nodeId: row.current_node_id,
+          attemptId: row.attempt_id,
+          fencingToken: row.fencing_token,
+          leaseExpiresAt: row.lease_expires_at,
+        },
+        kind,
+        sourcePath: tmpPath,
+        mediaType,
+        sizeBytes: bytes.length,
+        sha256: actualSha,
+      });
+    } finally {
+      try { rmSync(tmpPath, { force: true }); } catch { /* temp retained under the outbox root for inspection */ }
+    }
+  }
+
   // Worker writes are gated by the fence first (so terminal/stale error
   // semantics are unchanged for legacy unbound nodes), then by the
   // identity-bound credential when the holding node has one bound. A
@@ -2724,6 +2896,20 @@ export class JobDispatcher {
     if (!TERMINAL.has(status)) fail("validation", `completion status must be terminal, got ${status}`);
     if (status === "failed" && !(typeof reason === "string" && reason.length > 0)) {
       fail("validation", "reason is required for a failed completion");
+    }
+    // Portable-outbox guard: a `completed` completion for a job that
+    // declares an outbox return must never report success when this
+    // dispatcher cannot stage + publish it (no outbox configured).
+    // Ordinary jobs (no `outboxReturn`) are untouched.
+    if (status === "completed" && !this.#outbox) {
+      const peek = this.#jobRow(jobId);
+      if (peek) {
+        let declared = null;
+        try { declared = JSON.parse(peek.job_json)?.outboxReturn ?? null; } catch { declared = null; }
+        if (declared) {
+          fail("outbox_unavailable", `job ${jobId} declares an outbox return but this dispatcher has no fenced outbox configured; refusing to report success without delivery`);
+        }
+      }
     }
     // Pre-terminal hook (opt-in): runs after the fence/credential check
     // and before the terminal transaction inserts the terminal event

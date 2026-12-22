@@ -10,8 +10,20 @@
 //                           dispatcher; a same-user node uses it to obtain
 //                           its single-use enrolment token
 //   nodes/<name>.credential the node's identity-bound credential (0600)
+//
+// Portable outbox return: when the dispatcher is started with a briefs
+// root (`briefsRoot` option or AGENT_RUNNER_BRIEFS_ROOT; outbox root
+// `outboxRoot`/AGENT_RUNNER_OUTBOX_ROOT, default `<stateDir>/outbox`),
+// jobs declaring `outboxReturn` (`{ destination?, resultFileName? }`
+// on the job) return their exact result file + transcript through
+// `RemoteOutboxClient` over the authenticated node transport and are
+// staged + published on the VPS (`<briefsRoot>/<leaderId>/<jobId>/`).
+// See README "Portable outbox return through the production service".
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync,
+  mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync,
+} from "node:fs";
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -22,6 +34,7 @@ import { DEFAULT_DISPATCHER_ENDPOINT, createHttpNodeDispatcher, createRunnerHttp
 import { createPullNode } from "./leases.js";
 import { createLocalWorker } from "./node.js";
 import { LAUNCH_RUNTIMES, createLaunchAdapter } from "./adapters.js";
+import { createFencedOutbox, sha256Hex, stagedArtifactRef } from "./outbox.js";
 
 export function defaultStateDir(env = process.env) {
   if (env.AGENT_RUNNER_STATE_DIR) return env.AGENT_RUNNER_STATE_DIR;
@@ -79,6 +92,12 @@ export async function startDispatcherService({
   wakeHook = process.env.RUNNER_WAKE_HOOK,
   sweepIntervalMs = 5_000,
   log = (line) => process.stderr.write(`${line}\n`),
+  now,
+  outbox = null,
+  outboxRoot,
+  briefsRoot,
+  outboxDestination = "briefs",
+  outboxForbiddenRoots = [],
 } = {}) {
   ensurePrivateDir(stateDir);
   const path = dbPath ?? dispatcherDbPath(stateDir);
@@ -86,7 +105,27 @@ export async function startDispatcherService({
   if (callbackHook && !existsSync(callbackHook)) {
     log(`agent-runner dispatcher: wake hook ${callbackHook} does not exist yet; deliveries retry until it does`);
   }
-  const dispatcher = createJobDispatcher({ path, callbackHook });
+  // Portable-outbox return (VPS side): when a briefs root is configured
+  // (option, or AGENT_RUNNER_BRIEFS_ROOT) — or an outbox instance is
+  // supplied directly — the dispatcher stages uploads from remote
+  // nodes into its fenced outbox and publishes them through the
+  // pre-terminal hook. Outbox root defaults to AGENT_RUNNER_OUTBOX_ROOT
+  // or `<stateDir>/outbox`. Without either, portable staging is
+  // disabled (`outbox_unavailable`) and ordinary jobs are unaffected.
+  const resolvedBriefsRoot = briefsRoot ?? process.env.AGENT_RUNNER_BRIEFS_ROOT ?? null;
+  let resolvedOutbox = outbox;
+  if (!resolvedOutbox && resolvedBriefsRoot) {
+    resolvedOutbox = createFencedOutbox({
+      root: outboxRoot ?? process.env.AGENT_RUNNER_OUTBOX_ROOT ?? join(stateDir, "outbox"),
+      briefsRoot: resolvedBriefsRoot,
+      forbiddenRoots: outboxForbiddenRoots,
+      ...(typeof now === "function" ? { now } : {}),
+    });
+  }
+  const dispatcher = createJobDispatcher({
+    path, callbackHook, outbox: resolvedOutbox, outboxDestination,
+    ...(typeof now === "function" ? { now } : {}),
+  });
   const grants = createGrantStore({ path });
   const adminToken = ensureAdminToken(stateDir);
   const http = createRunnerHttpServer({ dispatcher, grants, adminToken, log });
@@ -120,6 +159,7 @@ export async function startDispatcherService({
     address,
     dispatcher,
     grants,
+    outbox: resolvedOutbox,
     async close() {
       clearInterval(timer);
       await http.close();
@@ -174,6 +214,257 @@ async function nodeCredential({ name, endpoint, stateDir, enrolFields, env, log,
       await sleep(5_000, signal);
     }
   }
+}
+
+/**
+ * Portable (remote-node) outbox client — the node side of the
+ * production outbox return path.
+ *
+ * A portable worker (e.g. a Mac) has no VPS filesystem, so it cannot
+ * stage into the dispatcher's `FencedOutbox` directly. This client
+ * presents the same `stage`/`inspect` surface `LocalWorker` expects
+ * from a local outbox, but `stage` reads the artifact bytes locally
+ * (no-follow, capped — see `#readLocalSource`) and uploads them over
+ * the dispatcher's authenticated node transport (`stageOutboxArtifact`
+ * on the HTTP node dispatcher, carrying this node's identity-bound
+ * credential), where the dispatcher re-checks the claim fence and
+ * stages the bytes into its VPS outbox. Publication is never done
+ * here: it happens on the VPS through the dispatcher's deferred
+ * pre-terminal hook during `complete()`.
+ *
+ * Activation is per job: `appliesToJob` is true only when the job
+ * declares `outboxReturn`, so ordinary jobs keep the legacy
+ * completion path. Delivery is retried a bounded number of times
+ * (`maxAttempts`, default 3) on transient transport failures only;
+ * an identical re-upload is safe because the VPS outbox deduplicates
+ * it to the first sequenced entry. Errors surface with their stable
+ * code and a redacted message (the node credential and the payload
+ * are never echoed).
+ */
+export class RemoteOutboxClient {
+  #dispatcher;
+  #nodeId;
+  #credential;
+  #maxAttempts;
+  #retryDelayMs;
+  #maxBytes;
+  #sleep;
+  #staged = new Map();
+
+  constructor({
+    dispatcher, nodeId, credential,
+    maxAttempts = 3, retryDelayMs = 50, maxBytes = 6 * 1024 * 1024,
+    sleepFn = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }),
+  } = {}) {
+    if (typeof dispatcher?.stageOutboxArtifact !== "function") {
+      throw new TypeError("RemoteOutboxClient requires a dispatcher with stageOutboxArtifact() (see createHttpNodeDispatcher)");
+    }
+    if (typeof nodeId !== "string" || nodeId.length === 0) {
+      throw new TypeError("RemoteOutboxClient requires a nodeId");
+    }
+    if (typeof credential !== "string" || credential.length === 0) {
+      throw new TypeError("RemoteOutboxClient requires the node credential");
+    }
+    if (!Number.isInteger(maxAttempts) || maxAttempts < 1) {
+      throw new TypeError("maxAttempts must be a positive integer");
+    }
+    if (!Number.isFinite(maxBytes) || maxBytes < 1) {
+      throw new TypeError("maxBytes must be a positive number");
+    }
+    this.#dispatcher = dispatcher;
+    this.#nodeId = nodeId;
+    this.#credential = credential;
+    this.#maxAttempts = maxAttempts;
+    this.#retryDelayMs = retryDelayMs;
+    this.#maxBytes = maxBytes;
+    this.#sleep = sleepFn;
+  }
+
+  /** Portable outbox applies only to jobs declaring `outboxReturn`. */
+  appliesToJob(job) {
+    return job?.outboxReturn !== undefined && job?.outboxReturn !== null;
+  }
+
+  #codedError(code, message) {
+    const error = new Error(message);
+    error.code = code;
+    return error;
+  }
+
+  #redacted(error, payload = null) {
+    const code = typeof error?.code === "string" ? error.code : "service_error";
+    let message = String(error?.message ?? code);
+    for (const secret of [this.#credential, payload]) {
+      if (secret && message.includes(secret)) {
+        message = message.split(secret).join("[redacted]");
+      }
+    }
+    return this.#codedError(code, message.slice(0, 500));
+  }
+
+  #retryable(error) {
+    const RETRYABLE = new Set([
+      "service_error", "unavailable", "node_unavailable",
+      "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EAI_AGAIN", "fetch_failed",
+    ]);
+    const code = error?.code ?? error?.cause?.code;
+    return code === undefined || RETRYABLE.has(code);
+  }
+
+  // Read one local artifact source without following a final-component
+  // symlink: lstat selects the error, then a single O_NOFOLLOW open is
+  // bound to that inode (regular file, single link, under cap) so a
+  // swapped pathname cannot redirect the read. The worker additionally
+  // canonicalizes the result path inside the workspace root before
+  // staging (an intermediate-symlink escape is refused there).
+  #readLocalSource(sourcePath) {
+    if (typeof sourcePath !== "string" || sourcePath.length === 0) {
+      throw this.#codedError("validation", "sourcePath must be a non-empty string");
+    }
+    let stat;
+    try {
+      stat = lstatSync(sourcePath);
+    } catch (error) {
+      if (error?.code === "ENOENT") {
+        throw this.#codedError("source_missing", `source not found: ${sourcePath}`);
+      }
+      throw error;
+    }
+    if (stat.isSymbolicLink()) {
+      throw this.#codedError("symlink_rejected", `source is a symlink and is never followed: ${sourcePath}`);
+    }
+    if (!stat.isFile()) {
+      throw this.#codedError("validation", `source is not a regular file: ${sourcePath}`);
+    }
+    if (stat.nlink > 1) {
+      throw this.#codedError("forbidden_destination", `refusing to read a multiply-linked file: ${sourcePath}`);
+    }
+    if (stat.size > this.#maxBytes) {
+      throw this.#codedError("artifact_too_large", `source is ${stat.size} bytes, over the ${this.#maxBytes}-byte remote outbox cap: ${sourcePath}`);
+    }
+    const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+    let fd;
+    try {
+      fd = openSync(sourcePath, flags);
+    } catch (error) {
+      if (error?.code === "ELOOP") {
+        throw this.#codedError("symlink_rejected", `refusing to follow a symlink: ${sourcePath}`);
+      }
+      if (error?.code === "ENOENT") {
+        throw this.#codedError("source_missing", `source not found: ${sourcePath}`);
+      }
+      throw error;
+    }
+    try {
+      const opened = fstatSync(fd);
+      if (!opened.isFile()) throw this.#codedError("validation", `source is not a regular file: ${sourcePath}`);
+      if (opened.nlink > 1) {
+        throw this.#codedError("forbidden_destination", `refusing to read a multiply-linked file: ${sourcePath}`);
+      }
+      if (opened.dev !== stat.dev || opened.ino !== stat.ino) {
+        throw this.#codedError("validation", `file changed while being read: ${sourcePath}`);
+      }
+      if (opened.size > this.#maxBytes) {
+        throw this.#codedError("artifact_too_large", `source is ${opened.size} bytes, over the ${this.#maxBytes}-byte remote outbox cap: ${sourcePath}`);
+      }
+      const chunks = [];
+      const scratch = Buffer.alloc(64 * 1024);
+      let total = 0;
+      for (;;) {
+        const count = readSync(fd, scratch, 0, scratch.length, null);
+        if (count === 0) break;
+        total += count;
+        if (total > this.#maxBytes) {
+          throw this.#codedError("artifact_too_large", `source exceeds the ${this.#maxBytes}-byte remote outbox cap: ${sourcePath}`);
+        }
+        chunks.push(Buffer.from(scratch.subarray(0, count)));
+      }
+      return Buffer.concat(chunks, total);
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  /**
+   * Stage one artifact: read its bytes locally, upload them under the
+   * claim fence with a bounded retry on transient transport failures,
+   * and return the sequenced entry the VPS outbox recorded (an
+   * identical retry returns the first entry, `deduplicated: true`).
+   * The lease expiry is not forwarded — the dispatcher derives the
+   * authoritative fence (including lease currency) from the job row.
+   */
+  async stage({ jobId, leaderId, fence, kind, sourcePath, mediaType, destination, resultFileName } = {}) {
+    const bytes = this.#readLocalSource(sourcePath);
+    const sha256 = sha256Hex(bytes);
+    const args = {
+      jobId,
+      nodeId: this.#nodeId,
+      credential: this.#credential,
+      attemptId: fence?.attemptId ?? undefined,
+      fencingToken: fence?.fencingToken ?? undefined,
+      kind,
+      mediaType: mediaType ?? undefined,
+      dataBase64: bytes.toString("base64"),
+      sha256,
+      sizeBytes: bytes.length,
+      leaderId: leaderId ?? undefined,
+      destination: destination ?? undefined,
+      resultFileName: resultFileName ?? undefined,
+    };
+    let lastError = null;
+    for (let attempt = 1; attempt <= this.#maxAttempts; attempt += 1) {
+      try {
+        const staged = await this.#dispatcher.stageOutboxArtifact(args);
+        const entry = {
+          kind: staged?.kind ?? kind,
+          seq: staged?.seq ?? null,
+          filename: staged?.filename ?? null,
+          mediaType: staged?.mediaType ?? mediaType ?? null,
+          sha256: staged?.sha256 ?? sha256,
+          sizeBytes: staged?.sizeBytes ?? bytes.length,
+          stagedRef: staged?.stagedRef ?? stagedArtifactRef(jobId, kind),
+          deduplicated: Boolean(staged?.deduplicated),
+        };
+        const cached = this.#staged.get(jobId) ?? { leaderId: leaderId ?? null, artifacts: new Map() };
+        cached.artifacts.set(entry.kind, entry);
+        this.#staged.set(jobId, cached);
+        return entry;
+      } catch (error) {
+        lastError = error;
+        if (attempt >= this.#maxAttempts || !this.#retryable(error)) break;
+        // eslint-disable-next-line no-await-in-loop
+        await this.#sleep(this.#retryDelayMs * 2 ** (attempt - 1));
+      }
+    }
+    throw this.#redacted(lastError ?? new Error("remote staging failed"), args.dataBase64);
+  }
+
+  /** Last staged view for a job (publication status is VPS-owned). */
+  inspect({ jobId } = {}) {
+    const cached = this.#staged.get(jobId);
+    if (!cached) return null;
+    return {
+      jobId,
+      leaderId: cached.leaderId,
+      status: "staged",
+      destination: null,
+      publishedAt: null,
+      deduplicated: false,
+      artifacts: [...cached.artifacts.values()].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0)),
+    };
+  }
+
+  /** Publication happens on the VPS (pre-terminal hook); never local. */
+  publish() {
+    throw this.#codedError(
+      "outbox_unavailable",
+      "a remote outbox client never publishes locally; publication happens on the dispatcher through its pre-terminal hook",
+    );
+  }
+}
+
+export function createRemoteOutboxClient(options) {
+  return new RemoteOutboxClient(options);
 }
 
 /**
@@ -242,6 +533,12 @@ export async function runNodeService({
   const adminToken = env.AGENT_RUNNER_ADMIN_TOKEN || readSecret(join(stateDir, "admin-token"));
   const dispatcher = createHttpNodeDispatcher({ endpoint, adminToken });
   const pull = createPullNode({ dispatcher, nodeId: name, credential, snapshot });
+  // Portable outbox return: jobs declaring `outboxReturn` stage their
+  // result + transcript through this remote client over the
+  // authenticated node transport to the VPS outbox (this host may
+  // have no VPS filesystem at all). Jobs without the declaration
+  // never touch it and keep the legacy completion path.
+  const remoteOutbox = createRemoteOutboxClient({ dispatcher, nodeId: name, credential });
   const roots = workspaces ?? (env.RUNNER_NODE_WORKSPACES
     ? env.RUNNER_NODE_WORKSPACES.split(":").filter(Boolean)
     : [env.HOME || homedir()]);
@@ -255,6 +552,7 @@ export async function runNodeService({
     workspaces: roots,
     deck: deckUrl ? { url: deckUrl } : undefined,
     skillServers: deckUrl ? [{ name: "agent-deck", command: env.AGENT_DECK_MCP_COMMAND ?? "agent-deck" }] : [],
+    outbox: remoteOutbox,
     grantRef: (job) => job.grantRef ?? env.AGENT_RUNNER_GRANT_REFERENCE ?? undefined,
   });
 
