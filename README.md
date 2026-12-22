@@ -796,8 +796,12 @@ the claim fence before cleanup (as above); the remote client reads
 each source locally bound to the root the worker authorized for it
 (canonical workspace root for the result, per-run scratch dir for
 the transcript): the canonical location must stay inside that root,
-and the file is opened component by component beneath pinned
-directory descriptors with no-follow semantics on every component,
+and the file is opened component by component beneath a pinned
+root — pinned directory descriptors on Linux (`/proc/self/fd/<dirfd>/…`,
+the openat spelling), a pinned working-directory walk with a verified
+dev/ino/ctime chain on macOS (where `/dev/fd/<dirfd>/…` is not an
+openat spelling and `/proc/self/fd` does not exist) — with no-follow
+semantics on every component,
 then bound to that authorized location and the pre-open inode
 (final symlink, multiply-linked, non-regular, and over-cap sources
 are likewise refused) — so an intermediate directory swapped for a
@@ -834,7 +838,8 @@ Failure behaviour:
   traversal declaration is already rejected at submit; a symlink
   escape — including an intermediate directory swapped for a
   symlink after the worker's canonical check — is rejected by the
-  client's descriptor-relative open beneath the authorized root),
+  client's beneath-the-root open (descriptor-pinned on Linux,
+  cwd-pinned with a verified identity chain on macOS)),
   with the same failed-completion outcome and no delivery. A completed
   completion for an `outboxReturn` job on a dispatcher with no
   outbox likewise fails `outbox_unavailable` instead of reporting

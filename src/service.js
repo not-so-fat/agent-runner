@@ -260,42 +260,94 @@ function isUnderRoot(root, path) {
   return path === root || path.startsWith(root + sep);
 }
 
-// Canonical location of an open descriptor via /proc/self/fd (Linux) or
-// /dev/fd (BSD/macOS aliases it where supported): the kernel reports the
-// opened dentry's true path, so a pathname swap after open cannot change
-// where the descriptor's bytes live. Null where neither is available —
-// the descriptor-relative walk in openBeneathCanonical remains the
-// binding check there.
+// Canonical location of an open descriptor via /proc/self/fd (Linux
+// only): the kernel reports the opened dentry's true path, so a
+// pathname swap after open cannot change where the descriptor's bytes
+// live. There is no equivalent on macOS — /dev/fd/<n> there is an
+// FD-duplication endpoint, not a directory-path proxy, and no
+// /proc/self/fd exists — so this returns null off Linux and the
+// component-chain binding in openBeneathCanonical (verified identity per
+// component) is the binding check there instead.
 function fdCanonicalPath(fd) {
-  for (const base of ["/proc/self/fd", "/dev/fd"]) {
-    let target = null;
-    try {
-      target = readlinkSync(`${base}/${fd}`);
-    } catch {
-      try { target = realpathSync(`${base}/${fd}`); } catch { target = null; }
-    }
-    if (typeof target === "string" && target.startsWith(sep)) {
-      return target.endsWith(FD_DELETED_SUFFIX)
-        ? target.slice(0, -FD_DELETED_SUFFIX.length)
-        : target;
-    }
+  let target = null;
+  try {
+    target = readlinkSync(`/proc/self/fd/${fd}`);
+  } catch {
+    try { target = realpathSync(`/proc/self/fd/${fd}`); } catch { target = null; }
+  }
+  if (typeof target === "string" && target.startsWith(sep)) {
+    return target.endsWith(FD_DELETED_SUFFIX)
+      ? target.slice(0, -FD_DELETED_SUFFIX.length)
+      : target;
   }
   return null;
 }
 
-// Open `canonical` (already the authorized, fully resolved location)
-// beneath pinned directory descriptors, component by component, with
-// O_NOFOLLOW on every component: each step opens the next name relative
-// to the previously opened directory descriptor (via
-// /proc/self/fd/<dirfd> or /dev/fd/<dirfd>, the portable spelling of
-// openat(dirfd, name, O_NOFOLLOW) available to a Node process), never by
-// re-resolving the pathname from scratch. A descendant that replaces an
-// intermediate directory — or the file itself — with a symlink after the
-// caller authorized the path therefore fails ELOOP here instead of
-// redirecting the read outside the authorized location, and a swap after
-// a component is opened cannot affect the pinned descriptor beneath it.
-// The caller owns the returned descriptor.
-function openBeneathCanonical(canonical) {
+function pathChangedError(canonical) {
+  const error = new Error(`path component changed while opening ${canonical}`);
+  error.code = "path_changed";
+  return error;
+}
+
+// Record the identity of every component of `canonical` (an already
+// authorized, fully resolved, symlink-free location) via lstat, at
+// authorization time: dev/ino plus ctime/birthtime. The beneath-the-
+// root walks below must reproduce exactly this identity when they open
+// each component; a swap to a symlink fails ELOOP under O_NOFOLLOW,
+// and a swap to a different directory/file fails the identity check —
+// dev/ino alone is not enough, since a deleted component's inode
+// number can be reused by its replacement (observed on tmpfs), while
+// ctime/birthtime are set by the kernel at creation/metadata change
+// and cannot be reset by utimes, so a recreated component differs.
+// Throws ELOOP/ENOTDIR-coded errors for a non-directory intermediate
+// or a symlink component, and propagates ENOENT.
+function recordComponentChain(canonical) {
+  const parts = canonical.split(sep).filter(Boolean);
+  const chain = [];
+  let current = sep;
+  for (let i = 0; i < parts.length; i += 1) {
+    current = join(current, parts[i]);
+    const stat = lstatSync(current);
+    if (stat.isSymbolicLink()) {
+      const error = new Error(`refusing to follow a symlink: ${current}`);
+      error.code = "ELOOP";
+      throw error;
+    }
+    const last = i === parts.length - 1;
+    if (last ? !stat.isFile() : !stat.isDirectory()) {
+      const error = new Error(`component has the wrong type: ${current}`);
+      error.code = last ? "ELOOP" : "ENOTDIR";
+      throw error;
+    }
+    chain.push({
+      dev: stat.dev, ino: stat.ino, ctimeMs: stat.ctimeMs, birthtimeMs: stat.birthtimeMs,
+    });
+  }
+  return chain;
+}
+
+// Whether an opened component is still the exact inode recorded at
+// authorization time. Birthtime is only compared when the filesystem
+// reported one (> 0); filesystems without birthtime support report 0
+// on both sides.
+function chainMatches(opened, expected) {
+  return opened.dev === expected.dev
+    && opened.ino === expected.ino
+    && opened.ctimeMs === expected.ctimeMs
+    && (!(expected.birthtimeMs > 0) || opened.birthtimeMs === expected.birthtimeMs);
+}
+
+// Open `canonical` beneath pinned directory descriptors, component by
+// component, with O_NOFOLLOW on every component: each step opens the
+// next name relative to the previously opened directory descriptor —
+// the openat(dirfd, name, O_NOFOLLOW) equivalent — never by
+// re-resolving the pathname from scratch. A descendant that replaces
+// an intermediate directory — or the file itself — with a symlink
+// after the caller authorized the path therefore fails ELOOP here
+// instead of redirecting the read outside the authorized location,
+// and a swap after a component is opened cannot affect the pinned
+// descriptor beneath it. The caller owns the returned descriptor.
+function openBeneathByFd(canonical) {
   const dirFlags = constants.O_RDONLY
     | (constants.O_NOFOLLOW ?? 0)
     | (constants.O_DIRECTORY ?? 0)
@@ -309,17 +361,9 @@ function openBeneathCanonical(canonical) {
     if (parts.length === 0) return dirFd;
     for (let i = 0; i < parts.length; i += 1) {
       const last = i === parts.length - 1;
-      let nextFd = null;
-      let lastError = null;
-      for (const base of [`/proc/self/fd/${dirFd}`, `/dev/fd/${dirFd}`]) {
-        try {
-          nextFd = openSync(`${base}/${parts[i]}`, last ? fileFlags : dirFlags);
-          break;
-        } catch (error) {
-          lastError = error;
-        }
-      }
-      if (nextFd === null) throw lastError ?? new Error(`could not open ${canonical}`);
+      // /proc/self/fd/<dirfd>/<name> on Linux resolves relative to the
+      // pinned directory descriptor (true openat semantics).
+      const nextFd = openSync(`/proc/self/fd/${dirFd}/${parts[i]}`, last ? fileFlags : dirFlags);
       closeSync(dirFd);
       if (last) return nextFd;
       dirFd = nextFd;
@@ -329,6 +373,107 @@ function openBeneathCanonical(canonical) {
     try { closeSync(dirFd); } catch { /* already closed on the success path */ }
     throw error;
   }
+}
+
+// Open `canonical` component by component relative to a pinned working
+// directory — the Darwin-capable beneath-the-root walk. Node exposes no
+// openat/fchdir, and on macOS /dev/fd/<dirfd>/<name> is NOT an openat
+// spelling (opening a component appended to /dev/fd/<n> fails), so the
+// pin is the process working directory instead: the kernel holds a
+// reference to the directory inode the cwd names, and a relative open
+// resolves inside it regardless of later pathname swaps. Each component
+// is opened relative to the current pin with O_NOFOLLOW (a symlink swap
+// fails ELOOP) and its fstat identity must match the authorization-time
+// chain (a swap to a different directory/file fails path_changed); the
+// pin then moves one component deeper with a relative chdir, verified
+// by opening "." before any child is opened beneath it (a swap between
+// the component open and the chdir lands in the wrong directory and the
+// "." check rejects it). The walk is fully synchronous, so no other
+// code in this process can observe the transient cwd, and the original
+// cwd is restored before returning (including on error); the returned
+// descriptor stays valid after the restore. The caller owns it.
+function openBeneathByChdir(canonical, chain) {
+  const dirFlags = constants.O_RDONLY
+    | (constants.O_NOFOLLOW ?? 0)
+    | (constants.O_DIRECTORY ?? 0)
+    | (constants.O_NONBLOCK ?? 0);
+  const fileFlags = constants.O_RDONLY
+    | (constants.O_NOFOLLOW ?? 0)
+    | (constants.O_NONBLOCK ?? 0);
+  const parts = canonical.split(sep).filter(Boolean);
+  if (parts.length === 0) return openSync(sep, dirFlags);
+  if (!Array.isArray(chain) || chain.length !== parts.length) {
+    throw pathChangedError(canonical);
+  }
+  let originalCwd = null;
+  try { originalCwd = process.cwd(); } catch { originalCwd = null; }
+  let resultFd = null;
+  try {
+    process.chdir(sep);
+    for (let i = 0; i < parts.length; i += 1) {
+      const last = i === parts.length - 1;
+      const expected = chain[i];
+      let fd = openSync(parts[i], last ? fileFlags : dirFlags);
+      try {
+        const opened = fstatSync(fd);
+        if (!chainMatches(opened, expected)) {
+          throw pathChangedError(canonical);
+        }
+        if (last) {
+          if (!opened.isFile()) throw pathChangedError(canonical);
+          resultFd = fd;
+          fd = null;
+        } else {
+          if (!opened.isDirectory()) throw pathChangedError(canonical);
+          // Move the pin into this (verified) directory, then verify
+          // the pin itself before opening anything beneath it.
+          process.chdir(parts[i]);
+          const dotFd = openSync(".", dirFlags);
+          try {
+            const dot = fstatSync(dotFd);
+            if (!chainMatches(dot, expected) || !dot.isDirectory()) {
+              throw pathChangedError(canonical);
+            }
+          } finally {
+            closeSync(dotFd);
+          }
+        }
+      } finally {
+        if (fd !== null) closeSync(fd);
+      }
+    }
+  } finally {
+    try {
+      process.chdir(originalCwd ?? sep);
+    } catch {
+      try { process.chdir(homedir()); } catch { try { process.chdir(sep); } catch { /* cwd was already gone */ } }
+    }
+  }
+  if (resultFd === null) throw pathChangedError(canonical);
+  return resultFd;
+}
+
+function procFdAvailable() {
+  try {
+    return lstatSync("/proc/self/fd").isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+// Resolve the beneath-the-root mechanism: "fd" (Linux
+// /proc/self/fd openat spelling) where that facility exists, "chdir"
+// (pinned-cwd walk) everywhere else — notably macOS, which has neither
+// /proc/self/fd nor a usable /dev/fd/<dirfd>/<name> spelling.
+function resolveBeneathMechanism(mechanism) {
+  if (mechanism === "fd" || mechanism === "chdir") return mechanism;
+  return procFdAvailable() ? "fd" : "chdir";
+}
+
+function openBeneathCanonical(canonical, { chain = null, mechanism = "auto" } = {}) {
+  return resolveBeneathMechanism(mechanism) === "fd"
+    ? openBeneathByFd(canonical)
+    : openBeneathByChdir(canonical, chain);
 }
 
 /**
@@ -361,8 +506,10 @@ function openBeneathCanonical(canonical) {
  * transcript — the roots `LocalWorker` authorized before staging).
  * The source's canonical location must stay inside that root, and
  * the bytes are read through a descriptor opened component by
- * component beneath pinned directory descriptors with O_NOFOLLOW
- * (see `openBeneathCanonical`), then bound to the authorized
+ * component beneath a pinned root — directory descriptors on Linux,
+ * the process working directory on macOS (where /dev/fd/<dirfd>/<name>
+ * is not an openat spelling) — with O_NOFOLLOW and a verified identity
+ * chain (see `openBeneathCanonical`), then bound to the authorized
  * canonical location and the pre-open inode — so a descendant that
  * swaps an intermediate directory for a symlink after the worker's
  * canonical check cannot redirect the read outside the root.
@@ -376,6 +523,7 @@ export class RemoteOutboxClient {
   #maxBytes;
   #sleep;
   #beforeFileOpen;
+  #beneathMechanism;
   #staged = new Map();
 
   constructor({
@@ -383,6 +531,12 @@ export class RemoteOutboxClient {
     maxAttempts = 3, retryDelayMs = 50, maxBytes = 6 * 1024 * 1024,
     sleepFn = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }),
     beforeFileOpen = null,
+    // Beneath-the-root open mechanism for local source reads: "auto"
+    // (default) uses the Linux /proc/self/fd openat spelling where
+    // available and the pinned-cwd walk elsewhere (macOS); "fd"/"chdir"
+    // force one — a test seam so the macOS mechanism is exercised on
+    // any host. Production wiring omits it.
+    beneathMechanism = "auto",
   } = {}) {
     if (typeof dispatcher?.stageOutboxArtifact !== "function") {
       throw new TypeError("RemoteOutboxClient requires a dispatcher with stageOutboxArtifact() (see createHttpNodeDispatcher)");
@@ -402,6 +556,9 @@ export class RemoteOutboxClient {
     if (beforeFileOpen !== null && typeof beforeFileOpen !== "function") {
       throw new TypeError("beforeFileOpen must be a function or null");
     }
+    if (beneathMechanism !== "auto" && beneathMechanism !== "fd" && beneathMechanism !== "chdir") {
+      throw new TypeError('beneathMechanism must be "auto", "fd", or "chdir"');
+    }
     this.#dispatcher = dispatcher;
     this.#nodeId = nodeId;
     this.#credential = credential;
@@ -410,6 +567,7 @@ export class RemoteOutboxClient {
     this.#maxBytes = maxBytes;
     this.#sleep = sleepFn;
     this.#beforeFileOpen = beforeFileOpen;
+    this.#beneathMechanism = beneathMechanism;
   }
 
   /** Portable outbox applies only to jobs declaring `outboxReturn`. */
@@ -447,11 +605,12 @@ export class RemoteOutboxClient {
   // the pre-open lstat only selects the error, then the source's
   // canonical location must stay inside `authorizedRoot` when one is
   // supplied (the root LocalWorker authorized before staging), and the
-  // file is opened component by component beneath pinned directory
-  // descriptors with O_NOFOLLOW on every component
-  // (`openBeneathCanonical`). The opened descriptor is then bound to
-  // that canonical location (via its /proc/self/fd or /dev/fd resolved
-  // path where available) and to the pre-open inode. A pathname swap
+  // file is opened component by component beneath a pinned root
+  // with O_NOFOLLOW on every component (`openBeneathCanonical`: descriptor-
+  // relative on Linux, pinned-cwd with a verified identity chain on
+  // macOS). The opened descriptor is then bound to that canonical
+  // location (via its /proc/self/fd resolved path where available)
+  // and to the pre-open inode. A pathname swap
   // at any point — an intermediate directory replaced with a symlink
   // after the caller's canonical check, or after this method's own —
   // fails ELOOP / the location binding instead of redirecting the
@@ -496,20 +655,45 @@ export class RemoteOutboxClient {
         );
       }
     }
+    // Bind the open to this exact location: record every component's
+    // identity now, at authorization time. The beneath-the-root walk
+    // must reproduce this chain (O_NOFOLLOW + identity per component),
+    // so a swap after this point — in the seam window below or by a
+    // still-running descendant at any later moment — is refused
+    // instead of redirecting the read. Only the pinned-cwd (macOS)
+    // walk consults the chain; the Linux fd walk pins by descriptor.
+    let componentChain = null;
+    try {
+      componentChain = recordComponentChain(expectedCanonical);
+    } catch (error) {
+      if (error?.code === "ELOOP" || error?.code === "ENOTDIR") {
+        throw this.#codedError("symlink_rejected", `refusing to follow a symlink: ${sourcePath}`);
+      }
+      if (error?.code === "ENOENT") {
+        throw this.#codedError("source_missing", `source not found: ${sourcePath}`);
+      }
+      throw error;
+    }
     // Test seam (mirrors FencedOutbox): invoked after authorization,
-    // immediately before the descriptor-relative open, so tests can
+    // immediately before the beneath-the-root open, so tests can
     // swap a pathname deterministically inside the check-then-open
     // window. Production wiring omits it.
     this.#beforeFileOpen?.(sourcePath);
     let fd;
     try {
-      fd = openBeneathCanonical(expectedCanonical);
+      fd = openBeneathCanonical(expectedCanonical, { chain: componentChain, mechanism: this.#beneathMechanism });
     } catch (error) {
       if (error?.code === "ELOOP" || error?.code === "ENOTDIR") {
         // ELOOP: a symlink component under O_NOFOLLOW. ENOTDIR: the
         // same swap seen by an O_DIRECTORY component open (Linux
         // reports a symlinked directory component that way).
         throw this.#codedError("symlink_rejected", `refusing to follow a symlink: ${sourcePath}`);
+      }
+      if (error?.code === "path_changed") {
+        throw this.#codedError(
+          "forbidden_destination",
+          `path changed while being opened, refusing to read outside the authorized location: ${sourcePath}`,
+        );
       }
       if (error?.code === "ENOENT") {
         throw this.#codedError("source_missing", `source not found: ${sourcePath}`);

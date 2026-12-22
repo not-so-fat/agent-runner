@@ -575,3 +575,133 @@ test("remote outbox client: intermediate symlink swap cannot redirect the read o
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// The pinned-cwd ("chdir") beneath-the-root walk is the mechanism
+// macOS portable workers actually run: /dev/fd/<dirfd>/<name> is not an
+// openat spelling there and /proc/self/fd does not exist, so the walk
+// must open each component relative to a pinned cwd with O_NOFOLLOW +
+// a verified identity chain. Forcing it here exercises that exact code
+// path on any host (on a real Mac it is the "auto" selection): the
+// control case stages exact bytes, symlink and real-directory swaps
+// in the check-then-open window are refused with no upload, and the
+// process cwd is restored after every outcome.
+test("remote outbox client (portable chdir walk, the macOS mechanism): control stages, swaps refused, cwd restored", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-remote-outbox-chdir-"));
+  const cwdBefore = process.cwd();
+  try {
+    assert.throws(
+      () => createRemoteOutboxClient({
+        dispatcher: { stageOutboxArtifact: async () => ({}) },
+        nodeId: "node-1", credential: "cred", beneathMechanism: "bogus",
+      }),
+      (error) => error instanceof TypeError && /beneathMechanism/.test(error.message),
+      "an unknown beneath mechanism is rejected, not silently ignored",
+    );
+
+    const workspace = join(root, "workspace");
+    const sub = join(workspace, "sub");
+    const outside = join(root, "outside");
+    mkdirSync(sub, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    const GOOD = '{"portable":"chdir"}\n';
+    writeFileSync(join(outside, "result.json"), SECRET);
+    const sourcePath = join(sub, "result.json");
+    const fence = { attemptId: "attempt-1", fencingToken: 7 };
+    const uploads = [];
+    const capturing = {
+      async stageOutboxArtifact(args) {
+        uploads.push(args);
+        return {
+          kind: "result", seq: 1, filename: "result.json", mediaType: "application/json",
+          sha256: args.sha256, sizeBytes: args.sizeBytes, stagedRef: "outbox:job-chdir:result",
+        };
+      },
+    };
+    const portable = createRemoteOutboxClient({
+      dispatcher: capturing, nodeId: "node-1", credential: "cred-secret-value",
+      retryDelayMs: 1, beneathMechanism: "chdir",
+    });
+    const rejectsCode = (promise, codes) => assert.rejects(
+      promise,
+      (error) => codes.includes(error.code),
+    );
+
+    // Control: an ordinary nested result inside the authorized root
+    // stages its exact bytes through the pinned-cwd walk.
+    writeFileSync(sourcePath, GOOD);
+    const entry = await portable.stage({
+      jobId: "job-chdir", leaderId: OWNER, fence, kind: RESULT_KIND,
+      sourcePath, authorizedRoot: workspace,
+    });
+    assert.equal(entry.sha256, sha256(GOOD));
+    assert.equal(uploads.length, 1);
+    assert.equal(Buffer.from(uploads[0].dataBase64, "base64").toString("utf8"), GOOD);
+    assert.equal(process.cwd(), cwdBefore, "cwd restored after a successful portable-walk read");
+
+    // Pre-existing escape: the intermediate directory is a symlink to
+    // outside the authorized root.
+    rmSync(sub, { recursive: true, force: true });
+    symlinkSync(outside, sub);
+    await rejectsCode(portable.stage({
+      jobId: "job-chdir", leaderId: OWNER, fence, kind: RESULT_KIND,
+      sourcePath, authorizedRoot: workspace,
+    }), ["forbidden_destination", "symlink_rejected"]);
+    assert.equal(uploads.length, 1, "escaped bytes never reached the transport");
+    assert.equal(process.cwd(), cwdBefore, "cwd restored after a refused portable-walk read");
+
+    // Check-then-open race, symlink swap: authorized as a real
+    // directory, swapped to a symlink to outside before the open.
+    rmSync(sub, { recursive: true, force: true });
+    mkdirSync(sub, { recursive: true });
+    writeFileSync(sourcePath, GOOD);
+    let swappedLink = false;
+    const racyLink = createRemoteOutboxClient({
+      dispatcher: capturing, nodeId: "node-1", credential: "cred-secret-value",
+      retryDelayMs: 1, beneathMechanism: "chdir",
+      beforeFileOpen: () => {
+        if (swappedLink) return;
+        swappedLink = true;
+        rmSync(sub, { recursive: true, force: true });
+        symlinkSync(outside, sub);
+      },
+    });
+    await rejectsCode(racyLink.stage({
+      jobId: "job-chdir", leaderId: OWNER, fence, kind: RESULT_KIND,
+      sourcePath, authorizedRoot: workspace,
+    }), ["forbidden_destination", "symlink_rejected"]);
+    assert.equal(uploads.length, 1, "symlink-swapped bytes never reached the transport");
+    assert.equal(process.cwd(), cwdBefore, "cwd restored after a symlink-swap refusal");
+
+    // Check-then-open race, real-directory swap: the intermediate
+    // directory is replaced by a different real directory (no symlink
+    // to trip O_NOFOLLOW) holding attacker bytes under the same name.
+    // The identity chain recorded at authorization must refuse it.
+    rmSync(sub, { recursive: true, force: true });
+    mkdirSync(sub, { recursive: true });
+    writeFileSync(sourcePath, GOOD);
+    let swappedDir = false;
+    const racyDir = createRemoteOutboxClient({
+      dispatcher: capturing, nodeId: "node-1", credential: "cred-secret-value",
+      retryDelayMs: 1, beneathMechanism: "chdir",
+      beforeFileOpen: () => {
+        if (swappedDir) return;
+        swappedDir = true;
+        rmSync(sub, { recursive: true, force: true });
+        mkdirSync(sub, { recursive: true });
+        writeFileSync(sourcePath, SECRET);
+      },
+    });
+    await rejectsCode(racyDir.stage({
+      jobId: "job-chdir", leaderId: OWNER, fence, kind: RESULT_KIND,
+      sourcePath, authorizedRoot: workspace,
+    }), ["forbidden_destination", "symlink_rejected", "validation"]);
+    assert.equal(uploads.length, 1, "directory-swapped bytes never reached the transport");
+    assert.equal(process.cwd(), cwdBefore, "cwd restored after a directory-swap refusal");
+    for (const upload of uploads) {
+      assert.ok(!Buffer.from(upload.dataBase64, "base64").includes(SECRET));
+    }
+  } finally {
+    if (process.cwd() !== cwdBefore) process.chdir(cwdBefore);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
