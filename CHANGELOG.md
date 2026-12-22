@@ -1,3 +1,9 @@
+## v0.5.1
+
+Memory-admission refusal keeps a job queued instead of failing it
+
+- agent-runner: memory-admission refusal leaves the job queued (claimed later), never failed (#33)
+
 ## Unreleased
 
 Memory-admission refusals now delay work instead of failing it
