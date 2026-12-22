@@ -1,26 +1,21 @@
-// Shared-slice Linux worker budgets via transient systemd --user units
-// under a low-CPU-weight slice.
+// Linux worker units via transient systemd --user units under a
+// low-CPU-weight slice.
 //
-// Model: jobs carry no per-job `MemoryMax` cap and no weight-based memory
-// reservation — they share the workers slice, whose aggregate `MemoryMax`
-// (4 GiB by default) is the ceiling that protects leaders and Deck. Named
-// weights (light=1, standard=2, heavy=4 budget units; omitted weight means
-// standard) still select the CPU quota/reservation: a claim is refused
-// before anything starts when it does not fit the finite CPU-unit budget
-// (`totalUnits`, 4 by default — the default even when no explicit
-// `cpuBudgetMilliCores` is configured) or any host-configured
-// `cpuBudgetMilliCores`, or when measured memory at claim time — the
-// lesser of host `MemAvailable` and the remaining slice headroom — is
-// below the configurable floor (`minAvailableMemoryBytes`, 2 GiB by
-// default).
+// Model: no local throttle. Model runs are cloud-side, so the node never
+// refuses or queues a claim for a local unit budget, CPU budget or memory
+// floor, and never renders a per-job `MemoryMax` or `CPUQuota`. The only
+// protection is OOM ordering: every worker unit runs with
+// `OOMScoreAdjust=1000`, so under memory pressure the kernel kills worker
+// units before leaders, Deck or Dealer. Named weights (light=1,
+// standard=2, heavy=4 units; omitted weight means standard) are still
+// recorded per job for reporting, but never gate a claim.
 //
 // Every worker runs as a transient unit (`systemd-run --user`) in
-// `agent-deck-workers.slice` with NO `MemoryMax`, `MemorySwapMax=0` and
-// `OOMPolicy=kill`. The slice itself carries the aggregate `MemoryMax`
-// ceiling (and any operator-configured `MemoryHigh`, which this module
-// never renders per-job) and a low `CPUWeight` (10, vs the systemd default
-// 100) so workers yield CPU to control services outside the slice.
-// Isolation is fail-closed:
+// `agent-deck-workers.slice` with NO `MemoryMax`, `MemorySwapMax=0`,
+// `OOMPolicy=kill` and `OOMScoreAdjust=1000`. The slice carries a low
+// `CPUWeight` (10, vs the systemd default 100): a work-conserving share,
+// not a quota, so workers use idle CPU freely and only yield it to
+// control services under contention. Isolation is fail-closed:
 // if preflight cannot prove the slice is loaded with the configured
 // properties, or the transient unit fails to start, the reservation is
 // rolled back and no bare process is ever started as a fallback.
@@ -34,23 +29,24 @@
 // instead of buffering until exit.
 
 import { spawn as defaultSpawn } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import { constants as signalConstants } from "node:os";
 
 export const WORKERS_SLICE = "agent-deck-workers.slice";
 export const UNIT_MEMORY_BYTES = 1024 ** 3;
-export const DEFAULT_TOTAL_UNITS = 4;
-export const DEFAULT_AGGREGATE_MEMORY_BYTES = DEFAULT_TOTAL_UNITS * UNIT_MEMORY_BYTES;
 export const WEIGHT_UNITS = Object.freeze({ light: 1, standard: 2, heavy: 4 });
 export const DEFAULT_SLICE_CPU_WEIGHT = 10;
 export const DEFAULT_CPU_WEIGHT = 100;
-export const DEFAULT_CPU_MILLICORES_PER_UNIT = 1000;
 export const OOM_POLICY = "kill";
 export const MEMORY_SWAP_MAX = 0;
-/** Default measured-memory floor (bytes): 2 GiB must remain available to admit a claim. */
-export const DEFAULT_MIN_AVAILABLE_MEMORY_BYTES = 2 * UNIT_MEMORY_BYTES;
-/** Weight used when a submission omits one (legacy jobs): standard CPU units. */
+/** Worker units are the first OOM victims: the kernel maximum. */
+export const WORKER_OOM_SCORE_ADJUST = 1000;
+/**
+ * Advertised capacity of an unthrottled Linux node: the dispatcher's
+ * existing "no limit" weight, so placement never queues work for local
+ * room (the v1 capacity shape needs finite numbers).
+ */
+export const UNBOUNDED_WEIGHT = 1_000_000;
+/** Weight used when a submission omits one (legacy jobs): standard units. */
 export const DEFAULT_WEIGHT = "standard";
 
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -106,133 +102,13 @@ export function parseSystemdMemoryBytes(value) {
   return Number(match[1]) * 1024 ** power;
 }
 
-/** Parse a `CPUQuotaPerSecUSec` value ("1000000", "1s", "infinity") to µs. */
-function parseCpuQuotaUsec(value) {
-  if (typeof value !== "string") return NaN;
-  const trimmed = value.trim();
-  if (trimmed === "infinity") return Infinity;
-  const match = /^(\d+(?:\.\d+)?)(us|ms|s)?$/.exec(trimmed);
-  if (!match) return NaN;
-  const amount = Number(match[1]);
-  return match[2] === "s" ? amount * 1_000_000 : match[2] === "ms" ? amount * 1_000 : amount;
-}
-
-/** Parse a `CPUQuota` percent value ("100%") to a number. */
-function parseCpuQuotaPercent(value) {
-  if (typeof value !== "string") return NaN;
-  const match = /^(\d+(?:\.\d+)?)%$/.exec(value.trim());
-  return match ? Number(match[1]) : NaN;
-}
-
-/** Parse `MemAvailable` (kB, i.e. KiB) from /proc/meminfo text to bytes, or null. */
-export function parseMemInfoAvailableBytes(stdout) {
-  const match = /^MemAvailable:\s*(\d+(?:\.\d+)?)\s*kB/m.exec(String(stdout ?? ""));
-  if (!match) return null;
-  const bytes = Number(match[1]) * 1024;
-  return Number.isFinite(bytes) && bytes >= 0 ? Math.round(bytes) : null;
-}
-
-function validMemoryBytes(value) {
-  return isFiniteNumber(value) && value >= 0 ? Math.round(value) : null;
-}
-
-/**
- * Normalize a measured-memory reading to
- * `{ hostAvailableBytes, sliceHeadroomBytes }` (null = unmeasured).
- * Accepts a bare byte count (host), meminfo text (host), or an object with
- * `hostAvailableBytes`/`memAvailableBytes` and
- * `sliceHeadroomBytes`/`sliceAvailableBytes` fields.
- */
-function normalizeMemoryReading(raw) {
-  const empty = { hostAvailableBytes: null, sliceHeadroomBytes: null };
-  if (raw === null || raw === undefined) return empty;
-  if (typeof raw === "number") return { ...empty, hostAvailableBytes: validMemoryBytes(raw) };
-  if (typeof raw === "string") return { ...empty, hostAvailableBytes: parseMemInfoAvailableBytes(raw) };
-  if (isObject(raw)) {
-    return {
-      hostAvailableBytes: validMemoryBytes(
-        raw.hostAvailableBytes ?? raw.hostMemAvailableBytes ?? raw.memAvailableBytes ?? raw.MemAvailableBytes ?? raw.memAvailable,
-      ),
-      sliceHeadroomBytes: validMemoryBytes(
-        raw.sliceHeadroomBytes ?? raw.sliceAvailableBytes ?? raw.sliceHeadroom,
-      ),
-    };
-  }
-  return empty;
-}
-
-/** Lesser of the measured readings present, or null when nothing measured. */
-function effectiveAvailableMemoryBytes(reading) {
-  const present = [reading.hostAvailableBytes, reading.sliceHeadroomBytes]
-    .filter((value) => value !== null && value !== undefined);
-  return present.length ? Math.min(...present) : null;
-}
-
-/** Find `memory.current` for the named slice under a cgroup-v2 root (bounded walk). */
-function findSliceMemoryCurrentBytes(slice, cgroupRoot = "/sys/fs/cgroup") {
-  const queue = [{ dir: cgroupRoot, depth: 0 }];
-  while (queue.length > 0) {
-    const { dir, depth } = queue.shift();
-    let entries;
-    try {
-      entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return null;
-    }
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const path = join(dir, entry.name);
-      if (entry.name === slice) {
-        try {
-          const current = Number.parseInt(readFileSync(join(path, "memory.current"), "utf8").trim(), 10);
-          return Number.isFinite(current) && current >= 0 ? current : null;
-        } catch {
-          return null;
-        }
-      }
-      if (depth < 6) queue.push({ dir: path, depth: depth + 1 });
-    }
-  }
-  return null;
-}
-
-/**
- * Production synchronous memory sampler: host `MemAvailable` from
- * /proc/meminfo and slice headroom as the aggregate ceiling minus the
- * slice's cgroup `memory.current` when that is measurable (else null —
- * unmeasured, so only the host reading gates). Tests inject their own
- * `memorySampler` returning the same shape; no live host is touched here
- * beyond those two small reads.
- */
-export function createHostMemorySampler({
-  meminfoPath = "/proc/meminfo",
-  cgroupRoot = "/sys/fs/cgroup",
-  aggregateMemoryBytes = null,
-  slice = WORKERS_SLICE,
-} = {}) {
-  return function sampleHostMemory() {
-    let hostAvailableBytes = null;
-    try {
-      hostAvailableBytes = parseMemInfoAvailableBytes(readFileSync(meminfoPath, "utf8"));
-    } catch {
-      hostAvailableBytes = null;
-    }
-    let sliceHeadroomBytes = null;
-    if (isFiniteNumber(aggregateMemoryBytes) && aggregateMemoryBytes >= 0) {
-      const current = findSliceMemoryCurrentBytes(slice, cgroupRoot);
-      if (current !== null) sliceHeadroomBytes = Math.max(0, aggregateMemoryBytes - current);
-    }
-    return { hostAvailableBytes, sliceHeadroomBytes };
-  };
-}
-
 /**
  * Errors where captured unit properties do not prove the requested worker
- * isolation: uncapped memory (no per-job MemoryMax — the slice ceiling is
- * the only cap), no swap, OOM kill, the workers slice at its low CPU
- * weight, and the per-weight CPU quota. Missing or unparsable values are
- * mismatches — unproven isolation is failed isolation. An absent
- * MemoryMax is uncapped by definition; a present one must be "infinity".
+ * isolation: uncapped memory (no per-job MemoryMax), no swap, OOM kill,
+ * the worker OOM score (workers die first), and the workers slice at its
+ * low CPU weight. Missing or unparsable values are mismatches — unproven
+ * isolation is failed isolation. An absent MemoryMax is uncapped by
+ * definition; a present one must be "infinity".
  */
 function capturedPropertyErrors(captured, expected) {
   const errors = [];
@@ -241,7 +117,7 @@ function capturedPropertyErrors(captured, expected) {
     parseSystemdMemoryBytes(captured.MemoryMax) !== Infinity
   ) {
     errors.push(
-      `MemoryMax is ${JSON.stringify(captured.MemoryMax ?? null)}, expected uncapped (infinity; the slice aggregate MemoryMax is the only memory ceiling)`,
+      `MemoryMax is ${JSON.stringify(captured.MemoryMax ?? null)}, expected uncapped (infinity; jobs carry no per-job memory cap)`,
     );
   }
   if (parseSystemdMemoryBytes(captured.MemorySwapMax) !== MEMORY_SWAP_MAX) {
@@ -252,6 +128,11 @@ function capturedPropertyErrors(captured, expected) {
   if (captured.OOMPolicy !== OOM_POLICY) {
     errors.push(`OOMPolicy is ${JSON.stringify(captured.OOMPolicy ?? null)}, expected ${JSON.stringify(OOM_POLICY)}`);
   }
+  if (Number(captured.OOMScoreAdjust) !== expected.OOMScoreAdjust) {
+    errors.push(
+      `OOMScoreAdjust is ${JSON.stringify(captured.OOMScoreAdjust ?? null)}, expected ${expected.OOMScoreAdjust} (workers are the first OOM victims)`,
+    );
+  }
   if (captured.Slice !== expected.Slice) {
     errors.push(`Slice is ${JSON.stringify(captured.Slice ?? null)}, expected ${JSON.stringify(expected.Slice)}`);
   }
@@ -259,21 +140,6 @@ function capturedPropertyErrors(captured, expected) {
     errors.push(
       `CPUWeight is ${JSON.stringify(captured.CPUWeight ?? null)}, expected ${expected.CPUWeight}`,
     );
-  }
-  if (captured.CPUQuotaPerSecUSec !== undefined) {
-    if (parseCpuQuotaUsec(captured.CPUQuotaPerSecUSec) !== expected.cpuMilliCores * 1000) {
-      errors.push(
-        `CPUQuotaPerSecUSec is ${JSON.stringify(captured.CPUQuotaPerSecUSec)}, expected ${expected.cpuMilliCores * 1000} for ${expected.cpuMilliCores}m CPU`,
-      );
-    }
-  } else if (captured.CPUQuota !== undefined) {
-    if (parseCpuQuotaPercent(captured.CPUQuota) !== expected.CPUQuotaPercent) {
-      errors.push(
-        `CPUQuota is ${JSON.stringify(captured.CPUQuota)}, expected ${JSON.stringify(expected.CPUQuota)}`,
-      );
-    }
-  } else {
-    errors.push("CPU quota is missing, expected a captured CPUQuotaPerSecUSec or CPUQuota");
   }
   return errors;
 }
@@ -330,53 +196,20 @@ export function unitNameForJobId(jobId) {
 // -- config ------------------------------------------------------------------
 
 /**
- * Resolve a host budget config into a frozen, fully-defaulted config.
- *
- * `cpuBudgetMilliCores` is taken from host config: an explicit value wins,
- * otherwise it is `hostCpus * 1000 - controlReserveMilliCores` (the reserve
- * is CPU kept free for control services, which the slice also yields to via
- * its low CPUWeight). With neither, there is no additional millicore cap
- * (`null`), but `totalUnits` (4 by default) remains the finite CPU-unit
- * admission budget: reservations are refused once their units would exceed
- * it, so the default ledger is bounded (and `availableUnits` never goes
- * negative) even with no host CPU config. The aggregate slice ceiling is
- * `totalUnits * unitMemoryBytes` (4 GiB by default) and is enforced by the
- * slice itself, never per-job.
- *
- * `minAvailableMemoryBytes` (alias `memoryFloorBytes`) is the measured
- * memory floor in bytes (default 2 GiB): a claim needs the lesser of host
- * MemAvailable and slice headroom at or above it. `memorySampler` is an
- * optional synchronous measured-memory provider returning
- * `{ hostAvailableBytes, sliceHeadroomBytes }`; omitted, the production
- * sampler reads /proc/meminfo and the slice cgroup at claim time.
+ * Resolve a host config into a frozen, fully-defaulted config: the
+ * workers slice name and its low CPU weight. There is no unit budget, CPU
+ * budget, aggregate memory ceiling or measured-memory floor: the node
+ * never refuses a claim for local room. Legacy budget keys
+ * (`totalUnits`, `cpuBudgetMilliCores`, `minAvailableMemoryBytes`, …)
+ * are ignored so an old host config still loads.
  */
 export function resolveLinuxBudgetConfig(config = {}) {
   if (!isObject(config)) throw new TypeError("linux budget config must be an object");
   const resolved = {
-    totalUnits: config.totalUnits ?? DEFAULT_TOTAL_UNITS,
-    unitMemoryBytes: config.unitMemoryBytes ?? UNIT_MEMORY_BYTES,
     slice: config.slice ?? WORKERS_SLICE,
     sliceCpuWeight: config.sliceCpuWeight ?? DEFAULT_SLICE_CPU_WEIGHT,
-    cpuMilliCoresPerUnit:
-      config.cpuMilliCoresPerUnit ?? DEFAULT_CPU_MILLICORES_PER_UNIT,
-    hostCpus: config.hostCpus ?? null,
-    controlReserveMilliCores: config.controlReserveMilliCores ?? 0,
-    cpuBudgetMilliCores: config.cpuBudgetMilliCores ?? null,
-    minAvailableMemoryBytes:
-      config.minAvailableMemoryBytes ?? config.memoryFloorBytes ?? DEFAULT_MIN_AVAILABLE_MEMORY_BYTES,
-    memorySampler: config.memorySampler ?? null,
+    oomScoreAdjust: WORKER_OOM_SCORE_ADJUST,
   };
-  if (resolved.cpuBudgetMilliCores === null && resolved.hostCpus !== null) {
-    resolved.cpuBudgetMilliCores =
-      resolved.hostCpus * 1000 - resolved.controlReserveMilliCores;
-  }
-  resolved.aggregateMemoryBytes = resolved.totalUnits * resolved.unitMemoryBytes;
-  if (resolved.memorySampler === null) {
-    resolved.memorySampler = createHostMemorySampler({
-      aggregateMemoryBytes: resolved.aggregateMemoryBytes,
-      slice: resolved.slice,
-    });
-  }
   const check = validateResolvedLinuxBudgetConfig(resolved);
   if (!check.ok) throw fail(check.errors.map((e) => `invalid linux budget config: ${e}`));
   return Object.freeze(resolved);
@@ -384,10 +217,6 @@ export function resolveLinuxBudgetConfig(config = {}) {
 
 function validateResolvedLinuxBudgetConfig(c) {
   const errors = [];
-  if (!isPositiveInt(c.totalUnits)) errors.push("totalUnits must be a positive integer");
-  if (!isPositiveInt(c.unitMemoryBytes)) {
-    errors.push("unitMemoryBytes must be a positive integer");
-  }
   if (!isNonEmptyString(c.slice) || !c.slice.endsWith(".slice")) {
     errors.push("slice must be a non-empty .slice unit name");
   }
@@ -398,30 +227,10 @@ function validateResolvedLinuxBudgetConfig(c) {
       `sliceCpuWeight must be below the default ${DEFAULT_CPU_WEIGHT} so workers yield CPU to control services`,
     );
   }
-  if (!isFiniteNumber(c.cpuMilliCoresPerUnit) || c.cpuMilliCoresPerUnit <= 0) {
-    errors.push("cpuMilliCoresPerUnit must be a positive finite number");
-  }
-  if (c.hostCpus !== null && (!isFiniteNumber(c.hostCpus) || c.hostCpus <= 0)) {
-    errors.push("hostCpus must be a positive finite number when present");
-  }
-  if (!isFiniteNumber(c.controlReserveMilliCores) || c.controlReserveMilliCores < 0) {
-    errors.push("controlReserveMilliCores must be a non-negative finite number");
-  }
-  if (c.cpuBudgetMilliCores !== null && (!isFiniteNumber(c.cpuBudgetMilliCores) || c.cpuBudgetMilliCores <= 0)) {
-    errors.push(
-      "cpuBudgetMilliCores must be a positive finite number when present (hostCpus minus controlReserveMilliCores must leave a positive budget)",
-    );
-  }
-  if (!Number.isInteger(c.minAvailableMemoryBytes) || c.minAvailableMemoryBytes < 0) {
-    errors.push("minAvailableMemoryBytes must be a non-negative integer number of bytes");
-  }
-  if (c.memorySampler !== null && typeof c.memorySampler !== "function") {
-    errors.push("memorySampler must be a synchronous function when present");
-  }
   return result(errors);
 }
 
-/** Validate a raw host budget config without constructing a budget. */
+/** Validate a raw host config without constructing a budget. */
 export function validateLinuxBudgetConfig(config = {}) {
   if (!isObject(config)) return result(["linux budget config must be an object"]);
   try {
@@ -434,23 +243,21 @@ export function validateLinuxBudgetConfig(config = {}) {
 
 function configOf(budgetOrConfig) {
   const candidate = budgetOrConfig?.config ?? budgetOrConfig ?? {};
-  return candidate.aggregateMemoryBytes !== undefined && candidate.totalUnits !== undefined
+  return candidate.oomScoreAdjust !== undefined && candidate.sliceCpuWeight !== undefined
     ? candidate
     : resolveLinuxBudgetConfig(candidate);
 }
 
 /**
- * Properties of the workers slice: aggregate `MemoryMax` ceiling (4 GiB by
- * default), no swap, OOM kills the affected unit, and a low `CPUWeight` so
- * the slice yields CPU to control services at the default weight.
+ * Properties of the workers slice: no memory ceiling, no swap, OOM kills
+ * the affected unit, and a low `CPUWeight` so the slice yields CPU to
+ * control services at the default weight under contention.
  */
 export function sliceUnitProperties(budgetOrConfig = {}) {
   const c = configOf(budgetOrConfig);
   return Object.freeze({
     Name: c.slice,
     Slice: c.slice,
-    MemoryMax: formatMemoryBytes(c.aggregateMemoryBytes),
-    MemoryMaxBytes: c.aggregateMemoryBytes,
     MemorySwapMax: MEMORY_SWAP_MAX,
     OOMPolicy: OOM_POLICY,
     CPUWeight: c.sliceCpuWeight,
@@ -458,16 +265,14 @@ export function sliceUnitProperties(budgetOrConfig = {}) {
 }
 
 /**
- * Properties for one transient worker unit: NO `MemoryMax` (jobs share the
- * slice aggregate ceiling; an omitted weight is standard), swap disabled,
- * OOM kills only this unit, and `CPUQuota` caps the unit at its reserved
- * CPU share. Weight selects CPU units only — never a memory cap.
+ * Properties for one transient worker unit: NO `MemoryMax` and NO
+ * `CPUQuota`, swap disabled, OOM kills only this unit, and
+ * `OOMScoreAdjust=1000` so the kernel kills workers before leaders,
+ * Deck or Dealer. Weight is recorded for reporting only.
  */
 export function workerUnitProperties({ budget, config, jobId, weight } = {}) {
   const c = configOf(budget ?? config ?? {});
   const { weight: name, units } = normalizeWeight(weight);
-  const cpuMilliCores = units * c.cpuMilliCoresPerUnit;
-  const cpuQuotaPercent = cpuMilliCores / 10;
   return Object.freeze({
     Unit: unitNameForJobId(jobId),
     Slice: c.slice,
@@ -475,9 +280,7 @@ export function workerUnitProperties({ budget, config, jobId, weight } = {}) {
     Units: units,
     MemorySwapMax: MEMORY_SWAP_MAX,
     OOMPolicy: OOM_POLICY,
-    CPUQuota: `${cpuQuotaPercent}%`,
-    CPUQuotaPercent: cpuQuotaPercent,
-    cpuMilliCores,
+    OOMScoreAdjust: c.oomScoreAdjust,
     CPUWeight: c.sliceCpuWeight,
   });
 }
@@ -520,25 +323,23 @@ export function systemdRunArgv({ unitName, properties, command, wait = false, pi
     argv.push("-p", `WorkingDirectory=${workingDirectory}`);
   }
   if (isNonEmptyString(properties.Slice)) argv.push(`--slice=${properties.Slice}`);
-  for (const key of ["MemoryMax", "MemorySwapMax", "OOMPolicy", "CPUQuota", "CPUWeight"]) {
+  for (const key of ["MemoryMax", "MemorySwapMax", "OOMPolicy", "OOMScoreAdjust", "CPUWeight"]) {
     if (properties[key] !== undefined) argv.push("-p", `${key}=${properties[key]}`);
   }
   argv.push("--", ...command);
   return argv;
 }
 
-// -- budget ledger -----------------------------------------------------------
+// -- job ledger --------------------------------------------------------------
 
 /**
- * Reservation ledger for one host. Reservations track CPU units only
- * (weight × `cpuMilliCoresPerUnit`) — memory is never reserved per job.
- * A claim is refused, without mutating state, when it exceeds the finite
- * `totalUnits` CPU-unit budget, any host-configured `cpuBudgetMilliCores`,
- * or when measured memory at claim time (the lesser of host MemAvailable
- * and remaining slice headroom) is below `minAvailableMemoryBytes`.
- * `residual()` and `capacitySnapshot()`
- * advertise the remaining fit (the latter in the protocol capacity
- * shape, so enrol/heartbeat can carry it directly).
+ * Running-job ledger for one host. It never refuses a claim for local
+ * room: there is no unit budget, CPU budget or memory floor (model runs
+ * are cloud-side). A claim is refused only for an unknown weight or a job
+ * that already holds a reservation. Weights are recorded per job for
+ * reporting. `capacitySnapshot()` advertises the unbounded protocol
+ * capacity (`UNBOUNDED_WEIGHT` minus the recorded units), so the
+ * dispatcher never queues work for this node's local room.
  */
 export class LinuxBudget {
   #reservations = new Map();
@@ -548,171 +349,42 @@ export class LinuxBudget {
     this.config = resolveLinuxBudgetConfig(config);
   }
 
-  /** Measured memory reading now (per-call override wins over the sampler). */
-  #memoryReading(override) {
-    let raw = override;
-    if (raw === undefined) {
-      try {
-        raw = this.config.memorySampler?.();
-      } catch {
-        raw = null;
-      }
-    }
-    return normalizeMemoryReading(raw);
-  }
-
-  #residualFor(reading) {
+  #reservedUnits() {
     let reservedUnits = 0;
-    let reservedCpuMilliCores = 0;
-    for (const r of this.#reservations.values()) {
-      reservedUnits += r.units;
-      reservedCpuMilliCores += r.cpuMilliCores;
-    }
-    return Object.freeze({
-      totalUnits: this.config.totalUnits,
-      reservedUnits,
-      availableUnits: this.config.totalUnits - reservedUnits,
-      totalMemoryBytes: this.config.aggregateMemoryBytes,
-      // No weight-based memory reservation: jobs share the slice ceiling.
-      reservedMemoryBytes: 0,
-      availableMemoryBytes: effectiveAvailableMemoryBytes(reading),
-      hostAvailableMemoryBytes: reading.hostAvailableBytes,
-      sliceHeadroomBytes: reading.sliceHeadroomBytes,
-      minAvailableMemoryBytes: this.config.minAvailableMemoryBytes,
-      cpuBudgetMilliCores: this.config.cpuBudgetMilliCores,
-      reservedCpuMilliCores,
-      availableCpuMilliCores:
-        this.config.cpuBudgetMilliCores === null
-          ? null
-          : this.config.cpuBudgetMilliCores - reservedCpuMilliCores,
-      reservations: Object.freeze([...this.#reservations.values()]),
-    });
+    for (const r of this.#reservations.values()) reservedUnits += r.units;
+    return reservedUnits;
   }
 
-  #evaluate(weight, reading) {
-    const residual = this.#residualFor(reading);
-    const empty = {
-      units: null,
-      memoryBytes: null,
-      cpuMilliCores: null,
-      availableUnits: residual.availableUnits,
-      availableMemoryBytes: residual.availableMemoryBytes,
-      hostAvailableMemoryBytes: reading.hostAvailableBytes,
-      sliceHeadroomBytes: reading.sliceHeadroomBytes,
-      minAvailableMemoryBytes: this.config.minAvailableMemoryBytes,
-      availableCpuMilliCores: residual.availableCpuMilliCores,
-    };
-    let normalized;
+  /** Check a weight without reserving: only an unknown weight refuses. */
+  check(weight) {
     try {
-      normalized = normalizeWeight(weight);
+      const { weight: name, units } = normalizeWeight(weight);
+      return Object.freeze({ ok: true, errors: Object.freeze([]), weight: name, units, memoryBytes: null });
     } catch (error) {
-      return Object.freeze({ ok: false, errors: [error.message], weight: null, ...empty });
+      return Object.freeze({ ok: false, errors: Object.freeze([error.message]), weight: null, units: null, memoryBytes: null });
     }
-    const { weight: name, units } = normalized;
-    const cpuMilliCores = units * this.config.cpuMilliCoresPerUnit;
-    const errors = [];
-    const floor = this.config.minAvailableMemoryBytes;
-    const effective = effectiveAvailableMemoryBytes(reading);
-    if (effective === null) {
-      errors.push(
-        `insufficient memory: no measured memory at claim time (host MemAvailable and slice headroom both unmeasured; need at least ${floor} bytes available)`,
-      );
-    } else if (effective < floor) {
-      const below = [];
-      if (reading.hostAvailableBytes !== null && reading.hostAvailableBytes < floor) {
-        below.push(`host MemAvailable ${reading.hostAvailableBytes} bytes`);
-      }
-      if (reading.sliceHeadroomBytes !== null && reading.sliceHeadroomBytes < floor) {
-        below.push(`slice headroom ${reading.sliceHeadroomBytes} bytes`);
-      }
-      errors.push(
-        `insufficient memory: ${below.join(", ")} below the ${floor}-byte floor (lesser measured reading ${effective} bytes; need at least ${floor} bytes available)`,
-      );
-    }
-    // Finite CPU-unit budget: totalUnits bounds claims even when no
-    // explicit cpuBudgetMilliCores is configured (the production default),
-    // so the default ledger can never overcommit (e.g. three heavies
-    // against totalUnits=4) or drive availableUnits negative. This is a
-    // CPU gate only — units carry no memory reservation.
-    if (units > residual.availableUnits) {
-      errors.push(
-        `insufficient units: ${name} claim needs ${units} unit(s), only ${residual.availableUnits} remain (reserved ${residual.reservedUnits} of ${residual.totalUnits})`,
-      );
-    }
-    if (
-      residual.availableCpuMilliCores !== null &&
-      cpuMilliCores > residual.availableCpuMilliCores
-    ) {
-      errors.push(
-        `insufficient CPU budget: ${name} claim needs ${cpuMilliCores}m CPU, only ${residual.availableCpuMilliCores}m remains of the ${residual.cpuBudgetMilliCores}m host-configured budget`,
-      );
-    }
-    return Object.freeze({
-      ok: errors.length === 0,
-      errors: Object.freeze(errors),
-      weight: name,
-      units,
-      memoryBytes: null,
-      cpuMilliCores,
-      availableUnits: residual.availableUnits,
-      availableMemoryBytes: residual.availableMemoryBytes,
-      hostAvailableMemoryBytes: reading.hostAvailableBytes,
-      sliceHeadroomBytes: reading.sliceHeadroomBytes,
-      minAvailableMemoryBytes: floor,
-      availableCpuMilliCores: residual.availableCpuMilliCores,
-    });
+  }
+
+  /** Whether `weight` is a known weight (every known weight fits). */
+  canFit(weight) {
+    return this.check(weight).ok;
   }
 
   /**
-   * Check a weight against the CPU budget and measured memory floor
-   * without reserving. An optional per-call reading —
-   * `check(weight, { memory })` (or a bare reading object) — overrides
-   * the configured sampler for this call; otherwise memory is measured
-   * at claim time through the sampler.
+   * Record `weight` for `jobId`. Throws TypeError — refusing the claim —
+   * only when the job already holds a reservation or the weight is
+   * unknown. A refused claim never mutates the ledger.
    */
-  check(weight, options = {}) {
-    const override =
-      isObject(options) && "memory" in options
-        ? options.memory
-        : isObject(options) &&
-            ("hostAvailableBytes" in options ||
-              "sliceHeadroomBytes" in options ||
-              "memAvailableBytes" in options ||
-              "sliceAvailableBytes" in options)
-          ? options
-          : undefined;
-    return this.#evaluate(weight, this.#memoryReading(override));
-  }
-
-  /** Whether `weight` fits the CPU budget and measured memory floor now. */
-  canFit(weight, options) {
-    return this.check(weight, options).ok;
-  }
-
-  /**
-   * Reserve CPU units for `weight`/`jobId` (no memory reservation).
-   * Throws TypeError — refusing the claim — when the job already holds a
-   * reservation or the claim does not fit the CPU budget / measured
-   * memory floor. A refused claim never mutates the ledger. An optional
-   * per-call `memory` reading overrides the sampler (see `check`).
-   */
-  reserve({ jobId, weight, memory } = {}) {
+  reserve({ jobId, weight } = {}) {
     if (!isNonEmptyString(jobId)) throw new TypeError("jobId must be a non-empty string");
     if (this.#reservations.has(jobId)) {
       throw new TypeError(`refused claim: job ${jobId} already holds a reservation`);
     }
-    const fitting = memory === undefined ? this.check(weight) : this.check(weight, { memory });
+    const fitting = this.check(weight);
     if (!fitting.ok) {
-      const error = new TypeError(
-        `refused claim for job ${jobId} (${fitting.weight ?? JSON.stringify(weight)}): ${fitting.errors.join("; ")}`,
+      throw new TypeError(
+        `refused claim for job ${jobId} (${JSON.stringify(weight)}): ${fitting.errors.join("; ")}`,
       );
-      // A refusal solely for the measured-memory floor is a wait, not a
-      // failure: tag it so callers (the worker) can requeue the job
-      // instead of failing it. The message is unchanged.
-      if (fitting.errors.length > 0 && fitting.errors.every((e) => e.startsWith("insufficient memory:"))) {
-        error.code = "insufficient_memory";
-      }
-      throw error;
     }
     this.#seq += 1;
     const reservation = Object.freeze({
@@ -720,8 +392,6 @@ export class LinuxBudget {
       weight: fitting.weight,
       units: fitting.units,
       memoryBytes: null,
-      cpuMilliCores: fitting.cpuMilliCores,
-      availableMemoryBytes: fitting.availableMemoryBytes,
       unitName: unitNameForJobId(jobId),
       seq: this.#seq,
     });
@@ -736,8 +406,8 @@ export class LinuxBudget {
 
   /**
    * Free only the OOM-affected job's reservation. Sibling reservations are
-   * untouched, so the freed units can be re-claimed immediately. Returns the
-   * freed reservation (with `reason: "oom"`), or null for an unknown job.
+   * untouched. Returns the freed reservation (with `reason: "oom"`), or
+   * null for an unknown job.
    */
   freeForOom(jobId) {
     return this.#remove(jobId, "oom");
@@ -762,54 +432,26 @@ export class LinuxBudget {
     return [...this.#reservations.keys()];
   }
 
-  /**
-   * Residual fit snapshot: CPU totals/reserved/available, the aggregate
-   * slice ceiling, and measured memory now (host MemAvailable, slice
-   * headroom, and their lesser as `availableMemoryBytes`). Memory is
-   * never reserved, so `reservedMemoryBytes` is always 0.
-   */
+  /** Recorded units of running jobs (reporting only; nothing is capped). */
   residual() {
-    return this.#residualFor(this.#memoryReading());
+    return Object.freeze({
+      reservedUnits: this.#reservedUnits(),
+      reservedMemoryBytes: 0,
+      reservations: Object.freeze([...this.#reservations.values()]),
+    });
   }
 
   /**
-   * Protocol capacity plus residual fit: `totalWeight`/`availableWeight`
-   * satisfy validateCapacity, and `fits` says which named weights could be
-   * claimed right now (CPU- and measured-memory-aware). `availableWeight`
-   * is the effective residual weight — 0 while measured memory is below
-   * the floor, otherwise bounded by both remaining CPU units
-   * (`availableUnits`) and any configured millicore budget (clamped to
-   * `totalWeight` for the frozen v1 shape) — so a consumer validating
-   * claims against `availableWeight` alone never accepts a claim this
-   * worker would refuse on memory or CPU.
+   * Protocol capacity: `totalWeight`/`availableWeight` satisfy
+   * validateCapacity with the unbounded weight, and every named weight
+   * fits — this node never asks the dispatcher to hold work for local room.
    */
   capacitySnapshot() {
-    const reading = this.#memoryReading();
-    const residual = this.#residualFor(reading);
-    const effective = effectiveAvailableMemoryBytes(reading);
-    const memoryOk = effective !== null && effective >= this.config.minAvailableMemoryBytes;
-    const byCpu =
-      residual.availableCpuMilliCores === null
-        ? residual.availableUnits
-        : Math.floor(residual.availableCpuMilliCores / this.config.cpuMilliCoresPerUnit);
-    const effectiveAvailableWeight = memoryOk
-      ? Math.max(0, Math.min(residual.availableUnits, byCpu))
-      : 0;
+    const reservedUnits = this.#reservedUnits();
     return Object.freeze({
-      totalWeight: residual.totalUnits,
-      availableWeight: effectiveAvailableWeight,
-      totalMemoryBytes: residual.totalMemoryBytes,
-      availableMemoryBytes: residual.availableMemoryBytes,
-      hostAvailableMemoryBytes: residual.hostAvailableMemoryBytes,
-      sliceHeadroomBytes: residual.sliceHeadroomBytes,
-      minAvailableMemoryBytes: residual.minAvailableMemoryBytes,
-      cpuBudgetMilliCores: residual.cpuBudgetMilliCores,
-      availableCpuMilliCores: residual.availableCpuMilliCores,
-      fits: Object.freeze({
-        light: this.#evaluate("light", reading).ok,
-        standard: this.#evaluate("standard", reading).ok,
-        heavy: this.#evaluate("heavy", reading).ok,
-      }),
+      totalWeight: UNBOUNDED_WEIGHT,
+      availableWeight: Math.max(0, UNBOUNDED_WEIGHT - reservedUnits),
+      fits: Object.freeze({ light: true, standard: true, heavy: true }),
     });
   }
 }
@@ -916,9 +558,9 @@ export function createSpawnRunner({ spawn = defaultSpawn } = {}) {
  * Launches worker jobs as transient systemd --user units through an injected
  * runner. Launch order is fail-closed:
  *
- *   1. reserve against the budget (a refused claim starts nothing),
+ *   1. record the job in the ledger (a refused claim starts nothing),
  *   2. preflight `systemctl --user show <slice>` and require the slice to be
- *      loaded with the configured low CPUWeight and aggregate MemoryMax,
+ *      loaded with the configured low CPUWeight,
  *   3. `systemd-run` the command in the slice, then capture the unit's
  *      properties with `systemctl show`.
  *
@@ -970,9 +612,13 @@ export class LinuxUnitLauncher {
     return this.#handles.get(jobId) ?? null;
   }
 
-  /** Prove the slice is loaded with the configured ceiling and CPU weight. */
+  /**
+   * Prove the slice is loaded with the configured CPU weight. The slice
+   * memory limit is reported but never required: the node imposes no
+   * aggregate memory ceiling of its own.
+   */
   async preflight() {
-    const { slice, sliceCpuWeight, aggregateMemoryBytes } = this.#budget.config;
+    const { slice, sliceCpuWeight } = this.#budget.config;
     const argv = [
       "systemctl",
       "--user",
@@ -994,11 +640,6 @@ export class LinuxUnitLauncher {
     if (Number(properties.CPUWeight) !== sliceCpuWeight) {
       errors.push(
         `slice CPUWeight is ${JSON.stringify(properties.CPUWeight ?? null)}, expected ${sliceCpuWeight} (workers must yield CPU to control services)`,
-      );
-    }
-    if (parseSystemdMemoryBytes(properties.MemoryMax) !== aggregateMemoryBytes) {
-      errors.push(
-        `slice MemoryMax is ${JSON.stringify(properties.MemoryMax ?? null)}, expected ${formatMemoryBytes(aggregateMemoryBytes)} aggregate ceiling`,
       );
     }
     if (errors.length > 0) {
@@ -1098,7 +739,6 @@ export class LinuxUnitLauncher {
           weight: properties.Weight,
           units: properties.Units,
           memoryBytes: null,
-          cpuMilliCores: properties.cpuMilliCores,
           reservation,
           properties,
           sliceProperties,
@@ -1133,7 +773,6 @@ export class LinuxUnitLauncher {
         weight: properties.Weight,
         units: properties.Units,
         memoryBytes: null,
-        cpuMilliCores: properties.cpuMilliCores,
         reservation,
         properties: captured,
         sliceProperties,
@@ -1163,7 +802,6 @@ export class LinuxUnitLauncher {
         weight: properties.Weight,
         units: properties.Units,
         memoryBytes: null,
-        cpuMilliCores: properties.cpuMilliCores,
         reservation,
         properties: Object.freeze({ ...properties }),
         sliceProperties,
@@ -1244,7 +882,7 @@ export class LinuxUnitLauncher {
       "--user",
       "show",
       unitName,
-      "--property=MemoryMax,MemorySwapMax,OOMPolicy,CPUWeight,CPUQuotaPerSecUSec,Slice",
+      "--property=MemoryMax,MemorySwapMax,OOMPolicy,OOMScoreAdjust,CPUWeight,Slice",
     ];
     const outcome = await runOnce(this.#runner, argv);
     if (outcome.code !== 0) {
