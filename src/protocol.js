@@ -1007,6 +1007,25 @@ export function createClaimMessage(claim, options = {}) {
 
 // -- events: sequenced log / artifact / status / terminal --------------------
 
+function validateFailure(failure, errors, path = "failure") {
+  if (failure === undefined || failure === null) return;
+  if (!isObject(failure)) {
+    errors.push(`${path} must be an object when present`);
+    return;
+  }
+  if (failure.exitCode !== undefined && failure.exitCode !== null && !Number.isInteger(failure.exitCode)) {
+    errors.push(`${path}.exitCode must be an integer or null when present`);
+  }
+  if (failure.signal !== undefined && failure.signal !== null && typeof failure.signal !== "string") {
+    errors.push(`${path}.signal must be a string or null when present`);
+  }
+  for (const field of ["stderrTail", "stdoutTail"]) {
+    if (failure[field] !== undefined && typeof failure[field] !== "string") {
+      errors.push(`${path}.${field} must be a string when present`);
+    }
+  }
+}
+
 export function validateJobStatus(snapshot) {
   if (!isObject(snapshot)) return result(["job status must be an object"]);
   const errors = [];
@@ -1022,6 +1041,7 @@ export function validateJobStatus(snapshot) {
   if (snapshot.reason !== undefined && snapshot.reason !== null && typeof snapshot.reason !== "string") {
     errors.push("reason must be a string or null when present");
   }
+  validateFailure(snapshot.failure, errors);
   if (!isPositiveInt(snapshot.seq)) errors.push("seq must be a positive integer");
   if (!isFiniteNumber(snapshot.ts)) errors.push("ts must be a finite number");
   return result(errors);
@@ -1064,6 +1084,7 @@ function validateEventPayload(event, errors) {
     if (payload.exitCode !== undefined && !Number.isInteger(payload.exitCode)) {
       errors.push("payload.exitCode must be an integer when present");
     }
+    validateFailure(payload.failure, errors, "payload.failure");
   }
 }
 
@@ -1091,7 +1112,7 @@ function buildEvent(kind, fields, { now = Date.now } = {}) {
   // nest them under payload; a pre-nested `payload` is accepted as-is.
   if (event.payload === undefined) {
     const payload = {};
-    for (const key of ["stream", "text", "artifactRef", "mediaType", "sizeBytes", "status", "reason", "exitCode"]) {
+    for (const key of ["stream", "text", "artifactRef", "mediaType", "sizeBytes", "status", "reason", "exitCode", "failure"]) {
       if (key in event) {
         payload[key] = event[key];
         delete event[key];
@@ -1330,6 +1351,7 @@ export function validateAttemptCompletion(completion, submit, leaseOrOptions) {
   if (completion.exitCode !== undefined && completion.exitCode !== null && !Number.isInteger(completion.exitCode)) {
     errors.push("exitCode must be an integer or null when present");
   }
+  validateFailure(completion.failure, errors);
   checkStringArray(completion.artifactRefs, "artifactRefs", errors);
   if (!isFiniteNumber(completion.completedAt)) {
     errors.push("completedAt must be a finite number");

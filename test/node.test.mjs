@@ -18,7 +18,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -29,7 +29,11 @@ import { createJobDispatcher, JobError } from "../src/jobs.js";
 import { createPullNode } from "../src/leases.js";
 import { createLocalWorker } from "../src/node.js";
 import { createLaunchAdapter } from "../src/adapters.js";
-import { createLinuxBudget, createLinuxUnitLauncher, unitNameForJobId } from "../src/linux-budget.js";
+import { createSubmitClient } from "../src/client.js";
+import { createLinuxBudget, createLinuxUnitLauncher, createSpawnRunner, unitNameForJobId } from "../src/linux-budget.js";
+import { createDarwinBudget, createDarwinLauncher, createDarwinSpawnChild } from "../src/darwin.js";
+import { FAILURE_TAIL_MAX_BYTES, buildFailure, capFailureTail, scrubFailureSecrets } from "../src/failure.js";
+import { startDispatcherService } from "../src/service.js";
 
 const NOW = 1_700_000_000_000;
 const OWNER = { ownerId: "owner-deck-1" };
@@ -55,10 +59,11 @@ function intervalCapture() {
   };
 }
 
-function harness() {
+function harness({ path } = {}) {
   let t = NOW;
   let n = 0;
   const dispatcher = createJobDispatcher({
+    ...(path ? { path } : {}),
     now: () => t,
     idGenerator: () => `id-${++n}`,
   });
@@ -143,7 +148,7 @@ function fakeLauncher(budget, order, spawnFn) {
   return launcher;
 }
 
-async function setupWorker({ dispatcher, intervals, adapter, budget, launcher, workspaces, scratchRoot }) {
+async function setupWorker({ dispatcher, intervals, adapter, budget, launcher, workspaces, scratchRoot, runToken }) {
   const token = await dispatcher.createEnrolmentToken({ nodeId: "node-vps-1" });
   const pull = createPullNode({
     dispatcher,
@@ -168,7 +173,7 @@ async function setupWorker({ dispatcher, intervals, adapter, budget, launcher, w
     launcher,
     workspaces,
     scratchRoot,
-    deck: { url: "https://deck.example.test" },
+    deck: { url: "https://deck.example.test", ...(runToken ? { runToken } : {}) },
     skillServers: [{ name: "agent-deck", command: "deck-mcp" }],
     grantReferences: { "grant-deck-edit-1": "grant-ref-deck-edit-1" },
     setIntervalFn: intervals.setIntervalFn,
@@ -889,6 +894,419 @@ process.exit(1);
         verify.close();
       }
     }
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("failed adapter keeps a capped, redacted stdout/stderr tail in the job failure status", async () => {
+  // Fixture: a stub adapter binary that floods stderr past the tail cap,
+  // echoes secret values from its (credential-bearing) environment, writes
+  // the known failure line, and exits 1. The job status must carry the
+  // structured failure with the boom line and exit code, the secrets
+  // replaced by [redacted], and at most the capped tail.
+  const root = tempRoot("adapter-failure");
+  const workspace = join(root, "ws");
+  const scratchRoot = join(root, "scratch");
+  mkdirSync(workspace, { recursive: true });
+  const SECRET = "test-provider-secret-value-0123456789";
+  const stubBin = join(root, "stub-adapter.mjs");
+  writeFileSync(stubBin, [
+    `#!${process.execPath}`,
+    'import { writeSync } from "node:fs";',
+    "for (let i = 0; i < 300; i += 1) {",
+    '  writeSync(2, `flood-${i}-${"x".repeat(280)}\\n`);',
+    "}",
+    'writeSync(2, `leaks provider ${process.env.ANTHROPIC_API_KEY ?? ""}\\n`);',
+    'for (let i = 0; i < 250; i += 1) { writeSync(2, "\\u20ac".repeat(300) + "\\n"); }',
+    'writeSync(2, `leaks grant ${process.env.AGENT_RUN_GRANT_REF ?? ""}\\n`);',
+    'writeSync(2, `leaks run-token ${process.env.AGENT_DECK_RUN_TOKEN ?? ""}\\n`);',
+    'writeSync(2, "Authorization: Bearer abcdefghij0123456789\\n");',
+    'writeSync(2, "Authorization: Basic c2VjcmV0dmFsdWUxMjM0NTY=\\n");',
+    'writeSync(2, "token=supersecretvalue123456\\n");',
+    'writeSync(2, "ghp_abcdefghij0123456789\\n");',
+    'writeSync(2, "stub-adapter: boom\\n");',
+    'writeSync(1, "stdout-before-failure\\n");',
+    "process.exit(1);",
+    "",
+  ].join("\n"));
+  chmodSync(stubBin, 0o755);
+
+  // A file-backed dispatcher (shared with the HTTP service below so the
+  // real CLI binary can read this job back) and a leader owner, so the
+  // CLI's grant-registry authentication applies to the same owner. The
+  // run token is deliberately three characters: launch-spec validation
+  // accepts any non-empty token, so it must still be scrubbed.
+  const dbFile = join(root, "dispatcher.db");
+  const LEADER = { ownerId: "leader:personal" };
+  const { dispatcher: d } = harness({ path: dbFile });
+  const intervals = intervalCapture();
+  const launch = createLaunchAdapter("claude", {
+    parentEnv: { ...PARENT_ENV, ANTHROPIC_API_KEY: SECRET },
+  });
+  const adapter = {
+    runtime: "claude",
+    buildLaunch: (spec) => launch.buildLaunch({ ...spec, binary: stubBin }),
+    run: (spec, options) => launch.run({ ...spec, binary: stubBin }, options),
+  };
+  try {
+    const { worker, pull } = await setupWorker({
+      dispatcher: d, intervals, adapter, workspaces: [root], scratchRoot, runToken: "z9q",
+    });
+    const job = makeJob("job-fail-stub-1", "idem-fail-stub-1", workspace);
+    job.owner = { kind: "leader", id: "leader:personal" };
+    await d.submit({ principal: LEADER, job });
+    const outcome = await worker.runNext();
+
+    assert.equal(outcome.status, "failed");
+    assert.equal(outcome.exitCode, 1);
+    assert.match(outcome.reason, /adapter exited 1/);
+    assert.match(outcome.reason, /stub-adapter: boom/, "readable reason carries the stderr line");
+    assert.equal(outcome.failure?.exitCode, 1);
+    assert.equal(outcome.failure?.signal ?? null, null);
+    assert.match(outcome.failure?.stderrTail ?? "", /stub-adapter: boom/);
+    assert.match(outcome.failure?.stdoutTail ?? "", /stdout-before-failure/);
+    const failureJson = JSON.stringify(outcome.failure);
+    assert.ok(!failureJson.includes(SECRET), "provider secret from the child env is redacted");
+    assert.ok(!failureJson.includes("grant-ref-deck-edit-1"), "grant reference is redacted");
+    assert.ok(!failureJson.includes("abcdefghij0123456789"), "bearer value is redacted");
+    assert.ok(!failureJson.includes("c2VjcmV0dmFsdWUxMjM0NTY="), "basic authorization credential is redacted");
+    assert.ok(!failureJson.includes("z9q"), "three-character run token is redacted");
+    assert.ok(!failureJson.includes("supersecretvalue123456"), "token= value is redacted");
+    assert.ok(!failureJson.includes("ghp_abcdefghij0123456789"), "ghp_ token shape is redacted");
+    assert.ok(failureJson.includes("[redacted]"), "secrets are replaced by [redacted]");
+    assert.ok(
+      Buffer.byteLength(outcome.failure.stderrTail, "utf8") <= 64 * 1024,
+      "stderr tail is capped at 64 KiB",
+    );
+    assert.ok(
+      outcome.failure.stderrTail.split("\n").length <= 200,
+      "stderr tail is capped at 200 lines",
+    );
+    assert.ok(!outcome.failure.stderrTail.includes("flood-0-"), "tail keeps only the last lines");
+    assert.ok(!outcome.failure.stderrTail.includes("�"), "multibyte byte cut invents no replacement character");
+
+    // Folded helper cases (same fixture test; no extra suite): known
+    // secret values of ANY length are redacted, every Authorization
+    // scheme's credential is redacted, and the retained tail never
+    // exceeds the byte cap even when the cut lands mid-character.
+    assert.equal(scrubFailureSecrets("leak z9q and abc done", ["z9q", "abc"]), "leak [redacted] and [redacted] done");
+    assert.equal(scrubFailureSecrets("xy x xy", ["xy"]), "[redacted] x [redacted]");
+    assert.equal(buildFailure({ exitCode: 1, stderrTail: "run-token z9q failed" }, ["z9q"]).stderrTail, "run-token [redacted] failed");
+    for (const [raw, label] of [
+      ["Authorization: Basic c2VjcmV0dmFsdWUxMjM0NTY=", "basic"],
+      ["Authorization: Bearer abcdefghij0123456789", "bearer"],
+      ["Authorization: Token abcdef123456", "token scheme"],
+      ["authorization: basic dXNlcjpwYXNzd29yZA==", "lowercase"],
+      ["Authorization: abcdef123456", "schemeless"],
+      ['Authorization: "Basic abc123456"', "quoted"],
+    ]) {
+      assert.equal(scrubFailureSecrets(raw), "Authorization: [redacted]", label);
+    }
+    const digest = scrubFailureSecrets('Authorization: Digest username="alice", response="deadbeefcafe123456"');
+    assert.ok(!digest.includes("alice") && !digest.includes("deadbeefcafe123456"), `digest params leaked: ${digest}`);
+    for (const [label, text, tailChar] of [
+      ["euro signs", "€".repeat(30_000), "€"],
+      ["two-byte letters", "é".repeat(40_000), "é"],
+      ["four-byte emoji", "😀".repeat(20_000), "😀"],
+      ["mixed widths", "a€é😀".repeat(20_000), "😀"],
+      ["ascii flood", "x".repeat(70_000), "x"],
+    ]) {
+      const tail = capFailureTail(text);
+      assert.ok(Buffer.byteLength(tail, "utf8") <= FAILURE_TAIL_MAX_BYTES, `${label} over cap`);
+      assert.ok(!tail.includes("�"), `${label}: replacement character`);
+      assert.ok(tail.endsWith(tailChar), `${label}: keeps last characters`);
+    }
+
+    // Status API: the durable job record and its snapshot carry the failure.
+    const status = await d.status({ principal: LEADER, jobId: "job-fail-stub-1" });
+    assert.equal(status.status, "failed");
+    assert.equal(status.snapshot.failure?.exitCode, 1);
+    assert.equal(status.failure?.exitCode, 1);
+    const statusJson = JSON.stringify(status);
+    assert.ok(statusJson.includes("stub-adapter: boom"), "status API carries the stderr line");
+    assert.ok(statusJson.includes("[redacted]"), "status API carries the redaction marker");
+    assert.ok(!statusJson.includes(SECRET), "status API never carries the secret");
+    assert.ok(!statusJson.includes("grant-ref-deck-edit-1"), "status API never carries the grant reference");
+
+    // The terminal event records the same structured failure.
+    const replay = await d.readEvents({ principal: LEADER, jobId: "job-fail-stub-1" });
+    const terminal = replay.events.find((e) => e.kind === "terminal");
+    assert.equal(terminal?.payload?.status, "failed");
+    assert.equal(terminal?.payload?.exitCode, 1);
+    assert.equal(terminal?.payload?.failure?.exitCode, 1);
+    assert.match(terminal?.payload?.failure?.stderrTail ?? "", /stub-adapter: boom/);
+    assert.ok(!JSON.stringify(replay.events).includes(SECRET), "log events never carry the secret");
+
+    // The typed client behind `agent-runner status` passes the failure
+    // through its snapshot mapping unchanged.
+    const snapshot = status.snapshot;
+    let client;
+    client = createSubmitClient({
+      ownerId: "owner-deck-1",
+      grantId: "grant-deck-edit-1",
+      authReference: "test-ref-never-echoed",
+      send({ id }) {
+        client.client.handleMessage({ payload: { replyTo: id, status: snapshot } });
+      },
+    });
+    try {
+      const viaClient = await client.status("job-fail-stub-1");
+      assert.equal(viaClient.failure?.exitCode, 1);
+      assert.match(viaClient.failure?.stderrTail ?? "", /stub-adapter: boom/);
+      assert.ok(!JSON.stringify(viaClient).includes(SECRET));
+    } finally {
+      client.close?.();
+    }
+
+    // CLI status output: the real `agent-runner status` binary, over the
+    // HTTP transport to a dispatcher service sharing this job's database
+    // file, prints the structured failure (exit code and stderr tail).
+    const service = await startDispatcherService({
+      bind: "127.0.0.1:0",
+      stateDir: join(root, "state"),
+      dbPath: dbFile,
+      log: () => {},
+    });
+    try {
+      const issued = service.grants.issue({ ownerId: "leader:personal", deckIds: [job.deckId] });
+      const cliEnv = {
+        ...process.env,
+        NODE_NO_WARNINGS: "1",
+        AGENT_RUNNER_DISPATCHER: `127.0.0.1:${service.address.port}`,
+        AGENT_RUNNER_OWNER_ID: "leader:personal",
+        AGENT_RUNNER_GRANT_ID: issued.grantId,
+        AGENT_RUNNER_GRANT_REFERENCE: issued.reference,
+      };
+      delete cliEnv.AGENT_RUNNER_TRANSPORT;
+      delete cliEnv.AGENT_RUNNER_LEADERS;
+      // Async spawn: the dispatcher service lives in this process, so a
+      // synchronous spawn would starve its event loop and deadlock.
+      const cli = await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [BIN, "status", "job-fail-stub-1"], {
+          env: cliEnv,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          reject(new Error(`timeout waiting for agent-runner status\n${stderr}`));
+        }, 20_000);
+        child.stdout.on("data", (d) => { stdout += d; });
+        child.stderr.on("data", (d) => { stderr += d; });
+        child.on("error", (error) => { clearTimeout(timer); reject(error); });
+        child.on("close", (status) => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+      });
+      assert.equal(cli.status, 0, cli.stderr);
+      const cliStatus = JSON.parse(cli.stdout.trim().split("\n").at(-1));
+      assert.equal(cliStatus.failure?.exitCode, 1, "CLI status carries the exit code");
+      assert.match(cliStatus.failure?.stderrTail ?? "", /stub-adapter: boom/, "CLI status carries the stderr tail");
+      assert.ok(!JSON.stringify(cliStatus.failure).includes("c2VjcmV0dmFsdWUxMjM0NTY="), "CLI status redacts the basic credential");
+      assert.ok(!JSON.stringify(cliStatus.failure).includes("z9q"), "CLI status redacts the short run token");
+      assert.ok(!cli.stdout.includes(SECRET), "CLI status never carries the provider secret");
+      assert.ok(cli.stdout.includes("[redacted]"), "CLI status carries the redaction marker");
+    } finally {
+      await service.close();
+    }
+
+    // Signal-killed adapter (same fixture test): production contained
+    // child runners must propagate the close signal, not collapse a
+    // null code to a bare exit 1. Direct probes of both runners, then
+    // contained-launcher propagation, then a full worker run whose
+    // persisted failure carries the killing signal.
+    const killSelf = "process.kill(process.pid, 'SIGTERM'); setTimeout(() => {}, 5000);";
+    const linuxRunnerResult = await createSpawnRunner()([process.execPath, "-e", killSelf]);
+    assert.equal(linuxRunnerResult.code, 1);
+    assert.equal(linuxRunnerResult.signal, "SIGTERM", "Linux spawn runner propagates closeSignal");
+    const darwinChild = createDarwinSpawnChild()([process.execPath, "-e", killSelf]);
+    const darwinResult = await darwinChild.done;
+    assert.equal(darwinResult.exitCode, 1);
+    assert.equal(darwinResult.signal, "SIGTERM", "Darwin spawn child propagates closeSignal");
+
+    // Linux contained launcher over the real spawn runner, through a
+    // systemd-run --wait wrapper shim: the shim spawns the payload as
+    // its child (like systemd-run spawns the unit's main process) and,
+    // when the payload dies by signal, exits itself with a NUMERIC
+    // status (128 + signal number) and no close signal of its own —
+    // exactly what production sees from `systemd-run --wait`, whose
+    // close signal describes the systemd-run client, not the adapter.
+    // The shim records the payload's ExecMainCode/ExecMainStatus the
+    // way systemd would (signal / signal number) and the systemctl
+    // double serves them, so the launcher must recover the adapter
+    // signal by querying the unit, not from the wrapper's close.
+    const realSpawnRunner = createSpawnRunner();
+    const linuxStatusFile = join(root, "linux-execmain-status.txt");
+    const systemdRunShim = join(root, "systemd-run-shim.mjs");
+    writeFileSync(systemdRunShim, [
+      `#!${process.execPath}`,
+      'import { spawn } from "node:child_process";',
+      'import { writeFileSync } from "node:fs";',
+      'import { constants } from "node:os";',
+      "const [statusFile, ...cmd] = process.argv.slice(2);",
+      "const child = spawn(cmd[0], cmd.slice(1), { stdio: 'inherit' });",
+      "child.on('close', (code, signal) => {",
+      "  if (signal) {",
+      "    writeFileSync(statusFile, `signal\\n${constants.signals[signal]}\\n`);",
+      "    process.exit(128 + (constants.signals[signal] ?? 1));",
+      "  }",
+      "  writeFileSync(statusFile, `exited\\n${code ?? 1}\\n`);",
+      "  process.exit(code ?? 1);",
+      "});",
+      "",
+    ].join("\n"));
+    const linuxBudget = createLinuxBudget();
+    const linuxLauncher = createLinuxUnitLauncher({
+      budget: linuxBudget,
+      runner: async (argv, callbacks) => {
+        if (argv[0] === "systemctl" && argv.includes("show") && argv.some((a) => a.includes("ExecMain"))) {
+          let code = "exited";
+          let status = "1";
+          try {
+            const [recordedCode, recordedStatus] = readFileSync(linuxStatusFile, "utf8").trim().split("\n");
+            if (recordedCode && recordedStatus) { code = recordedCode; status = recordedStatus; }
+          } catch { /* no recorded main-process status yet */ }
+          return { code: 0, stdout: `ExecMainCode=${code}\nExecMainStatus=${status}\n`, stderr: "" };
+        }
+        if (argv[0] === "systemctl" && argv.includes("show")) {
+          return { code: 0, stdout: "LoadState=loaded\nCPUWeight=10\nMemoryMax=4G\n", stderr: "" };
+        }
+        if (argv[0] === "systemd-run") {
+          return realSpawnRunner(
+            [process.execPath, systemdRunShim, linuxStatusFile, ...argv.slice(argv.indexOf("--") + 1)],
+            callbacks,
+          );
+        }
+        if (argv[0] === "systemctl" && argv.includes("stop")) return { code: 0, stdout: "", stderr: "" };
+        return { code: 1, stdout: "", stderr: `unexpected argv: ${argv.join(" ")}` };
+      },
+    });
+    const linuxHandle = await linuxLauncher.launch({
+      jobId: "job-fail-signal-linux", weight: "light", wait: true,
+      command: [process.execPath, "-e", killSelf],
+    });
+    const linuxDone = await linuxHandle.done;
+    assert.notEqual(linuxDone.exitCode, 0, "wrapper numeric exit status is nonzero");
+    assert.equal(linuxDone.signal, "SIGTERM", "LinuxUnitLauncher recovers the adapter signal through the systemd-run wrapper");
+    await linuxHandle.stop();
+
+    // Darwin contained launcher over the real spawn child (fake
+    // watchdog/keep-awake so no caffeinate/timers are needed).
+    const darwinBudget = createDarwinBudget({ totalUnits: 4, pressureSampler: () => ({ freePercent: 60 }) });
+    const darwinLauncher = createDarwinLauncher({
+      budget: darwinBudget,
+      watchdog: { track() {}, untrack() {}, start() {}, stop() {}, sampleOnce: async () => null },
+      keepAwake: { acquire: () => ({ release() {} }) },
+      autoStartWatchdog: false,
+    });
+    const darwinHandle = await darwinLauncher.launch({
+      jobId: "job-fail-signal-darwin", weight: "light", wait: true,
+      command: [process.execPath, "-e", killSelf],
+    });
+    const darwinDone = await darwinHandle.done;
+    assert.equal(darwinDone.exitCode, 1);
+    assert.equal(darwinDone.signal, "SIGTERM", "DarwinLauncher done carries the signal");
+    await darwinHandle.stop();
+
+    // Full worker, contained through the Darwin launcher + real spawn
+    // child: a stub adapter that writes its line then kills itself
+    // with SIGTERM. The persisted failure must name the signal.
+    const signalStubBin = join(root, "stub-adapter-signal.mjs");
+    writeFileSync(signalStubBin, [
+      `#!${process.execPath}`,
+      'import { writeSync } from "node:fs";',
+      'writeSync(2, "stub-adapter: signalled-boom\\n");',
+      "process.kill(process.pid, 'SIGTERM');",
+      "setTimeout(() => {}, 5000);",
+      "",
+    ].join("\n"));
+    chmodSync(signalStubBin, 0o755);
+    const signalLaunch = createLaunchAdapter("claude", { parentEnv: PARENT_ENV });
+    const signalAdapter = {
+      runtime: "claude",
+      buildLaunch: (spec) => signalLaunch.buildLaunch({ ...spec, binary: signalStubBin }),
+      run: (spec, options) => signalLaunch.run({ ...spec, binary: signalStubBin }, options),
+    };
+    const signalBudget = createDarwinBudget({ totalUnits: 4, pressureSampler: () => ({ freePercent: 60 }) });
+    const signalLauncher = createDarwinLauncher({
+      budget: signalBudget,
+      watchdog: { track() {}, untrack() {}, start() {}, stop() {}, sampleOnce: async () => null },
+      keepAwake: { acquire: () => ({ release() {} }) },
+      autoStartWatchdog: false,
+    });
+    const signalWorker = createLocalWorker({
+      pullNode: pull,
+      adapter: signalAdapter,
+      dispatcher: d,
+      budget: signalBudget,
+      launcher: signalLauncher,
+      workspaces: [root],
+      scratchRoot,
+      deck: { url: "https://deck.example.test", runToken: "z9q" },
+      skillServers: [{ name: "agent-deck", command: "deck-mcp" }],
+      grantReferences: { "grant-deck-edit-1": "grant-ref-deck-edit-1" },
+      setIntervalFn: intervals.setIntervalFn,
+      clearIntervalFn: intervals.clearIntervalFn,
+      cancelPollMs: 1_000,
+    });
+    const signalJob = makeJob("job-fail-signal-1", "idem-fail-signal-1", workspace);
+    signalJob.owner = { kind: "leader", id: "leader:personal" };
+    await d.submit({ principal: LEADER, job: signalJob });
+    const signalOutcome = await signalWorker.runNext();
+    assert.equal(signalOutcome.status, "failed");
+    assert.equal(signalOutcome.failure?.signal, "SIGTERM", "persisted failure carries the killing signal");
+    assert.match(signalOutcome.reason ?? "", /signal SIGTERM/, "reason names the signal");
+    assert.match(signalOutcome.failure?.stderrTail ?? "", /stub-adapter: signalled-boom/);
+    const signalStatus = await d.status({ principal: LEADER, jobId: "job-fail-signal-1" });
+    assert.equal(signalStatus.failure?.signal, "SIGTERM", "status API carries the killing signal");
+    assert.equal(signalStatus.snapshot.failure?.signal, "SIGTERM");
+
+    // Cap-boundary secret (same fixture test): a 112-byte credential
+    // echoed to stderr with padding after it, sized so the 64 KiB raw
+    // byte cut lands INSIDE the credential. Pre-redaction capping would
+    // keep only the credential's suffix, which exact-value scrubbing
+    // can no longer recognize; the stored tail must carry [redacted]
+    // and no credential suffix fragment.
+    const BOUNDARY_SECRET = "SENSITIVEVALUE".repeat(8); // 112 bytes
+    assert.equal(Buffer.byteLength(BOUNDARY_SECRET, "utf8"), 112);
+    const boundaryStubBin = join(root, "stub-adapter-boundary.mjs");
+    writeFileSync(boundaryStubBin, [
+      `#!${process.execPath}`,
+      'import { writeSync } from "node:fs";',
+      'writeSync(2, "x".repeat(2000));',
+      'writeSync(2, process.env.ANTHROPIC_API_KEY ?? "");',
+      // 65,490 bytes after the credential: the last-64-KiB cut lands
+      // 46 bytes before the credential ends (66 bytes into it), and
+      // with no newline in the stream the partial-line drop cannot
+      // hide the suffix.
+      'writeSync(2, "y".repeat(65490));',
+      "process.exit(1);",
+      "",
+    ].join("\n"));
+    chmodSync(boundaryStubBin, 0o755);
+    const boundaryLaunch = createLaunchAdapter("claude", {
+      parentEnv: { ...PARENT_ENV, ANTHROPIC_API_KEY: BOUNDARY_SECRET },
+    });
+    const boundaryResult = await boundaryLaunch.run({
+      prompt: "boundary fixture",
+      mode: "edit",
+      sandbox: "workspace-write",
+      workspaceRoot: root,
+      scratchDir: root,
+      binary: boundaryStubBin,
+      deck: { url: "https://deck.example.test", deckId: "deck-boundary-1", runToken: "boundary-run-token" },
+      grantRef: "grant-ref-boundary-1",
+    });
+    assert.equal(boundaryResult.exitCode, 1);
+    const boundaryTail = boundaryResult.failure?.stderrTail ?? "";
+    assert.ok(Buffer.byteLength(boundaryTail, "utf8") <= 64 * 1024, "boundary tail stays capped");
+    assert.ok(!boundaryTail.includes(BOUNDARY_SECRET), "boundary credential is not stored in clear");
+    assert.ok(
+      !boundaryTail.includes(BOUNDARY_SECRET.slice(66)),
+      "credential suffix past the raw byte cut is not stored",
+    );
+    assert.ok(boundaryTail.includes("[redacted]"), "boundary credential is replaced by [redacted]");
   } finally {
     d.close();
     rmSync(root, { recursive: true, force: true });

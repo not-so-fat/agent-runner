@@ -15,6 +15,7 @@ import { spawn, execFile } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { JOB_MODES } from "./protocol.js";
+import { FAILURE_TAIL_MAX_BYTES, buildFailure, capFailureTail, sanitizeFailureTail, scrubFailureSecrets } from "./failure.js";
 
 export class AdapterRegistry {
   #adapters = new Map();
@@ -924,6 +925,72 @@ export function createEventParser(runtime, { redactValues = [] } = {}) {
 
 // -- running a plan ------------------------------------------------------------
 
+/**
+ * Rolling raw-output tail: keeps only a bounded suffix of the child's
+ * output so a long-running child cannot grow memory without bound
+ * while its most recent output stays available for a failure record.
+ *
+ * The retained window is deliberately LARGER than the stored-tail cap
+ * (FAILURE_TAIL_MAX_BYTES) by an overlap of at least the longest known
+ * secret value (and at least 16 KiB for unknown credential shapes).
+ * The destructive final cap is applied only in `toString()`, after the
+ * whole retained window has been scrubbed — never to raw output. That
+ * ordering matters at the boundary: if raw output were capped to
+ * 64 KiB first, a cut landing inside a credential would leave only its
+ * suffix, which exact-value scrubbing can no longer recognize (and a
+ * generic token pattern need not match). With the overlap retained, a
+ * credential straddling the final cap boundary is still present in
+ * full in the retained window and is scrubbed before the cap cuts.
+ * Windows that were truncated also drop their partial first line, so
+ * a fragment at the retained-window start cannot survive either.
+ */
+class TailCapture {
+  #text = "";
+  #secrets = [];
+  #retainBytes = FAILURE_TAIL_MAX_BYTES;
+  #truncated = false;
+
+  constructor(secretValues = []) {
+    this.#secrets = [...new Set((secretValues ?? []).filter(isNonEmptyString))];
+    const maxSecretBytes = this.#secrets.reduce(
+      (max, value) => Math.max(max, Buffer.byteLength(value, "utf8")),
+      0,
+    );
+    this.#retainBytes =
+      FAILURE_TAIL_MAX_BYTES + Math.max(maxSecretBytes, 16 * 1024);
+  }
+
+  push(chunk) {
+    if (chunk === null || chunk === undefined) return;
+    this.#text += String(chunk);
+    const buf = Buffer.from(this.#text, "utf8");
+    if (buf.length > this.#retainBytes) {
+      this.#truncated = true;
+      let start = buf.length - this.#retainBytes;
+      // Advance past UTF-8 continuation bytes so trimming starts on a
+      // character boundary (a mid-character start would decode to
+      // U+FFFD), matching capFailureTail's boundary handling.
+      while (start < buf.length && (buf[start] & 0xc0) === 0x80) start += 1;
+      this.#text = buf.subarray(start).toString("utf8");
+    }
+  }
+
+  /** Scrubbed, finally-capped tail (see class note on ordering). */
+  toString() {
+    let scrubbed = scrubFailureSecrets(this.#text, this.#secrets);
+    if (this.#truncated) {
+      // The retained window starts mid-stream: its first line is a
+      // partial fragment (possibly the suffix of a secret cut by the
+      // window trim). Drop it before capping; capFailureTail drops a
+      // partial first line only when the byte cap overflows, but
+      // scrubbing can shrink the window below that cap.
+      const firstBreak = scrubbed.indexOf("\n");
+      if (firstBreak >= 0) scrubbed = scrubbed.slice(firstBreak + 1);
+    }
+    return capFailureTail(scrubbed);
+  }
+}
+
 function collectStringValues(value, out = []) {
   if (typeof value === "string") {
     if (value) out.push(value);
@@ -1309,8 +1376,8 @@ function abortError() {
   return error;
 }
 
-function defaultSpawn(plan, { parser, emit, signal, abortGraceMs }) {
-  const redactValues = [...secretEnvValues(plan.env), ...collectStringValues(plan.mcpConfig)];
+function defaultSpawn(plan, { parser, emit, signal, abortGraceMs, tailSecretValues = [] }) {
+  const redactValues = [...secretEnvValues(plan.env), ...collectStringValues(plan.mcpConfig), ...tailSecretValues];
   return new Promise((resolvePromise, rejectPromise) => {
         // `detached` puts the child in its own process group so an abort
         // can terminate the whole tree (negative pid), not just the child.
@@ -1351,21 +1418,31 @@ function defaultSpawn(plan, { parser, emit, signal, abortGraceMs }) {
           if (signal.aborted) onAbort();
           else signal.addEventListener?.("abort", onAbort, { once: true });
         }
-        child.stdout.on("data", (chunk) => parser.push(chunk).forEach(emit));
-        child.stderr.on("data", (chunk) => parser.push(chunk, { stream: "stderr" }).forEach(emit));
+        const stdoutCapture = new TailCapture(redactValues);
+        const stderrCapture = new TailCapture(redactValues);
+        child.stdout.on("data", (chunk) => { stdoutCapture.push(chunk); parser.push(chunk).forEach(emit); });
+        child.stderr.on("data", (chunk) => { stderrCapture.push(chunk); parser.push(chunk, { stream: "stderr" }).forEach(emit); });
         child.on("error", (error) => {
           signal?.removeEventListener?.("abort", onAbort);
           if (killTimer !== null) clearTimeout(killTimer);
           flushParser();
-          rejectPromise(redactError(error, redactValues));
+          const clean = redactError(error, redactValues);
+          clean.stdoutTail = sanitizeFailureTail(stdoutCapture.toString(), redactValues);
+          clean.stderrTail = sanitizeFailureTail(stderrCapture.toString(), redactValues);
+          rejectPromise(clean);
         });
-        child.on("close", (code) => {
+        child.on("close", (code, closeSignal) => {
           signal?.removeEventListener?.("abort", onAbort);
           if (killTimer !== null) clearTimeout(killTimer);
           // Flush buffered lines before settling so a caller awaiting the
           // run observes every event the child produced.
           flushParser();
-          resolvePromise({ exitCode: signal?.aborted ? 130 : (code ?? 1) });
+          resolvePromise({
+            exitCode: signal?.aborted ? 130 : (code ?? 1),
+            ...(closeSignal ? { signal: closeSignal } : {}),
+            stdoutTail: stdoutCapture.toString(),
+            stderrTail: stderrCapture.toString(),
+          });
         });
   });
 }
@@ -1378,20 +1455,36 @@ async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv, signal, abo
   // Building the plan first is the fail-before-spawn gate: an unsupported
   // combination throws here and the spawner is never invoked.
   const plan = buildLaunchPlan({ ...spec, runtime }, { parentEnv });
-  const redactValues = [
+  // Credential values the child was given (provider auth env, the grant
+  // reference and any Deck run token): they must never survive into
+  // parsed events or into the stored failure tail.
+  const credentialValues = [
     ...deniedParentValues(runtime, parentEnv),
     ...(isNonEmptyString(spec.deck?.runToken) ? [spec.deck.runToken] : []),
+    ...(isNonEmptyString(spec.grantRef) ? [spec.grantRef] : []),
+    ...RUNTIME_INFO[runtime].authEnv
+      .map((key) => plan.env?.[key])
+      .filter(isNonEmptyString),
+    ...(isNonEmptyString(plan.env?.AGENT_RUN_GRANT_REF) ? [plan.env.AGENT_RUN_GRANT_REF] : []),
+    ...(isNonEmptyString(plan.env?.AGENT_DECK_RUN_TOKEN) ? [plan.env.AGENT_DECK_RUN_TOKEN] : []),
   ];
+  const redactValues = credentialValues;
+  const tailSecretValues = [...credentialValues, ...secretEnvValues(spec.env)];
   const parser = createEventParser(runtime, { redactValues });
   const events = [];
   const emit = (event) => {
     events.push(event);
     onEvent?.(event);
   };
-  const feed = (chunk, options) => parser.push(chunk, options).forEach(emit);
+  const stdoutCapture = new TailCapture(tailSecretValues);
+  const stderrCapture = new TailCapture(tailSecretValues);
+  const feed = (chunk, options) => {
+    (options?.stream === "stderr" ? stderrCapture : stdoutCapture).push(chunk);
+    return parser.push(chunk, options).forEach(emit);
+  };
 
   const spawnImpl = spawnFn ?? ((p, helpers) => defaultSpawn(p, helpers));
-  const helpers = { parser, emit, push: feed, flush: () => parser.flush().forEach(emit), signal, abortGraceMs };
+  const helpers = { parser, emit, push: feed, flush: () => parser.flush().forEach(emit), signal, abortGraceMs, tailSecretValues };
   // With a signal, an abort must not settle the run while the spawner is
   // still finishing: the real spawner terminates the process group
   // (SIGTERM, then SIGKILL after the grace window) and flushes the parser
@@ -1481,6 +1574,7 @@ async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv, signal, abo
   const produced = await withWorkspaceLock(workspaceLockKey(plan), runSpawn);
 
   let exitCode = 0;
+  let exitSignal = null;
   const consume = async (value) => {
     if (value === undefined || value === null) return;
     if (typeof value === "string" || Buffer.isBuffer(value)) {
@@ -1500,6 +1594,14 @@ async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv, signal, abo
     }
     if (typeof value === "object") {
       if (Number.isInteger(value.exitCode)) exitCode = value.exitCode;
+      if (typeof value.signal === "string" && value.signal) exitSignal = value.signal;
+      // Raw tails reported by the spawner (the real spawner always
+      // reports them) join the capture; a buffered `stderr` string is
+      // captured for the failure record without feeding the parser a
+      // second time (the launcher path already streamed it as events).
+      if (typeof value.stdoutTail === "string") stdoutCapture.push(value.stdoutTail);
+      if (typeof value.stderrTail === "string") stderrCapture.push(value.stderrTail);
+      if (typeof value.stderr === "string" && value.stderr) stderrCapture.push(value.stderr);
       if (value.lines !== undefined) await consume(value.lines);
       else if (value.stdout !== undefined) await consume(value.stdout);
     }
@@ -1508,13 +1610,29 @@ async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv, signal, abo
   parser.flush().forEach(emit);
 
   const sessionEvent = events.find((event) => event.sessionId);
-  return {
+  const result = {
     plan,
     events,
     exitCode,
     aborted: Boolean(signal?.aborted),
     ...(sessionEvent ? { sessionId: sessionEvent.sessionId } : {}),
   };
+  if (exitCode !== 0 || exitSignal !== null) {
+    // Failed run: attach the structured failure (exit code/signal plus
+    // the scrubbed, capped raw tails) so the worker can persist it on
+    // the job record instead of reporting only "adapter exited N".
+    const failure = buildFailure({
+      exitCode,
+      signal: exitSignal,
+      stderrTail: stderrCapture.toString(),
+      stdoutTail: stdoutCapture.toString(),
+    }, tailSecretValues);
+    result.signal = exitSignal;
+    result.stdoutTail = failure.stdoutTail;
+    result.stderrTail = failure.stderrTail;
+    result.failure = failure;
+  }
+  return result;
 }
 
 function specFromMessage(message) {

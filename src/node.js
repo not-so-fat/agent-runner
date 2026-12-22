@@ -22,6 +22,7 @@ import {
 } from "./protocol.js";
 import { WEIGHT_UNITS, unitNameForJobId, unitsForWeight } from "./linux-budget.js";
 import { RESULT_KIND, TRANSCRIPT_KIND } from "./outbox.js";
+import { buildFailure } from "./failure.js";
 import { WorkspaceError } from "./workspace.js";
 
 /** Default heartbeat cadence for worker nodes (15s). */
@@ -501,6 +502,7 @@ export class LocalWorker {
       intendedStatus: "failed",
       reason: null,
       exitCode: null,
+      failure: null,
       actor,
       workspaceRoot: null,
       isolatedWorkspace: true,
@@ -542,6 +544,8 @@ export class LocalWorker {
     let sessionId = null;
     let runDir = null;
     let grantFile = null;
+    let adapterFailure = null;
+    let failureSecrets = [];
     let workspaceRoot = null;
     let authorized = false;
     let prepared = null;
@@ -668,6 +672,17 @@ export class LocalWorker {
           extraMcpServers: this.#skillServers.length ? [...this.#skillServers] : undefined,
           env: { [LEXICON_ACTOR_ENV]: actor },
         };
+        // Values handed to this job from credentials/grants, scrubbed
+        // from any stored failure tail (the launch adapter scrubs its
+        // own capture too; this layer covers custom adapters).
+        failureSecrets = [
+          grantRef,
+          this.#deck?.runToken,
+          ...Object.values(this.#grantReferences ?? {}),
+          ...Object.entries(spec.env ?? {})
+            .filter(([key]) => /(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|GRANT|CREDENTIAL)/i.test(key))
+            .map(([, value]) => value),
+        ];
         // Validate the launch plan before any spawn/reservation. With a
         // unit launcher, reservation + execution happen together inside
         // the adapter run (see spawnViaLauncher below): the contained
@@ -695,9 +710,16 @@ export class LocalWorker {
       // Sequenced transcript lines, in append order, for the outbox
       // transcript artifact (the same texts appended as log events).
       const transcriptLines = [];
+      // Parsed event texts per stream, kept only as a fallback tail for
+      // adapters that report no raw stdout/stderr capture of their own.
+      const eventStdout = [];
+      const eventStderr = [];
       const queueEvent = (event) => {
         seen += 1;
         if (!sessionId && event?.sessionId) sessionId = event.sessionId;
+        if (typeof event?.text === "string" && event.text) {
+          (event.kind === "error" ? eventStderr : eventStdout).push(event.text);
+        }
         const text = JSON.stringify(event);
         transcriptLines.push(text);
         try { onEvent?.(event); } catch { /* observer errors never fail the run */ }
@@ -787,6 +809,13 @@ export class LocalWorker {
               ?? (typeof res?.stdout === "string" && res.stdout ? [res.stdout] : undefined);
           return {
             exitCode: Number.isInteger(res?.exitCode) ? res.exitCode : 1,
+            ...((typeof res?.signal === "string" && res.signal)
+              ? { signal: res.signal }
+              : typeof res?.closeSignal === "string" && res.closeSignal
+                ? { signal: res.closeSignal }
+                : {}),
+            ...(typeof res?.stdoutTail === "string" ? { stdoutTail: res.stdoutTail } : {}),
+            ...(typeof res?.stderrTail === "string" ? { stderrTail: res.stderrTail } : {}),
             ...(lines !== undefined ? { lines } : {}),
             ...(controller.signal.aborted ? { aborted: true } : {}),
           };
@@ -826,6 +855,42 @@ export class LocalWorker {
       const aborted = controller.signal.aborted || Boolean(runResult?.aborted);
       outcome.aborted = aborted;
       if (!sessionId && runResult?.sessionId) sessionId = runResult.sessionId;
+      // Structured failure for a failed adapter run: exit code/signal
+      // plus the capped, scrubbed raw tails (falling back to the parsed
+      // event texts for adapters that report no raw capture). Built
+      // after `exitCode` is classified below via this closure.
+      const buildAdapterFailure = () => {
+        const pickString = (...values) => {
+          for (const value of values) if (typeof value === "string" && value) return value;
+          return "";
+        };
+        const fromResult = runResult?.failure && typeof runResult.failure === "object"
+          ? runResult.failure
+          : null;
+        const failureSignal = pickString(
+          runResult?.signal,
+          fromResult?.signal,
+          runError?.signal,
+        ) || null;
+        return buildFailure({
+          exitCode,
+          signal: failureSignal,
+          stderrTail: pickString(
+            runResult?.stderrTail,
+            fromResult?.stderrTail,
+            runResult?.stderr,
+            runError?.stderrTail,
+            runError?.stderr,
+          ) || eventStderr.join("\n"),
+          stdoutTail: pickString(
+            runResult?.stdoutTail,
+            fromResult?.stdoutTail,
+            runResult?.stdout,
+            runError?.stdoutTail,
+            runError?.stdout,
+          ) || eventStdout.join("\n"),
+        }, failureSecrets);
+      };
       if (aborted) {
         status = "canceled";
         reason = "canceled";
@@ -834,6 +899,7 @@ export class LocalWorker {
         status = "failed";
         reason = (runError?.message ?? String(runError)).slice(0, 500);
         exitCode = Number.isInteger(runResult?.exitCode) ? runResult.exitCode : 1;
+        adapterFailure = buildAdapterFailure();
       } else if (runResult?.exitCode === 0) {
         status = "completed";
         reason = null;
@@ -841,7 +907,14 @@ export class LocalWorker {
       } else {
         status = "failed";
         exitCode = Number.isInteger(runResult?.exitCode) ? runResult.exitCode : 1;
-        reason = `adapter exited ${exitCode}`;
+        adapterFailure = buildAdapterFailure();
+        const lastStderrLine = adapterFailure.stderrTail
+          .split("\n")
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0 && line !== "[redacted]")
+          .at(-1);
+        const signalNote = adapterFailure.signal ? ` (signal ${adapterFailure.signal})` : "";
+        reason = `adapter exited ${exitCode}${signalNote}${lastStderrLine ? `: ${lastStderrLine}` : ""}`.slice(0, 500);
       }
 
       if (this.#outbox) {
@@ -967,6 +1040,7 @@ export class LocalWorker {
     outcome.intendedStatus = status;
     outcome.reason = reason;
     outcome.exitCode = exitCode;
+    outcome.failure = adapterFailure;
 
     // Cleanup, always before completion: stop/release the containment
     // unit, then remove the grant file and the per-run scratch directory.
@@ -1061,7 +1135,11 @@ export class LocalWorker {
     // and the committed terminal status is read back, never duplicated.
     outcome.completedAfterCleanup = true;
     try {
-      const record = await this.#pull.complete({ ...fence, status, reason, exitCode, artifactRefs: outcome.artifactRefs });
+      const record = await this.#pull.complete({
+        ...fence, status, reason, exitCode,
+        ...(outcome.failure ? { failure: outcome.failure } : {}),
+        artifactRefs: outcome.artifactRefs,
+      });
       outcome.status = record?.status ?? status;
       if (this.#outbox && outcome.status === "completed") {
         // The dispatcher's pre-terminal hook published the staged

@@ -180,6 +180,7 @@ import {
   fleetIncidentKey,
   parseFleetCursor,
 } from "./fleet.js";
+import { normalizeFailure } from "./failure.js";
 
 /** Pull-node heartbeat cadence in milliseconds (15s). */
 export const HEARTBEAT_INTERVAL_MS = 15_000;
@@ -289,6 +290,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   fencing_token INTEGER NOT NULL,
   next_seq INTEGER NOT NULL DEFAULT 1,
   wake_target_json TEXT,
+  failure_json TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   UNIQUE (owner_id, idempotency_key)
@@ -673,6 +675,12 @@ export class JobDispatcher {
     if (!columns.has("slot_reserved")) {
       this.#db.exec("ALTER TABLE jobs ADD COLUMN slot_reserved INTEGER NOT NULL DEFAULT 0");
     }
+    // Failed adapter runs persist their structured failure (exit code /
+    // signal plus capped, scrubbed stdout/stderr tails) so a later
+    // status read can explain the failure. Legacy rows keep null.
+    if (!columns.has("failure_json")) {
+      this.#db.exec("ALTER TABLE jobs ADD COLUMN failure_json TEXT");
+    }
   }
 
   // Databases created before durable callbacks lack `wake_target_json` and
@@ -965,8 +973,22 @@ export class JobDispatcher {
     return row;
   }
 
+  // The structured adapter failure persisted for a failed job (exit
+  // code/signal plus capped, scrubbed tails), or null when the job has
+  // none — successful jobs carry no failure field anywhere.
+  #failureOf(row) {
+    if (!row?.failure_json) return null;
+    try {
+      const failure = JSON.parse(row.failure_json);
+      return failure && typeof failure === "object" ? failure : null;
+    } catch {
+      return null;
+    }
+  }
+
   #record(row, extra = {}) {
     const lastSeq = row.next_seq - 1;
+    const failure = this.#failureOf(row);
     return {
       id: row.job_id,
       jobId: row.job_id,
@@ -989,6 +1011,7 @@ export class JobDispatcher {
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       job: JSON.parse(row.job_json),
+      ...(failure ? { failure } : {}),
       ...extra,
     };
   }
@@ -1084,6 +1107,7 @@ export class JobDispatcher {
   }
 
   #statusSnapshot(row) {
+    const failure = this.#failureOf(row);
     return {
       contractVersion: CONTRACT_VERSION,
       jobId: row.job_id,
@@ -1092,6 +1116,7 @@ export class JobDispatcher {
       reason: row.status === "queued" ? (row.status_reason ?? QUEUED_REASON) : (row.status_reason ?? null),
       seq: Math.max(1, row.next_seq - 1),
       ts: row.updated_at,
+      ...(failure ? { failure } : {}),
     };
   }
 
@@ -1119,7 +1144,11 @@ export class JobDispatcher {
     let event;
     if (fields.kind === "log") event = createLogEvent({ ...base, stream: fields.stream, text: fields.text });
     else if (fields.kind === "artifact") event = createArtifactEvent({ ...base, artifactRef: fields.artifactRef, mediaType: fields.mediaType, sizeBytes: fields.sizeBytes });
-    else if (fields.kind === "terminal") event = createTerminalEvent({ ...base, status: fields.status, reason: fields.reason ?? null, exitCode: fields.exitCode });
+    else if (fields.kind === "terminal") {
+      const terminalFields = { ...base, status: fields.status, reason: fields.reason ?? null, exitCode: fields.exitCode };
+      if (fields.failure) terminalFields.failure = fields.failure;
+      event = createTerminalEvent(terminalFields);
+    }
     else event = createStatusEvent({ ...base, status: fields.status, reason: fields.reason });
     this.#db.prepare(
       "INSERT INTO events (job_id, seq, event_id, kind, ts, event_json) VALUES (?, ?, ?, ?, ?, ?)",
@@ -1134,13 +1163,13 @@ export class JobDispatcher {
       `UPDATE jobs SET owner_id = ?, job_json = ?, status = ?, status_reason = ?, original_node_id = ?,
          current_node_id = ?, attempt_id = ?, lease_id = ?,
          lease_acquired_at = ?, lease_expires_at = ?, slot_reserved = ?,
-         fencing_token = ?, next_seq = ?, wake_target_json = ?, updated_at = ? WHERE job_id = ?`,
+         fencing_token = ?, next_seq = ?, wake_target_json = ?, failure_json = ?, updated_at = ? WHERE job_id = ?`,
     ).run(
       row.owner_id, row.job_json,
       row.status, row.status_reason ?? null, row.original_node_id ?? null,
       row.current_node_id ?? null, row.attempt_id ?? null, row.lease_id ?? null,
       row.lease_acquired_at ?? null, row.lease_expires_at ?? null, row.slot_reserved === 1 ? 1 : 0,
-      row.fencing_token, row.next_seq, row.wake_target_json ?? null, row.updated_at, row.job_id,
+      row.fencing_token, row.next_seq, row.wake_target_json ?? null, row.failure_json ?? null, row.updated_at, row.job_id,
     );
   }
 
@@ -1154,14 +1183,30 @@ export class JobDispatcher {
   // descriptors land in the same transaction, so a crash after the
   // filesystem rename but before activation is recoverable from the
   // persisted descriptors alone.
-  #commitTerminal(row, { status, reason = null, exitCode, callbackStatus = "pending", descriptors = null } = {}) {
+  #commitTerminal(row, { status, reason = null, exitCode, failure = null, callbackStatus = "pending", descriptors = null } = {}) {
+    // Defense in depth: the worker already scrubbed and capped the
+    // tails, but a completion arriving over the wire is re-normalized
+    // here (pattern scrub + cap) before anything is persisted, and a
+    // failure is only ever stored on a failed terminal record.
+    let storedFailure = null;
+    if (status === "failed" && failure) {
+      storedFailure = normalizeFailure(failure);
+      if (storedFailure && storedFailure.exitCode === null && Number.isInteger(exitCode)) {
+        storedFailure = { ...storedFailure, exitCode };
+      }
+      if (storedFailure && storedFailure.exitCode === 0 && storedFailure.signal === null) {
+        storedFailure = null;
+      }
+    }
     const event = this.#insertEvent(row, {
       kind: "terminal", status, reason, exitCode,
+      ...(storedFailure ? { failure: storedFailure } : {}),
       attemptId: row.attempt_id, nodeId: row.current_node_id ?? UNASSIGNED_NODE,
       fencingToken: row.fencing_token,
     });
     row.status = status;
     row.status_reason = reason ?? null;
+    row.failure_json = storedFailure ? JSON.stringify(storedFailure) : null;
     this.#persistJob(row);
     this.#insertOutboxRow(row, { seq: event.seq, status }, this.#now(), callbackStatus);
     if (descriptors !== null) {
@@ -2675,7 +2720,7 @@ export class JobDispatcher {
    * only when the presenter still holds the current fence. After a cancel
    * (or a first completion) a late write fails instead of overwriting.
    */
-  async complete({ jobId, nodeId, credential, peerId, attemptId, fencingToken, status, reason, exitCode, artifactRefs = [] } = {}) {
+  async complete({ jobId, nodeId, credential, peerId, attemptId, fencingToken, status, reason, exitCode, failure = null, artifactRefs = [] } = {}) {
     if (!TERMINAL.has(status)) fail("validation", `completion status must be terminal, got ${status}`);
     if (status === "failed" && !(typeof reason === "string" && reason.length > 0)) {
       fail("validation", "reason is required for a failed completion");
@@ -2730,7 +2775,7 @@ export class JobDispatcher {
       try {
         hookResult = await this.#preTerminalHook({
           jobId, nodeId, attemptId, fencingToken, status,
-          reason: reason ?? null, exitCode, artifactRefs: [...artifactRefs],
+          reason: reason ?? null, exitCode, failure, artifactRefs: [...artifactRefs],
           ownerId: preRow.owner_id,
           leaseId: preRow.lease_id,
           leaseAcquiredAt: preRow.lease_acquired_at,
@@ -2772,7 +2817,7 @@ export class JobDispatcher {
             `refusing to commit under the new owner with a bundle prepared for the stale owner — retry under the current owner`);
         }
         event = this.#commitTerminal(row, {
-          status, reason: reason ?? null, exitCode,
+          status, reason: reason ?? null, exitCode, failure,
           callbackStatus: gated ? "held" : "pending",
           descriptors: gated ? deferred.map((entry) => entry.descriptor) : null,
         });
