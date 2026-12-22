@@ -1,3 +1,9 @@
+## v0.3.0
+
+Production transport: dispatcher --bind and node --name daemons, HTTP client transport and leader grant registry
+
+- Add production transport: dispatcher --bind and node --name daemons (#25)
+
 ## v0.2.0
 
 Let one Runner leader grant cover its own and approved worker decks, centralize quota probes by provider account and default placement to healthy eligible nodes.
