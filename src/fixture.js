@@ -105,6 +105,7 @@ function snapshotFromEvent(event, previous) {
       reason: event.payload.reason ?? null,
       seq: event.seq,
       ts: event.ts,
+      ...(event.payload.failure ? { failure: event.payload.failure } : {}),
     };
   }
   return {
@@ -668,6 +669,7 @@ export class FixtureTransport {
             status: completion.status,
             reason: completion.reason ?? null,
             exitCode: completion.exitCode ?? null,
+            ...(completion.failure ? { failure: completion.failure } : {}),
           },
         };
         this.#appendTerminal(record, event);

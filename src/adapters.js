@@ -15,6 +15,7 @@ import { spawn, execFile } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { JOB_MODES } from "./protocol.js";
+import { buildFailure, capFailureTail, sanitizeFailureTail } from "./failure.js";
 
 export class AdapterRegistry {
   #adapters = new Map();
@@ -924,6 +925,24 @@ export function createEventParser(runtime, { redactValues = [] } = {}) {
 
 // -- running a plan ------------------------------------------------------------
 
+/**
+ * Rolling raw-output tail: keeps only the capped suffix (see
+ * failure.js) so a long-running child cannot grow memory without bound
+ * while its most recent output stays available for a failure record.
+ */
+class TailCapture {
+  #text = "";
+
+  push(chunk) {
+    if (chunk === null || chunk === undefined) return;
+    this.#text = capFailureTail(this.#text + String(chunk));
+  }
+
+  toString() {
+    return this.#text;
+  }
+}
+
 function collectStringValues(value, out = []) {
   if (typeof value === "string") {
     if (value) out.push(value);
@@ -1351,21 +1370,31 @@ function defaultSpawn(plan, { parser, emit, signal, abortGraceMs }) {
           if (signal.aborted) onAbort();
           else signal.addEventListener?.("abort", onAbort, { once: true });
         }
-        child.stdout.on("data", (chunk) => parser.push(chunk).forEach(emit));
-        child.stderr.on("data", (chunk) => parser.push(chunk, { stream: "stderr" }).forEach(emit));
+        const stdoutCapture = new TailCapture();
+        const stderrCapture = new TailCapture();
+        child.stdout.on("data", (chunk) => { stdoutCapture.push(chunk); parser.push(chunk).forEach(emit); });
+        child.stderr.on("data", (chunk) => { stderrCapture.push(chunk); parser.push(chunk, { stream: "stderr" }).forEach(emit); });
         child.on("error", (error) => {
           signal?.removeEventListener?.("abort", onAbort);
           if (killTimer !== null) clearTimeout(killTimer);
           flushParser();
-          rejectPromise(redactError(error, redactValues));
+          const clean = redactError(error, redactValues);
+          clean.stdoutTail = sanitizeFailureTail(stdoutCapture.toString(), redactValues);
+          clean.stderrTail = sanitizeFailureTail(stderrCapture.toString(), redactValues);
+          rejectPromise(clean);
         });
-        child.on("close", (code) => {
+        child.on("close", (code, closeSignal) => {
           signal?.removeEventListener?.("abort", onAbort);
           if (killTimer !== null) clearTimeout(killTimer);
           // Flush buffered lines before settling so a caller awaiting the
           // run observes every event the child produced.
           flushParser();
-          resolvePromise({ exitCode: signal?.aborted ? 130 : (code ?? 1) });
+          resolvePromise({
+            exitCode: signal?.aborted ? 130 : (code ?? 1),
+            ...(closeSignal ? { signal: closeSignal } : {}),
+            stdoutTail: stdoutCapture.toString(),
+            stderrTail: stderrCapture.toString(),
+          });
         });
   });
 }
@@ -1378,17 +1407,33 @@ async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv, signal, abo
   // Building the plan first is the fail-before-spawn gate: an unsupported
   // combination throws here and the spawner is never invoked.
   const plan = buildLaunchPlan({ ...spec, runtime }, { parentEnv });
-  const redactValues = [
+  // Credential values the child was given (provider auth env, the grant
+  // reference and any Deck run token): they must never survive into
+  // parsed events or into the stored failure tail.
+  const credentialValues = [
     ...deniedParentValues(runtime, parentEnv),
     ...(isNonEmptyString(spec.deck?.runToken) ? [spec.deck.runToken] : []),
+    ...(isNonEmptyString(spec.grantRef) ? [spec.grantRef] : []),
+    ...RUNTIME_INFO[runtime].authEnv
+      .map((key) => plan.env?.[key])
+      .filter(isNonEmptyString),
+    ...(isNonEmptyString(plan.env?.AGENT_RUN_GRANT_REF) ? [plan.env.AGENT_RUN_GRANT_REF] : []),
+    ...(isNonEmptyString(plan.env?.AGENT_DECK_RUN_TOKEN) ? [plan.env.AGENT_DECK_RUN_TOKEN] : []),
   ];
+  const redactValues = credentialValues;
+  const tailSecretValues = [...credentialValues, ...secretEnvValues(spec.env)];
   const parser = createEventParser(runtime, { redactValues });
   const events = [];
   const emit = (event) => {
     events.push(event);
     onEvent?.(event);
   };
-  const feed = (chunk, options) => parser.push(chunk, options).forEach(emit);
+  const stdoutCapture = new TailCapture();
+  const stderrCapture = new TailCapture();
+  const feed = (chunk, options) => {
+    (options?.stream === "stderr" ? stderrCapture : stdoutCapture).push(chunk);
+    return parser.push(chunk, options).forEach(emit);
+  };
 
   const spawnImpl = spawnFn ?? ((p, helpers) => defaultSpawn(p, helpers));
   const helpers = { parser, emit, push: feed, flush: () => parser.flush().forEach(emit), signal, abortGraceMs };
@@ -1481,6 +1526,7 @@ async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv, signal, abo
   const produced = await withWorkspaceLock(workspaceLockKey(plan), runSpawn);
 
   let exitCode = 0;
+  let exitSignal = null;
   const consume = async (value) => {
     if (value === undefined || value === null) return;
     if (typeof value === "string" || Buffer.isBuffer(value)) {
@@ -1500,6 +1546,14 @@ async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv, signal, abo
     }
     if (typeof value === "object") {
       if (Number.isInteger(value.exitCode)) exitCode = value.exitCode;
+      if (typeof value.signal === "string" && value.signal) exitSignal = value.signal;
+      // Raw tails reported by the spawner (the real spawner always
+      // reports them) join the capture; a buffered `stderr` string is
+      // captured for the failure record without feeding the parser a
+      // second time (the launcher path already streamed it as events).
+      if (typeof value.stdoutTail === "string") stdoutCapture.push(value.stdoutTail);
+      if (typeof value.stderrTail === "string") stderrCapture.push(value.stderrTail);
+      if (typeof value.stderr === "string" && value.stderr) stderrCapture.push(value.stderr);
       if (value.lines !== undefined) await consume(value.lines);
       else if (value.stdout !== undefined) await consume(value.stdout);
     }
@@ -1508,13 +1562,29 @@ async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv, signal, abo
   parser.flush().forEach(emit);
 
   const sessionEvent = events.find((event) => event.sessionId);
-  return {
+  const result = {
     plan,
     events,
     exitCode,
     aborted: Boolean(signal?.aborted),
     ...(sessionEvent ? { sessionId: sessionEvent.sessionId } : {}),
   };
+  if (exitCode !== 0 || exitSignal !== null) {
+    // Failed run: attach the structured failure (exit code/signal plus
+    // the scrubbed, capped raw tails) so the worker can persist it on
+    // the job record instead of reporting only "adapter exited N".
+    const failure = buildFailure({
+      exitCode,
+      signal: exitSignal,
+      stderrTail: stderrCapture.toString(),
+      stdoutTail: stdoutCapture.toString(),
+    }, tailSecretValues);
+    result.signal = exitSignal;
+    result.stdoutTail = failure.stdoutTail;
+    result.stderrTail = failure.stderrTail;
+    result.failure = failure;
+  }
+  return result;
 }
 
 function specFromMessage(message) {

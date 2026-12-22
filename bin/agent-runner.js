@@ -722,6 +722,7 @@ async function main() {
           runId: terminal.runId,
           status: terminal.status,
           reason: terminal.reason,
+          ...(terminal.failure ? { failure: terminal.failure } : {}),
           seq: terminal.seq,
           cursor: terminal.cursor,
         });

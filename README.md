@@ -20,6 +20,7 @@ requires SQLite).
 | `@not-so-fat/agent-runner/fixture` | Deterministic in-memory v1 fixture transport built from the golden vectors. |
 | `@not-so-fat/agent-runner/mcp` | Leader MCP tools (including Dealer stream/completion) over a typed submit client. |
 | `@not-so-fat/agent-runner/jobs` | Durable SQLite job queue / loopback dispatcher: authenticated submit/status/list/wait/cancel/resume/transfer, idempotent by owner/key, fenced claim/terminal hooks, transactional callback outbox. |
+| `@not-so-fat/agent-runner/failure` | Structured adapter-failure capture: capped (last 64 KiB / last 200 lines per stream) and secret-scrubbed stdout/stderr tails with exit code/signal, stored on failed job records and exposed through status snapshots and terminal events. |
 | `@not-so-fat/agent-runner/callback` | Terminal-callback hook invocation: opaque wake target + run id argv, exit-0 acknowledgement, exponential backoff. |
 | `@not-so-fat/agent-runner/leases` | Pull-node client: single-use enrol, identity-bound credential, outbound claim, 15s heartbeat snapshot, 60s fenced lease. |
 | `@not-so-fat/agent-runner/linux-budget` | Per-job and aggregate Linux worker budgets: reservation ledger, systemd slice/unit properties, fail-closed transient-unit launcher over an injected runner. |
@@ -606,6 +607,21 @@ finishes. CLI wiring: `agent-runner node run-one --fixture` runs one
 claim through cleanup against the fixture fake CLI, and
 `agent-runner dispatcher enrol|claim|heartbeat|drain|undrain|status
 --db <file>` operates a persistent dispatcher file.
+
+When an adapter process exits non-zero (or is killed by a signal), the
+run keeps a capped tail of its raw stdout and stderr — the last 64 KiB /
+last 200 lines of each stream, whichever is smaller — scrubbed of the
+credential values the job was given (provider auth env, grant reference,
+Deck run token, secret-shaped env values) and of common token shapes
+(`sk-…`, `ghp_…`, `xox?-…`, values after `Authorization:`/`Bearer`/
+`token=`/`key=`), with secrets replaced by `[redacted]`. The result is
+stored on the job record as structured `failure: { exitCode, signal,
+stderrTail, stdoutTail }`, recorded on the terminal event, and exposed
+through the status snapshot (dispatcher `status`, the typed client's
+`status()`/`list()`, and therefore `agent-runner status` output); the
+failure reason also appends the last meaningful stderr line after
+`adapter exited <code>`. Successful jobs carry no failure field and are
+otherwise unchanged.
 
 Focused evidence: `node --test test/node.test.mjs` (three deterministic
 cases on doubles and virtual time) — fake CLI receives the Deck skill

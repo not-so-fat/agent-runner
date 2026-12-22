@@ -107,6 +107,16 @@ export {
   createLaunchAdapter,
 } from "./adapters.js";
 export {
+  FAILURE_TAIL_MAX_BYTES,
+  FAILURE_TAIL_MAX_LINES,
+  FAILURE_REDACTION,
+  capFailureTail,
+  scrubFailureSecrets,
+  sanitizeFailureTail,
+  normalizeFailure,
+  buildFailure,
+} from "./failure.js";
+export {
   Client,
   createClient,
   SubmitClient,

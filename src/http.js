@@ -115,6 +115,7 @@ function snapshotOf(record) {
     seq: Math.max(1, record.seq ?? 1),
     ts: record.updatedAt ?? Date.now(),
     wakeTarget: record.wakeTarget,
+    ...(record.failure ? { failure: record.failure } : {}),
   };
 }
 

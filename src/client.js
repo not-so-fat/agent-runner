@@ -273,6 +273,8 @@ function terminalResultOf(event) {
     runId: event.jobId,
     status: event.payload.status,
     reason: event.payload.reason ?? null,
+    ...(event.payload.failure ? { failure: event.payload.failure } : {}),
+    ...(Number.isInteger(event.payload.exitCode) ? { exitCode: event.payload.exitCode } : {}),
     seq: event.seq,
     cursor: cursorFor(event.jobId, event.seq),
     event,
@@ -395,6 +397,7 @@ export class SubmitClient {
       cursor: cursorFor(snapshot.jobId, snapshot.seq),
     };
     if (snapshot.wakeTarget !== undefined) result.wakeTarget = snapshot.wakeTarget;
+    if (snapshot.failure) result.failure = snapshot.failure;
     return result;
   }
 
