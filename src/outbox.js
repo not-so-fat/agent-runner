@@ -282,6 +282,8 @@ export class FencedOutbox {
 
   get root() { return this.#root; }
   get briefsRoot() { return this.#briefsRoot; }
+  /** Per-artifact size cap in bytes (untrusted input bound). */
+  get maxBytes() { return this.#maxBytes; }
 
   #stagingDir(jobId) {
     return join(this.#root, "staging", jobId);

@@ -385,6 +385,38 @@ export function validateJob(job) {
     errors.push("resumeAffinity must be present and be a non-empty string or null");
   }
   checkStringArray(job.outbox, "outbox", errors);
+  // Optional portable outbox return (src/outbox.js, wired through the
+  // production node path in src/service.js). Absent = ordinary job: the
+  // legacy completion path is unchanged. When present it declares, on
+  // the job itself, (a) `destination`: the logical VPS destination name
+  // the result must be delivered to — resolved to a filesystem path
+  // only on the VPS, never supplied as a raw path by the node — and
+  // (b) `resultFileName`: the exact result-file name (a safe relative
+  // path, no absolute prefix and no `..` segment) the worker reads
+  // under its workspace root. Both are validated here so a traversal
+  // declaration is rejected at submit, before any claim or write.
+  if (job.outboxReturn !== undefined) {
+    if (!isObject(job.outboxReturn)) {
+      errors.push("outboxReturn must be an object when present");
+    } else {
+      const { destination, resultFileName } = job.outboxReturn;
+      if (
+        destination !== undefined &&
+        (!isNonEmptyString(destination) || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(destination) || destination.includes(".."))
+      ) {
+        errors.push("outboxReturn.destination must be a single safe destination name when present");
+      }
+      if (resultFileName !== undefined) {
+        const badName = !isNonEmptyString(resultFileName)
+          || resultFileName.startsWith("/")
+          || resultFileName.includes("\0")
+          || resultFileName.split("/").some((segment) => segment === "" || segment === "." || segment === "..");
+        if (badName) {
+          errors.push("outboxReturn.resultFileName must be a safe relative path (no absolute prefix, no empty/dot/dot-dot segments) when present");
+        }
+      }
+    }
+  }
   if (!isObject(job.callback) || !isNonEmptyString(job.callback.ref)) {
     errors.push("callback must be an opaque object with a non-empty ref");
   }

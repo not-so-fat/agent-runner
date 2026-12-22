@@ -557,6 +557,12 @@ export class LocalWorker {
     let workspaceRoot = null;
     let authorized = false;
     let prepared = null;
+    // The outbox active for THIS job: a plain (local-filesystem)
+    // outbox applies to every job as before; a portable/remote
+    // outbox (one exposing `appliesToJob`, see src/service.js)
+    // applies only to jobs declaring `outboxReturn`, leaving
+    // ordinary jobs on the legacy completion path.
+    let activeOutbox = null;
     const earlyEvents = [];
 
     // Scratch creation and workspace authorization sit INSIDE the
@@ -990,7 +996,10 @@ export class LocalWorker {
         reason = `adapter exited ${exitCode}${signalNote}${lastStderrLine ? `: ${lastStderrLine}` : ""}`.slice(0, 500);
       }
 
-      if (this.#outbox) {
+      activeOutbox = this.#outbox && typeof this.#outbox.appliesToJob === "function"
+        ? (this.#outbox.appliesToJob(job) ? this.#outbox : null)
+        : this.#outbox;
+      if (activeOutbox) {
         // Fenced outbox return path: stage the transcript (always, so a
         // failed/lost run's partials stay inspectable) and the result
         // (the exact submitted path, bytes verbatim) under the claim
@@ -1009,9 +1018,41 @@ export class LocalWorker {
           leaseId: claim?.leaseId ?? claim?.lease?.leaseId ?? null,
           leaseExpiresAt: claim?.leaseExpiresAt ?? claim?.lease?.expiresAt ?? null,
         };
-        const stageOne = async (kind, sourcePath, mediaType) => {
-          const staged = this.#outbox.stage({
-            jobId, leaderId, fence: outFence, kind, sourcePath, mediaType,
+        // Exact result path for this job: the declared
+        // `outboxReturn.resultFileName` when present (validated as a
+        // safe relative path; submit-time validation rejects
+        // traversal declarations, and this re-check fails closed for
+        // jobs that reached a worker by any other route), else the
+        // worker's configured name. The canonical result path must
+        // stay inside the canonical workspace root — an intermediate
+        // symlink escaping it is refused before any byte is read,
+        // the outbox refuses a final-component symlink, and the
+        // remote client binds its opened descriptor to this same
+        // authorized root (stageOne) so a swap after this check
+        // cannot redirect the read.
+        const declaredResultName = job?.outboxReturn?.resultFileName;
+        const resultFileName = declaredResultName ?? this.#resultFileName;
+        const resultNameUnsafe = typeof resultFileName !== "string"
+          || resultFileName.length === 0
+          || resultFileName.startsWith("/")
+          || resultFileName.includes("\0")
+          || resultFileName.split("/").some((segment) => segment === "" || segment === "." || segment === "..");
+        const stageOne = async (kind, sourcePath, mediaType, extra = {}) => {
+          // Bind the read to the root authorized for this artifact:
+          // the canonical workspace root for the result, the per-run
+          // scratch dir for the transcript. A portable/remote outbox
+          // uses it to pin the opened descriptor's location beneath
+          // that root, so an intermediate-directory symlink swapped in
+          // after the canonical check above cannot redirect the read
+          // outside it (a local FencedOutbox ignores the field and
+          // applies its own canonical/fd binding). An unresolvable
+          // root fails closed before any byte is read.
+          const authorizedRoot = canonicalPath(kind === RESULT_KIND ? workspaceRoot : runDir);
+          if (authorizedRoot === null) {
+            throw new WorkerError("unsafe_path", `authorized root for ${kind} staging does not resolve`);
+          }
+          const staged = await activeOutbox.stage({
+            jobId, leaderId, fence: outFence, kind, sourcePath, mediaType, authorizedRoot, ...extra,
           });
           outcome.stagedArtifactRefs.push(staged.stagedRef);
           try {
@@ -1026,6 +1067,21 @@ export class LocalWorker {
           }
           return staged;
         };
+        const resolveResultPath = () => {
+          if (resultNameUnsafe) {
+            throw new WorkerError("unsafe_path", `declared resultFileName ${JSON.stringify(resultFileName)} is not a safe relative path`);
+          }
+          const candidate = join(workspaceRoot, resultFileName);
+          const canonicalWorkspace = canonicalPath(workspaceRoot);
+          const canonicalResult = canonicalPath(candidate);
+          if (
+            canonicalWorkspace === null || canonicalResult === null
+            || !(canonicalResult === canonicalWorkspace || canonicalResult.startsWith(canonicalWorkspace + sep))
+          ) {
+            throw new WorkerError("unsafe_path", `declared result path escapes the workspace root: ${resultFileName}`);
+          }
+          return candidate;
+        };
         const intendedCompleted = status === "completed";
         let transcriptStaged = false;
         let stagingError = null;
@@ -1038,11 +1094,17 @@ export class LocalWorker {
           stagingError = error;
           outcome.appendErrors.push({ code: error?.code ?? "error", message: error?.message ?? String(error) });
         }
-        const resultPath = join(workspaceRoot, this.#resultFileName);
+        let resultPath = null;
+        try { resultPath = resolveResultPath(); } catch (error) { stagingError = error; }
+        const resultExtra = {
+          destination: job?.outboxReturn?.destination ?? undefined,
+          resultFileName,
+        };
         let stagedResult = false;
         if (intendedCompleted) {
           try {
-            await stageOne(RESULT_KIND, resultPath, "application/json");
+            if (!resultPath) throw stagingError;
+            await stageOne(RESULT_KIND, resultPath, "application/json", resultExtra);
             stagedResult = true;
           } catch (error) {
             stagingError = error;
@@ -1051,15 +1113,15 @@ export class LocalWorker {
           if (!stagedResult || !transcriptStaged) {
             status = "failed";
             reason = !stagedResult
-              ? `required result unavailable at ${this.#resultFileName}: ${stagingError?.message ?? "missing"}`.slice(0, 500)
+              ? `required result unavailable at ${resultFileName}: ${stagingError?.message ?? "missing"}`.slice(0, 500)
               : `required transcript unavailable: ${stagingError?.message ?? "missing"}`.slice(0, 500);
             exitCode = 1;
           }
-        } else if (existsSync(resultPath)) {
+        } else if (resultPath && existsSync(resultPath)) {
           // Partial result of a failed/canceled run: stage it for
           // inspection, never publish it as a success.
           try {
-            await stageOne(RESULT_KIND, resultPath, "application/json");
+            await stageOne(RESULT_KIND, resultPath, "application/json", resultExtra);
           } catch (error) {
             outcome.appendErrors.push({ code: error?.code ?? "error", message: error?.message ?? String(error) });
           }
@@ -1214,7 +1276,7 @@ export class LocalWorker {
         artifactRefs: outcome.artifactRefs,
       });
       outcome.status = record?.status ?? status;
-      if (this.#outbox && outcome.status === "completed") {
+      if (activeOutbox && outcome.status === "completed") {
         // The dispatcher's pre-terminal hook published the staged
         // bundle during complete() (deferred commit runs before
         // complete returns; on a deferred-commit failure complete()
@@ -1223,7 +1285,7 @@ export class LocalWorker {
         // Surface the published destination refs on the outcome; the
         // staged refs stay recorded separately.
         try {
-          const published = this.#outbox.inspect({ jobId });
+          const published = activeOutbox.inspect({ jobId });
           if (published?.status === "published") {
             outcome.outboxManifest = published;
             outcome.publishedDestination = published.destination;
