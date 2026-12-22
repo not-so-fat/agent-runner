@@ -18,7 +18,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -31,6 +31,7 @@ import { createLocalWorker } from "../src/node.js";
 import { createLaunchAdapter } from "../src/adapters.js";
 import { createSubmitClient } from "../src/client.js";
 import { createLinuxBudget, createLinuxUnitLauncher, unitNameForJobId } from "../src/linux-budget.js";
+import { startDispatcherService } from "../src/service.js";
 
 const NOW = 1_700_000_000_000;
 const OWNER = { ownerId: "owner-deck-1" };
@@ -56,10 +57,11 @@ function intervalCapture() {
   };
 }
 
-function harness() {
+function harness({ path } = {}) {
   let t = NOW;
   let n = 0;
   const dispatcher = createJobDispatcher({
+    ...(path ? { path } : {}),
     now: () => t,
     idGenerator: () => `id-${++n}`,
   });
@@ -144,7 +146,7 @@ function fakeLauncher(budget, order, spawnFn) {
   return launcher;
 }
 
-async function setupWorker({ dispatcher, intervals, adapter, budget, launcher, workspaces, scratchRoot }) {
+async function setupWorker({ dispatcher, intervals, adapter, budget, launcher, workspaces, scratchRoot, runToken }) {
   const token = await dispatcher.createEnrolmentToken({ nodeId: "node-vps-1" });
   const pull = createPullNode({
     dispatcher,
@@ -169,7 +171,7 @@ async function setupWorker({ dispatcher, intervals, adapter, budget, launcher, w
     launcher,
     workspaces,
     scratchRoot,
-    deck: { url: "https://deck.example.test" },
+    deck: { url: "https://deck.example.test", ...(runToken ? { runToken } : {}) },
     skillServers: [{ name: "agent-deck", command: "deck-mcp" }],
     grantReferences: { "grant-deck-edit-1": "grant-ref-deck-edit-1" },
     setIntervalFn: intervals.setIntervalFn,
@@ -916,7 +918,9 @@ test("failed adapter keeps a capped, redacted stdout/stderr tail in the job fail
     "}",
     'writeSync(2, `leaks provider ${process.env.ANTHROPIC_API_KEY ?? ""}\\n`);',
     'writeSync(2, `leaks grant ${process.env.AGENT_RUN_GRANT_REF ?? ""}\\n`);',
+    'writeSync(2, `leaks run-token ${process.env.AGENT_DECK_RUN_TOKEN ?? ""}\\n`);',
     'writeSync(2, "Authorization: Bearer abcdefghij0123456789\\n");',
+    'writeSync(2, "Authorization: Basic c2VjcmV0dmFsdWUxMjM0NTY=\\n");',
     'writeSync(2, "token=supersecretvalue123456\\n");',
     'writeSync(2, "ghp_abcdefghij0123456789\\n");',
     'writeSync(2, "stub-adapter: boom\\n");',
@@ -926,7 +930,14 @@ test("failed adapter keeps a capped, redacted stdout/stderr tail in the job fail
   ].join("\n"));
   chmodSync(stubBin, 0o755);
 
-  const { dispatcher: d } = harness();
+  // A file-backed dispatcher (shared with the HTTP service below so the
+  // real CLI binary can read this job back) and a leader owner, so the
+  // CLI's grant-registry authentication applies to the same owner. The
+  // run token is deliberately three characters: launch-spec validation
+  // accepts any non-empty token, so it must still be scrubbed.
+  const dbFile = join(root, "dispatcher.db");
+  const LEADER = { ownerId: "leader:personal" };
+  const { dispatcher: d } = harness({ path: dbFile });
   const intervals = intervalCapture();
   const launch = createLaunchAdapter("claude", {
     parentEnv: { ...PARENT_ENV, ANTHROPIC_API_KEY: SECRET },
@@ -938,9 +949,11 @@ test("failed adapter keeps a capped, redacted stdout/stderr tail in the job fail
   };
   try {
     const { worker } = await setupWorker({
-      dispatcher: d, intervals, adapter, workspaces: [root], scratchRoot,
+      dispatcher: d, intervals, adapter, workspaces: [root], scratchRoot, runToken: "z9q",
     });
-    await d.submit({ principal: OWNER, job: makeJob("job-fail-stub-1", "idem-fail-stub-1", workspace) });
+    const job = makeJob("job-fail-stub-1", "idem-fail-stub-1", workspace);
+    job.owner = { kind: "leader", id: "leader:personal" };
+    await d.submit({ principal: LEADER, job });
     const outcome = await worker.runNext();
 
     assert.equal(outcome.status, "failed");
@@ -955,6 +968,8 @@ test("failed adapter keeps a capped, redacted stdout/stderr tail in the job fail
     assert.ok(!failureJson.includes(SECRET), "provider secret from the child env is redacted");
     assert.ok(!failureJson.includes("grant-ref-deck-edit-1"), "grant reference is redacted");
     assert.ok(!failureJson.includes("abcdefghij0123456789"), "bearer value is redacted");
+    assert.ok(!failureJson.includes("c2VjcmV0dmFsdWUxMjM0NTY="), "basic authorization credential is redacted");
+    assert.ok(!failureJson.includes("z9q"), "three-character run token is redacted");
     assert.ok(!failureJson.includes("supersecretvalue123456"), "token= value is redacted");
     assert.ok(!failureJson.includes("ghp_abcdefghij0123456789"), "ghp_ token shape is redacted");
     assert.ok(failureJson.includes("[redacted]"), "secrets are replaced by [redacted]");
@@ -969,7 +984,7 @@ test("failed adapter keeps a capped, redacted stdout/stderr tail in the job fail
     assert.ok(!outcome.failure.stderrTail.includes("flood-0-"), "tail keeps only the last lines");
 
     // Status API: the durable job record and its snapshot carry the failure.
-    const status = await d.status({ principal: OWNER, jobId: "job-fail-stub-1" });
+    const status = await d.status({ principal: LEADER, jobId: "job-fail-stub-1" });
     assert.equal(status.status, "failed");
     assert.equal(status.snapshot.failure?.exitCode, 1);
     assert.equal(status.failure?.exitCode, 1);
@@ -980,7 +995,7 @@ test("failed adapter keeps a capped, redacted stdout/stderr tail in the job fail
     assert.ok(!statusJson.includes("grant-ref-deck-edit-1"), "status API never carries the grant reference");
 
     // The terminal event records the same structured failure.
-    const replay = await d.readEvents({ principal: OWNER, jobId: "job-fail-stub-1" });
+    const replay = await d.readEvents({ principal: LEADER, jobId: "job-fail-stub-1" });
     const terminal = replay.events.find((e) => e.kind === "terminal");
     assert.equal(terminal?.payload?.status, "failed");
     assert.equal(terminal?.payload?.exitCode, 1);
@@ -1007,6 +1022,57 @@ test("failed adapter keeps a capped, redacted stdout/stderr tail in the job fail
       assert.ok(!JSON.stringify(viaClient).includes(SECRET));
     } finally {
       client.close?.();
+    }
+
+    // CLI status output: the real `agent-runner status` binary, over the
+    // HTTP transport to a dispatcher service sharing this job's database
+    // file, prints the structured failure (exit code and stderr tail).
+    const service = await startDispatcherService({
+      bind: "127.0.0.1:0",
+      stateDir: join(root, "state"),
+      dbPath: dbFile,
+      log: () => {},
+    });
+    try {
+      const issued = service.grants.issue({ ownerId: "leader:personal", deckIds: [job.deckId] });
+      const cliEnv = {
+        ...process.env,
+        NODE_NO_WARNINGS: "1",
+        AGENT_RUNNER_DISPATCHER: `127.0.0.1:${service.address.port}`,
+        AGENT_RUNNER_OWNER_ID: "leader:personal",
+        AGENT_RUNNER_GRANT_ID: issued.grantId,
+        AGENT_RUNNER_GRANT_REFERENCE: issued.reference,
+      };
+      delete cliEnv.AGENT_RUNNER_TRANSPORT;
+      delete cliEnv.AGENT_RUNNER_LEADERS;
+      // Async spawn: the dispatcher service lives in this process, so a
+      // synchronous spawn would starve its event loop and deadlock.
+      const cli = await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [BIN, "status", "job-fail-stub-1"], {
+          env: cliEnv,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          reject(new Error(`timeout waiting for agent-runner status\n${stderr}`));
+        }, 20_000);
+        child.stdout.on("data", (d) => { stdout += d; });
+        child.stderr.on("data", (d) => { stderr += d; });
+        child.on("error", (error) => { clearTimeout(timer); reject(error); });
+        child.on("close", (status) => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+      });
+      assert.equal(cli.status, 0, cli.stderr);
+      const cliStatus = JSON.parse(cli.stdout.trim().split("\n").at(-1));
+      assert.equal(cliStatus.failure?.exitCode, 1, "CLI status carries the exit code");
+      assert.match(cliStatus.failure?.stderrTail ?? "", /stub-adapter: boom/, "CLI status carries the stderr tail");
+      assert.ok(!JSON.stringify(cliStatus.failure).includes("c2VjcmV0dmFsdWUxMjM0NTY="), "CLI status redacts the basic credential");
+      assert.ok(!JSON.stringify(cliStatus.failure).includes("z9q"), "CLI status redacts the short run token");
+      assert.ok(!cli.stdout.includes(SECRET), "CLI status never carries the provider secret");
+      assert.ok(cli.stdout.includes("[redacted]"), "CLI status carries the redaction marker");
+    } finally {
+      await service.close();
     }
   } finally {
     d.close();
