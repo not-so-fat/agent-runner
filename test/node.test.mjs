@@ -29,6 +29,7 @@ import { createJobDispatcher, JobError } from "../src/jobs.js";
 import { createPullNode } from "../src/leases.js";
 import { createLocalWorker } from "../src/node.js";
 import { createLaunchAdapter } from "../src/adapters.js";
+import { createSubmitClient } from "../src/client.js";
 import { createLinuxBudget, createLinuxUnitLauncher, unitNameForJobId } from "../src/linux-budget.js";
 
 const NOW = 1_700_000_000_000;
@@ -888,6 +889,123 @@ process.exit(1);
       } finally {
         verify.close();
       }
+    }
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("failed adapter keeps a capped, redacted stdout/stderr tail in the job failure status", async () => {
+  // Fixture: a stub adapter binary that floods stderr past the tail cap,
+  // echoes secret values from its (credential-bearing) environment, writes
+  // the known failure line, and exits 1. The job status must carry the
+  // structured failure with the boom line and exit code, the secrets
+  // replaced by [redacted], and at most the capped tail.
+  const root = tempRoot("adapter-failure");
+  const workspace = join(root, "ws");
+  const scratchRoot = join(root, "scratch");
+  mkdirSync(workspace, { recursive: true });
+  const SECRET = "test-provider-secret-value-0123456789";
+  const stubBin = join(root, "stub-adapter.mjs");
+  writeFileSync(stubBin, [
+    `#!${process.execPath}`,
+    "for (let i = 0; i < 300; i += 1) {",
+    '  process.stderr.write(`flood-${i}-${"x".repeat(280)}\\n`);',
+    "}",
+    'process.stderr.write("stub-adapter: boom\\n");',
+    'process.stderr.write(`leaks provider ${process.env.ANTHROPIC_API_KEY ?? ""}\\n`);',
+    'process.stderr.write(`leaks grant ${process.env.AGENT_RUN_GRANT_REF ?? ""}\\n`);',
+    'process.stderr.write("Authorization: Bearer abcdefghij0123456789\\n");',
+    'process.stderr.write("token=supersecretvalue123456\\n");',
+    'process.stderr.write("ghp_abcdefghij0123456789\\n");',
+    'process.stdout.write("stdout-before-failure\\n");',
+    "process.exit(1);",
+    "",
+  ].join("\n"));
+  chmodSync(stubBin, 0o755);
+
+  const { dispatcher: d } = harness();
+  const intervals = intervalCapture();
+  const launch = createLaunchAdapter("claude", {
+    parentEnv: { ...PARENT_ENV, ANTHROPIC_API_KEY: SECRET },
+  });
+  const adapter = {
+    runtime: "claude",
+    buildLaunch: (spec) => launch.buildLaunch({ ...spec, binary: stubBin }),
+    run: (spec, options) => launch.run({ ...spec, binary: stubBin }, options),
+  };
+  try {
+    const { worker } = await setupWorker({
+      dispatcher: d, intervals, adapter, workspaces: [root], scratchRoot,
+    });
+    await d.submit({ principal: OWNER, job: makeJob("job-fail-stub-1", "idem-fail-stub-1", workspace) });
+    const outcome = await worker.runNext();
+
+    assert.equal(outcome.status, "failed");
+    assert.equal(outcome.exitCode, 1);
+    assert.match(outcome.reason, /adapter exited 1/);
+    assert.match(outcome.reason, /stub-adapter: boom/, "readable reason carries the stderr line");
+    assert.equal(outcome.failure?.exitCode, 1);
+    assert.equal(outcome.failure?.signal ?? null, null);
+    assert.match(outcome.failure?.stderrTail ?? "", /stub-adapter: boom/);
+    assert.match(outcome.failure?.stdoutTail ?? "", /stdout-before-failure/);
+    const failureJson = JSON.stringify(outcome.failure);
+    assert.ok(!failureJson.includes(SECRET), "provider secret from the child env is redacted");
+    assert.ok(!failureJson.includes("grant-ref-deck-edit-1"), "grant reference is redacted");
+    assert.ok(!failureJson.includes("abcdefghij0123456789"), "bearer value is redacted");
+    assert.ok(!failureJson.includes("supersecretvalue123456"), "token= value is redacted");
+    assert.ok(!failureJson.includes("ghp_abcdefghij0123456789"), "ghp_ token shape is redacted");
+    assert.ok(failureJson.includes("[redacted]"), "secrets are replaced by [redacted]");
+    assert.ok(
+      Buffer.byteLength(outcome.failure.stderrTail, "utf8") <= 64 * 1024,
+      "stderr tail is capped at 64 KiB",
+    );
+    assert.ok(
+      outcome.failure.stderrTail.split("\n").length <= 200,
+      "stderr tail is capped at 200 lines",
+    );
+    assert.ok(!outcome.failure.stderrTail.includes("flood-0-"), "tail keeps only the last lines");
+
+    // Status API: the durable job record and its snapshot carry the failure.
+    const status = await d.status({ principal: OWNER, jobId: "job-fail-stub-1" });
+    assert.equal(status.status, "failed");
+    assert.equal(status.snapshot.failure?.exitCode, 1);
+    assert.equal(status.failure?.exitCode, 1);
+    const statusJson = JSON.stringify(status);
+    assert.ok(statusJson.includes("stub-adapter: boom"), "status API carries the stderr line");
+    assert.ok(statusJson.includes("[redacted]"), "status API carries the redaction marker");
+    assert.ok(!statusJson.includes(SECRET), "status API never carries the secret");
+    assert.ok(!statusJson.includes("grant-ref-deck-edit-1"), "status API never carries the grant reference");
+
+    // The terminal event records the same structured failure.
+    const replay = await d.readEvents({ principal: OWNER, jobId: "job-fail-stub-1" });
+    const terminal = replay.events.find((e) => e.kind === "terminal");
+    assert.equal(terminal?.payload?.status, "failed");
+    assert.equal(terminal?.payload?.exitCode, 1);
+    assert.equal(terminal?.payload?.failure?.exitCode, 1);
+    assert.match(terminal?.payload?.failure?.stderrTail ?? "", /stub-adapter: boom/);
+    assert.ok(!JSON.stringify(replay.events).includes(SECRET), "log events never carry the secret");
+
+    // The typed client behind `agent-runner status` passes the failure
+    // through its snapshot mapping unchanged.
+    const snapshot = status.snapshot;
+    let client;
+    client = createSubmitClient({
+      ownerId: "owner-deck-1",
+      grantId: "grant-deck-edit-1",
+      authReference: "test-ref-never-echoed",
+      send({ id }) {
+        client.client.handleMessage({ payload: { replyTo: id, status: snapshot } });
+      },
+    });
+    try {
+      const viaClient = await client.status("job-fail-stub-1");
+      assert.equal(viaClient.failure?.exitCode, 1);
+      assert.match(viaClient.failure?.stderrTail ?? "", /stub-adapter: boom/);
+      assert.ok(!JSON.stringify(viaClient).includes(SECRET));
+    } finally {
+      client.close?.();
     }
   } finally {
     d.close();
