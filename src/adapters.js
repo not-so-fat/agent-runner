@@ -15,7 +15,7 @@ import { spawn, execFile } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { JOB_MODES } from "./protocol.js";
-import { buildFailure, capFailureTail, sanitizeFailureTail } from "./failure.js";
+import { FAILURE_TAIL_MAX_BYTES, buildFailure, capFailureTail, sanitizeFailureTail, scrubFailureSecrets } from "./failure.js";
 
 export class AdapterRegistry {
   #adapters = new Map();
@@ -926,20 +926,68 @@ export function createEventParser(runtime, { redactValues = [] } = {}) {
 // -- running a plan ------------------------------------------------------------
 
 /**
- * Rolling raw-output tail: keeps only the capped suffix (see
- * failure.js) so a long-running child cannot grow memory without bound
+ * Rolling raw-output tail: keeps only a bounded suffix of the child's
+ * output so a long-running child cannot grow memory without bound
  * while its most recent output stays available for a failure record.
+ *
+ * The retained window is deliberately LARGER than the stored-tail cap
+ * (FAILURE_TAIL_MAX_BYTES) by an overlap of at least the longest known
+ * secret value (and at least 16 KiB for unknown credential shapes).
+ * The destructive final cap is applied only in `toString()`, after the
+ * whole retained window has been scrubbed — never to raw output. That
+ * ordering matters at the boundary: if raw output were capped to
+ * 64 KiB first, a cut landing inside a credential would leave only its
+ * suffix, which exact-value scrubbing can no longer recognize (and a
+ * generic token pattern need not match). With the overlap retained, a
+ * credential straddling the final cap boundary is still present in
+ * full in the retained window and is scrubbed before the cap cuts.
+ * Windows that were truncated also drop their partial first line, so
+ * a fragment at the retained-window start cannot survive either.
  */
 class TailCapture {
   #text = "";
+  #secrets = [];
+  #retainBytes = FAILURE_TAIL_MAX_BYTES;
+  #truncated = false;
+
+  constructor(secretValues = []) {
+    this.#secrets = [...new Set((secretValues ?? []).filter(isNonEmptyString))];
+    const maxSecretBytes = this.#secrets.reduce(
+      (max, value) => Math.max(max, Buffer.byteLength(value, "utf8")),
+      0,
+    );
+    this.#retainBytes =
+      FAILURE_TAIL_MAX_BYTES + Math.max(maxSecretBytes, 16 * 1024);
+  }
 
   push(chunk) {
     if (chunk === null || chunk === undefined) return;
-    this.#text = capFailureTail(this.#text + String(chunk));
+    this.#text += String(chunk);
+    const buf = Buffer.from(this.#text, "utf8");
+    if (buf.length > this.#retainBytes) {
+      this.#truncated = true;
+      let start = buf.length - this.#retainBytes;
+      // Advance past UTF-8 continuation bytes so trimming starts on a
+      // character boundary (a mid-character start would decode to
+      // U+FFFD), matching capFailureTail's boundary handling.
+      while (start < buf.length && (buf[start] & 0xc0) === 0x80) start += 1;
+      this.#text = buf.subarray(start).toString("utf8");
+    }
   }
 
+  /** Scrubbed, finally-capped tail (see class note on ordering). */
   toString() {
-    return this.#text;
+    let scrubbed = scrubFailureSecrets(this.#text, this.#secrets);
+    if (this.#truncated) {
+      // The retained window starts mid-stream: its first line is a
+      // partial fragment (possibly the suffix of a secret cut by the
+      // window trim). Drop it before capping; capFailureTail drops a
+      // partial first line only when the byte cap overflows, but
+      // scrubbing can shrink the window below that cap.
+      const firstBreak = scrubbed.indexOf("\n");
+      if (firstBreak >= 0) scrubbed = scrubbed.slice(firstBreak + 1);
+    }
+    return capFailureTail(scrubbed);
   }
 }
 
@@ -1328,8 +1376,8 @@ function abortError() {
   return error;
 }
 
-function defaultSpawn(plan, { parser, emit, signal, abortGraceMs }) {
-  const redactValues = [...secretEnvValues(plan.env), ...collectStringValues(plan.mcpConfig)];
+function defaultSpawn(plan, { parser, emit, signal, abortGraceMs, tailSecretValues = [] }) {
+  const redactValues = [...secretEnvValues(plan.env), ...collectStringValues(plan.mcpConfig), ...tailSecretValues];
   return new Promise((resolvePromise, rejectPromise) => {
         // `detached` puts the child in its own process group so an abort
         // can terminate the whole tree (negative pid), not just the child.
@@ -1370,8 +1418,8 @@ function defaultSpawn(plan, { parser, emit, signal, abortGraceMs }) {
           if (signal.aborted) onAbort();
           else signal.addEventListener?.("abort", onAbort, { once: true });
         }
-        const stdoutCapture = new TailCapture();
-        const stderrCapture = new TailCapture();
+        const stdoutCapture = new TailCapture(redactValues);
+        const stderrCapture = new TailCapture(redactValues);
         child.stdout.on("data", (chunk) => { stdoutCapture.push(chunk); parser.push(chunk).forEach(emit); });
         child.stderr.on("data", (chunk) => { stderrCapture.push(chunk); parser.push(chunk, { stream: "stderr" }).forEach(emit); });
         child.on("error", (error) => {
@@ -1428,15 +1476,15 @@ async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv, signal, abo
     events.push(event);
     onEvent?.(event);
   };
-  const stdoutCapture = new TailCapture();
-  const stderrCapture = new TailCapture();
+  const stdoutCapture = new TailCapture(tailSecretValues);
+  const stderrCapture = new TailCapture(tailSecretValues);
   const feed = (chunk, options) => {
     (options?.stream === "stderr" ? stderrCapture : stdoutCapture).push(chunk);
     return parser.push(chunk, options).forEach(emit);
   };
 
   const spawnImpl = spawnFn ?? ((p, helpers) => defaultSpawn(p, helpers));
-  const helpers = { parser, emit, push: feed, flush: () => parser.flush().forEach(emit), signal, abortGraceMs };
+  const helpers = { parser, emit, push: feed, flush: () => parser.flush().forEach(emit), signal, abortGraceMs, tailSecretValues };
   // With a signal, an abort must not settle the run while the spawner is
   // still finishing: the real spawner terminates the process group
   // (SIGTERM, then SIGKILL after the grace window) and flushes the parser

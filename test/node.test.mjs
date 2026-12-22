@@ -1125,18 +1125,59 @@ test("failed adapter keeps a capped, redacted stdout/stderr tail in the job fail
     assert.equal(darwinResult.exitCode, 1);
     assert.equal(darwinResult.signal, "SIGTERM", "Darwin spawn child propagates closeSignal");
 
-    // Linux contained launcher over the real spawn runner: systemctl
-    // doubles answer preflight/stop; the systemd-run payload is the
-    // real runner spawning the signal-killed stub binary.
+    // Linux contained launcher over the real spawn runner, through a
+    // systemd-run --wait wrapper shim: the shim spawns the payload as
+    // its child (like systemd-run spawns the unit's main process) and,
+    // when the payload dies by signal, exits itself with a NUMERIC
+    // status (128 + signal number) and no close signal of its own —
+    // exactly what production sees from `systemd-run --wait`, whose
+    // close signal describes the systemd-run client, not the adapter.
+    // The shim records the payload's ExecMainCode/ExecMainStatus the
+    // way systemd would (signal / signal number) and the systemctl
+    // double serves them, so the launcher must recover the adapter
+    // signal by querying the unit, not from the wrapper's close.
     const realSpawnRunner = createSpawnRunner();
+    const linuxStatusFile = join(root, "linux-execmain-status.txt");
+    const systemdRunShim = join(root, "systemd-run-shim.mjs");
+    writeFileSync(systemdRunShim, [
+      `#!${process.execPath}`,
+      'import { spawn } from "node:child_process";',
+      'import { writeFileSync } from "node:fs";',
+      'import { constants } from "node:os";',
+      "const [statusFile, ...cmd] = process.argv.slice(2);",
+      "const child = spawn(cmd[0], cmd.slice(1), { stdio: 'inherit' });",
+      "child.on('close', (code, signal) => {",
+      "  if (signal) {",
+      "    writeFileSync(statusFile, `signal\\n${constants.signals[signal]}\\n`);",
+      "    process.exit(128 + (constants.signals[signal] ?? 1));",
+      "  }",
+      "  writeFileSync(statusFile, `exited\\n${code ?? 1}\\n`);",
+      "  process.exit(code ?? 1);",
+      "});",
+      "",
+    ].join("\n"));
     const linuxBudget = createLinuxBudget();
     const linuxLauncher = createLinuxUnitLauncher({
       budget: linuxBudget,
       runner: async (argv, callbacks) => {
+        if (argv[0] === "systemctl" && argv.includes("show") && argv.some((a) => a.includes("ExecMain"))) {
+          let code = "exited";
+          let status = "1";
+          try {
+            const [recordedCode, recordedStatus] = readFileSync(linuxStatusFile, "utf8").trim().split("\n");
+            if (recordedCode && recordedStatus) { code = recordedCode; status = recordedStatus; }
+          } catch { /* no recorded main-process status yet */ }
+          return { code: 0, stdout: `ExecMainCode=${code}\nExecMainStatus=${status}\n`, stderr: "" };
+        }
         if (argv[0] === "systemctl" && argv.includes("show")) {
           return { code: 0, stdout: "LoadState=loaded\nCPUWeight=10\nMemoryMax=4G\n", stderr: "" };
         }
-        if (argv[0] === "systemd-run") return realSpawnRunner(argv.slice(argv.indexOf("--") + 1), callbacks);
+        if (argv[0] === "systemd-run") {
+          return realSpawnRunner(
+            [process.execPath, systemdRunShim, linuxStatusFile, ...argv.slice(argv.indexOf("--") + 1)],
+            callbacks,
+          );
+        }
         if (argv[0] === "systemctl" && argv.includes("stop")) return { code: 0, stdout: "", stderr: "" };
         return { code: 1, stdout: "", stderr: `unexpected argv: ${argv.join(" ")}` };
       },
@@ -1146,8 +1187,8 @@ test("failed adapter keeps a capped, redacted stdout/stderr tail in the job fail
       command: [process.execPath, "-e", killSelf],
     });
     const linuxDone = await linuxHandle.done;
-    assert.equal(linuxDone.exitCode, 1);
-    assert.equal(linuxDone.signal, "SIGTERM", "LinuxUnitLauncher done carries the signal");
+    assert.notEqual(linuxDone.exitCode, 0, "wrapper numeric exit status is nonzero");
+    assert.equal(linuxDone.signal, "SIGTERM", "LinuxUnitLauncher recovers the adapter signal through the systemd-run wrapper");
     await linuxHandle.stop();
 
     // Darwin contained launcher over the real spawn child (fake
@@ -1220,6 +1261,52 @@ test("failed adapter keeps a capped, redacted stdout/stderr tail in the job fail
     const signalStatus = await d.status({ principal: LEADER, jobId: "job-fail-signal-1" });
     assert.equal(signalStatus.failure?.signal, "SIGTERM", "status API carries the killing signal");
     assert.equal(signalStatus.snapshot.failure?.signal, "SIGTERM");
+
+    // Cap-boundary secret (same fixture test): a 112-byte credential
+    // echoed to stderr with padding after it, sized so the 64 KiB raw
+    // byte cut lands INSIDE the credential. Pre-redaction capping would
+    // keep only the credential's suffix, which exact-value scrubbing
+    // can no longer recognize; the stored tail must carry [redacted]
+    // and no credential suffix fragment.
+    const BOUNDARY_SECRET = "SENSITIVEVALUE".repeat(8); // 112 bytes
+    assert.equal(Buffer.byteLength(BOUNDARY_SECRET, "utf8"), 112);
+    const boundaryStubBin = join(root, "stub-adapter-boundary.mjs");
+    writeFileSync(boundaryStubBin, [
+      `#!${process.execPath}`,
+      'import { writeSync } from "node:fs";',
+      'writeSync(2, "x".repeat(2000));',
+      'writeSync(2, process.env.ANTHROPIC_API_KEY ?? "");',
+      // 65,490 bytes after the credential: the last-64-KiB cut lands
+      // 46 bytes before the credential ends (66 bytes into it), and
+      // with no newline in the stream the partial-line drop cannot
+      // hide the suffix.
+      'writeSync(2, "y".repeat(65490));',
+      "process.exit(1);",
+      "",
+    ].join("\n"));
+    chmodSync(boundaryStubBin, 0o755);
+    const boundaryLaunch = createLaunchAdapter("claude", {
+      parentEnv: { ...PARENT_ENV, ANTHROPIC_API_KEY: BOUNDARY_SECRET },
+    });
+    const boundaryResult = await boundaryLaunch.run({
+      prompt: "boundary fixture",
+      mode: "edit",
+      sandbox: "workspace-write",
+      workspaceRoot: root,
+      scratchDir: root,
+      binary: boundaryStubBin,
+      deck: { url: "https://deck.example.test", deckId: "deck-boundary-1", runToken: "boundary-run-token" },
+      grantRef: "grant-ref-boundary-1",
+    });
+    assert.equal(boundaryResult.exitCode, 1);
+    const boundaryTail = boundaryResult.failure?.stderrTail ?? "";
+    assert.ok(Buffer.byteLength(boundaryTail, "utf8") <= 64 * 1024, "boundary tail stays capped");
+    assert.ok(!boundaryTail.includes(BOUNDARY_SECRET), "boundary credential is not stored in clear");
+    assert.ok(
+      !boundaryTail.includes(BOUNDARY_SECRET.slice(66)),
+      "credential suffix past the raw byte cut is not stored",
+    );
+    assert.ok(boundaryTail.includes("[redacted]"), "boundary credential is replaced by [redacted]");
   } finally {
     d.close();
     rmSync(root, { recursive: true, force: true });

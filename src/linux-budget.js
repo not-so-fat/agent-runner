@@ -26,6 +26,7 @@
 // instead of buffering until exit.
 
 import { spawn as defaultSpawn } from "node:child_process";
+import { constants as signalConstants } from "node:os";
 
 export const WORKERS_SLICE = "agent-deck-workers.slice";
 export const UNIT_MEMORY_BYTES = 1024 ** 3;
@@ -161,6 +162,31 @@ export function parseSystemdProperties(stdout) {
     if (eq > 0) properties[line.slice(0, eq)] = line.slice(eq + 1);
   }
   return properties;
+}
+
+const SIGNAL_NAME_BY_NUMBER = new Map(
+  Object.entries(signalConstants.signals ?? {})
+    .filter(([, num]) => Number.isInteger(num) && num > 0)
+    .map(([name, num]) => [num, name]),
+);
+
+/**
+ * The killing signal of a unit's main process from its captured
+ * `ExecMainCode`/`ExecMainStatus` properties, or null when it did not
+ * die by a (recognized) signal. `systemd-run --wait` propagates the
+ * main process's exit status to its own numeric exit code, so a
+ * signal-killed adapter arrives as a plain nonzero code with no close
+ * signal on the systemd-run client; `ExecMainCode=signal` with
+ * `ExecMainStatus` holding the signal number is how systemd reports
+ * that death. Failed units are retained by systemd (no `--collect`
+ * is passed), so the properties remain queryable after exit.
+ */
+export function systemdMainProcessSignal(properties) {
+  if (!isObject(properties)) return null;
+  if (properties.ExecMainCode !== "signal") return null;
+  const status = Number(properties.ExecMainStatus);
+  if (!Number.isInteger(status) || status <= 0) return null;
+  return SIGNAL_NAME_BY_NUMBER.get(status) ?? null;
 }
 
 /** Transient unit name for a job: `agent-deck-worker-<jobId>.service`. */
@@ -792,12 +818,22 @@ export class LinuxUnitLauncher {
         // stop it first, and only release once it is down (else retain
         // the handle and reject `done` with it attached).
         let handle;
+        // `systemd-run --wait` reports the unit main process's status
+        // as its own NUMERIC exit code; its close signal (if any)
+        // describes the systemd-run client, not the adapter inside
+        // the unit. So when the contained run exits nonzero without
+        // a runner signal, recover the adapter's killing signal from
+        // the transient unit's ExecMainCode/ExecMainStatus instead.
         const done = runOnce(this.#runner, argv, { onStdout, onStderr }).then(
-          (outcome) => {
+          async (outcome) => {
+            let signal = outcome.signal ?? null;
+            if (!signal && outcome.code !== 0) {
+              signal = await this.#mainProcessSignal(properties.Unit);
+            }
             if (this.#handles.has(jobId)) this.#finished.add(jobId);
             return Object.freeze({
               exitCode: outcome.code, stdout: outcome.stdout, stderr: outcome.stderr,
-              ...(outcome.signal ? { signal: outcome.signal } : {}),
+              ...(signal ? { signal } : {}),
             });
           },
           async (error) => {
@@ -918,6 +954,30 @@ export class LinuxUnitLauncher {
       this.#finished.delete(jobId);
     }
     return freed;
+  }
+
+  /**
+   * Best-effort recovery of the contained main process's killing
+   * signal from the exited transient unit's ExecMainCode/
+   * ExecMainStatus (see systemdMainProcessSignal). Any failure —
+   * throwing runner, nonzero systemctl, unparsable properties, a
+   * unit systemd already unloaded — resolves to null and the
+   * runner's numeric outcome stands unchanged.
+   */
+  async #mainProcessSignal(unitName) {
+    try {
+      const outcome = await runOnce(this.#runner, [
+        "systemctl",
+        "--user",
+        "show",
+        unitName,
+        "--property=ExecMainCode,ExecMainStatus",
+      ]);
+      if (outcome.code !== 0) return null;
+      return systemdMainProcessSignal(parseSystemdProperties(outcome.stdout));
+    } catch {
+      return null;
+    }
   }
 
   /**
