@@ -10,10 +10,23 @@
 //                           dispatcher; a same-user node uses it to obtain
 //                           its single-use enrolment token
 //   nodes/<name>.credential the node's identity-bound credential (0600)
+//
+// Portable outbox return: when the dispatcher is started with a briefs
+// root (`briefsRoot` option or AGENT_RUNNER_BRIEFS_ROOT; outbox root
+// `outboxRoot`/AGENT_RUNNER_OUTBOX_ROOT, default `<stateDir>/outbox`),
+// jobs declaring `outboxReturn` (`{ destination?, resultFileName? }`
+// on the job) return their exact result file + transcript through
+// `RemoteOutboxClient` over the authenticated node transport and are
+// staged + published on the VPS (`<briefsRoot>/<leaderId>/<jobId>/`).
+// See README "Portable outbox return through the production service".
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync,
+  mkdirSync, openSync, readFileSync, readSync, readlinkSync, realpathSync,
+  renameSync, writeFileSync,
+} from "node:fs";
 import { homedir, hostname } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { randomBytes } from "node:crypto";
 
 import { createJobDispatcher } from "./jobs.js";
@@ -22,6 +35,7 @@ import { DEFAULT_DISPATCHER_ENDPOINT, createHttpNodeDispatcher, createRunnerHttp
 import { createPullNode } from "./leases.js";
 import { createLocalWorker } from "./node.js";
 import { LAUNCH_RUNTIMES, createLaunchAdapter } from "./adapters.js";
+import { createFencedOutbox, sha256Hex, stagedArtifactRef } from "./outbox.js";
 
 export function defaultStateDir(env = process.env) {
   if (env.AGENT_RUNNER_STATE_DIR) return env.AGENT_RUNNER_STATE_DIR;
@@ -79,6 +93,12 @@ export async function startDispatcherService({
   wakeHook = process.env.RUNNER_WAKE_HOOK,
   sweepIntervalMs = 5_000,
   log = (line) => process.stderr.write(`${line}\n`),
+  now,
+  outbox = null,
+  outboxRoot,
+  briefsRoot,
+  outboxDestination = "briefs",
+  outboxForbiddenRoots = [],
 } = {}) {
   ensurePrivateDir(stateDir);
   const path = dbPath ?? dispatcherDbPath(stateDir);
@@ -86,7 +106,27 @@ export async function startDispatcherService({
   if (callbackHook && !existsSync(callbackHook)) {
     log(`agent-runner dispatcher: wake hook ${callbackHook} does not exist yet; deliveries retry until it does`);
   }
-  const dispatcher = createJobDispatcher({ path, callbackHook });
+  // Portable-outbox return (VPS side): when a briefs root is configured
+  // (option, or AGENT_RUNNER_BRIEFS_ROOT) — or an outbox instance is
+  // supplied directly — the dispatcher stages uploads from remote
+  // nodes into its fenced outbox and publishes them through the
+  // pre-terminal hook. Outbox root defaults to AGENT_RUNNER_OUTBOX_ROOT
+  // or `<stateDir>/outbox`. Without either, portable staging is
+  // disabled (`outbox_unavailable`) and ordinary jobs are unaffected.
+  const resolvedBriefsRoot = briefsRoot ?? process.env.AGENT_RUNNER_BRIEFS_ROOT ?? null;
+  let resolvedOutbox = outbox;
+  if (!resolvedOutbox && resolvedBriefsRoot) {
+    resolvedOutbox = createFencedOutbox({
+      root: outboxRoot ?? process.env.AGENT_RUNNER_OUTBOX_ROOT ?? join(stateDir, "outbox"),
+      briefsRoot: resolvedBriefsRoot,
+      forbiddenRoots: outboxForbiddenRoots,
+      ...(typeof now === "function" ? { now } : {}),
+    });
+  }
+  const dispatcher = createJobDispatcher({
+    path, callbackHook, outbox: resolvedOutbox, outboxDestination,
+    ...(typeof now === "function" ? { now } : {}),
+  });
   const grants = createGrantStore({ path });
   const adminToken = ensureAdminToken(stateDir);
   const http = createRunnerHttpServer({ dispatcher, grants, adminToken, log });
@@ -120,6 +160,7 @@ export async function startDispatcherService({
     address,
     dispatcher,
     grants,
+    outbox: resolvedOutbox,
     async close() {
       clearInterval(timer);
       await http.close();
@@ -174,6 +215,623 @@ async function nodeCredential({ name, endpoint, stateDir, enrolFields, env, log,
       await sleep(5_000, signal);
     }
   }
+}
+
+const MAX_SYMLINK_HOPS = 40;
+const FD_DELETED_SUFFIX = " (deleted)";
+
+// Canonical form of a path: longest existing prefix resolved with
+// realpath (symlinks followed to their real location), missing suffix
+// re-appended. Mirrors the containment helpers in outbox.js/node.js.
+function canonicalPath(path) {
+  let current = resolve(path);
+  const suffix = [];
+  const visited = new Set();
+  for (let hops = 0; hops <= MAX_SYMLINK_HOPS; hops += 1) {
+    try {
+      const real = realpathSync(current);
+      return suffix.length ? join(real, ...suffix.reverse()) : real;
+    } catch {
+      let linkStat = null;
+      try { linkStat = lstatSync(current); } catch { linkStat = null; }
+      if (linkStat?.isSymbolicLink()) {
+        if (visited.has(current)) return null;
+        visited.add(current);
+        let target;
+        try {
+          target = resolve(dirname(current), readlinkSync(current));
+        } catch {
+          return null;
+        }
+        current = suffix.length ? join(target, ...[...suffix].reverse()) : target;
+        suffix.length = 0;
+        continue;
+      }
+      const parent = dirname(current);
+      if (parent === current) return resolve(path);
+      suffix.push(basename(current));
+      current = parent;
+    }
+  }
+  return null;
+}
+
+function isUnderRoot(root, path) {
+  return path === root || path.startsWith(root + sep);
+}
+
+// Canonical location of an open descriptor via /proc/self/fd (Linux
+// only): the kernel reports the opened dentry's true path, so a
+// pathname swap after open cannot change where the descriptor's bytes
+// live. There is no equivalent on macOS — /dev/fd/<n> there is an
+// FD-duplication endpoint, not a directory-path proxy, and no
+// /proc/self/fd exists — so this returns null off Linux and the
+// component-chain binding in openBeneathCanonical (verified identity per
+// component) is the binding check there instead.
+function fdCanonicalPath(fd) {
+  let target = null;
+  try {
+    target = readlinkSync(`/proc/self/fd/${fd}`);
+  } catch {
+    try { target = realpathSync(`/proc/self/fd/${fd}`); } catch { target = null; }
+  }
+  if (typeof target === "string" && target.startsWith(sep)) {
+    return target.endsWith(FD_DELETED_SUFFIX)
+      ? target.slice(0, -FD_DELETED_SUFFIX.length)
+      : target;
+  }
+  return null;
+}
+
+function pathChangedError(canonical) {
+  const error = new Error(`path component changed while opening ${canonical}`);
+  error.code = "path_changed";
+  return error;
+}
+
+// Record the identity of every component of `canonical` (an already
+// authorized, fully resolved, symlink-free location) via lstat, at
+// authorization time: dev/ino plus ctime/mtime/birthtime and size.
+// The beneath-the-root walks below must reproduce exactly this
+// identity when they open each component; a swap to a symlink fails
+// ELOOP under O_NOFOLLOW, and a swap to a different directory/file
+// fails the identity check — dev/ino alone is not enough, since a
+// deleted component's inode number can be reused by its replacement
+// (observed on tmpfs), and timestamps alone are not enough either,
+// since a filesystem with coarse timestamp granularity can give a
+// just-recreated component the same ctime/birthtime tick — while
+// ctime/birthtime cannot be reset by utimes and a replacement file
+// must additionally match the recorded size. Throws
+// ELOOP/ENOTDIR-coded errors for a non-directory intermediate or a
+// symlink component, and propagates ENOENT. Components above the
+// authorized root (`strictFromIndex` = its component count) record
+// dev/ino only: an ancestor like /tmp has its timestamps changed by
+// unrelated processes creating entries, and nothing below the root
+// can be redirected by an ancestor swap that O_NOFOLLOW + the pinned
+// walk would not already surface.
+function recordComponentChain(canonical, { strictFromIndex = 0 } = {}) {
+  const parts = canonical.split(sep).filter(Boolean);
+  const chain = [];
+  let current = sep;
+  for (let i = 0; i < parts.length; i += 1) {
+    current = join(current, parts[i]);
+    const stat = lstatSync(current);
+    if (stat.isSymbolicLink()) {
+      const error = new Error(`refusing to follow a symlink: ${current}`);
+      error.code = "ELOOP";
+      throw error;
+    }
+    const last = i === parts.length - 1;
+    if (last ? !stat.isFile() : !stat.isDirectory()) {
+      const error = new Error(`component has the wrong type: ${current}`);
+      error.code = last ? "ELOOP" : "ENOTDIR";
+      throw error;
+    }
+    chain.push({
+      dev: stat.dev, ino: stat.ino, ctimeMs: stat.ctimeMs, mtimeMs: stat.mtimeMs,
+      birthtimeMs: stat.birthtimeMs, size: stat.size, strict: i >= strictFromIndex,
+    });
+  }
+  return chain;
+}
+
+// Whether an opened component is still the exact inode recorded at
+// authorization time. Birthtime is only compared when the filesystem
+// reported one (> 0); filesystems without birthtime support report 0
+// on both sides.
+function chainMatches(opened, expected) {
+  if (opened.dev !== expected.dev || opened.ino !== expected.ino) return false;
+  if (!expected.strict) return true;
+  return opened.ctimeMs === expected.ctimeMs
+    && opened.mtimeMs === expected.mtimeMs
+    && opened.size === expected.size
+    && (!(expected.birthtimeMs > 0) || opened.birthtimeMs === expected.birthtimeMs);
+}
+
+// Open `canonical` beneath pinned directory descriptors, component by
+// component, with O_NOFOLLOW on every component: each step opens the
+// next name relative to the previously opened directory descriptor —
+// the openat(dirfd, name, O_NOFOLLOW) equivalent — never by
+// re-resolving the pathname from scratch. A descendant that replaces
+// an intermediate directory — or the file itself — with a symlink
+// after the caller authorized the path therefore fails ELOOP here
+// instead of redirecting the read outside the authorized location,
+// and a swap after a component is opened cannot affect the pinned
+// descriptor beneath it. The caller owns the returned descriptor.
+function openBeneathByFd(canonical) {
+  const dirFlags = constants.O_RDONLY
+    | (constants.O_NOFOLLOW ?? 0)
+    | (constants.O_DIRECTORY ?? 0)
+    | (constants.O_NONBLOCK ?? 0);
+  const fileFlags = constants.O_RDONLY
+    | (constants.O_NOFOLLOW ?? 0)
+    | (constants.O_NONBLOCK ?? 0);
+  let dirFd = openSync(sep, dirFlags);
+  try {
+    const parts = canonical.split(sep).filter(Boolean);
+    if (parts.length === 0) return dirFd;
+    for (let i = 0; i < parts.length; i += 1) {
+      const last = i === parts.length - 1;
+      // /proc/self/fd/<dirfd>/<name> on Linux resolves relative to the
+      // pinned directory descriptor (true openat semantics).
+      const nextFd = openSync(`/proc/self/fd/${dirFd}/${parts[i]}`, last ? fileFlags : dirFlags);
+      closeSync(dirFd);
+      if (last) return nextFd;
+      dirFd = nextFd;
+    }
+    return dirFd;
+  } catch (error) {
+    try { closeSync(dirFd); } catch { /* already closed on the success path */ }
+    throw error;
+  }
+}
+
+// Open `canonical` component by component relative to a pinned working
+// directory — the Darwin-capable beneath-the-root walk. Node exposes no
+// openat/fchdir, and on macOS /dev/fd/<dirfd>/<name> is NOT an openat
+// spelling (opening a component appended to /dev/fd/<n> fails), so the
+// pin is the process working directory instead: the kernel holds a
+// reference to the directory inode the cwd names, and a relative open
+// resolves inside it regardless of later pathname swaps. Each component
+// is opened relative to the current pin with O_NOFOLLOW (a symlink swap
+// fails ELOOP) and its fstat identity must match the authorization-time
+// chain (a swap to a different directory/file fails path_changed); the
+// pin then moves one component deeper with a relative chdir, verified
+// by opening "." before any child is opened beneath it (a swap between
+// the component open and the chdir lands in the wrong directory and the
+// "." check rejects it). The walk is fully synchronous, so no other
+// code in this process can observe the transient cwd, and the original
+// cwd is restored before returning (including on error); the returned
+// descriptor stays valid after the restore. The caller owns it.
+function openBeneathByChdir(canonical, chain) {
+  const dirFlags = constants.O_RDONLY
+    | (constants.O_NOFOLLOW ?? 0)
+    | (constants.O_DIRECTORY ?? 0)
+    | (constants.O_NONBLOCK ?? 0);
+  const fileFlags = constants.O_RDONLY
+    | (constants.O_NOFOLLOW ?? 0)
+    | (constants.O_NONBLOCK ?? 0);
+  const parts = canonical.split(sep).filter(Boolean);
+  if (parts.length === 0) return openSync(sep, dirFlags);
+  if (!Array.isArray(chain) || chain.length !== parts.length) {
+    throw pathChangedError(canonical);
+  }
+  let originalCwd = null;
+  try { originalCwd = process.cwd(); } catch { originalCwd = null; }
+  let resultFd = null;
+  try {
+    process.chdir(sep);
+    for (let i = 0; i < parts.length; i += 1) {
+      const last = i === parts.length - 1;
+      const expected = chain[i];
+      let fd = openSync(parts[i], last ? fileFlags : dirFlags);
+      try {
+        const opened = fstatSync(fd);
+        if (!chainMatches(opened, expected)) {
+          throw pathChangedError(canonical);
+        }
+        if (last) {
+          if (!opened.isFile()) throw pathChangedError(canonical);
+          resultFd = fd;
+          fd = null;
+        } else {
+          if (!opened.isDirectory()) throw pathChangedError(canonical);
+          // Move the pin into this (verified) directory, then verify
+          // the pin itself before opening anything beneath it.
+          process.chdir(parts[i]);
+          const dotFd = openSync(".", dirFlags);
+          try {
+            const dot = fstatSync(dotFd);
+            if (!chainMatches(dot, expected) || !dot.isDirectory()) {
+              throw pathChangedError(canonical);
+            }
+          } finally {
+            closeSync(dotFd);
+          }
+        }
+      } finally {
+        if (fd !== null) closeSync(fd);
+      }
+    }
+  } finally {
+    try {
+      process.chdir(originalCwd ?? sep);
+    } catch {
+      try { process.chdir(homedir()); } catch { try { process.chdir(sep); } catch { /* cwd was already gone */ } }
+    }
+  }
+  if (resultFd === null) throw pathChangedError(canonical);
+  return resultFd;
+}
+
+function procFdAvailable() {
+  try {
+    return lstatSync("/proc/self/fd").isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+// Resolve the beneath-the-root mechanism: "fd" (Linux
+// /proc/self/fd openat spelling) where that facility exists, "chdir"
+// (pinned-cwd walk) everywhere else — notably macOS, which has neither
+// /proc/self/fd nor a usable /dev/fd/<dirfd>/<name> spelling.
+function resolveBeneathMechanism(mechanism) {
+  if (mechanism === "fd" || mechanism === "chdir") return mechanism;
+  return procFdAvailable() ? "fd" : "chdir";
+}
+
+function openBeneathCanonical(canonical, { chain = null, mechanism = "auto" } = {}) {
+  return resolveBeneathMechanism(mechanism) === "fd"
+    ? openBeneathByFd(canonical)
+    : openBeneathByChdir(canonical, chain);
+}
+
+/**
+ * Portable (remote-node) outbox client — the node side of the
+ * production outbox return path.
+ *
+ * A portable worker (e.g. a Mac) has no VPS filesystem, so it cannot
+ * stage into the dispatcher's `FencedOutbox` directly. This client
+ * presents the same `stage`/`inspect` surface `LocalWorker` expects
+ * from a local outbox, but `stage` reads the artifact bytes locally
+ * (no-follow, capped — see `#readLocalSource`) and uploads them over
+ * the dispatcher's authenticated node transport (`stageOutboxArtifact`
+ * on the HTTP node dispatcher, carrying this node's identity-bound
+ * credential), where the dispatcher re-checks the claim fence and
+ * stages the bytes into its VPS outbox. Publication is never done
+ * here: it happens on the VPS through the dispatcher's deferred
+ * pre-terminal hook during `complete()`.
+ *
+ * Activation is per job: `appliesToJob` is true only when the job
+ * declares `outboxReturn`, so ordinary jobs keep the legacy
+ * completion path. Delivery is retried a bounded number of times
+ * (`maxAttempts`, default 3) on transient transport failures only;
+ * an identical re-upload is safe because the VPS outbox deduplicates
+ * it to the first sequenced entry. Errors surface with their stable
+ * code and a redacted message (the node credential and the payload
+ * are never echoed).
+ *
+ * Source binding: `stage` accepts `authorizedRoot` (the canonical
+ * workspace root for a result, the per-run scratch dir for a
+ * transcript — the roots `LocalWorker` authorized before staging).
+ * The source's canonical location must stay inside that root, and
+ * the bytes are read through a descriptor opened component by
+ * component beneath a pinned root — directory descriptors on Linux,
+ * the process working directory on macOS (where /dev/fd/<dirfd>/<name>
+ * is not an openat spelling) — with O_NOFOLLOW and a verified identity
+ * chain (see `openBeneathCanonical`), then bound to the authorized
+ * canonical location and the pre-open inode — so a descendant that
+ * swaps an intermediate directory for a symlink after the worker's
+ * canonical check cannot redirect the read outside the root.
+ */
+export class RemoteOutboxClient {
+  #dispatcher;
+  #nodeId;
+  #credential;
+  #maxAttempts;
+  #retryDelayMs;
+  #maxBytes;
+  #sleep;
+  #beforeFileOpen;
+  #beneathMechanism;
+  #staged = new Map();
+
+  constructor({
+    dispatcher, nodeId, credential,
+    maxAttempts = 3, retryDelayMs = 50, maxBytes = 6 * 1024 * 1024,
+    sleepFn = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }),
+    beforeFileOpen = null,
+    // Beneath-the-root open mechanism for local source reads: "auto"
+    // (default) uses the Linux /proc/self/fd openat spelling where
+    // available and the pinned-cwd walk elsewhere (macOS); "fd"/"chdir"
+    // force one — a test seam so the macOS mechanism is exercised on
+    // any host. Production wiring omits it.
+    beneathMechanism = "auto",
+  } = {}) {
+    if (typeof dispatcher?.stageOutboxArtifact !== "function") {
+      throw new TypeError("RemoteOutboxClient requires a dispatcher with stageOutboxArtifact() (see createHttpNodeDispatcher)");
+    }
+    if (typeof nodeId !== "string" || nodeId.length === 0) {
+      throw new TypeError("RemoteOutboxClient requires a nodeId");
+    }
+    if (typeof credential !== "string" || credential.length === 0) {
+      throw new TypeError("RemoteOutboxClient requires the node credential");
+    }
+    if (!Number.isInteger(maxAttempts) || maxAttempts < 1) {
+      throw new TypeError("maxAttempts must be a positive integer");
+    }
+    if (!Number.isFinite(maxBytes) || maxBytes < 1) {
+      throw new TypeError("maxBytes must be a positive number");
+    }
+    if (beforeFileOpen !== null && typeof beforeFileOpen !== "function") {
+      throw new TypeError("beforeFileOpen must be a function or null");
+    }
+    if (beneathMechanism !== "auto" && beneathMechanism !== "fd" && beneathMechanism !== "chdir") {
+      throw new TypeError('beneathMechanism must be "auto", "fd", or "chdir"');
+    }
+    this.#dispatcher = dispatcher;
+    this.#nodeId = nodeId;
+    this.#credential = credential;
+    this.#maxAttempts = maxAttempts;
+    this.#retryDelayMs = retryDelayMs;
+    this.#maxBytes = maxBytes;
+    this.#sleep = sleepFn;
+    this.#beforeFileOpen = beforeFileOpen;
+    this.#beneathMechanism = beneathMechanism;
+  }
+
+  /** Portable outbox applies only to jobs declaring `outboxReturn`. */
+  appliesToJob(job) {
+    return job?.outboxReturn !== undefined && job?.outboxReturn !== null;
+  }
+
+  #codedError(code, message) {
+    const error = new Error(message);
+    error.code = code;
+    return error;
+  }
+
+  #redacted(error, payload = null) {
+    const code = typeof error?.code === "string" ? error.code : "service_error";
+    let message = String(error?.message ?? code);
+    for (const secret of [this.#credential, payload]) {
+      if (secret && message.includes(secret)) {
+        message = message.split(secret).join("[redacted]");
+      }
+    }
+    return this.#codedError(code, message.slice(0, 500));
+  }
+
+  #retryable(error) {
+    const RETRYABLE = new Set([
+      "service_error", "unavailable", "node_unavailable",
+      "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EAI_AGAIN", "fetch_failed",
+    ]);
+    const code = error?.code ?? error?.cause?.code;
+    return code === undefined || RETRYABLE.has(code);
+  }
+
+  // Read one local artifact source bound to its authorized location:
+  // the pre-open lstat only selects the error, then the source's
+  // canonical location must stay inside `authorizedRoot` when one is
+  // supplied (the root LocalWorker authorized before staging), and the
+  // file is opened component by component beneath a pinned root
+  // with O_NOFOLLOW on every component (`openBeneathCanonical`: descriptor-
+  // relative on Linux, pinned-cwd with a verified identity chain on
+  // macOS). The opened descriptor is then bound to that canonical
+  // location (via its /proc/self/fd resolved path where available)
+  // and to the pre-open inode. A pathname swap
+  // at any point — an intermediate directory replaced with a symlink
+  // after the caller's canonical check, or after this method's own —
+  // fails ELOOP / the location binding instead of redirecting the
+  // read to bytes outside the authorized root: O_NOFOLLOW on the
+  // final pathname component alone only ever protected that last step.
+  #readLocalSource(sourcePath, { authorizedRoot } = {}) {
+    if (typeof sourcePath !== "string" || sourcePath.length === 0) {
+      throw this.#codedError("validation", "sourcePath must be a non-empty string");
+    }
+    let stat;
+    try {
+      stat = lstatSync(sourcePath);
+    } catch (error) {
+      if (error?.code === "ENOENT") {
+        throw this.#codedError("source_missing", `source not found: ${sourcePath}`);
+      }
+      throw error;
+    }
+    if (stat.isSymbolicLink()) {
+      throw this.#codedError("symlink_rejected", `source is a symlink and is never followed: ${sourcePath}`);
+    }
+    if (!stat.isFile()) {
+      throw this.#codedError("validation", `source is not a regular file: ${sourcePath}`);
+    }
+    if (stat.nlink > 1) {
+      throw this.#codedError("forbidden_destination", `refusing to read a multiply-linked file: ${sourcePath}`);
+    }
+    if (stat.size > this.#maxBytes) {
+      throw this.#codedError("artifact_too_large", `source is ${stat.size} bytes, over the ${this.#maxBytes}-byte remote outbox cap: ${sourcePath}`);
+    }
+    const expectedCanonical = canonicalPath(sourcePath);
+    if (expectedCanonical === null) {
+      throw this.#codedError("unsafe_path", `source does not resolve (symlink cycle?): ${sourcePath}`);
+    }
+    let canonicalRoot = null;
+    if (authorizedRoot !== undefined && authorizedRoot !== null) {
+      canonicalRoot = canonicalPath(authorizedRoot);
+      if (canonicalRoot === null || !isUnderRoot(canonicalRoot, expectedCanonical)) {
+        throw this.#codedError(
+          "forbidden_destination",
+          `source resolves outside the authorized root ${String(authorizedRoot)}: ${sourcePath}`,
+        );
+      }
+    }
+    // Bind the open to this exact location: record every component's
+    // identity now, at authorization time. The beneath-the-root walk
+    // must reproduce this chain (O_NOFOLLOW + identity per component),
+    // so a swap after this point — in the seam window below or by a
+    // still-running descendant at any later moment — is refused
+    // instead of redirecting the read. Only the pinned-cwd (macOS)
+    // walk consults the chain; the Linux fd walk pins by descriptor.
+    let componentChain = null;
+    try {
+      componentChain = recordComponentChain(expectedCanonical, {
+        strictFromIndex: canonicalRoot
+          ? canonicalRoot.split(sep).filter(Boolean).length
+          : 0,
+      });
+    } catch (error) {
+      if (error?.code === "ELOOP" || error?.code === "ENOTDIR") {
+        throw this.#codedError("symlink_rejected", `refusing to follow a symlink: ${sourcePath}`);
+      }
+      if (error?.code === "ENOENT") {
+        throw this.#codedError("source_missing", `source not found: ${sourcePath}`);
+      }
+      throw error;
+    }
+    // Test seam (mirrors FencedOutbox): invoked after authorization,
+    // immediately before the beneath-the-root open, so tests can
+    // swap a pathname deterministically inside the check-then-open
+    // window. Production wiring omits it.
+    this.#beforeFileOpen?.(sourcePath);
+    let fd;
+    try {
+      fd = openBeneathCanonical(expectedCanonical, { chain: componentChain, mechanism: this.#beneathMechanism });
+    } catch (error) {
+      if (error?.code === "ELOOP" || error?.code === "ENOTDIR") {
+        // ELOOP: a symlink component under O_NOFOLLOW. ENOTDIR: the
+        // same swap seen by an O_DIRECTORY component open (Linux
+        // reports a symlinked directory component that way).
+        throw this.#codedError("symlink_rejected", `refusing to follow a symlink: ${sourcePath}`);
+      }
+      if (error?.code === "path_changed") {
+        throw this.#codedError(
+          "forbidden_destination",
+          `path changed while being opened, refusing to read outside the authorized location: ${sourcePath}`,
+        );
+      }
+      if (error?.code === "ENOENT") {
+        throw this.#codedError("source_missing", `source not found: ${sourcePath}`);
+      }
+      throw error;
+    }
+    try {
+      const opened = fstatSync(fd);
+      if (!opened.isFile()) throw this.#codedError("validation", `source is not a regular file: ${sourcePath}`);
+      if (opened.nlink > 1) {
+        throw this.#codedError("forbidden_destination", `refusing to read a multiply-linked file: ${sourcePath}`);
+      }
+      if (opened.dev !== stat.dev || opened.ino !== stat.ino) {
+        throw this.#codedError("validation", `file changed while being read: ${sourcePath}`);
+      }
+      const fdCanonical = fdCanonicalPath(fd);
+      if (fdCanonical !== null && fdCanonical !== expectedCanonical) {
+        throw this.#codedError(
+          "forbidden_destination",
+          `opened file resolves to ${fdCanonical}, not the authorized ${expectedCanonical}: ${sourcePath}`,
+        );
+      }
+      if (opened.size > this.#maxBytes) {
+        throw this.#codedError("artifact_too_large", `source is ${opened.size} bytes, over the ${this.#maxBytes}-byte remote outbox cap: ${sourcePath}`);
+      }
+      const chunks = [];
+      const scratch = Buffer.alloc(64 * 1024);
+      let total = 0;
+      for (;;) {
+        const count = readSync(fd, scratch, 0, scratch.length, null);
+        if (count === 0) break;
+        total += count;
+        if (total > this.#maxBytes) {
+          throw this.#codedError("artifact_too_large", `source exceeds the ${this.#maxBytes}-byte remote outbox cap: ${sourcePath}`);
+        }
+        chunks.push(Buffer.from(scratch.subarray(0, count)));
+      }
+      return Buffer.concat(chunks, total);
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  /**
+   * Stage one artifact: read its bytes locally, upload them under the
+   * claim fence with a bounded retry on transient transport failures,
+   * and return the sequenced entry the VPS outbox recorded (an
+   * identical retry returns the first entry, `deduplicated: true`).
+   * The lease expiry is not forwarded — the dispatcher derives the
+   * authoritative fence (including lease currency) from the job row.
+   */
+  async stage({ jobId, leaderId, fence, kind, sourcePath, mediaType, destination, resultFileName, authorizedRoot, workspaceRoot } = {}) {
+    const bytes = this.#readLocalSource(sourcePath, { authorizedRoot: authorizedRoot ?? workspaceRoot });
+    const sha256 = sha256Hex(bytes);
+    const args = {
+      jobId,
+      nodeId: this.#nodeId,
+      credential: this.#credential,
+      attemptId: fence?.attemptId ?? undefined,
+      fencingToken: fence?.fencingToken ?? undefined,
+      kind,
+      mediaType: mediaType ?? undefined,
+      dataBase64: bytes.toString("base64"),
+      sha256,
+      sizeBytes: bytes.length,
+      leaderId: leaderId ?? undefined,
+      destination: destination ?? undefined,
+      resultFileName: resultFileName ?? undefined,
+    };
+    let lastError = null;
+    for (let attempt = 1; attempt <= this.#maxAttempts; attempt += 1) {
+      try {
+        const staged = await this.#dispatcher.stageOutboxArtifact(args);
+        const entry = {
+          kind: staged?.kind ?? kind,
+          seq: staged?.seq ?? null,
+          filename: staged?.filename ?? null,
+          mediaType: staged?.mediaType ?? mediaType ?? null,
+          sha256: staged?.sha256 ?? sha256,
+          sizeBytes: staged?.sizeBytes ?? bytes.length,
+          stagedRef: staged?.stagedRef ?? stagedArtifactRef(jobId, kind),
+          deduplicated: Boolean(staged?.deduplicated),
+        };
+        const cached = this.#staged.get(jobId) ?? { leaderId: leaderId ?? null, artifacts: new Map() };
+        cached.artifacts.set(entry.kind, entry);
+        this.#staged.set(jobId, cached);
+        return entry;
+      } catch (error) {
+        lastError = error;
+        if (attempt >= this.#maxAttempts || !this.#retryable(error)) break;
+        // eslint-disable-next-line no-await-in-loop
+        await this.#sleep(this.#retryDelayMs * 2 ** (attempt - 1));
+      }
+    }
+    throw this.#redacted(lastError ?? new Error("remote staging failed"), args.dataBase64);
+  }
+
+  /** Last staged view for a job (publication status is VPS-owned). */
+  inspect({ jobId } = {}) {
+    const cached = this.#staged.get(jobId);
+    if (!cached) return null;
+    return {
+      jobId,
+      leaderId: cached.leaderId,
+      status: "staged",
+      destination: null,
+      publishedAt: null,
+      deduplicated: false,
+      artifacts: [...cached.artifacts.values()].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0)),
+    };
+  }
+
+  /** Publication happens on the VPS (pre-terminal hook); never local. */
+  publish() {
+    throw this.#codedError(
+      "outbox_unavailable",
+      "a remote outbox client never publishes locally; publication happens on the dispatcher through its pre-terminal hook",
+    );
+  }
+}
+
+export function createRemoteOutboxClient(options) {
+  return new RemoteOutboxClient(options);
 }
 
 /**
@@ -242,6 +900,12 @@ export async function runNodeService({
   const adminToken = env.AGENT_RUNNER_ADMIN_TOKEN || readSecret(join(stateDir, "admin-token"));
   const dispatcher = createHttpNodeDispatcher({ endpoint, adminToken });
   const pull = createPullNode({ dispatcher, nodeId: name, credential, snapshot });
+  // Portable outbox return: jobs declaring `outboxReturn` stage their
+  // result + transcript through this remote client over the
+  // authenticated node transport to the VPS outbox (this host may
+  // have no VPS filesystem at all). Jobs without the declaration
+  // never touch it and keep the legacy completion path.
+  const remoteOutbox = createRemoteOutboxClient({ dispatcher, nodeId: name, credential });
   const roots = workspaces ?? (env.RUNNER_NODE_WORKSPACES
     ? env.RUNNER_NODE_WORKSPACES.split(":").filter(Boolean)
     : [env.HOME || homedir()]);
@@ -255,6 +919,7 @@ export async function runNodeService({
     workspaces: roots,
     deck: deckUrl ? { url: deckUrl } : undefined,
     skillServers: deckUrl ? [{ name: "agent-deck", command: env.AGENT_DECK_MCP_COMMAND ?? "agent-deck" }] : [],
+    outbox: remoteOutbox,
     grantRef: (job) => job.grantRef ?? env.AGENT_RUNNER_GRANT_REFERENCE ?? undefined,
   });
 

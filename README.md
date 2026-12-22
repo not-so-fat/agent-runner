@@ -759,6 +759,119 @@ for traversal, symlink (including deterministic check-then-open swap
 races and hardlink aliases), other leader, wrong fence, ledger
 destinations and integrity.
 
+## Portable outbox return through the production service
+
+The section above stages into a `FencedOutbox` on a host that shares
+the VPS filesystem. A portable worker (for example a Mac) has no VPS
+filesystem, so the production services wire the same outbox protocol
+over the authenticated node transport instead — no shared mount, no
+SSH copy, and no workspace preparer:
+
+- **Dispatcher (VPS)** — `startDispatcherService` builds the VPS
+  `FencedOutbox` when a briefs root is configured (`briefsRoot`, or
+  the `AGENT_RUNNER_BRIEFS_ROOT` env var for the daemon; staging root
+  `outboxRoot`/`AGENT_RUNNER_OUTBOX_ROOT`, default
+  `<stateDir>/outbox`; an `outbox` instance may also be passed
+  directly, with `outboxDestination`/`outboxForbiddenRoots`). Passing
+  `outbox` to `createJobDispatcher` enables the node staging RPC and
+  wires the gated publication hook/recoverer.
+- **Node** — `runNodeService` always constructs a
+  `RemoteOutboxClient` (`src/service.js`) bound to the node's
+  identity-bound credential. No briefs configuration exists on the
+  node: it never learns, let alone writes, a VPS path.
+
+A job opts in by declaring `outboxReturn` on the job itself:
+
+| Field | Meaning |
+|---|---|
+| `outboxReturn.destination` (optional, default `"briefs"`) | Logical destination name, never a filesystem path. It must match both the destination this dispatcher accepts (`outboxDestination`, default `"briefs"`) and the destination declared on the job; the VPS resolves it to `<briefsRoot>/<leaderId>/<jobId>/` (leader = job-row owner) inside the outbox. A mismatch is refused with `forbidden_destination` and nothing is written. |
+| `outboxReturn.resultFileName` (optional, default `"result.json"`) | The exact result-file name the worker reads: `join(workspaceRoot, resultFileName)`, bytes verbatim (nested safe relative paths allowed). Absolute paths and empty/`.`/`..` segments are rejected at submit (`validation`) and re-checked in the worker (`unsafe_path`); the canonical path must stay inside the workspace root. |
+
+Jobs without `outboxReturn` never touch either side of this path and
+keep the legacy completion behaviour exactly, even on an
+outbox-enabled dispatcher and node.
+
+Flow: the worker stages the transcript and the exact result under
+the claim fence before cleanup (as above); the remote client reads
+each source locally bound to the root the worker authorized for it
+(canonical workspace root for the result, per-run scratch dir for
+the transcript): the canonical location must stay inside that root,
+and the file is opened component by component beneath a pinned
+root — pinned directory descriptors on Linux (`/proc/self/fd/<dirfd>/…`,
+the openat spelling), a pinned working-directory walk with a verified
+dev/ino/ctime chain on macOS (where `/dev/fd/<dirfd>/…` is not an
+openat spelling and `/proc/self/fd` does not exist) — with no-follow
+semantics on every component,
+then bound to that authorized location and the pre-open inode
+(final symlink, multiply-linked, non-regular, and over-cap sources
+are likewise refused) — so an intermediate directory swapped for a
+symlink after the worker's canonical check cannot redirect the read
+outside the authorized root. The client uploads the bytes (base64)
+via the `stageOutboxArtifact` node RPC.
+The dispatcher re-checks the node's credential and the full fence
+(token, holding node, attempt, unexpired lease) against the job row,
+derives the fence's lease expiry and the leader from the row (never
+from node input — a mismatching supplied leader fails
+`other_leader`), verifies the declared length/SHA-256, and stages
+the bytes into the VPS outbox — the upload temp file lives under the
+outbox root and is removed afterwards; only the staged copy remains.
+Publication is then the dispatcher's existing deferred
+pre-terminal hook at `complete()`: bundle prepared, terminal
+transaction committed, bundle renamed, callback activated — so the
+bytes are staged on the VPS *before* the worker's cleanup removes
+its scratch dir and published *before* any success is reported or
+callback dispatched.
+
+Failure behaviour:
+
+- **Stale/expired lease, wrong fence, bad credential, undeclared
+  outbox return, destination/leader/result-name mismatch, or a
+  dispatcher with no outbox configured** — staging is refused before
+  any upload temp is written (`stale_fence`, `unauthorized`,
+  `outbox_not_declared`, `forbidden_destination`, `other_leader`,
+  `outbox_unavailable`), so nothing is staged or published. A
+  would-be-completed worker run surfaces the redacted, coded error
+  as a failed completion (`required result unavailable …`); it never
+  reports success.
+- **Missing, unreadable, symlinked, traversing, or over-cap
+  result** — refused locally by the worker/client checks above (a
+  traversal declaration is already rejected at submit; a symlink
+  escape — including an intermediate directory swapped for a
+  symlink after the worker's canonical check — is rejected by the
+  client's beneath-the-root open (descriptor-pinned on Linux,
+  cwd-pinned with a verified identity chain on macOS)),
+  with the same failed-completion outcome and no delivery. A completed
+  completion for an `outboxReturn` job on a dispatcher with no
+  outbox likewise fails `outbox_unavailable` instead of reporting
+  success without delivery.
+- **Transient transport failure** — the remote client retries a
+  bounded number of times (3 attempts, small backoff) on transient
+  codes only; deterministic refusals are not retried. If delivery
+  still fails, the worker completes the run as failed with the
+  redacted error (the node credential and payload are never
+  echoed). An identical re-upload — including a retry after an
+  ambiguous outcome — deduplicates to the first sequenced entry;
+  different bytes for a staged kind conflict (`outbox_conflict`)
+  and never overwrite the accepted copy, and a retry after the
+  terminal commit is refused (`already_terminal`). Effective cap:
+  the remote client defaults to 6 MiB per artifact (the HTTP node
+  transport's 8 MiB body bound), inside the VPS outbox's own cap.
+- **Publication failure after the terminal commit** — exactly the
+  held-callback behaviour described above: the callback stays held
+  (never dispatched as a success) until descriptor recovery
+  publishes the already-staged bundle.
+
+This wiring serves the production node daemon transport
+(`dispatcher --bind` / `node --name` in `src/service.js`); the
+tailnet RPC surface in `src/tailnet.js` is unchanged.
+
+Focused evidence: `node --test test/service-outbox.test.mjs` — the
+production-service fixture matrix (portable happy path with
+before-cleanup staging evidence, ordinary-job legacy path,
+missing/symlink/mismatch/traversal failures, manual-claim staging
+conflicts) plus the remote client's bounded-retry/redaction unit
+checks.
+
 ## Remote tailnet pulls
 
 Remote Mac pull nodes (`kind: "tailnet-mac"`) run over the authenticated
