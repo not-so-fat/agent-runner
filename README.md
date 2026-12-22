@@ -23,7 +23,7 @@ requires SQLite).
 | `@not-so-fat/agent-runner/failure` | Structured adapter-failure capture: capped (last 64 KiB / last 200 lines per stream) and secret-scrubbed stdout/stderr tails with exit code/signal, stored on failed job records and exposed through status snapshots and terminal events. |
 | `@not-so-fat/agent-runner/callback` | Terminal-callback hook invocation: opaque wake target + run id argv, exit-0 acknowledgement, exponential backoff. |
 | `@not-so-fat/agent-runner/leases` | Pull-node client: single-use enrol, identity-bound credential, outbound claim, 15s heartbeat snapshot, 60s fenced lease. |
-| `@not-so-fat/agent-runner/linux-budget` | Shared-slice Linux worker budgets: CPU reservation ledger, measured-memory claim floor, systemd slice/unit properties, fail-closed transient-unit launcher over an injected runner. |
+| `@not-so-fat/agent-runner/linux-budget` | Linux worker units with no local throttle: running-job ledger advertising unbounded capacity, worker units as first OOM victims, systemd slice/unit properties, fail-closed transient-unit launcher over an injected runner. |
 | `@not-so-fat/agent-runner/darwin` | Darwin (Mac) worker budgets: weighted admission ledger paused by memory pressure, a soft 2s process-tree watchdog over injected samples, and a refcounted caffeinate keep-awake lease. |
 | `@not-so-fat/agent-runner/placement` | Weighted placement: `capacity(client, account, weight, labels)`, account quota (manual caps or live quota-registry readings), atomic reservation, leader/Dealer-slot preference, and Deck grant admission/renewal/revoke over an injected grant client. |
 | `@not-so-fat/agent-runner/quota` | Centralized runtime quota probes by provider account: one deduplicated allowance per (client, account) across every machine sharing it, 60s freshness, reset propagation, `unknown` on stale/failed probes, credentials kept local and out of diagnostics. |
@@ -404,91 +404,40 @@ is canonical (`{ mcpServers }`) on the plan for every runtime: Claude takes
 the touched project files before registering and restores them afterwards
 (success or failure alike), so launch MCP setup — run token included — never
 persists in the repository and a readonly run leaves the tree untouched.
-## Linux worker budgets
+## Linux worker units (no local throttle)
 
-Workers run as transient `systemd-run --user` units under
-`agent-deck-workers.slice` and carry **no per-job `MemoryMax`** — every job
-shares the slice, whose aggregate `MemoryMax` ceiling (4 GiB by default;
-`totalUnits` × `unitMemoryBytes`, 4 × 1 GiB) is the memory bound that
-protects control services on the host. The slice configuration is
-unchanged by this sharing: its aggregate `MemoryMax`, any
-operator-configured slice `MemoryHigh`, and its low `CPUWeight` (10, so
-workers yield CPU to services outside the slice) all remain as deployed.
-Each worker unit keeps `MemorySwapMax=0`, `OOMPolicy=kill` and a
-per-weight `CPUQuota`; a captured per-job `MemoryMax` is rejected as
-unisolated.
+Model runs are cloud-side, so the Linux node never limits how many jobs
+run at once: there is **no unit budget, CPU budget, aggregate memory
+ceiling or measured-memory floor**, and a claim is never refused, queued
+or failed for local room. Workers run as transient `systemd-run --user`
+units under `agent-deck-workers.slice` with **no per-job `MemoryMax`
+and no per-job `CPUQuota`**. Each worker unit keeps `MemorySwapMax=0`,
+`OOMPolicy=kill` and **`OOMScoreAdjust=1000`**: the one protection is
+that, under memory pressure, the kernel kills worker units before
+leaders, Deck or Dealer. A captured per-job `MemoryMax`, or a worker unit
+without `OOMScoreAdjust=1000`, is rejected as unisolated. The slice keeps
+its low `CPUWeight` (10): a work-conserving share, not a quota, so
+workers use idle CPU freely and only yield to control services under
+contention. The slice's own memory limit is reported by the preflight
+but never required.
 
-Admission is gated on two things only, both checked at claim time:
+`createLinuxBudget` is a running-job ledger: it records each job's weight
+(`light`/`standard`/`heavy`, numeric 1/2/4, omitted = `standard`) for
+reporting, refuses only a duplicate job or an unknown weight, and
+advertises unbounded protocol capacity (`capacitySnapshot()`:
+`totalWeight` = `UNBOUNDED_WEIGHT`, every weight fits), also carried by a
+budget-attached node's heartbeat. Legacy budget config keys
+(`totalUnits`, `cpuBudgetMilliCores`, `minAvailableMemoryBytes`, …) are
+accepted and ignored. `createLinuxUnitLauncher` records the job,
+preflights the slice via `systemctl --user show` (loaded, `CPUWeight`),
+and only then starts the unit — a failed preflight or launch releases the
+reservation and never falls back to a bare process. `handleOom(jobId)`
+frees only the affected job's reservation. See
+`test/linux-budget.test.mjs` for the fixture matrix.
 
-- **CPU budget** — the finite `totalUnits` CPU-unit budget (default 4
-  units), which bounds claims even when no explicit millicore budget is
-  configured (the production default), plus any host-configured budget
-  (`hostCpus` minus `controlReserveMilliCores`, or an explicit
-  `cpuBudgetMilliCores`), at `cpuMilliCoresPerUnit` (default 1000m) per
-  weight unit. A claim needing more units (or millicores) than remain is
-  refused; `availableUnits` never goes negative.
-- **Measured memory floor** — the lesser of host `MemAvailable`
-  (`/proc/meminfo`) and the remaining slice headroom (aggregate ceiling
-  minus the slice's cgroup `memory.current`, when measurable) must be at
-  or above `minAvailableMemoryBytes` (alias `memoryFloorBytes`), in
-  **bytes**, default **2147483648 (2 GiB)**. Below the floor — either
-  reading — the claim is refused and nothing starts; at or above the
-  floor it is admitted subject to the CPU budget. An unmeasured reading
-  (no usable host or slice reading) also refuses. A custom synchronous
-  `memorySampler` returning `{ hostAvailableBytes, sliceHeadroomBytes }`
-  (or a per-call `check(weight, { memory })` / `reserve({ memory })`
-  reading) replaces the production sampler; otherwise each
-  `check`/`reserve`/`capacitySnapshot()` measures fresh,
-  fail-closed.
-
-The floor only ever **delays** work, never fails it. When a claim is
-refused solely for the memory floor (CPU still fits), the worker
-releases the claim back to the dispatcher queue instead of completing
-the job `failed`: the job returns to `queued` — same queue position,
-lease and holding node cleared, any placed slot/weight reservation
-restored — with a wait reason such as `awaiting memory: slice headroom
-2000000000 bytes below the 2147483648-byte floor`, visible in
-`runner-client status` and the dispatcher status snapshot. No terminal
-event is appended and no callback wake is queued for the refusal.
-While a job awaits memory the node claims nothing new; it re-checks
-headroom on every claim attempt — the node loop's bounded poll
-interval and immediately when a running job completes — and claims
-the queued job as soon as headroom recovers. A refusal that also
-includes CPU units/millicores is not a memory-only refusal and keeps
-the previous behaviour. (Darwin memory-pressure pauses requeue the
-same way.)
-
-| Setting | Units | Default |
-| --- | --- | --- |
-| `minAvailableMemoryBytes` (alias `memoryFloorBytes`) | bytes | `2147483648` (2 GiB) |
-| `totalUnits` (CPU-unit admission budget) | units | 4 |
-| `totalUnits` × `unitMemoryBytes` (slice `MemoryMax`) | bytes | 4 × 1 GiB = 4 GiB |
-| `cpuMilliCoresPerUnit` | millicores per weight unit | 1000 |
-
-Weights are compatibility-only for memory: `light`/`standard`/`heavy`
-(and the numeric 1/2/4 aliases) still select CPU units/quota, and an
-omitted weight means `standard` — but no weight imposes a memory cap or
-a memory reservation (`reservation.memoryBytes` is `null`). Legacy
-submissions with any of these weights, or none, run unchanged inside
-the shared slice.
-
-`createLinuxBudget` reserves CPU units against the finite `totalUnits`
-budget (never weight-based memory), advertises the residual fit
-(`capacitySnapshot()`: zero `availableWeight` and no fitting weights
-while measured memory is below the floor or CPU units/millicores are
-exhausted, also carried by a
-budget-attached node's heartbeat), and releases on completion.
-`createLinuxUnitLauncher` reserves, preflights the slice via
-`systemctl --user show`, and only then starts the unit — a failed
-preflight or launch releases the reservation and never falls back to a
-bare process. `handleOom(jobId)` frees only the affected job's
-reservation. See `test/linux-budget.test.mjs` for the fixture matrix:
-rendered units lack `MemoryMax` for every weight (including omitted)
-while safeguards and the aggregate cap are unchanged, either memory
-reading below the floor refuses, at/above the floor admits with
-sufficient CPU, CPU shortage still refuses (including exhausting the
-default finite `totalUnits` with no explicit `cpuBudgetMilliCores`), and
-a configured floor is honored.
+The worker's memory-wait requeue (a claim refused only for memory goes
+back to `queued`, never `failed`) remains for Darwin memory-pressure
+pauses; Linux never produces such a refusal.
 
 ## Darwin (Mac) worker budgets
 
@@ -736,12 +685,10 @@ AGENT_RUNNER_GRANT_ID=grant-leader-personal-edit-1 AGENT_RUNNER_GRANT_REFERENCE=
   `AGENT_RUNNER_ENROLMENT_TOKEN` to skip the admin-token path.
 - Jobs launch through the adapter for the job's `clientId`. On Linux each
   job runs in a transient unit in `agent-deck-workers.slice` (no per-job
-  `MemoryMax`; jobs share the slice's 4 GiB aggregate ceiling), which must
-  pass the isolation preflight (`CPUWeight=10` and a 4G `MemoryMax`).
-  Claims additionally require measured memory (lesser of host
-  `MemAvailable` and slice headroom) at or above the floor
-  (`minAvailableMemoryBytes`, default 2 GiB) plus the CPU budget — see
-  "Linux worker budgets" above.
+  `MemoryMax` or `CPUQuota`, `OOMScoreAdjust=1000`), which must pass the
+  isolation preflight (slice loaded with `CPUWeight=10`). Claims never
+  wait for local room — see "Linux worker units (no local throttle)"
+  above.
   Authorized workspaces: `RUNNER_NODE_WORKSPACES` (colon-separated), else
   `$HOME`. `~/.local/bin` is put first on `PATH` for the CLIs.
 - Terminal callbacks run `RUNNER_WAKE_HOOK <wakeTarget> <runId>` from the
