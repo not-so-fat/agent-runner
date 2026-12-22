@@ -6,10 +6,11 @@
 // once at the authorized VPS briefs destination — staged before the
 // worker's cleanup removes its scratch dir, published before the
 // completion reports success. The same matrix pins the failures:
-// mismatched destination, wrong (stale) fence, conflicting retry
-// bytes, post-terminal retry, missing result, symlink result, and a
-// traversal `resultFileName` — none of which may write outside the
-// allowed roots or report a successful delivery. Ordinary jobs
+// mismatched destination, wrong (stale) fence, lease expiry after
+// claim (virtual time advanced to the lease boundary), conflicting
+// retry bytes, post-terminal retry, missing result, symlink result,
+// and a traversal `resultFileName` — none of which may write outside
+// the allowed roots or report a successful delivery. Ordinary jobs
 // without `outboxReturn` keep the legacy completion path.
 //
 // Everything is an isolated tmp fixture: real dispatcher + node
@@ -148,10 +149,14 @@ test("production services: portable job returns exact result bytes to the VPS ou
   mkdirSync(workspacesRoot, { recursive: true });
   const ws = (name) => { const dir = join(workspacesRoot, name); mkdirSync(dir, { recursive: true }); return dir; };
 
+  // Controllable dispatcher clock: the expired-lease case below
+  // advances it to the claimed lease boundary (now >= leaseExpiresAt).
+  let virtualNow = Date.now();
   const service = await startDispatcherService({
     bind: "127.0.0.1:0",
     stateDir: vpsState,
     log: () => {},
+    now: () => virtualNow,
     briefsRoot,
     outboxRoot: vpsOutboxRoot,
     outboxForbiddenRoots: [join(vpsRoot, "ledger")],
@@ -284,6 +289,32 @@ test("production services: portable job returns exact result bytes to the VPS ou
     const afterRetry = statSync(join(destDir("job-phase-a"), "result.json"));
     assert.equal(afterRetry.mtimeMs, beforeRetry.mtimeMs, "retry did not rewrite the accepted result");
     assert.equal(readFileSync(join(destDir("job-phase-a"), "result.json"), "utf8"), RESULT_BYTES_A);
+
+    // Expired lease: a correctly-fenced upload submitted at/after the
+    // lease boundary is refused (virtual time advances to the claimed
+    // leaseExpiresAt; the dispatcher fence check rejects now >= expiry)
+    // and stages nothing.
+    await d.submit({
+      principal: PRINCIPAL,
+      job: makeJob("job-expired", ws("expired"), { outboxReturn: { destination: "briefs", resultFileName: "result.json" } }),
+    });
+    const expiredClaim = await proxy.claimNext({ nodeId: "portable-node", credential });
+    assert.equal(expiredClaim.jobId, "job-expired");
+    const expiredFence = {
+      jobId: expiredClaim.jobId, nodeId: "portable-node",
+      attemptId: expiredClaim.attemptId, fencingToken: expiredClaim.fencingToken,
+      leaseExpiresAt: expiredClaim.leaseExpiresAt ?? expiredClaim.lease?.expiresAt ?? null,
+    };
+    assert.ok(Number.isFinite(expiredFence.leaseExpiresAt), "claim carries a lease expiry");
+    const expiredSrc = join(srcDir, "expired-src.json");
+    writeFileSync(expiredSrc, RESULT_BYTES_A);
+    virtualNow = expiredFence.leaseExpiresAt;
+    await rejectsCode(client.stage({
+      jobId: expiredClaim.jobId, leaderId: OWNER, fence: expiredFence, kind: RESULT_KIND,
+      sourcePath: expiredSrc, destination: "briefs", resultFileName: "result.json",
+    }), "stale_fence");
+    assert.equal(service.outbox.inspect({ jobId: "job-expired" }), null, "expired-lease upload staged nothing");
+    virtualNow = Math.max(virtualNow, Date.now());
 
     // -- Phase B: the production node daemon end to end -------------
     const stopObserved = {};
@@ -453,6 +484,93 @@ test("remote outbox client: bounded retry on transient failures, redacted errors
       (error) => error.code === "symlink_rejected",
     );
     assert.equal(calls, 3, "symlink source never reached the transport");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("remote outbox client: intermediate symlink swap cannot redirect the read outside the authorized root", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-remote-outbox-swap-"));
+  try {
+    const workspace = join(root, "workspace");
+    const sub = join(workspace, "sub");
+    const outside = join(root, "outside");
+    mkdirSync(sub, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    const GOOD = '{"authorized":true}\n';
+    writeFileSync(join(sub, "result.json"), GOOD);
+    writeFileSync(join(outside, "result.json"), SECRET);
+    const sourcePath = join(sub, "result.json");
+    const fence = { attemptId: "attempt-1", fencingToken: 7 };
+    const uploads = [];
+    const capturing = {
+      async stageOutboxArtifact(args) {
+        uploads.push(args);
+        return {
+          kind: "result", seq: 1, filename: "result.json", mediaType: "application/json",
+          sha256: args.sha256, sizeBytes: args.sizeBytes, stagedRef: "outbox:job-swap:result",
+        };
+      },
+    };
+    const rejectsEscape = (promise) => assert.rejects(
+      promise,
+      (error) => ["forbidden_destination", "symlink_rejected"].includes(error.code),
+    );
+
+    // Pre-existing escape: the intermediate directory is already a
+    // symlink to outside the authorized workspace root.
+    rmSync(sub, { recursive: true, force: true });
+    symlinkSync(outside, sub);
+    const client = createRemoteOutboxClient({
+      dispatcher: capturing, nodeId: "node-1", credential: "cred-secret-value", retryDelayMs: 1,
+    });
+    await rejectsEscape(client.stage({
+      jobId: "job-swap", leaderId: OWNER, fence, kind: RESULT_KIND,
+      sourcePath, authorizedRoot: workspace,
+    }));
+    assert.equal(uploads.length, 0, "escaped bytes never reached the transport");
+
+    // Check-then-open race: the authorized path is a real directory
+    // when the client authorizes it, then a still-running descendant
+    // swaps it for a symlink to outside before the open. The
+    // descriptor-relative open beneath pinned directory descriptors
+    // (and the descriptor-location binding) must refuse it, even
+    // though a fresh lstat/open by pathname would happily resolve
+    // the outside file (final-component O_NOFOLLOW only).
+    rmSync(sub, { recursive: true, force: true });
+    mkdirSync(sub, { recursive: true });
+    writeFileSync(sourcePath, GOOD);
+    let swapped = false;
+    const racy = createRemoteOutboxClient({
+      dispatcher: capturing, nodeId: "node-1", credential: "cred-secret-value", retryDelayMs: 1,
+      beforeFileOpen: () => {
+        if (swapped) return;
+        swapped = true;
+        rmSync(sub, { recursive: true, force: true });
+        symlinkSync(outside, sub);
+      },
+    });
+    await rejectsEscape(racy.stage({
+      jobId: "job-swap", leaderId: OWNER, fence, kind: RESULT_KIND,
+      sourcePath, authorizedRoot: workspace,
+    }));
+    assert.equal(uploads.length, 0, "swapped-path bytes never reached the transport");
+    for (const upload of uploads) {
+      assert.ok(!Buffer.from(upload.dataBase64, "base64").includes(SECRET));
+    }
+
+    // Control: a real nested result inside the authorized root still
+    // stages its exact bytes.
+    rmSync(sub, { recursive: true, force: true });
+    mkdirSync(sub, { recursive: true });
+    writeFileSync(sourcePath, GOOD);
+    const entry = await client.stage({
+      jobId: "job-swap", leaderId: OWNER, fence, kind: RESULT_KIND,
+      sourcePath, authorizedRoot: workspace,
+    });
+    assert.equal(entry.sha256, sha256(GOOD));
+    assert.equal(uploads.length, 1);
+    assert.equal(Buffer.from(uploads[0].dataBase64, "base64").toString("utf8"), GOOD);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

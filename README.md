@@ -793,9 +793,17 @@ outbox-enabled dispatcher and node.
 
 Flow: the worker stages the transcript and the exact result under
 the claim fence before cleanup (as above); the remote client reads
-each source locally with a no-follow descriptor (final symlink,
-multiply-linked, non-regular, and over-cap sources are refused) and
-uploads the bytes (base64) via the `stageOutboxArtifact` node RPC.
+each source locally bound to the root the worker authorized for it
+(canonical workspace root for the result, per-run scratch dir for
+the transcript): the canonical location must stay inside that root,
+and the file is opened component by component beneath pinned
+directory descriptors with no-follow semantics on every component,
+then bound to that authorized location and the pre-open inode
+(final symlink, multiply-linked, non-regular, and over-cap sources
+are likewise refused) — so an intermediate directory swapped for a
+symlink after the worker's canonical check cannot redirect the read
+outside the authorized root. The client uploads the bytes (base64)
+via the `stageOutboxArtifact` node RPC.
 The dispatcher re-checks the node's credential and the full fence
 (token, holding node, attempt, unexpired lease) against the job row,
 derives the fence's lease expiry and the leader from the row (never
@@ -823,8 +831,11 @@ Failure behaviour:
   reports success.
 - **Missing, unreadable, symlinked, traversing, or over-cap
   result** — refused locally by the worker/client checks above (a
-  traversal declaration is already rejected at submit), with the
-  same failed-completion outcome and no delivery. A completed
+  traversal declaration is already rejected at submit; a symlink
+  escape — including an intermediate directory swapped for a
+  symlink after the worker's canonical check — is rejected by the
+  client's descriptor-relative open beneath the authorized root),
+  with the same failed-completion outcome and no delivery. A completed
   completion for an `outboxReturn` job on a dispatcher with no
   outbox likewise fails `outbox_unavailable` instead of reporting
   success without delivery.

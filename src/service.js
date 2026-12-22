@@ -22,10 +22,11 @@
 
 import {
   chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync,
-  mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync,
+  mkdirSync, openSync, readFileSync, readSync, readlinkSync, realpathSync,
+  renameSync, writeFileSync,
 } from "node:fs";
 import { homedir, hostname } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { randomBytes } from "node:crypto";
 
 import { createJobDispatcher } from "./jobs.js";
@@ -216,6 +217,120 @@ async function nodeCredential({ name, endpoint, stateDir, enrolFields, env, log,
   }
 }
 
+const MAX_SYMLINK_HOPS = 40;
+const FD_DELETED_SUFFIX = " (deleted)";
+
+// Canonical form of a path: longest existing prefix resolved with
+// realpath (symlinks followed to their real location), missing suffix
+// re-appended. Mirrors the containment helpers in outbox.js/node.js.
+function canonicalPath(path) {
+  let current = resolve(path);
+  const suffix = [];
+  const visited = new Set();
+  for (let hops = 0; hops <= MAX_SYMLINK_HOPS; hops += 1) {
+    try {
+      const real = realpathSync(current);
+      return suffix.length ? join(real, ...suffix.reverse()) : real;
+    } catch {
+      let linkStat = null;
+      try { linkStat = lstatSync(current); } catch { linkStat = null; }
+      if (linkStat?.isSymbolicLink()) {
+        if (visited.has(current)) return null;
+        visited.add(current);
+        let target;
+        try {
+          target = resolve(dirname(current), readlinkSync(current));
+        } catch {
+          return null;
+        }
+        current = suffix.length ? join(target, ...[...suffix].reverse()) : target;
+        suffix.length = 0;
+        continue;
+      }
+      const parent = dirname(current);
+      if (parent === current) return resolve(path);
+      suffix.push(basename(current));
+      current = parent;
+    }
+  }
+  return null;
+}
+
+function isUnderRoot(root, path) {
+  return path === root || path.startsWith(root + sep);
+}
+
+// Canonical location of an open descriptor via /proc/self/fd (Linux) or
+// /dev/fd (BSD/macOS aliases it where supported): the kernel reports the
+// opened dentry's true path, so a pathname swap after open cannot change
+// where the descriptor's bytes live. Null where neither is available —
+// the descriptor-relative walk in openBeneathCanonical remains the
+// binding check there.
+function fdCanonicalPath(fd) {
+  for (const base of ["/proc/self/fd", "/dev/fd"]) {
+    let target = null;
+    try {
+      target = readlinkSync(`${base}/${fd}`);
+    } catch {
+      try { target = realpathSync(`${base}/${fd}`); } catch { target = null; }
+    }
+    if (typeof target === "string" && target.startsWith(sep)) {
+      return target.endsWith(FD_DELETED_SUFFIX)
+        ? target.slice(0, -FD_DELETED_SUFFIX.length)
+        : target;
+    }
+  }
+  return null;
+}
+
+// Open `canonical` (already the authorized, fully resolved location)
+// beneath pinned directory descriptors, component by component, with
+// O_NOFOLLOW on every component: each step opens the next name relative
+// to the previously opened directory descriptor (via
+// /proc/self/fd/<dirfd> or /dev/fd/<dirfd>, the portable spelling of
+// openat(dirfd, name, O_NOFOLLOW) available to a Node process), never by
+// re-resolving the pathname from scratch. A descendant that replaces an
+// intermediate directory — or the file itself — with a symlink after the
+// caller authorized the path therefore fails ELOOP here instead of
+// redirecting the read outside the authorized location, and a swap after
+// a component is opened cannot affect the pinned descriptor beneath it.
+// The caller owns the returned descriptor.
+function openBeneathCanonical(canonical) {
+  const dirFlags = constants.O_RDONLY
+    | (constants.O_NOFOLLOW ?? 0)
+    | (constants.O_DIRECTORY ?? 0)
+    | (constants.O_NONBLOCK ?? 0);
+  const fileFlags = constants.O_RDONLY
+    | (constants.O_NOFOLLOW ?? 0)
+    | (constants.O_NONBLOCK ?? 0);
+  let dirFd = openSync(sep, dirFlags);
+  try {
+    const parts = canonical.split(sep).filter(Boolean);
+    if (parts.length === 0) return dirFd;
+    for (let i = 0; i < parts.length; i += 1) {
+      const last = i === parts.length - 1;
+      let nextFd = null;
+      let lastError = null;
+      for (const base of [`/proc/self/fd/${dirFd}`, `/dev/fd/${dirFd}`]) {
+        try {
+          nextFd = openSync(`${base}/${parts[i]}`, last ? fileFlags : dirFlags);
+          break;
+        } catch (error) {
+          lastError = error;
+        }
+      }
+      if (nextFd === null) throw lastError ?? new Error(`could not open ${canonical}`);
+      closeSync(dirFd);
+      if (last) return nextFd;
+      dirFd = nextFd;
+    }
+    return dirFd;
+  } catch (error) {
+    try { closeSync(dirFd); } catch { /* already closed on the success path */ }
+    throw error;
+  }
+}
+
 /**
  * Portable (remote-node) outbox client — the node side of the
  * production outbox return path.
@@ -240,6 +355,17 @@ async function nodeCredential({ name, endpoint, stateDir, enrolFields, env, log,
  * it to the first sequenced entry. Errors surface with their stable
  * code and a redacted message (the node credential and the payload
  * are never echoed).
+ *
+ * Source binding: `stage` accepts `authorizedRoot` (the canonical
+ * workspace root for a result, the per-run scratch dir for a
+ * transcript — the roots `LocalWorker` authorized before staging).
+ * The source's canonical location must stay inside that root, and
+ * the bytes are read through a descriptor opened component by
+ * component beneath pinned directory descriptors with O_NOFOLLOW
+ * (see `openBeneathCanonical`), then bound to the authorized
+ * canonical location and the pre-open inode — so a descendant that
+ * swaps an intermediate directory for a symlink after the worker's
+ * canonical check cannot redirect the read outside the root.
  */
 export class RemoteOutboxClient {
   #dispatcher;
@@ -249,12 +375,14 @@ export class RemoteOutboxClient {
   #retryDelayMs;
   #maxBytes;
   #sleep;
+  #beforeFileOpen;
   #staged = new Map();
 
   constructor({
     dispatcher, nodeId, credential,
     maxAttempts = 3, retryDelayMs = 50, maxBytes = 6 * 1024 * 1024,
     sleepFn = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }),
+    beforeFileOpen = null,
   } = {}) {
     if (typeof dispatcher?.stageOutboxArtifact !== "function") {
       throw new TypeError("RemoteOutboxClient requires a dispatcher with stageOutboxArtifact() (see createHttpNodeDispatcher)");
@@ -271,6 +399,9 @@ export class RemoteOutboxClient {
     if (!Number.isFinite(maxBytes) || maxBytes < 1) {
       throw new TypeError("maxBytes must be a positive number");
     }
+    if (beforeFileOpen !== null && typeof beforeFileOpen !== "function") {
+      throw new TypeError("beforeFileOpen must be a function or null");
+    }
     this.#dispatcher = dispatcher;
     this.#nodeId = nodeId;
     this.#credential = credential;
@@ -278,6 +409,7 @@ export class RemoteOutboxClient {
     this.#retryDelayMs = retryDelayMs;
     this.#maxBytes = maxBytes;
     this.#sleep = sleepFn;
+    this.#beforeFileOpen = beforeFileOpen;
   }
 
   /** Portable outbox applies only to jobs declaring `outboxReturn`. */
@@ -311,13 +443,21 @@ export class RemoteOutboxClient {
     return code === undefined || RETRYABLE.has(code);
   }
 
-  // Read one local artifact source without following a final-component
-  // symlink: lstat selects the error, then a single O_NOFOLLOW open is
-  // bound to that inode (regular file, single link, under cap) so a
-  // swapped pathname cannot redirect the read. The worker additionally
-  // canonicalizes the result path inside the workspace root before
-  // staging (an intermediate-symlink escape is refused there).
-  #readLocalSource(sourcePath) {
+  // Read one local artifact source bound to its authorized location:
+  // the pre-open lstat only selects the error, then the source's
+  // canonical location must stay inside `authorizedRoot` when one is
+  // supplied (the root LocalWorker authorized before staging), and the
+  // file is opened component by component beneath pinned directory
+  // descriptors with O_NOFOLLOW on every component
+  // (`openBeneathCanonical`). The opened descriptor is then bound to
+  // that canonical location (via its /proc/self/fd or /dev/fd resolved
+  // path where available) and to the pre-open inode. A pathname swap
+  // at any point — an intermediate directory replaced with a symlink
+  // after the caller's canonical check, or after this method's own —
+  // fails ELOOP / the location binding instead of redirecting the
+  // read to bytes outside the authorized root: O_NOFOLLOW on the
+  // final pathname component alone only ever protected that last step.
+  #readLocalSource(sourcePath, { authorizedRoot } = {}) {
     if (typeof sourcePath !== "string" || sourcePath.length === 0) {
       throw this.#codedError("validation", "sourcePath must be a non-empty string");
     }
@@ -342,12 +482,33 @@ export class RemoteOutboxClient {
     if (stat.size > this.#maxBytes) {
       throw this.#codedError("artifact_too_large", `source is ${stat.size} bytes, over the ${this.#maxBytes}-byte remote outbox cap: ${sourcePath}`);
     }
-    const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+    const expectedCanonical = canonicalPath(sourcePath);
+    if (expectedCanonical === null) {
+      throw this.#codedError("unsafe_path", `source does not resolve (symlink cycle?): ${sourcePath}`);
+    }
+    let canonicalRoot = null;
+    if (authorizedRoot !== undefined && authorizedRoot !== null) {
+      canonicalRoot = canonicalPath(authorizedRoot);
+      if (canonicalRoot === null || !isUnderRoot(canonicalRoot, expectedCanonical)) {
+        throw this.#codedError(
+          "forbidden_destination",
+          `source resolves outside the authorized root ${String(authorizedRoot)}: ${sourcePath}`,
+        );
+      }
+    }
+    // Test seam (mirrors FencedOutbox): invoked after authorization,
+    // immediately before the descriptor-relative open, so tests can
+    // swap a pathname deterministically inside the check-then-open
+    // window. Production wiring omits it.
+    this.#beforeFileOpen?.(sourcePath);
     let fd;
     try {
-      fd = openSync(sourcePath, flags);
+      fd = openBeneathCanonical(expectedCanonical);
     } catch (error) {
-      if (error?.code === "ELOOP") {
+      if (error?.code === "ELOOP" || error?.code === "ENOTDIR") {
+        // ELOOP: a symlink component under O_NOFOLLOW. ENOTDIR: the
+        // same swap seen by an O_DIRECTORY component open (Linux
+        // reports a symlinked directory component that way).
         throw this.#codedError("symlink_rejected", `refusing to follow a symlink: ${sourcePath}`);
       }
       if (error?.code === "ENOENT") {
@@ -363,6 +524,13 @@ export class RemoteOutboxClient {
       }
       if (opened.dev !== stat.dev || opened.ino !== stat.ino) {
         throw this.#codedError("validation", `file changed while being read: ${sourcePath}`);
+      }
+      const fdCanonical = fdCanonicalPath(fd);
+      if (fdCanonical !== null && fdCanonical !== expectedCanonical) {
+        throw this.#codedError(
+          "forbidden_destination",
+          `opened file resolves to ${fdCanonical}, not the authorized ${expectedCanonical}: ${sourcePath}`,
+        );
       }
       if (opened.size > this.#maxBytes) {
         throw this.#codedError("artifact_too_large", `source is ${opened.size} bytes, over the ${this.#maxBytes}-byte remote outbox cap: ${sourcePath}`);
@@ -393,8 +561,8 @@ export class RemoteOutboxClient {
    * The lease expiry is not forwarded — the dispatcher derives the
    * authoritative fence (including lease currency) from the job row.
    */
-  async stage({ jobId, leaderId, fence, kind, sourcePath, mediaType, destination, resultFileName } = {}) {
-    const bytes = this.#readLocalSource(sourcePath);
+  async stage({ jobId, leaderId, fence, kind, sourcePath, mediaType, destination, resultFileName, authorizedRoot, workspaceRoot } = {}) {
+    const bytes = this.#readLocalSource(sourcePath, { authorizedRoot: authorizedRoot ?? workspaceRoot });
     const sha256 = sha256Hex(bytes);
     const args = {
       jobId,

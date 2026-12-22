@@ -953,7 +953,10 @@ export class LocalWorker {
         // worker's configured name. The canonical result path must
         // stay inside the canonical workspace root — an intermediate
         // symlink escaping it is refused before any byte is read,
-        // and the outbox itself refuses a final-component symlink.
+        // the outbox refuses a final-component symlink, and the
+        // remote client binds its opened descriptor to this same
+        // authorized root (stageOne) so a swap after this check
+        // cannot redirect the read.
         const declaredResultName = job?.outboxReturn?.resultFileName;
         const resultFileName = declaredResultName ?? this.#resultFileName;
         const resultNameUnsafe = typeof resultFileName !== "string"
@@ -962,8 +965,21 @@ export class LocalWorker {
           || resultFileName.includes("\0")
           || resultFileName.split("/").some((segment) => segment === "" || segment === "." || segment === "..");
         const stageOne = async (kind, sourcePath, mediaType, extra = {}) => {
+          // Bind the read to the root authorized for this artifact:
+          // the canonical workspace root for the result, the per-run
+          // scratch dir for the transcript. A portable/remote outbox
+          // uses it to pin the opened descriptor's location beneath
+          // that root, so an intermediate-directory symlink swapped in
+          // after the canonical check above cannot redirect the read
+          // outside it (a local FencedOutbox ignores the field and
+          // applies its own canonical/fd binding). An unresolvable
+          // root fails closed before any byte is read.
+          const authorizedRoot = canonicalPath(kind === RESULT_KIND ? workspaceRoot : runDir);
+          if (authorizedRoot === null) {
+            throw new WorkerError("unsafe_path", `authorized root for ${kind} staging does not resolve`);
+          }
           const staged = await activeOutbox.stage({
-            jobId, leaderId, fence: outFence, kind, sourcePath, mediaType, ...extra,
+            jobId, leaderId, fence: outFence, kind, sourcePath, mediaType, authorizedRoot, ...extra,
           });
           outcome.stagedArtifactRefs.push(staged.stagedRef);
           try {
