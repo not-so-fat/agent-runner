@@ -1,3 +1,9 @@
+## v0.5.0
+
+Drop the per-job memory limit; jobs share the worker slice and claims wait for available memory
+
+- agent-runner: Drop per-job MemoryMax and gate claims on available memory (#31)
+
 ## v0.4.0
 
 Mac worker enablement: failed jobs keep exit reason and output tail, node daemon returns portable results via the outbox and consumes Deck worker skills over authenticated HTTP
