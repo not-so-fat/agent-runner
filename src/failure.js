@@ -28,7 +28,13 @@ export function capFailureTail(text) {
   }
   if (Buffer.byteLength(out, "utf8") > FAILURE_TAIL_MAX_BYTES) {
     const buf = Buffer.from(out, "utf8");
-    out = buf.subarray(buf.length - FAILURE_TAIL_MAX_BYTES).toString("utf8");
+    // The byte cut can land inside a multibyte character. Advance past
+    // any UTF-8 continuation bytes so decoding starts on a character
+    // boundary: a mid-character start would decode to U+FFFD, whose
+    // 3-byte UTF-8 encoding can push the tail back over the cap.
+    let start = buf.length - FAILURE_TAIL_MAX_BYTES;
+    while (start < buf.length && (buf[start] & 0xc0) === 0x80) start += 1;
+    out = buf.subarray(start).toString("utf8");
     const firstBreak = out.indexOf("\n");
     if (firstBreak >= 0) out = out.slice(firstBreak + 1);
   }
@@ -55,13 +61,17 @@ const TOKEN_SHAPE_PATTERNS = [
 /**
  * Replace every secret in `text` with `[redacted]`: each known secret
  * value in `secretValues` (exact occurrences, longest first), then the
- * credential shapes above, then values carried after `Authorization:` /
- * `Bearer`, and finally long values after `token=`/`key=`-style labels.
+ * credential shapes above, then values after `token=`/`key=`-style
+ * labels, and finally the credential carried by any `Authorization:`
+ * scheme (Bearer, Basic, …) or a standalone `Bearer` value.
  */
 export function scrubFailureSecrets(text, secretValues = []) {
   let out = String(text ?? "");
+  // No minimum length: the launch-spec validators accept any non-empty
+  // run token or grant reference, so even a two- or three-character
+  // credential value handed to the job must be scrubbed when echoed.
   const values = [...new Set(
-    (secretValues ?? []).filter((v) => typeof v === "string" && v.length >= 4),
+    (secretValues ?? []).filter((v) => typeof v === "string" && v.length > 0),
   )].sort((a, b) => b.length - a.length);
   for (const value of values) {
     if (out.includes(value)) out = out.split(value).join(FAILURE_REDACTION);
@@ -69,17 +79,22 @@ export function scrubFailureSecrets(text, secretValues = []) {
   for (const pattern of TOKEN_SHAPE_PATTERNS) {
     out = out.replace(pattern, FAILURE_REDACTION);
   }
+  // Labelled values first: this also covers Digest-style Authorization
+  // parameters (username=/response=/nonce=...) that follow the scheme.
   out = out.replace(
-    /\bAuthorization\s*:\s*(?:Bearer\s+)?[^\s"']+/gi,
+    /\b(token|access[_-]?token|refresh[_-]?token|api[_-]?key|apikey|password|passwd|secret|private[_-]?key|key|username|response|nonce|cnonce|opaque)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s"',;]+)/gi,
+    (_match, label) => `${label}=${FAILURE_REDACTION}`,
+  );
+  // Any Authorization scheme (Bearer, Basic, Token, ... or none): consume
+  // the scheme word when present plus the credential that follows it, so
+  // a non-Bearer credential never survives behind a redacted scheme name.
+  out = out.replace(
+    /\bAuthorization\s*:\s*(?:[A-Za-z][A-Za-z0-9_-]*\s+)?(?:"[^"]*"|'[^']*'|[^\s"',;]+)/gi,
     `Authorization: ${FAILURE_REDACTION}`,
   );
   out = out.replace(
-    /\bBearer\s+[A-Za-z0-9._~+/=-]{4,}/gi,
+    /\bBearer\s+[^\s"',;]+/gi,
     `Bearer ${FAILURE_REDACTION}`,
-  );
-  out = out.replace(
-    /\b(token|access[_-]?token|refresh[_-]?token|api[_-]?key|apikey|password|passwd|secret|private[_-]?key|key)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s"',;]+)/gi,
-    (_match, label) => `${label}=${FAILURE_REDACTION}`,
   );
   return out;
 }
