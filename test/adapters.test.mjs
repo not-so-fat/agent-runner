@@ -711,3 +711,80 @@ test("boundaries: secrets stay out and unsupported combinations fail before spaw
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("Deck worker HTTP skill server: bearer template never embeds the token in argv or files", async () => {
+  const httpDeck = {
+    name: "agent-deck",
+    url: "http://100.64.1.2:2211/mcp",
+    headers: {
+      Authorization: "Bearer ${AGENT_DECK_RUN_TOKEN}",
+      "x-agent-deck-deck-id": DECK.deckId,
+      "x-agent-deck-workspace": "/workspaces/fixture",
+    },
+  };
+  const spec = (runtime) => baseSpec({ runtime, extraMcpServers: [httpDeck] });
+
+  for (const runtime of LAUNCH_RUNTIMES) {
+    const plan = buildLaunchPlan(spec(runtime), { parentEnv: PARENT_ENV });
+    assert.deepEqual(plan.mcpConfig.mcpServers["agent-deck"], {
+      url: "http://100.64.1.2:2211/mcp",
+      headers: httpDeck.headers,
+    }, runtime);
+    assert.equal("command" in plan.mcpConfig.mcpServers["agent-deck"], false, runtime);
+    assert.ok(!plan.argv.join(" ").includes(DECK.runToken), `${runtime} argv carries no token`);
+    assert.ok(!JSON.stringify(plan.mcpConfig).includes(DECK.runToken), `${runtime} MCP config carries no token`);
+    // The child env is the one place the per-run bearer lands.
+    assert.equal(plan.env.AGENT_DECK_RUN_TOKEN, DECK.runToken, runtime);
+  }
+
+  // Codex maps the template to bearer_token_env_var (token stays in env).
+  const codex = buildLaunchPlan(spec("codex"), { parentEnv: PARENT_ENV });
+  assert.ok(codex.argv.includes('mcp_servers.agent-deck.bearer_token_env_var="AGENT_DECK_RUN_TOKEN"'));
+  assert.ok(!codex.argv.some((arg) => arg.includes("Authorization") || arg.includes("x-agent-deck")), "codex scope/bearer headers are not emitted as literals");
+
+  // Claude carries the template in --mcp-config; Muse in add-json.
+  const claude = buildLaunchPlan(spec("claude"), { parentEnv: PARENT_ENV });
+  assert.ok(claude.argv.some((arg) => arg.includes("Bearer ${AGENT_DECK_RUN_TOKEN}")));
+  const muse = buildLaunchPlan(spec("muse"), { parentEnv: PARENT_ENV });
+  assert.ok(muse.mcpCommands[0].some((arg) => arg.includes("Bearer ${AGENT_DECK_RUN_TOKEN}")));
+
+  // Cursor materializes ${env:VAR} into .cursor/mcp.json during the run
+  // and the file is restored afterwards — the token is never on disk.
+  const tmp = mkdtempSync(join(tmpdir(), "agent-runner-adapter-http-"));
+  try {
+    const ws = join(tmp, "ws");
+    mkdirSync(ws, { recursive: true });
+    let during = null;
+    const adapter = createLaunchAdapter("cursor", {
+      parentEnv: PARENT_ENV,
+      spawnFn: async (plan) => {
+        during = JSON.parse(readFileSync(plan.mcpConfigPath, "utf8"));
+        return { exitCode: 0, lines: [] };
+      },
+    });
+    const run = await adapter.run(baseSpec({ runtime: "cursor", workspaceRoot: ws, extraMcpServers: [httpDeck] }));
+    assert.equal(run.exitCode, 0);
+    assert.equal(during.mcpServers["agent-deck"].headers.Authorization, "Bearer ${env:AGENT_DECK_RUN_TOKEN}");
+    assert.ok(!JSON.stringify(during).includes(DECK.runToken), "cursor file carries no token during the run");
+    assert.ok(!existsSync(join(ws, ".cursor", "mcp.json")), "cursor HTTP config removed after the run");
+
+    // A literal bearer for codex would put the token in argv: refuse.
+    assert.throws(
+      () => buildLaunchPlan(baseSpec({
+        runtime: "codex",
+        extraMcpServers: [{ name: "agent-deck", url: "http://100.64.1.2:2211/mcp", headers: { Authorization: `Bearer ${DECK.runToken}` } }],
+      }), { parentEnv: PARENT_ENV }),
+      /bearer_token_env_var/,
+    );
+    // A template naming a non-binding variable fails before spawn.
+    assert.throws(
+      () => buildLaunchPlan(baseSpec({
+        runtime: "claude",
+        extraMcpServers: [{ name: "agent-deck", url: "http://100.64.1.2:2211/mcp", headers: { Authorization: "Bearer ${NOT_A_BINDING}" } }],
+      }), { parentEnv: PARENT_ENV }),
+      /not an allowlisted variable/,
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
