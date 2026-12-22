@@ -240,6 +240,53 @@ export function budgetWeightFor(weight) {
 const TERMINAL_STATUSES = new Set(TERMINAL_JOB_STATUSES);
 const STALE_CODES = new Set(["already_terminal", "stale_fence"]);
 
+// A claim refused ONLY for insufficient measured memory (the Linux
+// slice-headroom floor, Darwin memory pressure / soft memory budget) is
+// a wait, never a failure: the job goes back to the queue until
+// headroom recovers. The budgets tag such refusals with
+// `code: "insufficient_memory"` and their messages say "insufficient
+// memory:" / "memory pressure is …"; either signal counts, but any
+// accompanying CPU/unit refusal makes it a real refusal again.
+const MEMORY_REFUSAL_RE = /insufficient memory:|memory pressure is |no measured memory/;
+const NON_MEMORY_REFUSAL_RE = /insufficient units|insufficient CPU budget|already holds a reservation|unknown worker weight/;
+
+function refusalChain(error) {
+  const chain = [];
+  let current = error;
+  for (let depth = 0; current && depth < 4; depth += 1) {
+    chain.push(current);
+    current = current.cause;
+  }
+  return chain;
+}
+
+/** Whether `error` is a claim refused only for insufficient memory. */
+export function isMemoryOnlyRefusal(error) {
+  const chain = refusalChain(error);
+  const message = chain.map((e) => e?.message ?? String(e ?? "")).join("; ");
+  if (NON_MEMORY_REFUSAL_RE.test(message)) return false;
+  if (chain.some((e) => e?.code === "insufficient_memory")) return true;
+  return /refused claim/.test(message) && MEMORY_REFUSAL_RE.test(message);
+}
+
+/**
+ * The queued wait reason for a memory refusal, e.g.
+ * "awaiting memory: slice headroom 2000000000 bytes below the
+ * 2147483648-byte floor (…)" — the budget's measured numbers, kept
+ * verbatim after the refusal prefix is dropped.
+ */
+export function awaitingMemoryReason(error) {
+  const message = String(error?.message ?? error ?? "insufficient memory");
+  const detail = message.replace(
+    /^refused claim.*?:\s*(?=(?:insufficient memory:|memory pressure is |no measured memory))/,
+    "",
+  );
+  const body = detail.startsWith("insufficient memory:")
+    ? `awaiting memory:${detail.slice("insufficient memory:".length)}`
+    : `awaiting memory: ${detail}`;
+  return body.slice(0, 500);
+}
+
 /**
  * Canonical form of a path for containment checks: the longest existing
  * prefix is resolved with `realpath` (so symlinks in it are followed to
@@ -330,6 +377,13 @@ export class LocalWorker {
   #resultFileName;
   #outbox = null;
   #active = new Map();
+  // Weight of the last job released back to the queue for memory: while
+  // a fresh budget check still refuses that weight for memory only,
+  // claimNext claims nothing (the queued job keeps its awaiting-memory
+  // reason instead of claim/release churn). The check re-runs on every
+  // claim attempt — the node loop's poll interval and its wake on job
+  // completion — so the claim retries as soon as headroom recovers.
+  #memoryWaitWeight = null;
   lastHeartbeatError = null;
 
   constructor({
@@ -447,7 +501,27 @@ export class LocalWorker {
     if (this.draining) {
       throw new WorkerError("node_unavailable", `node ${this.nodeId} is draining; it accepts no new claims`);
     }
+    if (this.#memoryWaitWeight !== null) {
+      if (this.#budgetMemoryWait()) return null;
+      this.#memoryWaitWeight = null;
+    }
     return this.#pull.claimNext();
+  }
+
+  // Whether the budget still refuses the memory-waited weight for
+  // memory only. Budgets without check() cannot prove recovery, so
+  // they never gate: the next claim attempt re-decides at reserve time
+  // (and requeues again if memory is still short).
+  #budgetMemoryWait() {
+    if (typeof this.#budget?.check !== "function") return false;
+    try {
+      const fitting = this.#budget.check(this.#memoryWaitWeight);
+      const errors = Array.isArray(fitting?.errors) ? fitting.errors : [];
+      return errors.length > 0
+        && errors.every((e) => MEMORY_REFUSAL_RE.test(String(e)) && !NON_MEMORY_REFUSAL_RE.test(String(e)));
+    } catch {
+      return false;
+    }
   }
 
   /** Claim and run one job; null when no work is claimable right now. */
@@ -555,10 +629,15 @@ export class LocalWorker {
       completionError: null,
       heartbeatError: null,
       skillPreflight: null,
+      memoryWait: null,
     };
 
     let handle = null;
     let reservation = null;
+    // Set only when the claim was refused solely for insufficient
+    // memory before anything launched: instead of completing failed,
+    // the job is released back to queued with this wait reason.
+    let memoryWait = null;
     let status = "failed";
     let reason = null;
     let exitCode = 1;
@@ -747,7 +826,14 @@ export class LocalWorker {
           reservation = this.#budget.reserve({ jobId, weight });
         }
       } catch (error) {
-        reason = `run setup failed: ${error?.message ?? String(error)}`;
+        // A memory-only refusal at reservation time is a wait, not a
+        // setup failure: nothing launched, so the job is released back
+        // to queued below instead of completing failed.
+        if (isMemoryOnlyRefusal(error) && typeof this.#pull.releaseClaim === "function") {
+          memoryWait = awaitingMemoryReason(error);
+        } else {
+          reason = `run setup failed: ${error?.message ?? String(error)}`;
+        }
         // A failed unit launch may have started the unit and retained a
         // recoverable handle (error.handle / launcher.getHandle): keep it
         // so cleanup below retries the stop and frees the reservation
@@ -759,7 +845,7 @@ export class LocalWorker {
     }
     outcome.reservation = reservation;
 
-    if (reason === null) {
+    if (reason === null && memoryWait === null) {
       let eventChain = Promise.resolve();
       let seen = 0;
       // Sequenced transcript lines, in append order, for the outbox
@@ -993,6 +1079,12 @@ export class LocalWorker {
         reason = (runError?.message ?? String(runError)).slice(0, 500);
         exitCode = Number.isInteger(runResult?.exitCode) ? runResult.exitCode : 1;
         adapterFailure = buildAdapterFailure();
+        // A contained launch refused only for insufficient memory never
+        // started a unit (no handle): that is a memory wait, not an
+        // adapter failure — the job is requeued below.
+        if (!handle && isMemoryOnlyRefusal(runError) && typeof this.#pull.releaseClaim === "function") {
+          memoryWait = awaitingMemoryReason(runError);
+        }
       } else if (runResult?.exitCode === 0) {
         status = "completed";
         reason = null;
@@ -1013,7 +1105,7 @@ export class LocalWorker {
       activeOutbox = this.#outbox && typeof this.#outbox.appliesToJob === "function"
         ? (this.#outbox.appliesToJob(job) ? this.#outbox : null)
         : this.#outbox;
-      if (activeOutbox) {
+      if (activeOutbox && memoryWait === null) {
         // Fenced outbox return path: stage the transcript (always, so a
         // failed/lost run's partials stay inspectable) and the result
         // (the exact submitted path, bytes verbatim) under the claim
@@ -1186,6 +1278,16 @@ export class LocalWorker {
 
     outcome.sessionId = sessionId;
     outcome.resumeId = sessionId;
+    if (memoryWait !== null) {
+      // Nothing launched: the intended outcome is the queue, not a
+      // terminal record. Cleanup below still runs first (grant file,
+      // scratch, any prepared checkout), then the claim is released.
+      status = "queued";
+      reason = memoryWait;
+      exitCode = null;
+      adapterFailure = null;
+    }
+    outcome.memoryWait = memoryWait;
     outcome.intendedStatus = status;
     outcome.reason = reason;
     outcome.exitCode = exitCode;
@@ -1276,6 +1378,34 @@ export class LocalWorker {
       outcome.status = status;
       outcome.completedAfterCleanup = false;
       signal?.removeEventListener?.("abort", onCallerAbort);
+      return outcome;
+    }
+
+    // Memory wait: no terminal completion. Release the claim back to
+    // the dispatcher queue with the awaiting-memory reason (no failed
+    // event, no wake), remember the weight so claimNext re-checks
+    // headroom on its bounded poll / completion wake instead of
+    // claiming into the same refusal, and report the queued outcome.
+    if (memoryWait !== null) {
+      outcome.completedAfterCleanup = true;
+      try {
+        const record = await this.#pull.releaseClaim({ ...fence, reason: memoryWait });
+        outcome.status = record?.status ?? "queued";
+        outcome.seq = record?.seq ?? record?.lastSeq ?? null;
+        this.#memoryWaitWeight = weight;
+      } catch (error) {
+        outcome.completionError = { code: error?.code ?? "error", message: error?.message ?? String(error) };
+        if (STALE_CODES.has(error?.code)) {
+          outcome.terminalDeduplicated = true;
+          outcome.status = (await this.#readbackStatus(job, claim)) ?? status;
+        } else {
+          outcome.status = status;
+        }
+      } finally {
+        this.#pull.forgetRunning?.(jobId);
+        signal?.removeEventListener?.("abort", onCallerAbort);
+        this.#active.delete(jobId);
+      }
       return outcome;
     }
 

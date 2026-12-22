@@ -24,7 +24,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { GOLDEN_VECTORS, validateEvent, validateEventSequence } from "../src/protocol.js";
+import { GOLDEN_VECTORS, validateEvent, validateEventSequence, validateJobStatus } from "../src/protocol.js";
 import { createJobDispatcher, JobError } from "../src/jobs.js";
 import { createPullNode } from "../src/leases.js";
 import { createLocalWorker } from "../src/node.js";
@@ -1308,6 +1308,124 @@ test("failed adapter keeps a capped, redacted stdout/stderr tail in the job fail
     );
     assert.ok(boundaryTail.includes("[redacted]"), "boundary credential is replaced by [redacted]");
   } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("memory-floor refusal requeues the job awaiting memory (never failed), then runs when headroom recovers", async () => {
+  const root = tempRoot("memory-wait");
+  const workspace = join(root, "ws");
+  const scratchRoot = join(root, "scratch");
+  const { dispatcher: d, tick } = harness();
+  const intervals = intervalCapture();
+  const order = [];
+  const GiB = 1024 ** 3;
+  // Slice headroom below the 2 GiB floor while the shared slice is busy,
+  // exactly the 2026-12-22 production shape; host memory is ample.
+  let headroomBytes = 2_000_000_000;
+  const budget = createLinuxBudget({
+    memorySampler: () => ({ hostAvailableBytes: 8 * GiB, sliceHeadroomBytes: headroomBytes }),
+  });
+  const plans = [];
+  const cli = fakeCli({ onPlan: (plan) => plans.push(plan) });
+  const launcher = fakeLauncher(budget, order, cli);
+  const adapter = createLaunchAdapter("claude", {
+    parentEnv: PARENT_ENV,
+    spawnFn: cli,
+  });
+  try {
+    const { worker } = await setupWorker({
+      dispatcher: d, intervals, adapter, budget, launcher,
+      workspaces: [root], scratchRoot,
+    });
+    await d.submit({ principal: OWNER, job: makeJob("job-memory-1", "idem-memory-1", workspace) });
+    tick(1_000);
+
+    const waiting = await worker.runNext();
+    assert.equal(waiting.status, "queued", "memory refusal must queue, never fail");
+    assert.equal(waiting.intendedStatus, "queued");
+    assert.match(
+      waiting.reason,
+      /^awaiting memory: slice headroom 2000000000 bytes below the 2147483648-byte floor/,
+    );
+    assert.equal(plans.length, 0, "adapter never launched while below the floor");
+    assert.equal(launcher.launches.length, 0);
+    assert.equal(budget.has("job-memory-1"), false, "no reservation held while waiting");
+
+    const waitingStatus = await d.status({ principal: OWNER, jobId: "job-memory-1" });
+    assert.equal(waitingStatus.status, "queued");
+    assert.match(
+      waitingStatus.snapshot.reason,
+      /awaiting memory: slice headroom 2000000000 bytes below the 2147483648-byte floor/,
+    );
+    assert.deepEqual(validateJobStatus(waitingStatus.snapshot), { ok: true, errors: [] });
+    const eventsWhileWaiting = (await d.readEvents({ principal: OWNER, jobId: "job-memory-1" })).events;
+    assert.equal(
+      eventsWhileWaiting.filter((e) => e.kind === "terminal").length,
+      0,
+      "no terminal (failed) event for a memory refusal",
+    );
+    assert.deepEqual(await d.listCallbacks({ principal: OWNER }), [], "no wake queued for a memory refusal");
+
+    // Still below the floor: the bounded re-check claims nothing and the
+    // queued job does not churn through claim/release cycles.
+    assert.equal(await worker.runNext(), null);
+    const eventsAfterRecheck = (await d.readEvents({ principal: OWNER, jobId: "job-memory-1" })).events;
+    assert.equal(eventsAfterRecheck.length, eventsWhileWaiting.length);
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-memory-1" })).status, "queued");
+
+    // Headroom recovers (the busy slice job finished): the same queued
+    // job now runs to completion exactly once.
+    headroomBytes = 4 * GiB;
+    tick(1_000);
+    const done = await worker.runNext();
+    assert.equal(done.status, "completed");
+    assert.equal(plans.length, 1, "adapter executed exactly once, after recovery");
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-memory-1" })).status, "completed");
+    const finalEvents = (await d.readEvents({ principal: OWNER, jobId: "job-memory-1" })).events;
+    assert.equal(finalEvents.filter((e) => e.kind === "terminal").length, 1);
+    assert.equal(finalEvents.at(-1).payload.status, "completed");
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a CPU-only refusal still fails the job (only memory refusals requeue)", async () => {
+  const root = tempRoot("cpu-refusal");
+  const workspace = join(root, "ws");
+  const scratchRoot = join(root, "scratch");
+  const { dispatcher: d } = harness();
+  const intervals = intervalCapture();
+  const order = [];
+  const GiB = 1024 ** 3;
+  const budget = createLinuxBudget({
+    totalUnits: 1,
+    memorySampler: () => ({ hostAvailableBytes: 8 * GiB, sliceHeadroomBytes: 4 * GiB }),
+  });
+  // The single CPU unit is held by unrelated running work.
+  budget.reserve({ jobId: "job-cpu-blocker", weight: "light" });
+  const plans = [];
+  const cli = fakeCli({ onPlan: (plan) => plans.push(plan) });
+  const launcher = fakeLauncher(budget, order, cli);
+  const adapter = createLaunchAdapter("claude", {
+    parentEnv: PARENT_ENV,
+    spawnFn: cli,
+  });
+  try {
+    const { worker } = await setupWorker({
+      dispatcher: d, intervals, adapter, budget, launcher,
+      workspaces: [root], scratchRoot,
+    });
+    await d.submit({ principal: OWNER, job: makeJob("job-cpu-1", "idem-cpu-1", workspace) });
+    const outcome = await worker.runNext();
+    assert.equal(outcome.status, "failed", "CPU shortage is a real refusal, not a memory wait");
+    assert.match(outcome.reason, /insufficient units/);
+    assert.equal(plans.length, 0);
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-cpu-1" })).status, "failed");
+  } finally {
+    budget.release("job-cpu-blocker");
     d.close();
     rmSync(root, { recursive: true, force: true });
   }

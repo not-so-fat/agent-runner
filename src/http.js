@@ -55,6 +55,7 @@ export const NODE_RPC_METHODS = Object.freeze([
   "appendArtifact",
   "stageOutboxArtifact",
   "complete",
+  "releaseClaim",
   "drainNode",
   "undrainNode",
 ]);

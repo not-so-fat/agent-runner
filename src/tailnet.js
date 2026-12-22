@@ -86,6 +86,7 @@ export const NODE_RPC_ALLOWLIST = Object.freeze([
   "job.appendLog",
   "job.appendArtifact",
   "job.complete",
+  "job.releaseClaim",
   "node.drain",
   "node.undrain",
 ]);
@@ -284,7 +285,7 @@ function normalizeExpectedServerPublicKey(key) {
 
 const DISPATCHER_METHODS = [
   "enrolNodeWithToken", "heartbeatNode", "claimNext",
-  "appendLog", "appendArtifact", "complete", "drainNode", "undrainNode",
+  "appendLog", "appendArtifact", "complete", "releaseClaim", "drainNode", "undrainNode",
 ];
 
 /**
@@ -373,6 +374,9 @@ export function createTailnetDispatcher({ dispatcher, tailnet, bind, serverId, a
         break;
       case "job.complete":
         result = await dispatcher.complete({ ...payload, nodeId, credential, peerId: verifiedPeerId });
+        break;
+      case "job.releaseClaim":
+        result = await dispatcher.releaseClaim({ ...payload, nodeId, credential, peerId: verifiedPeerId });
         break;
       case "node.drain":
         result = await dispatcher.drainNode({ nodeId, credential, peerId: verifiedPeerId });
@@ -536,6 +540,7 @@ export function createTailnetNodeClient({
     appendLog: (args) => call("job.appendLog", args),
     appendArtifact: (args) => call("job.appendArtifact", args),
     complete: (args) => call("job.complete", args),
+    releaseClaim: (args) => call("job.releaseClaim", args),
     drainNode: (args) => call("node.drain", args),
     undrainNode: (args) => call("node.undrain", args),
   };

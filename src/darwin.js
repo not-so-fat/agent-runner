@@ -392,9 +392,16 @@ export class DarwinBudget {
     }
     const fitting = this.check(weight);
     if (!fitting.ok) {
-      throw new TypeError(
+      const error = new TypeError(
         `refused claim for job ${jobId} (${fitting.weight ?? JSON.stringify(weight)}): ${fitting.errors.join("; ")}`,
       );
+      // Memory-pressure / soft-memory refusals are waits, not failures:
+      // tag a memory-only refusal so callers can requeue the job.
+      const isMemoryError = (e) => e.startsWith("insufficient memory:") || e.startsWith("memory pressure is");
+      if (fitting.errors.length > 0 && fitting.errors.every(isMemoryError)) {
+        error.code = "insufficient_memory";
+      }
+      throw error;
     }
     this.#seq += 1;
     const reservation = Object.freeze({

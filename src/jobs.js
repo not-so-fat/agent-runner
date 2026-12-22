@@ -3062,6 +3062,64 @@ export class JobDispatcher {
   /** Alias for complete (terminal store hook). */
   async tryComplete(options) { return this.complete(options); }
 
+  /**
+   * Release a claimed job back to the queue without a terminal record:
+   * the holding worker's claim was refused only for insufficient memory,
+   * so the job must wait, never fail. Under the current fence + node
+   * credential the claim is unwound in one transaction — fencing token
+   * bumped (late worker writes fail `stale_fence`), lease and holding
+   * node cleared, any placed slot/weight reservation restored exactly
+   * as a terminal commit would — and the job returns to `queued` with
+   * the caller's wait reason (e.g. "awaiting memory: slice headroom …
+   * below the …-byte floor"), preserving its queue position. No
+   * terminal event is appended, no callback outbox row is inserted (no
+   * wake for the refusal), and no Deck grant is revoked: the next
+   * claim re-checks and re-registers as usual. Parked event waits are
+   * notified so the queued status is observable via status/events.
+   */
+  async releaseClaim({ jobId, nodeId, credential, peerId, attemptId, fencingToken, reason } = {}) {
+    const waitReason = reason ?? "awaiting memory";
+    if (typeof waitReason !== "string" || waitReason.length === 0) {
+      fail("validation", "release reason must be a non-empty string when present");
+    }
+    let appended = null;
+    let releasingNodeId = null;
+    const record = this.#tx(() => {
+      const row = { ...this.#requireJob(jobId) };
+      this.#checkFence(row, { nodeId, attemptId, fencingToken });
+      this.#checkWorkerCredential(row, credential, peerId);
+      if (row.status !== "running") {
+        fail("validation", `job ${row.job_id} is ${row.status}; only a running claim can be released back to queued`);
+      }
+      releasingNodeId = row.current_node_id;
+      row.fencing_token += 1;
+      // Restore placed weight/slot and the placement reservation while
+      // the holding node is still recorded (restore reads it), exactly
+      // as the terminal commits do — no capacity is leaked by the wait.
+      this.#restoreCapacity(row);
+      row.status = "queued";
+      row.status_reason = waitReason;
+      row.current_node_id = null;
+      row.lease_id = null;
+      row.lease_acquired_at = null;
+      row.lease_expires_at = null;
+      row.slot_reserved = 0;
+      appended = this.#insertEvent(row, {
+        kind: "status", status: "queued", reason: waitReason,
+        attemptId: row.attempt_id, nodeId: releasingNodeId ?? UNASSIGNED_NODE,
+        fencingToken: row.fencing_token,
+      });
+      this.#persistJob(row);
+      return this.#record(row, { event: appended });
+    });
+    if (appended) this.#notify(jobId);
+    record.snapshot = this.#statusSnapshot(this.#requireJob(jobId));
+    return record;
+  }
+
+  /** Alias for releaseClaim (return a claimed job to the queue). */
+  async requeueClaim(options) { return this.releaseClaim(options); }
+
   // -- lost sweep / owner transfer / callback delivery ---------------------------
 
   /**

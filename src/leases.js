@@ -194,6 +194,26 @@ export class PullNode {
     return this.#running.delete(jobId);
   }
 
+  /**
+   * Release a claimed job back to the dispatcher queue (memory-floor
+   * refusal): the job returns to `queued` with the wait reason, no
+   * terminal record and no wake. Stops heartbeat-renewing it locally.
+   */
+  async releaseClaim({ jobId, attemptId, fencingToken, reason } = {}) {
+    if (typeof this.#dispatcher.releaseClaim !== "function") {
+      throw new TypeError("dispatcher does not support releaseClaim");
+    }
+    const record = await this.#dispatcher.releaseClaim({
+      jobId, nodeId: this.#nodeId, credential: this.#credential, peerId: this.#peerId,
+      attemptId, fencingToken, reason,
+    });
+    if (jobId) this.#running.delete(jobId);
+    return record;
+  }
+
+  /** Alias for releaseClaim. */
+  async requeueClaim(args) { return this.releaseClaim(args); }
+
   /** Complete a claimed job under its fence; stops heartbeat renewal. */
   async complete(completion = {}) {
     const record = await this.#dispatcher.complete({
