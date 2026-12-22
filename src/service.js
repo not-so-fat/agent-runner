@@ -33,7 +33,7 @@ import { createJobDispatcher } from "./jobs.js";
 import { createGrantStore } from "./grants.js";
 import { DEFAULT_DISPATCHER_ENDPOINT, createHttpNodeDispatcher, createRunnerHttpServer } from "./http.js";
 import { createPullNode } from "./leases.js";
-import { createLocalWorker } from "./node.js";
+import { createLocalWorker, budgetMemoryShortfall } from "./node.js";
 import { LAUNCH_RUNTIMES, createLaunchAdapter } from "./adapters.js";
 import { resolveWorkerSkillBinding } from "./worker-skills.js";
 import { createFencedOutbox, sha256Hex, stagedArtifactRef } from "./outbox.js";
@@ -1009,7 +1009,14 @@ export async function runNodeService({
   const credential = await nodeCredential({ name, endpoint, stateDir, enrolFields, env, log, signal });
   const adminToken = env.AGENT_RUNNER_ADMIN_TOKEN || readSecret(join(stateDir, "admin-token"));
   const dispatcher = createHttpNodeDispatcher({ endpoint, adminToken });
-  const pull = createPullNode({ dispatcher, nodeId: name, credential, snapshot });
+  const pull = createPullNode({
+    dispatcher, nodeId: name, credential, snapshot,
+    // Memory-wait gate for this loop's direct pull claims: after a
+    // memory-only refusal releases a job back to queued, claimNext
+    // stays idle while the budget still reports a memory-only
+    // shortfall, re-checking on each poll/completion wake below.
+    memoryShortfall: (weight) => budgetMemoryShortfall(budget, weight),
+  });
   // Portable outbox return: jobs declaring `outboxReturn` stage their
   // result + transcript through this remote client over the
   // authenticated node transport to the VPS outbox (this host may

@@ -1430,3 +1430,44 @@ test("a CPU-only refusal still fails the job (only memory refusals requeue)", as
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("memory-floor refusal on the direct-reservation path (no unit launcher) also requeues, then runs", async () => {
+  const root = tempRoot("memory-direct");
+  const workspace = join(root, "ws");
+  const scratchRoot = join(root, "scratch");
+  const { dispatcher: d, tick } = harness();
+  const intervals = intervalCapture();
+  const GiB = 1024 ** 3;
+  let headroomBytes = 2_100_000_000;
+  const budget = createLinuxBudget({
+    memorySampler: () => ({ hostAvailableBytes: 8 * GiB, sliceHeadroomBytes: headroomBytes }),
+  });
+  const plans = [];
+  const cli = fakeCli({ onPlan: (plan) => plans.push(plan) });
+  const adapter = createLaunchAdapter("claude", {
+    parentEnv: PARENT_ENV,
+    spawnFn: cli,
+  });
+  try {
+    const { worker } = await setupWorker({
+      dispatcher: d, intervals, adapter, budget,
+      workspaces: [root], scratchRoot,
+    });
+    await d.submit({ principal: OWNER, job: makeJob("job-memory-direct", "idem-memory-direct", workspace) });
+    tick(1_000);
+    const waiting = await worker.runNext();
+    assert.equal(waiting.status, "queued");
+    assert.match(waiting.reason, /^awaiting memory: slice headroom 2100000000 bytes below the 2147483648-byte floor/);
+    assert.equal(plans.length, 0, "adapter never launched while below the floor");
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-memory-direct" })).status, "queued");
+
+    headroomBytes = 4 * GiB;
+    tick(1_000);
+    const done = await worker.runNext();
+    assert.equal(done.status, "completed");
+    assert.equal(plans.length, 1);
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

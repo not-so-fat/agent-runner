@@ -288,6 +288,23 @@ export function awaitingMemoryReason(error) {
 }
 
 /**
+ * Whether `budget` currently refuses `weight` for memory only (fresh
+ * `check()`), so a memory-waited claim should stay queued. Budgets
+ * without check() cannot prove a shortfall, so they never gate.
+ */
+export function budgetMemoryShortfall(budget, weight) {
+  if (typeof budget?.check !== "function") return false;
+  try {
+    const fitting = budget.check(weight);
+    const errors = Array.isArray(fitting?.errors) ? fitting.errors : [];
+    return errors.length > 0
+      && errors.every((e) => MEMORY_REFUSAL_RE.test(String(e)) && !NON_MEMORY_REFUSAL_RE.test(String(e)));
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Canonical form of a path for containment checks: the longest existing
  * prefix is resolved with `realpath` (so symlinks in it are followed to
  * their real location) and the not-yet-existing suffix is re-appended.
@@ -513,15 +530,7 @@ export class LocalWorker {
   // they never gate: the next claim attempt re-decides at reserve time
   // (and requeues again if memory is still short).
   #budgetMemoryWait() {
-    if (typeof this.#budget?.check !== "function") return false;
-    try {
-      const fitting = this.#budget.check(this.#memoryWaitWeight);
-      const errors = Array.isArray(fitting?.errors) ? fitting.errors : [];
-      return errors.length > 0
-        && errors.every((e) => MEMORY_REFUSAL_RE.test(String(e)) && !NON_MEMORY_REFUSAL_RE.test(String(e)));
-    } catch {
-      return false;
-    }
+    return budgetMemoryShortfall(this.#budget, this.#memoryWaitWeight);
   }
 
   /** Claim and run one job; null when no work is claimable right now. */
@@ -1389,7 +1398,7 @@ export class LocalWorker {
     if (memoryWait !== null) {
       outcome.completedAfterCleanup = true;
       try {
-        const record = await this.#pull.releaseClaim({ ...fence, reason: memoryWait });
+        const record = await this.#pull.releaseClaim({ ...fence, reason: memoryWait, weight });
         outcome.status = record?.status ?? "queued";
         outcome.seq = record?.seq ?? record?.lastSeq ?? null;
         this.#memoryWaitWeight = weight;
