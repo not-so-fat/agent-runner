@@ -359,12 +359,45 @@ function normalizeMcpServers(spec, runtime, parentEnv, bindingEnv, deniedValues)
     }
     if (server.headers !== undefined) {
       if (!isObject(server.headers)) fail([`${label}.headers must be an object`]);
-      if (runtime === "codex") fail([`${label}.headers is unsupported for codex (no per-invocation header flag)`]);
       normalized.headers = {};
       for (const [key, value] of Object.entries(server.headers)) {
         if (typeof value !== "string") fail([`${label}.headers.${key} must be a string`]);
-        assertNoDeniedValues(`${label}.headers.${key}`, value, deniedValues);
+        // Header values may carry ${VAR} env templates (the Deck worker
+        // HTTP bearer is `Bearer ${AGENT_DECK_RUN_TOKEN}`): the template —
+        // never the token itself — lands in argv/config, and the runtime
+        // expands it from the child env. Each referenced variable must be
+        // a binding variable (present for this launch) or an allowlisted
+        // parent variable; literal segments are still denied-value checked.
+        const templates = [...value.matchAll(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g)];
+        if (templates.length > 0) {
+          for (const match of templates) {
+            const name = match[1];
+            if (name in bindingEnv) continue;
+            if (
+              [...BASE_ENV_ALLOWLIST, ...RUNTIME_INFO[runtime].authEnv].includes(name) &&
+              isNonEmptyString(parentEnv?.[name])
+            ) {
+              continue;
+            }
+            fail([`${label}.headers.${key} references ${name}, which is not an allowlisted variable`]);
+          }
+          assertNoDeniedValues(`${label}.headers.${key}`, value.replace(/\$\{[^}]+\}/g, ""), deniedValues);
+        } else {
+          assertNoDeniedValues(`${label}.headers.${key}`, value, deniedValues);
+        }
         normalized.headers[key] = value;
+      }
+      if (runtime === "codex" && Object.keys(normalized.headers).length > 0) {
+        // Codex has no per-invocation header flag, but streamable HTTP
+        // servers take `bearer_token_env_var`: an Authorization template
+        // maps to it (the token stays in the child env, out of argv);
+        // anything else cannot be sent without embedding a literal.
+        const authKey = Object.keys(normalized.headers).find((key) => key.toLowerCase() === "authorization");
+        const auth = authKey ? normalized.headers[authKey] : null;
+        const template = auth ? /^Bearer \$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(auth) : null;
+        if (!authKey || !template) {
+          fail([`${label}.headers is unsupported for codex (only an Authorization Bearer env template maps to bearer_token_env_var; literal header values would enter argv)`]);
+        }
       }
     }
     if (Object.keys(env).length > 0) {
@@ -553,6 +586,14 @@ function codexMcpArgs(servers) {
       }
     } else {
       args.push("-c", `${base}.url=${tomlString(server.url)}`);
+      // Streamable HTTP bearer: Codex reads the token from the named
+      // child-env variable, so the template's variable name — never the
+      // token — is the only credential material in argv.
+      const authKey = Object.keys(server.headers ?? {}).find((key) => key.toLowerCase() === "authorization");
+      const template = authKey ? /^Bearer \$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(server.headers[authKey]) : null;
+      if (template) {
+        args.push("-c", `${base}.bearer_token_env_var=${tomlString(template[1])}`);
+      }
     }
   }
   return args;
@@ -1307,9 +1348,24 @@ async function materializeMcp(plan) {
     } catch {
       existing = {};
     }
+    // Cursor expands ${env:VAR} in mcp.json values; rewrite launch env
+    // templates to that form so the file carries the variable name only —
+    // never the token — for its whole lifetime on disk.
+    const servers = {};
+    for (const [name, server] of Object.entries(plan.mcpConfig.mcpServers)) {
+      if (!server.headers) {
+        servers[name] = server;
+        continue;
+      }
+      const headers = {};
+      for (const [key, value] of Object.entries(server.headers)) {
+        headers[key] = String(value).replace(/\$\{(?!env:)([A-Za-z_][A-Za-z0-9_]*)\}/g, "${env:$1}");
+      }
+      servers[name] = { ...server, headers };
+    }
     const merged = {
       ...existing,
-      mcpServers: { ...(existing.mcpServers ?? {}), ...plan.mcpConfig.mcpServers },
+      mcpServers: { ...(existing.mcpServers ?? {}), ...servers },
     };
     mkdirSync(dirname(plan.mcpConfigPath), { recursive: true });
     writeFileSync(plan.mcpConfigPath, `${JSON.stringify(merged, null, 2)}\n`);

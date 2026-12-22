@@ -36,6 +36,7 @@ import { createGrantStore } from "../src/grants.js";
 import {
   defaultStateDir,
   dispatcherDbPath,
+  resolveWorkerSkillBinding,
   runNodeService,
   startDispatcherService,
   writePrivateFile,
@@ -501,6 +502,10 @@ async function runNodeCommand(rest, flags) {
       });
       const adapter = createLaunchAdapter(runtime, { parentEnv: process.env });
       const deckUrl = process.env.AGENT_DECK_URL;
+      // Opt-in Deck worker HTTP skills, same binding as the node daemon
+      // (src/service.js): per-run bearer over streamable HTTP, no local
+      // agent-deck CLI; unset keeps the default local stdio command.
+      const skillBinding = resolveWorkerSkillBinding(process.env);
       const worker = createLocalWorker({
         pullNode: pull,
         adapter,
@@ -508,11 +513,19 @@ async function runNodeCommand(rest, flags) {
         budget,
         launcher,
         workspaces: [workspace],
-        deck: deckUrl ? { url: deckUrl } : undefined,
-        skillServers: deckUrl
-          ? [{ name: "agent-deck", command: process.env.AGENT_DECK_MCP_COMMAND ?? "agent-deck" }]
-          : [],
-        grantRef: (job) => job.grantRef ?? process.env.AGENT_RUNNER_GRANT_REFERENCE ?? undefined,
+        deck: skillBinding ? { url: skillBinding.origin } : deckUrl ? { url: deckUrl } : undefined,
+        deckRunToken: skillBinding ? (job, ctx) => ctx?.grantRef ?? skillBinding.tokenFor(job) : undefined,
+        skillServers: skillBinding
+          ? [skillBinding.serverFor]
+          : deckUrl
+            ? [{ name: "agent-deck", command: process.env.AGENT_DECK_MCP_COMMAND ?? "agent-deck" }]
+            : [],
+        skillPreflightFor: skillBinding ? (ctx) => skillBinding.clientFor(ctx) : undefined,
+        // HTTP mode: only this job's own run-scoped credential may
+        // authenticate — never the node-wide reference fallback.
+        grantRef: skillBinding
+          ? (job) => job.grantRef ?? undefined
+          : (job) => job.grantRef ?? process.env.AGENT_RUNNER_GRANT_REFERENCE ?? undefined,
       });
       // Keep the cached pressure sample fresh even while idle (no job
       // running, watchdog stopped) so heartbeat snapshots — which read
