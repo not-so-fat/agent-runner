@@ -1,3 +1,11 @@
+## v0.4.0
+
+Mac worker enablement: failed jobs keep exit reason and output tail, node daemon returns portable results via the outbox and consumes Deck worker skills over authenticated HTTP
+
+- agent-runner: Consume Deck worker skills over authenticated HTTP from the node daemon (#29)
+- agent-runner: Return portable brief results through the production node outbox (#28)
+- agent-runner: keep failed job's adapter stdout/stderr tail and exit reason in job status (#27)
+
 ## v0.3.0
 
 Production transport: dispatcher --bind and node --name daemons, HTTP client transport and leader grant registry
