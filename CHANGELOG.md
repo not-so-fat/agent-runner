@@ -1,3 +1,9 @@
+## v0.5.3
+
+Claude launches on Meta models (muse-ember-*) route to Meta's API
+
+- Route claude launches on Meta models (muse-ember-*) to Meta's API (#37)
+
 ## v0.5.2
 
 Jobs no longer get a Linux unit budget, memory floor or per-job CPUQuota
