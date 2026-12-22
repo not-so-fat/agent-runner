@@ -677,6 +677,60 @@ AGENT_RUNNER_GRANT_ID=grant-leader-personal-edit-1 AGENT_RUNNER_GRANT_REFERENCE=
 - Terminal callbacks run `RUNNER_WAKE_HOOK <wakeTarget> <runId>` from the
   dispatcher's sweep every 5 s, which also marks silent nodes' jobs `lost`.
 
+### Deck worker skills over HTTP (remote nodes, opt-in)
+
+A remote node with no local Deck CLI can consume deck skills from the
+Deck worker MCP listener instead of the local `agent-deck` stdio command.
+The contract is the producer's published one, unchanged (`agent-deck`
+`docs/WORKER_MCP_HTTP_CONTRACT.md`): streamable HTTP MCP at
+`POST http://<vps-tailnet-ip>:2211/mcp`, `Authorization: Bearer <per-run
+runner-grant token>` on every request, `mcp-session-id` on follow-ups,
+and the optional `x-agent-deck-deck-id` / `x-agent-deck-workspace` scope
+headers. Enabling the listener on the Deck side is the operator's own
+opt-in (tailnet bind only; port 2211 default):
+
+```sh
+# Deck/VPS side (producer): enable the worker listener on its tailnet IP
+AGENT_DECK_MCP_WORKER_HOST=100.64.1.2 agent-deck start --daemon --force
+
+# remote node side (consumer): point the node at the same endpoint
+AGENT_DECK_WORKER_MCP_URL=http://100.64.1.2:2211/mcp agent-runner node --name vps
+```
+
+- `AGENT_DECK_WORKER_MCP_URL` accepts a bare `host[:port]`, an origin, or
+  the full `/mcp` URL (default port 2211). The host must be a tailnet
+  address (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `*.ts.net`) or loopback
+  for fixtures; userinfo, query strings and fragments are refused (the
+  token never travels in a URL). An invalid endpoint fails node startup
+  sanitized — there is no fallback.
+- Unset keeps the default local configuration exactly: when
+  `AGENT_DECK_URL` is set, skills come from the local stdio command
+  (`AGENT_DECK_MCP_COMMAND`, default `agent-deck`). When the HTTP
+  endpoint is set it wins, and no local Deck CLI is ever invoked.
+- Authentication is per run: the bearer is the job's resolved grant
+  reference (`grantReferences[job.grantId]`, then the node's
+  `AGENT_RUNNER_GRANT_REFERENCE`, then an explicit
+  `AGENT_DECK_WORKER_MCP_TOKEN` for single-run injection), so concurrent
+  runs authenticate with distinct scoped credentials. Missing, expired
+  or revoked credentials, cross-origin redirects, and unavailable
+  endpoints fail the run closed with a sanitized `worker_skill_*` reason
+  before any spawn — never a fallback to broad Deck access.
+- The token is never placed in URLs, logs, job records, argv or retained
+  workspace files: runtimes receive the header as a
+  `Bearer ${AGENT_DECK_RUN_TOKEN}` env template (Codex maps it to
+  `bearer_token_env_var`; Cursor materializes `${env:…}`), and only the
+  child env carries the value. Before each launch the node preflights
+  the endpoint (`initialize` + `tools/list`, session closed on success,
+  failure and cancellation) and verifies `get_playbook` is advertised
+  for the run's grant profile.
+
+Focused evidence: `node --test test/worker-skills.test.mjs` drives a
+fake contract server (loopback, sanitized tokens) through the production
+node service and the worker — endpoint validation, per-run auth, skill
+reads, fail-closed cases, concurrent scoped credentials, and session
+cleanup after exit and cancellation. `test/adapters.test.mjs` covers
+the per-runtime template encodings.
+
 Focused evidence: `node --test test/http.test.mjs` starts both daemons
 from the CLI and checks registry auth, deck binding, rotation, cancel,
 node enrolment, a full claim-run-complete cycle, `wait` and the wake hook.
