@@ -484,6 +484,145 @@ test("production node service without agent-deck on PATH reads a permitted skill
   }
 });
 
+test("production node service resolves distinct per-grant credentials for two concurrent jobs", async () => {
+  const root = tempRoot("prod-concurrent");
+  const wsA = join(root, "ws-a");
+  const wsB = join(root, "ws-b");
+  mkdirSync(wsA, { recursive: true });
+  mkdirSync(wsB, { recursive: true });
+  const emptyBin = join(root, "empty-bin");
+  mkdirSync(emptyBin, { recursive: true });
+  const tokens = new Map([
+    [TOKEN_A, { label: "A", deckId: DECK_ID, workspaceRoot: realpathSync(wsA), playbookId: "pb-a", body: "SKILL-FOR-A" }],
+    [TOKEN_B, { label: "B", deckId: DECK_ID, workspaceRoot: realpathSync(wsB), playbookId: "pb-b", body: "SKILL-FOR-B" }],
+  ]);
+  const fixture = await startWorkerMcpFixture(tokens);
+  const service = await startDispatcherService({
+    bind: "127.0.0.1:0",
+    stateDir: join(root, "state"),
+    log: () => {},
+  });
+  const controller = new AbortController();
+  let nodePromise = null;
+  try {
+    const now = Date.now();
+    const jobs = [
+      { ...makeJob("job-prod-conc-a", "grant-a", wsA), createdAt: now },
+      { ...makeJob("job-prod-conc-b", "grant-b", wsB), createdAt: now },
+    ];
+    for (const job of jobs) {
+      const grant = {
+        ...makeGrant(job.grantId),
+        issuedAt: now,
+        expiresAt: now + 3_600_000,
+      };
+      await service.dispatcher.submit({ principal: { ownerId: job.owner.id }, job, grant });
+    }
+    // Barrier: both runtime doubles must be inside their runs together, so
+    // the two jobs genuinely overlap under the daemon's concurrency.
+    let arrived = 0;
+    let releaseBarrier;
+    const barrierPromise = new Promise((resolve) => { releaseBarrier = resolve; });
+    const barrier = async () => {
+      arrived += 1;
+      if (arrived >= 2) releaseBarrier();
+      await Promise.race([barrierPromise, sleep(5_000)]);
+    };
+    const seen = [];
+    const wrapped = async (plan, helpers) => {
+      const playbookId = plan.env.AGENT_DECK_RUN_TOKEN === TOKEN_A ? "pb-a" : "pb-b";
+      const double = httpRuntimeDouble({ playbookByDeck: { [DECK_ID]: playbookId }, barrier, seen });
+      return double(plan, helpers);
+    };
+    const logs = [];
+    nodePromise = runNodeService({
+      name: "node-vps-1",
+      endpoint: `127.0.0.1:${service.address.port}`,
+      stateDir: join(root, "state"),
+      workspaces: [root],
+      pollMs: 25,
+      env: {
+        HOME: root,
+        PATH: emptyBin, // no agent-deck on PATH
+        AGENT_DECK_WORKER_MCP_URL: fixture.url,
+        // Per-grant credentials keyed by job.grantId — deliberately NOT the
+        // node-wide AGENT_RUNNER_GRANT_REFERENCE, which would hand both
+        // concurrent runs the same bearer.
+        AGENT_RUNNER_GRANT_REFERENCES: JSON.stringify({ "grant-a": TOKEN_A, "grant-b": TOKEN_B }),
+      },
+      budget: createLinuxBudget(),
+      spawnFn: wrapped,
+      signal: controller.signal,
+      log: (line) => logs.push(String(line)),
+    });
+    nodePromise.catch(() => {});
+    const deadline = Date.now() + 15_000;
+    const statuses = {};
+    while (Date.now() < deadline) {
+      let done = true;
+      for (const job of jobs) {
+        const record = await service.dispatcher.status({ principal: { ownerId: job.owner.id }, jobId: job.id }).catch(() => null);
+        statuses[job.id] = record?.status ?? record?.snapshot?.status ?? null;
+        if (!["completed", "failed", "canceled"].includes(statuses[job.id])) done = false;
+      }
+      if (done) break;
+      await sleep(50);
+    }
+    controller.abort();
+    await nodePromise;
+    assert.equal(statuses["job-prod-conc-a"], "completed", JSON.stringify(statuses));
+    assert.equal(statuses["job-prod-conc-b"], "completed", JSON.stringify(statuses));
+    assert.equal(JSON.parse(readFileSync(join(wsA, "result.json"), "utf8")).skillText, "SKILL-FOR-A");
+    assert.equal(JSON.parse(readFileSync(join(wsB, "result.json"), "utf8")).skillText, "SKILL-FOR-B");
+    assert.deepEqual(seen.map((s) => s.token).sort(), [TOKEN_A, TOKEN_B].sort(), "each concurrent run carried only its own bearer");
+    const initLabels = fixture.records.filter((r) => r.rpc === "initialize").map((r) => r.tokenLabel).sort();
+    assert.deepEqual([...new Set(initLabels)], ["A", "B"], "preflight authenticated each run with its distinct per-grant credential");
+    assert.equal(fixture.sessions.size, 0, "every session cleaned up");
+    assert.deepEqual(scanTreeForToken(wsA, TOKEN_B), []);
+    assert.deepEqual(scanTreeForToken(wsB, TOKEN_A), []);
+    assert.ok(!logs.join("\n").includes(TOKEN_A) && !logs.join("\n").includes(TOKEN_B), "no token in node logs");
+  } finally {
+    controller.abort();
+    if (nodePromise) await nodePromise.catch(() => {});
+    await service.close();
+    await fixture.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("worker honors a per-claim grant credential carried on the authenticated claim", async () => {
+  const root = tempRoot("claim-cred");
+  const wsA = join(root, "ws-a");
+  mkdirSync(wsA, { recursive: true });
+  const tokens = new Map([
+    [TOKEN_A, { label: "A", deckId: DECK_ID, workspaceRoot: realpathSync(wsA), playbookId: "pb-a", body: "SKILL-FOR-A" }],
+  ]);
+  const fixture = await startWorkerMcpFixture(tokens);
+  const dispatcher = createJobDispatcher({ path: ":memory:", now: () => GOLDEN_VECTORS.deckReadonlyJob.createdAt });
+  try {
+    const binding = resolveWorkerSkillBinding({ AGENT_DECK_WORKER_MCP_URL: fixture.url });
+    const { pull, worker } = await setupHttpWorker({
+      root,
+      dispatcher,
+      binding,
+      grantReferences: {},
+      spawnFn: httpRuntimeDouble({ playbookByDeck: { [DECK_ID]: "pb-a" } }),
+    });
+    const job = makeJob("job-claim-cred-1", "grant-a", wsA);
+    const claim = await submitAndClaim({ dispatcher, pull, job, grant: makeGrant("grant-a") });
+    // The claim carries this run's scoped credential; no grantReferences
+    // entry and no node-wide fallback exist for this job.
+    const outcome = await worker.runClaimed({ ...claim, grantRef: TOKEN_A });
+    assert.equal(outcome.status, "completed", JSON.stringify(outcome.skillPreflight));
+    assert.equal(JSON.parse(readFileSync(join(wsA, "result.json"), "utf8")).skillText, "SKILL-FOR-A");
+    assert.equal(fixture.sessions.size, 0);
+    dispatcher.close();
+  } finally {
+    await fixture.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("missing, expired, redirected and unavailable worker endpoints fail closed with sanitized errors, no spawn, no fallback", async () => {
   const root = tempRoot("failclosed");
   const workspace = join(root, "ws");
