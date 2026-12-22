@@ -53,6 +53,11 @@
 // running jobs `lost` (exactly one terminal record, partial logs kept)
 // once 60s pass without a heartbeat, and likewise expires running jobs
 // whose lease has lapsed; lost work is never auto-retried or requeued.
+// One exception: a claim the holding worker releases because admission
+// refused it solely for insufficient measured memory returns to
+// `queued` with an awaiting-memory reason (`releaseClaim`) — a wait,
+// never a terminal record, so `lost`/`failed` keep meaning real
+// failures.
 // `drainNode` stops new claims while letting the current fence finish;
 // the drain is a separate persistent flag, so it survives the node going
 // offline (60s silence) and heartbeating back — it clears only via an
