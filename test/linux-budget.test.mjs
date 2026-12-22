@@ -201,28 +201,74 @@ test("captured unit properties show no per-job MemoryMax, no swap, OOM kill, low
 });
 
 test("claims gate on measured memory floor and CPU budget, not weight-unit memory; residual fit is advertised", () => {
-  // No weight-unit memory gating: with ample measured memory and no CPU
-  // budget configured, claims beyond the old 4-unit total are admitted
-  // for every weight (including omitted), and memory is never reserved.
+  // No weight-unit memory gating: with ample measured memory, memory is
+  // never reserved for any weight (including omitted). But the finite
+  // totalUnits CPU-unit budget still bounds claims even when no explicit
+  // cpuBudgetMilliCores is configured (the production default): units are
+  // CPU admission, not a memory reservation.
   const budget = createLinuxBudget(ampleConfig);
+  assert.equal(budget.config.cpuBudgetMilliCores, null, "no explicit millicore budget configured");
   for (const [jobId, weight] of [
     ["job-a", "standard"],
     ["job-b", "light"],
     ["job-c", 1],
-    ["job-d", "heavy"],
-    ["job-e", "light"],
-    ["job-f", undefined],
   ]) {
     const reservation = budget.reserve({ jobId, weight });
     assert.equal(reservation.memoryBytes, null, `${jobId} carries no memory reservation`);
   }
-  assert.equal(budget.residual().reservedUnits, 2 + 1 + 1 + 4 + 1 + 2, "CPU units still sum");
+  assert.equal(budget.residual().reservedUnits, 2 + 1 + 1, "CPU units sum to the 4-unit total");
+  assert.equal(budget.residual().availableUnits, 0);
   assert.equal(budget.residual().reservedMemoryBytes, 0, "no weight-based memory reservation");
   assert.equal(
     budget.residual().availableMemoryBytes,
     4 * GiB,
     "available memory is the lesser measured reading (slice headroom)",
   );
+  for (const [jobId, weight] of [
+    ["job-d", "heavy"],
+    ["job-e", "light"],
+    ["job-f", undefined],
+  ]) {
+    assert.throws(
+      () => budget.reserve({ jobId, weight }),
+      /refused claim.*insufficient units/,
+      `${jobId} exceeds the finite CPU-unit budget`,
+    );
+  }
+  assert.equal(budget.residual().reservedUnits, 4, "unit refusals mutated nothing");
+  assert.equal(budget.residual().availableUnits, 0, "available units never go negative");
+  assert.deepEqual(budget.capacitySnapshot().fits, { light: false, standard: false, heavy: false });
+  assert.equal(budget.capacitySnapshot().availableWeight, 0);
+  // Freeing one light unit admits exactly one more light (or numeric 1)
+  // claim — omitted weight is standard (2 units) and still refuses.
+  budget.release("job-b");
+  assert.equal(budget.capacitySnapshot().availableWeight, 1);
+  assert.throws(() => budget.reserve({ jobId: "job-f", weight: undefined }), /insufficient units/);
+  assert.equal(budget.reserve({ jobId: "job-e", weight: "light" }).memoryBytes, null);
+
+  // Regression: three heavy reservations against a default budget (no
+  // cpuBudgetMilliCores) must not overcommit past the 4-unit CPU budget.
+  const defaultBudget = createLinuxBudget(ampleConfig);
+  defaultBudget.reserve({ jobId: "heavy-a", weight: "heavy" });
+  assert.equal(defaultBudget.residual().reservedUnits, 4);
+  assert.equal(defaultBudget.residual().availableUnits, 0);
+  for (const jobId of ["heavy-b", "heavy-c"]) {
+    assert.throws(
+      () => defaultBudget.reserve({ jobId, weight: "heavy" }),
+      /refused claim.*insufficient units/,
+      jobId,
+    );
+  }
+  assert.equal(defaultBudget.residual().reservedUnits, 4, "three heavies are 4 units on the books, not 12");
+  const defaultSnap = defaultBudget.capacitySnapshot();
+  assert.equal(defaultSnap.availableWeight, 0);
+  assert.deepEqual(defaultSnap.fits, { light: false, standard: false, heavy: false });
+  // Partial default reservation bounds the advertised weight by the
+  // remaining units, not by the full totalUnits.
+  const partialDefault = createLinuxBudget(ampleConfig);
+  partialDefault.reserve({ jobId: "partial-light", weight: "light" });
+  assert.equal(partialDefault.capacitySnapshot().availableWeight, 3);
+  assert.deepEqual(partialDefault.capacitySnapshot().fits, { light: true, standard: true, heavy: false });
 
   // Measured-memory floor (default 2 GiB): either reading below the floor
   // refuses admission without mutating state; at the floor it admits.
@@ -305,7 +351,8 @@ test("claims gate on measured memory floor and CPU budget, not weight-unit memor
   assert.deepEqual(partialSnap.fits, { light: true, standard: false, heavy: false });
   assert.ok(partial.canFit("light"));
   assert.ok(!partial.canFit("standard"));
-  // Unconstrained CPU advertises raw unit residual.
+  // No reservations and no explicit CPU budget advertises the full
+  // (finite) totalUnits residual.
   assert.equal(createLinuxBudget(ampleConfig).capacitySnapshot().availableWeight, 4);
 
   // Residual fit rides the protocol capacity shape and the node heartbeat.

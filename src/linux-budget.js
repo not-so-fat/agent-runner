@@ -6,10 +6,13 @@
 // (4 GiB by default) is the ceiling that protects leaders and Deck. Named
 // weights (light=1, standard=2, heavy=4 budget units; omitted weight means
 // standard) still select the CPU quota/reservation: a claim is refused
-// before anything starts when it does not fit the host-configured CPU
-// budget, or when measured memory at claim time — the lesser of host
-// `MemAvailable` and the remaining slice headroom — is below the
-// configurable floor (`minAvailableMemoryBytes`, 2 GiB by default).
+// before anything starts when it does not fit the finite CPU-unit budget
+// (`totalUnits`, 4 by default — the default even when no explicit
+// `cpuBudgetMilliCores` is configured) or any host-configured
+// `cpuBudgetMilliCores`, or when measured memory at claim time — the
+// lesser of host `MemAvailable` and the remaining slice headroom — is
+// below the configurable floor (`minAvailableMemoryBytes`, 2 GiB by
+// default).
 //
 // Every worker runs as a transient unit (`systemd-run --user`) in
 // `agent-deck-workers.slice` with NO `MemoryMax`, `MemorySwapMax=0` and
@@ -332,8 +335,11 @@ export function unitNameForJobId(jobId) {
  * `cpuBudgetMilliCores` is taken from host config: an explicit value wins,
  * otherwise it is `hostCpus * 1000 - controlReserveMilliCores` (the reserve
  * is CPU kept free for control services, which the slice also yields to via
- * its low CPUWeight). With neither, the CPU budget is unconstrained (`null`)
- * and only measured memory gates claims. The aggregate slice ceiling is
+ * its low CPUWeight). With neither, there is no additional millicore cap
+ * (`null`), but `totalUnits` (4 by default) remains the finite CPU-unit
+ * admission budget: reservations are refused once their units would exceed
+ * it, so the default ledger is bounded (and `availableUnits` never goes
+ * negative) even with no host CPU config. The aggregate slice ceiling is
  * `totalUnits * unitMemoryBytes` (4 GiB by default) and is enforced by the
  * slice itself, never per-job.
  *
@@ -526,10 +532,11 @@ export function systemdRunArgv({ unitName, properties, command, wait = false, pi
 /**
  * Reservation ledger for one host. Reservations track CPU units only
  * (weight × `cpuMilliCoresPerUnit`) — memory is never reserved per job.
- * A claim is refused, without mutating state, when it exceeds the
- * host-configured CPU budget or when measured memory at claim time (the
- * lesser of host MemAvailable and remaining slice headroom) is below
- * `minAvailableMemoryBytes`. `residual()` and `capacitySnapshot()`
+ * A claim is refused, without mutating state, when it exceeds the finite
+ * `totalUnits` CPU-unit budget, any host-configured `cpuBudgetMilliCores`,
+ * or when measured memory at claim time (the lesser of host MemAvailable
+ * and remaining slice headroom) is below `minAvailableMemoryBytes`.
+ * `residual()` and `capacitySnapshot()`
  * advertise the remaining fit (the latter in the protocol capacity
  * shape, so enrol/heartbeat can carry it directly).
  */
@@ -620,6 +627,16 @@ export class LinuxBudget {
       }
       errors.push(
         `insufficient memory: ${below.join(", ")} below the ${floor}-byte floor (lesser measured reading ${effective} bytes; need at least ${floor} bytes available)`,
+      );
+    }
+    // Finite CPU-unit budget: totalUnits bounds claims even when no
+    // explicit cpuBudgetMilliCores is configured (the production default),
+    // so the default ledger can never overcommit (e.g. three heavies
+    // against totalUnits=4) or drive availableUnits negative. This is a
+    // CPU gate only — units carry no memory reservation.
+    if (units > residual.availableUnits) {
+      errors.push(
+        `insufficient units: ${name} claim needs ${units} unit(s), only ${residual.availableUnits} remain (reserved ${residual.reservedUnits} of ${residual.totalUnits})`,
       );
     }
     if (
@@ -753,7 +770,8 @@ export class LinuxBudget {
    * satisfy validateCapacity, and `fits` says which named weights could be
    * claimed right now (CPU- and measured-memory-aware). `availableWeight`
    * is the effective residual weight — 0 while measured memory is below
-   * the floor, otherwise bounded by remaining CPU capacity (clamped to
+   * the floor, otherwise bounded by both remaining CPU units
+   * (`availableUnits`) and any configured millicore budget (clamped to
    * `totalWeight` for the frozen v1 shape) — so a consumer validating
    * claims against `availableWeight` alone never accepts a claim this
    * worker would refuse on memory or CPU.
@@ -765,10 +783,10 @@ export class LinuxBudget {
     const memoryOk = effective !== null && effective >= this.config.minAvailableMemoryBytes;
     const byCpu =
       residual.availableCpuMilliCores === null
-        ? residual.totalUnits
+        ? residual.availableUnits
         : Math.floor(residual.availableCpuMilliCores / this.config.cpuMilliCoresPerUnit);
     const effectiveAvailableWeight = memoryOk
-      ? Math.max(0, Math.min(residual.totalUnits, byCpu))
+      ? Math.max(0, Math.min(residual.availableUnits, byCpu))
       : 0;
     return Object.freeze({
       totalWeight: residual.totalUnits,

@@ -420,9 +420,13 @@ unisolated.
 
 Admission is gated on two things only, both checked at claim time:
 
-- **CPU budget** — the existing host budget (`hostCpus` minus
-  `controlReserveMilliCores`, or an explicit `cpuBudgetMilliCores`), at
-  `cpuMilliCoresPerUnit` (default 1000m) per weight unit.
+- **CPU budget** — the finite `totalUnits` CPU-unit budget (default 4
+  units), which bounds claims even when no explicit millicore budget is
+  configured (the production default), plus any host-configured budget
+  (`hostCpus` minus `controlReserveMilliCores`, or an explicit
+  `cpuBudgetMilliCores`), at `cpuMilliCoresPerUnit` (default 1000m) per
+  weight unit. A claim needing more units (or millicores) than remain is
+  refused; `availableUnits` never goes negative.
 - **Measured memory floor** — the lesser of host `MemAvailable`
   (`/proc/meminfo`) and the remaining slice headroom (aggregate ceiling
   minus the slice's cgroup `memory.current`, when measurable) must be at
@@ -440,6 +444,7 @@ Admission is gated on two things only, both checked at claim time:
 | Setting | Units | Default |
 | --- | --- | --- |
 | `minAvailableMemoryBytes` (alias `memoryFloorBytes`) | bytes | `2147483648` (2 GiB) |
+| `totalUnits` (CPU-unit admission budget) | units | 4 |
 | `totalUnits` × `unitMemoryBytes` (slice `MemoryMax`) | bytes | 4 × 1 GiB = 4 GiB |
 | `cpuMilliCoresPerUnit` | millicores per weight unit | 1000 |
 
@@ -450,9 +455,11 @@ a memory reservation (`reservation.memoryBytes` is `null`). Legacy
 submissions with any of these weights, or none, run unchanged inside
 the shared slice.
 
-`createLinuxBudget` reserves CPU units, advertises the residual fit
+`createLinuxBudget` reserves CPU units against the finite `totalUnits`
+budget (never weight-based memory), advertises the residual fit
 (`capacitySnapshot()`: zero `availableWeight` and no fitting weights
-while measured memory is below the floor, also carried by a
+while measured memory is below the floor or CPU units/millicores are
+exhausted, also carried by a
 budget-attached node's heartbeat), and releases on completion.
 `createLinuxUnitLauncher` reserves, preflights the slice via
 `systemctl --user show`, and only then starts the unit — a failed
@@ -462,8 +469,9 @@ reservation. See `test/linux-budget.test.mjs` for the fixture matrix:
 rendered units lack `MemoryMax` for every weight (including omitted)
 while safeguards and the aggregate cap are unchanged, either memory
 reading below the floor refuses, at/above the floor admits with
-sufficient CPU, CPU shortage still refuses, and a configured floor is
-honored.
+sufficient CPU, CPU shortage still refuses (including exhausting the
+default finite `totalUnits` with no explicit `cpuBudgetMilliCores`), and
+a configured floor is honored.
 
 ## Darwin (Mac) worker budgets
 
