@@ -291,17 +291,25 @@ function pathChangedError(canonical) {
 
 // Record the identity of every component of `canonical` (an already
 // authorized, fully resolved, symlink-free location) via lstat, at
-// authorization time: dev/ino plus ctime/birthtime. The beneath-the-
-// root walks below must reproduce exactly this identity when they open
-// each component; a swap to a symlink fails ELOOP under O_NOFOLLOW,
-// and a swap to a different directory/file fails the identity check —
-// dev/ino alone is not enough, since a deleted component's inode
-// number can be reused by its replacement (observed on tmpfs), while
-// ctime/birthtime are set by the kernel at creation/metadata change
-// and cannot be reset by utimes, so a recreated component differs.
-// Throws ELOOP/ENOTDIR-coded errors for a non-directory intermediate
-// or a symlink component, and propagates ENOENT.
-function recordComponentChain(canonical) {
+// authorization time: dev/ino plus ctime/mtime/birthtime and size.
+// The beneath-the-root walks below must reproduce exactly this
+// identity when they open each component; a swap to a symlink fails
+// ELOOP under O_NOFOLLOW, and a swap to a different directory/file
+// fails the identity check — dev/ino alone is not enough, since a
+// deleted component's inode number can be reused by its replacement
+// (observed on tmpfs), and timestamps alone are not enough either,
+// since a filesystem with coarse timestamp granularity can give a
+// just-recreated component the same ctime/birthtime tick — while
+// ctime/birthtime cannot be reset by utimes and a replacement file
+// must additionally match the recorded size. Throws
+// ELOOP/ENOTDIR-coded errors for a non-directory intermediate or a
+// symlink component, and propagates ENOENT. Components above the
+// authorized root (`strictFromIndex` = its component count) record
+// dev/ino only: an ancestor like /tmp has its timestamps changed by
+// unrelated processes creating entries, and nothing below the root
+// can be redirected by an ancestor swap that O_NOFOLLOW + the pinned
+// walk would not already surface.
+function recordComponentChain(canonical, { strictFromIndex = 0 } = {}) {
   const parts = canonical.split(sep).filter(Boolean);
   const chain = [];
   let current = sep;
@@ -320,7 +328,8 @@ function recordComponentChain(canonical) {
       throw error;
     }
     chain.push({
-      dev: stat.dev, ino: stat.ino, ctimeMs: stat.ctimeMs, birthtimeMs: stat.birthtimeMs,
+      dev: stat.dev, ino: stat.ino, ctimeMs: stat.ctimeMs, mtimeMs: stat.mtimeMs,
+      birthtimeMs: stat.birthtimeMs, size: stat.size, strict: i >= strictFromIndex,
     });
   }
   return chain;
@@ -331,9 +340,11 @@ function recordComponentChain(canonical) {
 // reported one (> 0); filesystems without birthtime support report 0
 // on both sides.
 function chainMatches(opened, expected) {
-  return opened.dev === expected.dev
-    && opened.ino === expected.ino
-    && opened.ctimeMs === expected.ctimeMs
+  if (opened.dev !== expected.dev || opened.ino !== expected.ino) return false;
+  if (!expected.strict) return true;
+  return opened.ctimeMs === expected.ctimeMs
+    && opened.mtimeMs === expected.mtimeMs
+    && opened.size === expected.size
     && (!(expected.birthtimeMs > 0) || opened.birthtimeMs === expected.birthtimeMs);
 }
 
@@ -664,7 +675,11 @@ export class RemoteOutboxClient {
     // walk consults the chain; the Linux fd walk pins by descriptor.
     let componentChain = null;
     try {
-      componentChain = recordComponentChain(expectedCanonical);
+      componentChain = recordComponentChain(expectedCanonical, {
+        strictFromIndex: canonicalRoot
+          ? canonicalRoot.split(sep).filter(Boolean).length
+          : 0,
+      });
     } catch (error) {
       if (error?.code === "ELOOP" || error?.code === "ENOTDIR") {
         throw this.#codedError("symlink_rejected", `refusing to follow a symlink: ${sourcePath}`);
