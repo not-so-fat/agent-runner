@@ -1,10 +1,11 @@
 // Focused packaging checks for @not-so-fat/agent-runner.
 //
-// Three deterministic cases, doubles and virtual time only, no live service
+// Four deterministic cases, doubles and virtual time only, no live service
 // calls: (1) pack dry-run lists the five entry points and the binary,
 // (2) an offline tarball install runs `agent-runner --version` -> the package version,
 // (3) the production import graph stays standalone and loading protocol
-// starts no service.
+// starts no service, (4) the release version agrees across the manifest,
+// lockfile, protocol, README and CHANGELOG.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -111,6 +112,21 @@ test("offline tarball install prints the package version for agent-runner --vers
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("release version is consistent across manifest, lockfile, protocol, README and CHANGELOG", async () => {
+  const lock = JSON.parse(readFileSync(join(root, "package-lock.json"), "utf8"));
+  assert.equal(lock.version, VERSION);
+  assert.equal(lock.packages[""].version, VERSION);
+
+  const { PROTOCOL_VERSION } = await import("../src/protocol.js");
+  assert.equal(PROTOCOL_VERSION, VERSION);
+
+  const readme = readFileSync(join(root, "README.md"), "utf8");
+  assert.ok(readme.includes(`(currently \`${VERSION}\`)`), "README must name the current version");
+
+  const changelog = readFileSync(join(root, "CHANGELOG.md"), "utf8");
+  assert.ok(changelog.startsWith(`## v${VERSION}\n`), "CHANGELOG must lead with the current release");
 });
 
 test("production import graph has no forbidden imports and protocol starts no service", async () => {
