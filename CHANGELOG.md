@@ -1,4 +1,4 @@
-## v0.5.11
+## v0.5.12
 
 Dispatcher legacy claims now enforce explicit job placement labels for every node kind, so a host:vps node never takes host:mac work and vice versa. Unlabelled jobs remain claimable by any otherwise eligible node.
 
