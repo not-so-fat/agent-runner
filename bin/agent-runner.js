@@ -146,7 +146,7 @@ class CliError extends Error {
 function parseArgs(argv) {
   const positionals = [];
   const flags = {};
-  const valueFlags = new Set(["--cursor", "--job", "--wake-target", "--owner", "--node", "--to", "--expected-owner", "--db", "--runtime", "--workspace", "--credential", "--systemd-runner", "--bind", "--name", "--dispatcher", "--out", "--max-jobs"]);
+  const valueFlags = new Set(["--cursor", "--job", "--wake-target", "--owner", "--node", "--to", "--expected-owner", "--db", "--runtime", "--workspace", "--credential", "--systemd-runner", "--bind", "--name", "--dispatcher", "--out"]);
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--deck") {
@@ -328,22 +328,8 @@ async function runDispatcherDaemon(flags) {
   return 0;
 }
 
-/**
- * Node concurrency: unlimited unless the operator opts in to a positive
- * integer through --max-jobs / RUNNER_NODE_MAX_JOBS (an empty value means
- * unset). There is no default cap: model runs are cloud-side, and the
- * only memory protection is OOM ordering (worker units die first).
- */
-function resolveMaxJobs(raw) {
-  if (raw === undefined || raw === null || String(raw).trim() === "") return Infinity;
-  const maxJobs = Number(raw);
-  if (!Number.isInteger(maxJobs) || maxJobs < 1) throw new CliError("--max-jobs must be a positive integer");
-  return maxJobs;
-}
-
 async function runNodeDaemon(flags) {
   const signal = untilSignal();
-  const maxJobs = resolveMaxJobs(flags["max-jobs"] ?? process.env.RUNNER_NODE_MAX_JOBS);
   try {
     await runNodeService({
       name: flags.name,
@@ -354,7 +340,6 @@ async function runNodeDaemon(flags) {
         ?? DEFAULT_DISPATCHER_ENDPOINT,
       stateDir: stateDir(),
       workspaces: flags.workspace ? [resolve(flags.workspace)] : undefined,
-      maxJobs,
       defaultRuntime: flags.runtime ?? "claude",
       signal,
     });

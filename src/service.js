@@ -923,8 +923,7 @@ export function createRemoteOutboxClient(options) {
 
 /**
  * Run the pull-node daemon until `signal` aborts. Claims queued work
- * outbound, runs jobs concurrently with no cap unless `maxJobs` is a
- * positive integer (each through the real
+ * outbound and runs jobs concurrently (each through the real
  * launch adapter for the job's client and the platform launcher), and
  * heartbeats every 15s.
  */
@@ -933,7 +932,6 @@ export async function runNodeService({
   endpoint = DEFAULT_DISPATCHER_ENDPOINT,
   stateDir = defaultStateDir(),
   workspaces,
-  maxJobs = Infinity,
   pollMs = 2_000,
   defaultRuntime = "claude",
   env = process.env,
@@ -1126,14 +1124,10 @@ export async function runNodeService({
   pull.start();
   log(`agent-runner node ${name}: pulling from ${endpoint} (host ${hostname()}, ${Number.isFinite(maxJobs) ? `max ${maxJobs} jobs` : "no job cap"})`);
 
-  try {
+  log(`agent-runner node ${name}: pulling from ${endpoint} (host ${hostname()})`);
     while (!signal?.aborted) {
       if (running.size >= maxJobs) {
         await idle();
-        continue;
-      }
-      let claim = null;
-      try {
         claim = await pull.claimNext();
       } catch (error) {
         if (error?.code !== "node_unavailable") log(`agent-runner node ${name}: claim failed: ${error?.message ?? error}`);
