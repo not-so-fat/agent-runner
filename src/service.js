@@ -33,7 +33,7 @@ import { createJobDispatcher } from "./jobs.js";
 import { createGrantStore } from "./grants.js";
 import { DEFAULT_DISPATCHER_ENDPOINT, createHttpNodeDispatcher, createRunnerHttpServer } from "./http.js";
 import { createPullNode } from "./leases.js";
-import { createLocalWorker, budgetMemoryShortfall } from "./node.js";
+import { createLocalWorker } from "./node.js";
 import { LAUNCH_RUNTIMES, createLaunchAdapter } from "./adapters.js";
 import { resolveWorkerSkillBinding } from "./worker-skills.js";
 import { createFencedOutbox, sha256Hex, stagedArtifactRef } from "./outbox.js";
@@ -1000,10 +1000,9 @@ export async function runNodeService({
       }
     }
   }
-  const snapshot = () => ({ capacity: budget.capacitySnapshot(), runningJobIds: budget.runningJobIds() });
+  const snapshot = () => ({ runningJobIds: budget.runningJobIds() });
   const enrolFields = {
     capabilities: ["read", "write"],
-    capacity: budget.capacitySnapshot(),
     labels: defaultLabels(),
     os: `${process.platform}/${process.arch}`,
   };
@@ -1016,7 +1015,6 @@ export async function runNodeService({
     // memory-only refusal releases a job back to queued, claimNext
     // stays idle while the budget still reports a memory-only
     // shortfall, re-checking on each poll/completion wake below.
-    memoryShortfall: (weight) => budgetMemoryShortfall(budget, weight),
   });
   // Portable outbox return: jobs declaring `outboxReturn` stage their
   // result + transcript through this remote client over the

@@ -28,15 +28,12 @@ const now = () => NOW;
 
 const {
   WORKERS_SLICE,
-  WEIGHT_UNITS,
   createLinuxBudget,
   createLinuxUnitLauncher,
   sliceUnitProperties,
   workerUnitProperties,
   systemdRunArgv,
-  unitsForWeight,
   createNode,
-  validateCapacity,
   validateNodeHeartbeat,
 } = api;
 
@@ -99,14 +96,6 @@ function fakeSystemd(options = {}) {
 
 test("captured unit properties show no per-job MemoryMax or CPUQuota, no swap, OOM kill, worker OOMScoreAdjust=1000, low slice CPUWeight", async () => {
   assert.equal(api.createLinuxBudget, budgetModule.createLinuxBudget);
-  assert.deepEqual({ ...WEIGHT_UNITS }, { light: 1, standard: 2, heavy: 4 });
-  assert.equal(unitsForWeight("light"), 1);
-  assert.equal(unitsForWeight(2), 2);
-  assert.throws(() => unitsForWeight(3), /unknown worker weight/);
-  // Inherited Object.prototype keys are not weights: lookup is own-key only.
-  for (const inherited of ["toString", "constructor", "__proto__", "valueOf"]) {
-    assert.throws(() => unitsForWeight(inherited), /unknown worker weight/, inherited);
-  }
   assert.equal(api.WORKER_OOM_SCORE_ADJUST, 1000);
 
   // Pure properties: the slice yields CPU and carries no memory ceiling.
@@ -117,7 +106,7 @@ test("captured unit properties show no per-job MemoryMax or CPUQuota, no swap, O
   }
   // A legacy host config still loads; its budget keys are ignored.
   const legacyBudget = createLinuxBudget({ totalUnits: 4, minAvailableMemoryBytes: 2 * GiB, cpuBudgetMilliCores: 2000 });
-  assert.equal(legacyBudget.capacitySnapshot().availableWeight, api.UNBOUNDED_WEIGHT);
+  assert.deepEqual(legacyBudget.runningJobIds(), []);
   const sliceProps = sliceUnitProperties(budget);
   assert.equal(sliceProps.Slice, "agent-deck-workers.slice");
   assert.ok(!("MemoryMax" in sliceProps), "no slice memory ceiling");
@@ -126,7 +115,7 @@ test("captured unit properties show no per-job MemoryMax or CPUQuota, no swap, O
   assert.equal(sliceProps.CPUWeight, 10);
   assert.ok(sliceProps.CPUWeight < 100, "slice CPUWeight is below the systemd default");
 
-  for (const [weight, units] of [["light", 1], ["standard", 2], ["heavy", 4]]) {
+  for (const weight of ["light", 3, "legacy"]) {
     const { runner, calls } = fakeSystemd();
     const isolated = createLinuxBudget();
     const launcher = createLinuxUnitLauncher({ budget: isolated, runner });
@@ -143,7 +132,7 @@ test("captured unit properties show no per-job MemoryMax or CPUQuota, no swap, O
     assert.equal(handle.properties.OOMScoreAdjust, "1000", weight);
     assert.equal(handle.properties.Slice, "agent-deck-workers.slice", weight);
     assert.equal(handle.unitName, `agent-deck-worker-job-${weight}.service`);
-    assert.equal(handle.units, units, weight);
+    assert.equal("units" in handle, false);
     assert.equal(handle.sliceProperties.CPUWeight, "10", weight);
 
     // The launch itself went through systemd-run --user in the slice.
@@ -161,7 +150,7 @@ test("captured unit properties show no per-job MemoryMax or CPUQuota, no swap, O
     const pure = workerUnitProperties({ budget: isolated, jobId: `job-${weight}`, weight });
     assert.ok(!("MemoryMax" in pure), weight);
     assert.ok(!("CPUQuota" in pure), weight);
-    assert.equal(pure.Units, units, weight);
+    assert.equal("Weight" in pure, false);
     assert.deepEqual(
       systemdRunArgv({ unitName: pure.Unit, properties: pure, command }).slice(0, 3),
       runArgv.slice(0, 3),
@@ -169,7 +158,7 @@ test("captured unit properties show no per-job MemoryMax or CPUQuota, no swap, O
 
     // Stopping frees the reservation again.
     assert.equal(await handle.stop(), true);
-    assert.equal(isolated.residual().reservedUnits, 0);
+    assert.equal(isolated.runningJobIds().length, 0);
   }
 
   // Omitted weight (legacy submission without a weight) renders the same
@@ -184,8 +173,7 @@ test("captured unit properties show no per-job MemoryMax or CPUQuota, no swap, O
     const isolated = createLinuxBudget();
     const launcher = createLinuxUnitLauncher({ budget: isolated, runner });
     const handle = await launcher.launch({ jobId: "job-omitted", command: ["worker-binary"] });
-    assert.equal(handle.weight, "standard");
-    assert.equal(handle.memoryBytes, null);
+    assert.equal("weight" in handle, false);
     assert.ok(!("MemoryMax" in handle.properties));
     const runArgv = calls.find((argv) => argv[0] === "systemd-run");
     assert.ok(runArgv.includes("--slice=agent-deck-workers.slice"));
@@ -206,62 +194,15 @@ test("captured unit properties show no per-job MemoryMax or CPUQuota, no swap, O
   }
 });
 
-test("claims never wait or fail for local room; unbounded capacity is advertised", () => {
-  // No unit budget, CPU budget or memory floor: far more heavy work than
-  // the old 4-unit budget is recorded, and every weight still fits.
+test("heartbeats report running jobs without a capacity limit", () => {
   const budget = createLinuxBudget();
-  for (let i = 0; i < 10; i += 1) {
-    const reservation = budget.reserve({ jobId: `job-heavy-${i}`, weight: "heavy" });
-    assert.equal(reservation.memoryBytes, null, "no memory reservation");
-    assert.equal(reservation.units, 4);
-  }
-  for (const [jobId, weight] of [["job-light", "light"], ["job-num", 1], ["job-omitted", undefined]]) {
-    assert.equal(budget.check(weight).ok, true, jobId);
-    assert.ok(budget.canFit(weight), jobId);
-    budget.reserve({ jobId, weight });
-  }
-  assert.equal(budget.residual().reservedUnits, 10 * 4 + 1 + 1 + 2);
-  assert.equal(budget.residual().reservedMemoryBytes, 0);
-  const snapshot = budget.capacitySnapshot();
-  assert.equal(snapshot.totalWeight, api.UNBOUNDED_WEIGHT);
-  assert.equal(snapshot.availableWeight, api.UNBOUNDED_WEIGHT - 44);
-  assert.deepEqual(snapshot.fits, { light: true, standard: true, heavy: true });
-
-  // Only a duplicate job or an unknown weight refuses, without mutation.
-  assert.throws(() => budget.reserve({ jobId: "job-heavy-0", weight: "light" }), /already holds/);
-  assert.equal(budget.release("job-heavy-0").units, 4);
-  assert.equal(budget.release("job-unknown"), null);
-  assert.equal(budget.residual().reservedUnits, 40);
-
-  // Residual fit rides the protocol capacity shape and the node heartbeat.
-  assert.deepEqual(validateCapacity(snapshot), { ok: true, errors: [] });
-  const node = createNode({ id: "node-1", now, budget });
-  const heartbeat = node.heartbeat();
-  assert.equal(heartbeat.type, "node.heartbeat");
-  assert.deepEqual(validateCapacity(heartbeat.payload.capacity), { ok: true, errors: [] });
-  assert.equal(heartbeat.payload.capacity.availableWeight, api.UNBOUNDED_WEIGHT - 40);
-  assert.equal(heartbeat.payload.runningJobIds.length, 12);
-  assert.equal(heartbeat.payload.contractVersion, "1.0.0");
-  assert.equal(heartbeat.payload.ts, NOW);
-  assert.deepEqual(validateNodeHeartbeat(heartbeat.payload), { ok: true, errors: [] });
-
-  // Inherited-property names refuse like any unknown weight and never
-  // corrupt the ledger.
-  const inheritedBudget = createLinuxBudget();
-  for (const inherited of ["toString", "constructor", "__proto__"]) {
-    const checked = inheritedBudget.check(inherited);
-    assert.equal(checked.ok, false, inherited);
-    assert.equal(checked.weight, null, inherited);
-    assert.equal(checked.units, null, inherited);
-    assert.match(checked.errors.join("; "), /unknown worker weight/, inherited);
-    assert.throws(
-      () => inheritedBudget.reserve({ jobId: `bad-${inherited}`, weight: inherited }),
-      /refused claim.*unknown worker weight/,
-      inherited,
-    );
-  }
-  assert.equal(inheritedBudget.residual().reservedUnits, 0);
-  assert.equal(inheritedBudget.check("heavy").ok, true, "valid claim still fits after refusals");
+  for (let i = 0; i < 20; i++) budget.reserve({ jobId: `job-${i}` });
+  assert.throws(() => budget.reserve({ jobId: "job-1" }), /already holds/);
+  budget.release("job-1");
+  const { payload } = createNode({ id: "linux", now, budget }).heartbeat();
+  assert.ok(validateNodeHeartbeat(payload).ok);
+  assert.equal(payload.runningJobIds.length, 19);
+  assert.equal("capacity" in payload, false);
 });
 
 test("failed preflight never starts a bare process; OOM frees only the affected reservation", async () => {
@@ -281,7 +222,7 @@ test("failed preflight never starts a bare process; OOM frees only the affected 
   assert.ok(bad.calls.every((argv) => argv[0] === "systemctl"), "only preflight ran");
   assert.ok(!bad.calls.some((argv) => argv[0] === "systemd-run"), "no unit started");
   assert.ok(!bad.calls.some((argv) => argv[0] === command[0]), "command never ran bare");
-  assert.equal(badBudget.residual().reservedUnits, 0, "reservation rolled back");
+  assert.equal(badBudget.runningJobIds().length, 0, "reservation rolled back");
 
   // systemd-run itself failing also rolls back, still with no bare fallback.
   const failing = fakeSystemd({ failRun: true });
@@ -292,7 +233,7 @@ test("failed preflight never starts a bare process; OOM frees only the affected 
     /failed to start transient unit.*systemd-run exited 1/,
   );
   assert.ok(!failing.calls.some((argv) => argv[0] === command[0]), "command never ran bare");
-  assert.equal(failingBudget.residual().reservedUnits, 0);
+  assert.equal(failingBudget.runningJobIds().length, 0);
 
   // Post-start failure: systemd-run succeeds (unit is running) but capturing
   // its properties fails. The unit must be stopped before the reservation is
@@ -311,7 +252,7 @@ test("failed preflight never starts a bare process; OOM frees only the affected 
     "cleanup stopped the started unit",
   );
   assert.equal(capFail.units.size, 0, "started unit is down");
-  assert.equal(capBudget.residual().reservedUnits, 0, "released only after the stop");
+  assert.equal(capBudget.runningJobIds().length, 0, "released only after the stop");
   assert.equal(capLauncher.hasHandle("job-cap"), false);
   assert.equal(capLauncher.getHandle("job-cap"), null);
 
@@ -331,8 +272,7 @@ test("failed preflight never starts a bare process; OOM frees only the affected 
   assert.match(stuckError.message, /failed to capture properties/);
   assert.match(stuckError.message, /reservation retained/);
   assert.equal(stuck.units.size, 1, "unit is still running");
-  assert.equal(stuckBudget.residual().reservedUnits, 2, "reservation retained, not released");
-  assert.equal(stuckBudget.get("job-stuck").units, 2, "retained CPU reservation intact");
+  assert.equal(stuckBudget.runningJobIds().length, 1, "reservation retained, not released");
   assert.equal(stuckLauncher.hasHandle("job-stuck"), true);
   const retained = stuckLauncher.getHandle("job-stuck");
   assert.equal(retained, stuckError.handle, "error and launcher expose the same handle");
@@ -341,7 +281,7 @@ test("failed preflight never starts a bare process; OOM frees only the affected 
   stuck.flags.failStop = false;
   assert.equal(await retained.stop(), true, "retry stop succeeds");
   assert.equal(stuck.units.size, 0);
-  assert.equal(stuckBudget.residual().reservedUnits, 0, "freed only after the stop");
+  assert.equal(stuckBudget.runningJobIds().length, 0, "freed only after the stop");
   assert.equal(stuckLauncher.hasHandle("job-stuck"), false);
 
   // Indeterminate runner result on the cleanup stop ({code: null}) must
@@ -359,12 +299,12 @@ test("failed preflight never starts a bare process; OOM frees only the affected 
   assert.ok(indError, "launch rejected");
   assert.match(indError.message, /failed to capture properties/);
   assert.equal(indeterminate.units.size, 1, "unit still running after indeterminate stop");
-  assert.equal(indBudget.residual().reservedUnits, 1, "reservation retained, not released");
+  assert.equal(indBudget.runningJobIds().length, 1, "reservation retained, not released");
   assert.equal(indLauncher.hasHandle("job-ind"), true, "recoverable handle retained");
   indeterminate.flags.nullStopCode = false;
   assert.equal(await indLauncher.getHandle("job-ind").stop(), true, "retry stop succeeds once code is determinate");
   assert.equal(indeterminate.units.size, 0);
-  assert.equal(indBudget.residual().reservedUnits, 0, "freed only after a determinate successful stop");
+  assert.equal(indBudget.runningJobIds().length, 0, "freed only after a determinate successful stop");
 
   // Same fail-closed rule for every other indeterminate stop code shape:
   // missing (undefined) and NaN codes are invalid runner results, never a
@@ -381,12 +321,12 @@ test("failed preflight never starts a bare process; OOM frees only the affected 
     assert.ok(variantError, `launch rejected for stop code ${String(badCode)}`);
     assert.match(variantError.message, /reservation retained/);
     assert.equal(variant.units.size, 1, "unit still running");
-    assert.equal(variantBudget.residual().reservedUnits, 1, "reservation retained, not released");
+    assert.equal(variantBudget.runningJobIds().length, 1, "reservation retained, not released");
     assert.equal(variantLauncher.hasHandle("job-ind-var"), true, "recoverable handle retained");
     variant.flags.stopCode = 0;
     assert.equal(await variantLauncher.getHandle("job-ind-var").stop(), true, "retry stop succeeds once code is 0");
     assert.equal(variant.units.size, 0);
-    assert.equal(variantBudget.residual().reservedUnits, 0, "freed only after a determinate successful stop");
+    assert.equal(variantBudget.runningJobIds().length, 0, "freed only after a determinate successful stop");
   }
 
   // Indeterminate code at preflight also fails closed: no unit, no bare
@@ -403,7 +343,7 @@ test("failed preflight never starts a bare process; OOM frees only the affected 
     /invalid runner result.*exit code must be a finite number/,
   );
   assert.ok(!indPreflight.calls.some((argv) => argv[0] === "systemd-run"), "no unit started");
-  assert.equal(indPreBudget.residual().reservedUnits, 0, "reservation rolled back");
+  assert.equal(indPreBudget.runningJobIds().length, 0, "reservation rolled back");
 
   // Indeterminate systemd-run outcome ({code: null}) after the unit was
   // created: the unit may be live, so the launcher must stop it before
@@ -420,7 +360,7 @@ test("failed preflight never starts a bare process; OOM frees only the affected 
     "cleanup stopped the potentially started unit",
   );
   assert.equal(indRun.units.size, 0, "potentially started unit is down");
-  assert.equal(indRunBudget.residual().reservedUnits, 0, "released only after the stop");
+  assert.equal(indRunBudget.runningJobIds().length, 0, "released only after the stop");
   assert.equal(indRunLauncher.hasHandle("job-ind-run"), false);
 
   // Same indeterminate start with a failing cleanup stop: reservation and
@@ -435,12 +375,12 @@ test("failed preflight never starts a bare process; OOM frees only the affected 
   assert.ok(indStuckError, "launch rejected");
   assert.match(indStuckError.message, /reservation retained/);
   assert.equal(indStuck.units.size, 1, "unit still running");
-  assert.equal(indStuckBudget.residual().reservedUnits, 1, "reservation retained, not released");
+  assert.equal(indStuckBudget.runningJobIds().length, 1, "reservation retained, not released");
   assert.equal(indStuckLauncher.hasHandle("job-ind-stuck"), true, "recoverable handle retained");
   indStuck.flags.failStop = false;
   assert.equal(await indStuckLauncher.getHandle("job-ind-stuck").stop(), true, "retry stop succeeds");
   assert.equal(indStuck.units.size, 0);
-  assert.equal(indStuckBudget.residual().reservedUnits, 0, "freed only after the stop");
+  assert.equal(indStuckBudget.runningJobIds().length, 0, "freed only after the stop");
 
   // Successful capture with unisolated properties (unbounded memory/swap,
   // OOM continue, wrong slice/quota) must be rejected like a capture
@@ -466,7 +406,7 @@ test("failed preflight never starts a bare process; OOM frees only the affected 
     "cleanup stopped the unisolated unit",
   );
   assert.equal(unisolated.units.size, 0, "unisolated unit is down");
-  assert.equal(unisolatedBudget.residual().reservedUnits, 0, "released only after the stop");
+  assert.equal(unisolatedBudget.runningJobIds().length, 0, "released only after the stop");
   assert.equal(unisolatedLauncher.hasHandle("job-uniso"), false);
 
   // Unisolated capture whose cleanup stop is itself indeterminate: the
@@ -494,12 +434,12 @@ test("failed preflight never starts a bare process; OOM frees only the affected 
   assert.match(unisoStuckError.message, /captured properties of .* do not match/);
   assert.match(unisoStuckError.message, /reservation retained/);
   assert.equal(unisoStuck.units.size, 1, "unisolated unit still running");
-  assert.equal(unisoStuckBudget.residual().reservedUnits, 4, "all four units retained, not released");
+  assert.equal(unisoStuckBudget.runningJobIds().length, 1, "job retained, not released");
   assert.equal(unisoStuckLauncher.hasHandle("job-uniso-stuck"), true, "recoverable handle retained");
   unisoStuck.flags.stopCode = 0;
   assert.equal(await unisoStuckLauncher.getHandle("job-uniso-stuck").stop(), true, "retry stop succeeds");
   assert.equal(unisoStuck.units.size, 0);
-  assert.equal(unisoStuckBudget.residual().reservedUnits, 0, "freed only after the stop");
+  assert.equal(unisoStuckBudget.runningJobIds().length, 0, "freed only after the stop");
 
   // A captured per-job MemoryMax cap is likewise unisolated under the
   // shared-slice model: every other property matches, so only the cap
@@ -521,7 +461,7 @@ test("failed preflight never starts a bare process; OOM frees only the affected 
     /captured properties of .* do not match.*MemoryMax is "1G", expected uncapped/,
   );
   assert.equal(capped.units.size, 0, "capped unit is down");
-  assert.equal(cappedBudget.residual().reservedUnits, 0, "released only after the stop");
+  assert.equal(cappedBudget.runningJobIds().length, 0, "released only after the stop");
 
   // A worker unit that did not get the worker OOM score (it would not die
   // before leaders) is unisolated too: stop it, then release.
@@ -541,7 +481,7 @@ test("failed preflight never starts a bare process; OOM frees only the affected 
     /captured properties of .* do not match.*OOMScoreAdjust is "200", expected 1000/,
   );
   assert.equal(notFirstVictim.units.size, 0, "unit without the worker OOM score is down");
-  assert.equal(nfvBudget.residual().reservedUnits, 0);
+  assert.equal(nfvBudget.runningJobIds().length, 0);
 
   // OOM frees only the affected reservation; siblings keep theirs.
   const good = fakeSystemd();
@@ -549,21 +489,19 @@ test("failed preflight never starts a bare process; OOM frees only the affected 
   const launcher = createLinuxUnitLauncher({ budget, runner: good.runner });
   await launcher.launch({ jobId: "job-oom", weight: "standard", command });
   await launcher.launch({ jobId: "job-keep", weight: "light", command });
-  assert.equal(budget.residual().reservedUnits, 3);
+  assert.equal(budget.runningJobIds().length, 2);
 
   const freed = launcher.handleOom("job-oom");
   assert.equal(freed.jobId, "job-oom");
-  assert.equal(freed.units, 2);
   assert.equal(freed.reason, "oom");
-  assert.equal(budget.residual().reservedUnits, 1, "only the OOM job was freed");
-  assert.equal(budget.get("job-keep").units, 1, "sibling reservation intact");
+  assert.equal(budget.runningJobIds().length, 1, "only the OOM job was freed");
+  assert.ok(budget.has("job-keep"));
   assert.equal(launcher.hasHandle("job-keep"), true);
   assert.equal(launcher.hasHandle("job-oom"), false);
   assert.equal(launcher.handleOom("job-unknown"), null, "unknown OOM is a no-op");
-  assert.equal(budget.residual().reservedUnits, 1);
+  assert.equal(budget.runningJobIds().length, 1);
 
   // The freed units fit a replacement immediately; memory stays unreserved.
   await launcher.launch({ jobId: "job-replacement", weight: "standard", command });
-  assert.equal(budget.residual().reservedUnits, 3);
-  assert.equal(budget.residual().reservedMemoryBytes, 0);
+  assert.equal(budget.runningJobIds().length, 2);
 });

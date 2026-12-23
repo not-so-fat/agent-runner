@@ -4,7 +4,7 @@
 // per-account quota into one operator-readable snapshot. The projection is
 // deliberately narrow: job prompts, wake targets, grant references,
 // fencing tokens and node credentials are never copied into it — only ids,
-// statuses, reasons, weights and quota numbers cross this boundary, so a
+// statuses, reasons and counts cross this boundary, so a
 // snapshot can be shown for a whole fleet without leaking another owner's
 // prompt or any service secret. Accounts are keyed by (client, account)
 // and counted once globally: the same account projected per node, or the
@@ -105,14 +105,6 @@ export function fleetNodeHealth(node, { now = Date.now, staleAfterMs = FLEET_STA
 
 function projectNode(node, now, staleAfterMs, runningJobIds) {
   const { health, state, draining, stale } = fleetNodeHealth(node, { now, staleAfterMs });
-  const capacity = isObject(node?.capacity) && isFiniteNumber(node.capacity.totalWeight)
-    ? {
-      totalWeight: node.capacity.totalWeight,
-      availableWeight: isFiniteNumber(node.capacity.availableWeight) ? node.capacity.availableWeight : null,
-    }
-    : (isFiniteNumber(node?.totalWeight)
-      ? { totalWeight: node.totalWeight, availableWeight: node.availableWeight ?? null }
-      : null);
   const cliLogin = typeof node?.cliLogin === "string" ? node.cliLogin : null;
   return {
     nodeId: nodeIdOf(node),
@@ -123,7 +115,6 @@ function projectNode(node, now, staleAfterMs, runningJobIds) {
     kind: node?.kind ?? "local-vps",
     labels: isObject(node?.labels) ? { ...node.labels } : {},
     capabilities: Array.isArray(node?.capabilities) ? [...node.capabilities] : [],
-    capacity,
     os: node?.os ?? null,
     freeCpu: isFiniteNumber(node?.freeCpu) ? node.freeCpu : null,
     freeRamMb: isFiniteNumber(node?.freeRamMb) ? node.freeRamMb : null,
@@ -148,7 +139,6 @@ function projectJob(job) {
     nodeId: job?.nodeId ?? job?.currentNodeId ?? job?.originalNodeId ?? null,
     clientId: job?.clientId ?? null,
     accountId: job?.accountId ?? null,
-    weight: isFiniteNumber(job?.weight) && job.weight > 0 ? job.weight : 1,
     reason: job?.reason ?? job?.status_reason ?? null,
   };
 }
@@ -254,17 +244,16 @@ export function buildFleetSnapshot({
   for (const job of projectedJobs) addAccount({ clientId: job.clientId, accountId: job.accountId });
 
   const projectedAccounts = [...accountMap.values()].map((entry) => {
-    let usedFromJobs = 0;
     let runningJobCount = 0;
     let queuedJobCount = 0;
     for (const job of projectedJobs) {
       if (job.clientId !== entry.clientId || job.accountId !== entry.accountId) continue;
-      if (job.status === "running") { usedFromJobs += job.weight; runningJobCount += 1; }
+      if (job.status === "running") runningJobCount += 1;
       else if (job.status === "queued") queuedJobCount += 1;
     }
     // Supplied usage and job-derived usage describe the same running
     // weight; take the larger single reading, never their sum.
-    const usedWeight = Math.max(entry.suppliedUsedWeight ?? 0, usedFromJobs);
+    const usedWeight = entry.suppliedUsedWeight ?? 0;
     let { status } = entry;
     const capWeight = entry.capWeight;
     let remainingWeight = null;
@@ -334,13 +323,12 @@ const SNAPSHOT_KEYS = new Set([
 ]);
 const NODE_KEYS = new Set([
   "nodeId", "health", "state", "draining", "stale", "kind", "labels",
-  "capabilities", "capacity", "os", "freeCpu", "freeRamMb", "freeSlots",
+  "capabilities", "os", "freeCpu", "freeRamMb", "freeSlots",
   "load", "cliLogin", "cliAccount", "cliSignedIn", "enrolledAt",
   "heartbeatAt", "runningJobIds",
 ]);
-const CAPACITY_KEYS = new Set(["totalWeight", "availableWeight"]);
 const JOB_KEYS = new Set([
-  "jobId", "status", "nodeId", "clientId", "accountId", "weight", "reason",
+  "jobId", "status", "nodeId", "clientId", "accountId", "reason",
 ]);
 const ACCOUNT_KEYS = new Set([
   "clientId", "accountId", "status", "capWeight", "usedWeight",
@@ -392,19 +380,6 @@ function validateFleetNode(node, i, errors) {
     && (!Array.isArray(node.capabilities) || node.capabilities.some((c) => typeof c !== "string"))) {
     errors.push(`${path}.capabilities must be an array of strings`);
   }
-  if ("capacity" in node && node.capacity !== null) {
-    if (!isObject(node.capacity)) {
-      errors.push(`${path}.capacity must be an object or null`);
-    } else {
-      rejectUnknownKeys(node.capacity, CAPACITY_KEYS, `${path}.capacity`, errors);
-      if ("totalWeight" in node.capacity && !isFiniteNumber(node.capacity.totalWeight)) {
-        errors.push(`${path}.capacity.totalWeight must be a finite number`);
-      }
-      if ("availableWeight" in node.capacity && !isFiniteOrNull(node.capacity.availableWeight)) {
-        errors.push(`${path}.capacity.availableWeight must be a finite number or null`);
-      }
-    }
-  }
   if ("runningJobIds" in node
     && (!Array.isArray(node.runningJobIds) || node.runningJobIds.some((id) => !isNonEmptyString(id)))) {
     errors.push(`${path}.runningJobIds must be an array of non-empty strings`);
@@ -418,9 +393,6 @@ function validateFleetJob(job, path, errors) {
   if ("status" in job && !isNonEmptyString(job.status)) errors.push(`${path}.status must be a non-empty string`);
   for (const field of ["nodeId", "clientId", "accountId", "reason"]) {
     if (field in job && !isStringOrNull(job[field])) errors.push(`${path}.${field} must be a string or null`);
-  }
-  if ("weight" in job && !(isFiniteNumber(job.weight) && job.weight > 0)) {
-    errors.push(`${path}.weight must be a positive finite number`);
   }
 }
 

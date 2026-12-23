@@ -6,9 +6,7 @@
 // floor, and never renders a per-job `MemoryMax` or `CPUQuota`. The only
 // protection is OOM ordering: every worker unit runs with
 // `OOMScoreAdjust=1000`, so under memory pressure the kernel kills worker
-// units before leaders, Deck or Dealer. Named weights (light=1,
-// standard=2, heavy=4 units; omitted weight means standard) are still
-// recorded per job for reporting, but never gate a claim.
+// units before leaders, Deck or Dealer.
 //
 // Every worker runs as a transient unit (`systemd-run --user`) in
 // `agent-deck-workers.slice` with NO `MemoryMax`, `MemorySwapMax=0`,
@@ -32,63 +30,26 @@ import { spawn as defaultSpawn } from "node:child_process";
 import { constants as signalConstants } from "node:os";
 
 export const WORKERS_SLICE = "agent-deck-workers.slice";
-export const UNIT_MEMORY_BYTES = 1024 ** 3;
-export const WEIGHT_UNITS = Object.freeze({ light: 1, standard: 2, heavy: 4 });
 export const DEFAULT_SLICE_CPU_WEIGHT = 10;
 export const DEFAULT_CPU_WEIGHT = 100;
 export const OOM_POLICY = "kill";
 export const MEMORY_SWAP_MAX = 0;
 /** Worker units are the first OOM victims: the kernel maximum. */
 export const WORKER_OOM_SCORE_ADJUST = 1000;
-/**
- * Advertised capacity of an unthrottled Linux node: the dispatcher's
- * existing "no limit" weight, so placement never queues work for local
- * room (the v1 capacity shape needs finite numbers).
- */
-export const UNBOUNDED_WEIGHT = 1_000_000;
-/** Weight used when a submission omits one (legacy jobs): standard units. */
-export const DEFAULT_WEIGHT = "standard";
 
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const isNonEmptyString = (v) => typeof v === "string" && v.length > 0;
 const isFiniteNumber = (v) => typeof v === "number" && Number.isFinite(v);
-const isPositiveInt = (v) => Number.isInteger(v) && v >= 1;
 const result = (errors) => (errors.length > 0 ? { ok: false, errors } : { ok: true, errors: [] });
 const fail = (errors) => new TypeError(errors.join("; "));
-
-/**
- * Map a weight to budget units: "light" -> 1, "standard" -> 2, "heavy" -> 4.
- * The unit counts 1, 2 and 4 are accepted as aliases. Throws TypeError for
- * anything else.
- */
-export function unitsForWeight(weight) {
-  if (typeof weight === "string" && Object.hasOwn(WEIGHT_UNITS, weight)) return WEIGHT_UNITS[weight];
-  if (Number.isInteger(weight)) {
-    for (const units of Object.values(WEIGHT_UNITS)) {
-      if (units === weight) return weight;
-    }
-  }
-  throw new TypeError(
-    `unknown worker weight ${JSON.stringify(weight)}; expected light, standard, heavy or units 1, 2, 4`,
-  );
-}
-
-/** Canonical { weight, units } for a weight input (numeric aliases normalize). Omitted/null weight is the legacy default: standard. */
-function normalizeWeight(weight) {
-  if (weight === undefined || weight === null) {
-    return { weight: DEFAULT_WEIGHT, units: WEIGHT_UNITS[DEFAULT_WEIGHT] };
-  }
-  const units = unitsForWeight(weight);
-  const name = Object.keys(WEIGHT_UNITS).find((key) => WEIGHT_UNITS[key] === units);
-  return { weight: name, units };
-}
 
 /** Format a byte count the way systemd accepts it ("2G", or plain bytes). */
 export function formatMemoryBytes(bytes) {
   if (!Number.isInteger(bytes) || bytes < 0) {
     throw new TypeError("bytes must be a non-negative integer");
   }
-  return bytes % UNIT_MEMORY_BYTES === 0 ? `${bytes / UNIT_MEMORY_BYTES}G` : `${bytes}`;
+  const gib = 1024 ** 3;
+  return bytes % gib === 0 ? `${bytes / gib}G` : `${bytes}`;
 }
 
 /** Parse a systemd memory value ("4G", "512M", "1024", "infinity") to bytes. */
@@ -200,7 +161,7 @@ export function unitNameForJobId(jobId) {
  * workers slice name and its low CPU weight. There is no unit budget, CPU
  * budget, aggregate memory ceiling or measured-memory floor: the node
  * never refuses a claim for local room. Legacy budget keys
- * (`totalUnits`, `cpuBudgetMilliCores`, `minAvailableMemoryBytes`, …)
+ * (`cpuBudgetMilliCores`, `minAvailableMemoryBytes`, …)
  * are ignored so an old host config still loads.
  */
 export function resolveLinuxBudgetConfig(config = {}) {
@@ -268,16 +229,13 @@ export function sliceUnitProperties(budgetOrConfig = {}) {
  * Properties for one transient worker unit: NO `MemoryMax` and NO
  * `CPUQuota`, swap disabled, OOM kills only this unit, and
  * `OOMScoreAdjust=1000` so the kernel kills workers before leaders,
- * Deck or Dealer. Weight is recorded for reporting only.
+ * Deck or Dealer.
  */
-export function workerUnitProperties({ budget, config, jobId, weight } = {}) {
+export function workerUnitProperties({ budget, config, jobId } = {}) {
   const c = configOf(budget ?? config ?? {});
-  const { weight: name, units } = normalizeWeight(weight);
   return Object.freeze({
     Unit: unitNameForJobId(jobId),
     Slice: c.slice,
-    Weight: name,
-    Units: units,
     MemorySwapMax: MEMORY_SWAP_MAX,
     OOMPolicy: OOM_POLICY,
     OOMScoreAdjust: c.oomScoreAdjust,
@@ -332,15 +290,7 @@ export function systemdRunArgv({ unitName, properties, command, wait = false, pi
 
 // -- job ledger --------------------------------------------------------------
 
-/**
- * Running-job ledger for one host. It never refuses a claim for local
- * room: there is no unit budget, CPU budget or memory floor (model runs
- * are cloud-side). A claim is refused only for an unknown weight or a job
- * that already holds a reservation. Weights are recorded per job for
- * reporting. `capacitySnapshot()` advertises the unbounded protocol
- * capacity (`UNBOUNDED_WEIGHT` minus the recorded units), so the
- * dispatcher never queues work for this node's local room.
- */
+/** Track running jobs and prevent duplicate launches. */
 export class LinuxBudget {
   #reservations = new Map();
   #seq = 0;
@@ -349,49 +299,14 @@ export class LinuxBudget {
     this.config = resolveLinuxBudgetConfig(config);
   }
 
-  #reservedUnits() {
-    let reservedUnits = 0;
-    for (const r of this.#reservations.values()) reservedUnits += r.units;
-    return reservedUnits;
-  }
-
-  /** Check a weight without reserving: only an unknown weight refuses. */
-  check(weight) {
-    try {
-      const { weight: name, units } = normalizeWeight(weight);
-      return Object.freeze({ ok: true, errors: Object.freeze([]), weight: name, units, memoryBytes: null });
-    } catch (error) {
-      return Object.freeze({ ok: false, errors: Object.freeze([error.message]), weight: null, units: null, memoryBytes: null });
-    }
-  }
-
-  /** Whether `weight` is a known weight (every known weight fits). */
-  canFit(weight) {
-    return this.check(weight).ok;
-  }
-
-  /**
-   * Record `weight` for `jobId`. Throws TypeError — refusing the claim —
-   * only when the job already holds a reservation or the weight is
-   * unknown. A refused claim never mutates the ledger.
-   */
-  reserve({ jobId, weight } = {}) {
+  reserve({ jobId } = {}) {
     if (!isNonEmptyString(jobId)) throw new TypeError("jobId must be a non-empty string");
     if (this.#reservations.has(jobId)) {
       throw new TypeError(`refused claim: job ${jobId} already holds a reservation`);
     }
-    const fitting = this.check(weight);
-    if (!fitting.ok) {
-      throw new TypeError(
-        `refused claim for job ${jobId} (${JSON.stringify(weight)}): ${fitting.errors.join("; ")}`,
-      );
-    }
     this.#seq += 1;
     const reservation = Object.freeze({
       jobId,
-      weight: fitting.weight,
-      units: fitting.units,
-      memoryBytes: null,
       unitName: unitNameForJobId(jobId),
       seq: this.#seq,
     });
@@ -432,28 +347,6 @@ export class LinuxBudget {
     return [...this.#reservations.keys()];
   }
 
-  /** Recorded units of running jobs (reporting only; nothing is capped). */
-  residual() {
-    return Object.freeze({
-      reservedUnits: this.#reservedUnits(),
-      reservedMemoryBytes: 0,
-      reservations: Object.freeze([...this.#reservations.values()]),
-    });
-  }
-
-  /**
-   * Protocol capacity: `totalWeight`/`availableWeight` satisfy
-   * validateCapacity with the unbounded weight, and every named weight
-   * fits — this node never asks the dispatcher to hold work for local room.
-   */
-  capacitySnapshot() {
-    const reservedUnits = this.#reservedUnits();
-    return Object.freeze({
-      totalWeight: UNBOUNDED_WEIGHT,
-      availableWeight: Math.max(0, UNBOUNDED_WEIGHT - reservedUnits),
-      fits: Object.freeze({ light: true, standard: true, heavy: true }),
-    });
-  }
 }
 
 export function createLinuxBudget(config) {
@@ -670,14 +563,14 @@ export class LinuxUnitLauncher {
    * unit's output incrementally during the run instead of only in the
    * settled `done` result.
    */
-  async launch({ jobId, weight, command, wait = false, env = null, workingDirectory = null, cwd = null, onStdout = null, onStderr = null } = {}) {
-    const properties = workerUnitProperties({ budget: this.#budget, jobId, weight });
+  async launch({ jobId, command, wait = false, env = null, workingDirectory = null, cwd = null, onStdout = null, onStderr = null } = {}) {
+    const properties = workerUnitProperties({ budget: this.#budget, jobId });
     const argv = systemdRunArgv({
       unitName: properties.Unit, properties, command,
       wait: Boolean(wait), pipe: Boolean(wait), env,
       workingDirectory: workingDirectory ?? cwd,
     });
-    const reservation = this.#budget.reserve({ jobId, weight });
+    const reservation = this.#budget.reserve({ jobId });
     // True only once `systemd-run` has succeeded and the unit is running.
     // From that point the reservation must not be released while the unit
     // is still up: a replacement claim could then spend the same units and
@@ -736,9 +629,6 @@ export class LinuxUnitLauncher {
         handle = Object.freeze({
           jobId,
           unitName: properties.Unit,
-          weight: properties.Weight,
-          units: properties.Units,
-          memoryBytes: null,
           reservation,
           properties,
           sliceProperties,
@@ -770,9 +660,6 @@ export class LinuxUnitLauncher {
       const handle = Object.freeze({
         jobId,
         unitName: properties.Unit,
-        weight: properties.Weight,
-        units: properties.Units,
-        memoryBytes: null,
         reservation,
         properties: captured,
         sliceProperties,
@@ -799,9 +686,6 @@ export class LinuxUnitLauncher {
       const handle = Object.freeze({
         jobId,
         unitName: properties.Unit,
-        weight: properties.Weight,
-        units: properties.Units,
-        memoryBytes: null,
         reservation,
         properties: Object.freeze({ ...properties }),
         sliceProperties,

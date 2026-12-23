@@ -26,7 +26,6 @@ const {
   validateGrantForScope,
   validateNodeEnrol,
   validateNodeHeartbeat,
-  validateCapacity,
   validateLeaseFence,
   checkLeaseFence,
   assertLeaseFenceCurrent,
@@ -95,7 +94,6 @@ test("Deck readonly/edit and Dealer attempt vectors round-trip through public ex
   // Node enrol / heartbeat / claim + lease fence (Dealer side).
   assert.deepEqual(validateNodeEnrol(roundTrip(v.nodeEnrol)), { ok: true, errors: [] });
   assert.deepEqual(validateNodeHeartbeat(roundTrip(v.nodeHeartbeat)), { ok: true, errors: [] });
-  assert.deepEqual(validateCapacity(roundTrip(v.nodeEnrol.capacity)), { ok: true, errors: [] });
   assert.deepEqual(validateLeaseFence(roundTrip(v.leaseFence), { now }), { ok: true, errors: [] });
   assert.equal(checkLeaseFence(roundTrip(v.leaseFence), v.leaseFence.fencingToken, { now }).ok, true);
   assert.deepEqual(
@@ -106,16 +104,7 @@ test("Deck readonly/edit and Dealer attempt vectors round-trip through public ex
     }),
     { ok: true, errors: [] },
   );
-  // A claim whose weight exceeds the node's available capacity is rejected.
-  const smallNode = { ...roundTrip(v.nodeEnrol), capacity: { totalWeight: 10, availableWeight: 2 } };
-  assert.throws(
-    () =>
-      createClaim(
-        { claimId: "claim-too-big", nodeId: v.nodeEnrol.nodeId, jobId: v.deckEditJob.id, weight: 3, lease: roundTrip(v.leaseFence) },
-        { job: roundTrip(v.deckEditJob), node: smallNode, now },
-      ),
-    /capacity/,
-  );
+  assert.equal("weight" in createClaim({ ...v.claim, weight: 4 }, { now }), false);
   assert.equal(createEnrolMessage(roundTrip(v.nodeEnrol), { now }).type, "node.enrol");
   assert.equal(createHeartbeatMessage(roundTrip(v.nodeHeartbeat), { now }).type, "node.heartbeat");
   assert.equal(createClaimMessage(roundTrip(v.claim), { now }).type, "node.claim");
@@ -512,4 +501,15 @@ test("leader grant deckIds: one grant covers the leader deck and listed workers 
   assert.equal(validateGrant(revoked, { now }).ok, false);
   assert.equal(validateJobForGrant(leaderJobOn("leader", "revoked"), revoked, { now }).ok, false);
   assert.equal(validateJobForGrant(leaderJobOn("planner", "revoked-worker"), revoked, { now }).ok, false);
+});
+
+test("legacy job limits are optional and discarded", async () => {
+  const { createJob, GOLDEN_VECTORS } = await import("../src/protocol.js");
+  const job = structuredClone(GOLDEN_VECTORS.deckEditJob);
+  job.weight = "legacy";
+  job.constraints.maxDurationMs = -1;
+  const clean = createJob(job);
+  assert.equal("weight" in clean, false);
+  assert.equal("maxDurationMs" in clean.constraints, false);
+  assert.deepEqual(createJob(clean), clean);
 });

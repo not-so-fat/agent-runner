@@ -14,7 +14,7 @@ import {
   encodeCursor,
   parseCursor,
   validateAttemptCompletion,
-  validateCapacity,
+  cleanJob,
   validateEvent,
   validateGrant,
   validateJob,
@@ -464,29 +464,20 @@ export class SubmitClient {
     const auth = this.#auth();
     this.#assertGrantCurrent();
     const p = await this.#request(SUBMIT_TYPES.CAPACITY, { auth }, { timeoutMs });
-    const check = validateCapacity(p.capacity);
-    if (!check.ok) {
-      throw new SubmitError(`invalid capacity snapshot: ${check.errors.join("; ")}`, { code: "invalid_capacity" });
-    }
-    return { capacity: p.capacity, nodes: p.nodes ?? [] };
+    return { nodes: p.nodes ?? [] };
   }
 
-  /** Drain a node (or the default node): stop admission, report capacity. */
+  /** Drain a node (or the default node): stop admission, report running jobs. */
   async drain({ nodeId, timeoutMs = 0 } = {}) {
     const auth = this.#auth();
     this.#assertGrantCurrent();
     const payload = { auth };
     if (nodeId !== undefined) payload.nodeId = nodeId;
     const p = await this.#request(SUBMIT_TYPES.DRAIN, payload, { timeoutMs });
-    const check = validateCapacity(p.capacity);
-    if (!check.ok) {
-      throw new SubmitError(`invalid capacity snapshot: ${check.errors.join("; ")}`, { code: "invalid_capacity" });
-    }
     return {
       drained: p.drained ?? true,
       nodeId: p.nodeId ?? nodeId ?? null,
       runningJobIds: p.runningJobIds ?? [],
-      capacity: p.capacity,
     };
   }
 
@@ -780,7 +771,7 @@ export class SubmitClient {
     if (wakeTarget !== undefined && !(isNonEmptyString(wakeTarget) || isObject(wakeTarget) || Array.isArray(wakeTarget))) {
       throw new TypeError("wakeTarget must be a non-empty string or an opaque object when present");
     }
-    const payload = { job: structuredClone(job), auth };
+    const payload = { job: cleanJob(job), auth };
     if (wakeTarget !== undefined) payload.wakeTarget = structuredClone(wakeTarget);
     const p = await this.#request(SUBMIT_TYPES.SUBMIT, payload, { timeoutMs });
     const result = this.#snapshotResult({

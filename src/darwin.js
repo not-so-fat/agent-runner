@@ -1,52 +1,10 @@
-// Darwin (macOS) worker node: no local throttle, plus a refcounted
-// keep-awake (caffeinate) lease.
-//
-// Model (2026-12-22, same as Linux): model runs are cloud-side, so the
-// node never refuses or pauses a claim for a local unit budget, a memory
-// budget or memory pressure, and never kills a running job for its RSS.
-// Memory pressure is still sampled and reported (capacity snapshot,
-// `pressure()`), but it only informs; it never gates. Named weights
-// (light=1, standard=2, heavy=4 units; omitted means standard) are
-// recorded per job for reporting only. The default unit total is the
-// dispatcher's "no limit" weight, so placement never queues work for
-// local room.
-//
-// `DarwinWatchdog` (a process-tree RSS sampler that terminates a tree
-// over a soft cap) remains as an explicit opt-in building block, but the
-// launcher tracks a job only when its reservation carries a finite soft
-// cap, and the budget issues none: by default no job is ever killed for
-// memory.
-//
-// While any job is live the host is kept awake through one shared
-// `caffeinate` process, reference-counted by per-job leases: the fake or
-// real handle exists only while leases are live and is released when the
-// last lease ends — by normal completion, by a crash (the child exit
-// settles `done`), or by cancel/stop. Lease release is idempotent, so
-// the done-settle and stop paths cannot double-release.
-//
-// Everything external is injected: the pressure sampler, the process
-// sampler (`ps` in production), the tree killer, the child spawner and
-// the caffeinate spawner are all doubles in tests, which run on virtual
-// time with no live service calls. The budget/launcher shapes mirror
-// the Linux backend (`reserve`/`release`/`has`, `capacitySnapshot()`,
-// `runningJobIds()`, a launch handle with `done`/`wait()`/`stop()`), so
-// `Node` heartbeats and `LocalWorker` containment cleanup work unchanged.
-
+// Darwin worker lifecycle, memory pressure telemetry and keep-awake leases.
 import { spawn as defaultSpawn } from "node:child_process";
 
 import {
-  UNBOUNDED_WEIGHT,
-  UNIT_MEMORY_BYTES,
-  WEIGHT_UNITS,
   createSpawnRunner,
-  unitsForWeight,
 } from "./linux-budget.js";
 
-export { WEIGHT_UNITS, unitsForWeight };
-
-/** Default Darwin unit total: the dispatcher's "no limit" weight (no local budget). */
-export const DARWIN_DEFAULT_TOTAL_UNITS = UNBOUNDED_WEIGHT;
-export const DARWIN_UNIT_MEMORY_BYTES = UNIT_MEMORY_BYTES;
 export const DEFAULT_WATCHDOG_INTERVAL_MS = 2_000;
 /** Grace after SIGTERM (and again after SIGKILL) before `stop()` escalates/gives up. */
 export const DEFAULT_TERMINATE_GRACE_MS = 5_000;
@@ -64,12 +22,6 @@ const isPositiveInt = (v) => Number.isInteger(v) && v >= 1;
 const isThenable = (v) => v !== null && (typeof v === "object" || typeof v === "function") && typeof v.then === "function";
 const result = (errors) => (errors.length > 0 ? { ok: false, errors } : { ok: true, errors: [] });
 const fail = (errors) => new TypeError(errors.join("; "));
-
-function normalizeWeight(weight) {
-  const units = unitsForWeight(weight);
-  const name = Object.keys(WEIGHT_UNITS).find((key) => WEIGHT_UNITS[key] === units);
-  return { weight: name, units };
-}
 
 // -- memory pressure ---------------------------------------------------------
 
@@ -162,17 +114,9 @@ export function createMemoryPressureSampler({ runner = createSpawnRunner(), thre
 
 // -- config ------------------------------------------------------------------
 
-/**
- * Resolve a Darwin host budget config into a frozen, fully-defaulted
- * config. `pressureSampler` (sync for `check()`, or async for the
- * launcher refresh loop) feeds the reported pressure level; pressure
- * never pauses admission.
- */
 export function resolveDarwinBudgetConfig(config = {}) {
   if (!isObject(config)) throw new TypeError("darwin budget config must be an object");
   const resolved = {
-    totalUnits: config.totalUnits ?? DARWIN_DEFAULT_TOTAL_UNITS,
-    unitMemoryBytes: config.unitMemoryBytes ?? UNIT_MEMORY_BYTES,
     watchdogIntervalMs: config.watchdogIntervalMs ?? DEFAULT_WATCHDOG_INTERVAL_MS,
     warnBelowFreePercent: config.warnBelowFreePercent ?? DEFAULT_WARN_BELOW_FREE_PERCENT,
     criticalBelowFreePercent: config.criticalBelowFreePercent ?? DEFAULT_CRITICAL_BELOW_FREE_PERCENT,
@@ -185,8 +129,6 @@ export function resolveDarwinBudgetConfig(config = {}) {
 
 function validateResolvedDarwinBudgetConfig(c) {
   const errors = [];
-  if (!isPositiveInt(c.totalUnits)) errors.push("totalUnits must be a positive integer");
-  if (!isPositiveInt(c.unitMemoryBytes)) errors.push("unitMemoryBytes must be a positive integer");
   if (!isFiniteNumber(c.watchdogIntervalMs) || c.watchdogIntervalMs <= 0) {
     errors.push("watchdogIntervalMs must be a positive finite number");
   }
@@ -227,16 +169,6 @@ function thresholdsOf(config) {
 }
 
 // -- budget ledger -----------------------------------------------------------
-
-/**
- * Reservation ledger for one Darwin host, mirroring the Linux ledger's
- * shape. Admission is by weight (light/standard/heavy = 1/2/4 units)
- * and is additionally paused while memory pressure is not `normal`:
- * `check()` refuses and `reserve()` throws, with no state mutation, so
- * pressure stops claims until it returns to normal. Running jobs are
- * never disturbed by pressure — enforcement on live trees is the
- * watchdog's soft job, not the ledger's.
- */
 export class DarwinBudget {
   #reservations = new Map();
   #seq = 0;
@@ -327,98 +259,14 @@ export class DarwinBudget {
     return this.#pressure;
   }
 
-  /** Check a weight (and today's pressure) without reserving. */
-  check(weight) {
-    const sample = this.pressureSample();
-    // Pressure is reported, never a gate (2026-12-22: no memory floor).
-    const paused = false;
-    const residual = this.residual();
-    const empty = {
-      units: null,
-      memoryBytes: null,
-      softCapBytes: null,
-      availableUnits: paused ? 0 : residual.availableUnits,
-      availableMemoryBytes: paused ? 0 : residual.availableMemoryBytes,
-      pressure: sample.level,
-      freePercent: sample.freePercent,
-      claimsPaused: paused,
-    };
-    let normalized;
-    try {
-      normalized = normalizeWeight(weight);
-    } catch (error) {
-      return Object.freeze({ ok: false, errors: [error.message], weight: null, ...empty });
-    }
-    const { weight: name, units } = normalized;
-    const memoryBytes = units * this.config.unitMemoryBytes;
-    const errors = [];
-    if (paused) {
-      errors.push(
-        `memory pressure is ${sample.level}: claims paused until pressure returns to normal`,
-      );
-    }
-    if (units > residual.availableUnits) {
-      errors.push(
-        `insufficient units: ${name} claim needs ${units} unit(s), only ${residual.availableUnits} remain (reserved ${residual.reservedUnits} of ${residual.totalUnits})`,
-      );
-    }
-    if (memoryBytes > residual.availableMemoryBytes) {
-      errors.push(
-        `insufficient memory: ${name} claim needs ${memoryBytes} bytes, only ${residual.availableMemoryBytes} remain under the ${residual.totalMemoryBytes}-byte aggregate soft budget`,
-      );
-    }
-    return Object.freeze({
-      ok: errors.length === 0,
-      errors: Object.freeze(errors),
-      weight: name,
-      units,
-      memoryBytes,
-      // No per-job memory cap: the launcher tracks no soft cap.
-      softCapBytes: null,
-      availableUnits: paused ? 0 : residual.availableUnits,
-      availableMemoryBytes: paused ? 0 : residual.availableMemoryBytes,
-      pressure: sample.level,
-      freePercent: sample.freePercent,
-      claimsPaused: paused,
-    });
-  }
-
-  /** Whether `weight` could be claimed right now (fit and pressure). */
-  canFit(weight) {
-    return this.check(weight).ok;
-  }
-
-  /**
-   * Reserve `weight` for `jobId`. Throws TypeError — refusing the claim,
-   * without mutating state — when the job already holds a reservation,
-   * the claim does not fit, or memory pressure pauses claims.
-   */
-  reserve({ jobId, weight } = {}) {
+  reserve({ jobId } = {}) {
     if (!isNonEmptyString(jobId)) throw new TypeError("jobId must be a non-empty string");
     if (this.#reservations.has(jobId)) {
       throw new TypeError(`refused claim: job ${jobId} already holds a reservation`);
     }
-    const fitting = this.check(weight);
-    if (!fitting.ok) {
-      const error = new TypeError(
-        `refused claim for job ${jobId} (${fitting.weight ?? JSON.stringify(weight)}): ${fitting.errors.join("; ")}`,
-      );
-      // Memory-pressure / soft-memory refusals are waits, not failures:
-      // tag a memory-only refusal so callers can requeue the job.
-      const isMemoryError = (e) => e.startsWith("insufficient memory:") || e.startsWith("memory pressure is");
-      if (fitting.errors.length > 0 && fitting.errors.every(isMemoryError)) {
-        error.code = "insufficient_memory";
-      }
-      throw error;
-    }
     this.#seq += 1;
     const reservation = Object.freeze({
       jobId,
-      weight: fitting.weight,
-      units: fitting.units,
-      memoryBytes: fitting.memoryBytes,
-      softCapBytes: fitting.softCapBytes,
-      enforcement: "soft",
       seq: this.#seq,
     });
     this.#reservations.set(jobId, reservation);
@@ -458,49 +306,6 @@ export class DarwinBudget {
     return [...this.#reservations.keys()];
   }
 
-  /** Residual fit snapshot: totals, reserved and available, plus pressure. */
-  residual() {
-    let reservedUnits = 0;
-    for (const r of this.#reservations.values()) reservedUnits += r.units;
-    const reservedMemoryBytes = reservedUnits * this.config.unitMemoryBytes;
-    const sample = this.pressureSample();
-    return Object.freeze({
-      totalUnits: this.config.totalUnits,
-      reservedUnits,
-      availableUnits: this.config.totalUnits - reservedUnits,
-      totalMemoryBytes: this.config.totalUnits * this.config.unitMemoryBytes,
-      reservedMemoryBytes,
-      availableMemoryBytes: this.config.totalUnits * this.config.unitMemoryBytes - reservedMemoryBytes,
-      pressure: sample.level,
-      freePercent: sample.freePercent,
-      claimsPaused: false,
-      reservations: Object.freeze([...this.#reservations.values()]),
-    });
-  }
-
-  /**
-   * Protocol capacity plus residual fit. Under memory pressure the
-   * advertised fit is zero across the board, so a consumer validating
-   * claims against `availableWeight` alone never sends a claim this
-   * host would refuse while paused.
-   */
-  capacitySnapshot() {
-    const residual = this.residual();
-    return Object.freeze({
-      totalWeight: residual.totalUnits,
-      availableWeight: residual.claimsPaused ? 0 : residual.availableUnits,
-      totalMemoryBytes: residual.totalMemoryBytes,
-      availableMemoryBytes: residual.claimsPaused ? 0 : residual.availableMemoryBytes,
-      fits: Object.freeze({
-        light: this.canFit("light"),
-        standard: this.canFit("standard"),
-        heavy: this.canFit("heavy"),
-      }),
-      pressure: residual.pressure,
-      freePercent: residual.freePercent,
-      claimsPaused: residual.claimsPaused,
-    });
-  }
 }
 
 export function createDarwinBudget(config, options) {
@@ -1311,13 +1116,13 @@ export class DarwinLauncher {
   }
 
   async launch({
-    jobId, weight, command, wait = true, env = null, workingDirectory = null, cwd = null,
+    jobId, command, wait = true, env = null, workingDirectory = null, cwd = null,
     onStdout = null, onStderr = null, signal = null,
   } = {}) {
     validateArgv(command, "command");
     if (!isNonEmptyString(jobId)) throw new TypeError("jobId must be a non-empty string");
     await this.#budget.refreshPressure();
-    const reservation = this.#budget.reserve({ jobId, weight });
+    const reservation = this.#budget.reserve({ jobId });
     let lease = null;
     try {
       lease = this.#keepAwake.acquire(jobId);
@@ -1365,10 +1170,6 @@ export class DarwinLauncher {
       done.catch(() => {});
       const handle = Object.freeze({
         jobId,
-        weight: reservation.weight,
-        units: reservation.units,
-        memoryBytes: reservation.memoryBytes,
-        softCapBytes: reservation.softCapBytes,
         reservation,
         pid,
         rootPid: pid,

@@ -46,7 +46,6 @@ export {
   leaderGrantId,
   createLeaderGrant,
   grantDeckIds,
-  validateCapacity,
   validateNodeEnrol,
   createNodeEnrol,
   createEnrolMessage,
@@ -89,7 +88,6 @@ export {
   WorkerError,
   LEXICON_ACTOR_ENV,
   actorForJob,
-  budgetWeightFor,
 } from "./node.js";
 export {
   AdapterRegistry,
@@ -231,16 +229,11 @@ export {
 } from "./tailnet.js";
 export {
   WORKERS_SLICE,
-  UNIT_MEMORY_BYTES,
-  WEIGHT_UNITS,
   DEFAULT_SLICE_CPU_WEIGHT,
   DEFAULT_CPU_WEIGHT,
   OOM_POLICY,
   MEMORY_SWAP_MAX,
   WORKER_OOM_SCORE_ADJUST,
-  UNBOUNDED_WEIGHT,
-  DEFAULT_WEIGHT,
-  unitsForWeight,
   formatMemoryBytes,
   parseSystemdMemoryBytes,
   parseSystemdProperties,
@@ -257,8 +250,6 @@ export {
   createSpawnRunner,
 } from "./linux-budget.js";
 export {
-  DARWIN_DEFAULT_TOTAL_UNITS,
-  DARWIN_UNIT_MEMORY_BYTES,
   DEFAULT_WATCHDOG_INTERVAL_MS,
   DEFAULT_TERMINATE_GRACE_MS,
   PRESSURE_LEVELS,

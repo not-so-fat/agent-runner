@@ -40,7 +40,6 @@ const {
   createCursor,
   encodeCursor,
   parseCursor,
-  validateCapacity,
   createLeaderGrant,
 } = api;
 
@@ -452,9 +451,6 @@ test("status/list/capacity/drain and Dealer stream/completion share one transpor
 
   // Capacity and drain over the same transport.
   const capacity = await client.capacity();
-  assert.deepEqual(validateCapacity(capacity.capacity), { ok: true, errors: [] });
-  assert.equal(capacity.capacity.totalWeight, 10);
-  assert.equal(capacity.capacity.availableWeight, 7);
   assert.equal(capacity.nodes[0].nodeId, "node-dealer-1");
   const drained = await client.drain();
   assert.equal(drained.drained, true);

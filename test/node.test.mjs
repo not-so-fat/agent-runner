@@ -1344,9 +1344,7 @@ test("a Linux claim never waits or fails for local room: it runs on the first cl
     assert.equal(done.status, "completed", "no local room gate: the job runs at once");
     assert.equal(plans.length, 1, "adapter executed exactly once");
     assert.equal((await d.status({ principal: OWNER, jobId: "job-unthrottled-1" })).status, "completed");
-    const snapshot = budget.capacitySnapshot();
-    assert.deepEqual(snapshot.fits, { light: true, standard: true, heavy: true });
-    assert.ok(snapshot.availableWeight >= 1000, "node keeps advertising room to the dispatcher");
+    assert.equal(budget.runningJobIds().length, 6);
   } finally {
     for (let i = 0; i < 6; i += 1) budget.release(`job-busy-${i}`);
     d.close();
