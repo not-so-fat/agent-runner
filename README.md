@@ -73,7 +73,14 @@ accepted, any other major fails validation):
   a runtime with no effort flag (Cursor) or a value outside that
   runtime's list (`RUNTIME_EFFORTS`, the same table the launch
   adapters use) is refused at admission with a named error, never
-  silently dropped at launch.
+  silently dropped at launch. An effort pin (top-level `effort` or
+  retained `dealerJob.effort`) whose `clientId` does not name a launch
+  runtime (`claude`, `codex`, `cursor`, `muse`) — e.g. an aliased
+  deck client id — is likewise refused at admission: the launching
+  node would map that alias to its own configured default runtime,
+  which admission cannot determine (it may be Cursor, with no effort
+  flag), so the pin must not be admitted to fail only after claim.
+  Jobs without an effort pin are unaffected by this rule.
   `validateJob`, `validateJobForGrant`, `createJobMessage`.
 - **Grant** — subject, scopes (`job.readonly`, `job.edit`, `node.enrol`,
   `node.heartbeat`, `node.claim`, `events.read`, `events.write`,
@@ -981,8 +988,9 @@ Skill and Deck reads. Bash can run arbitrary shell commands. Dealer's
 Runner passes Dealer effort to Claude when supplied (a retained
 `dealerJob.effort` still wins on Claude nodes), and a job's own
 top-level `effort` reaches every CLI as its effort pin (see Job
-above); an effort the named runtime cannot take is refused at
-submit. For repository edits Runner pushes
+above); an effort the named runtime cannot take — or whose
+`clientId` names no launch runtime, so the effective runtime cannot
+be determined at admission — is refused at submit. For repository edits Runner pushes
 the resulting HEAD to that branch at the original clone URL. The ref
 restriction is enforced by Runner. The GitHub token itself retains its
 configured permissions across jobs. Ambient `GH_TOKEN` and `GITHUB_TOKEN`

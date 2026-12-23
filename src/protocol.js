@@ -333,16 +333,28 @@ function checkStringArray(value, field, errors) {
  * submit-time twin of the launch adapters' pin check): a runtime with
  * no effort flag, or a value outside that runtime's list, is a named
  * admission error here rather than a silent drop at launch. A
- * non-runtime clientId carries no runtime facts, so only the
- * non-empty-string shape is checked and the launching node still
- * validates the pin against its own CLI.
+ * non-runtime (aliased) clientId is rejected the same way when an
+ * effort pin is present: the launching node maps such a clientId to
+ * its own configured default runtime — which admission cannot know and
+ * which may be Cursor (no effort flag) or reject the value — so the
+ * effective runtime cannot be determined before admission and the pin
+ * must fail here, named, instead of after claim. Jobs without an
+ * effort pin are unaffected: aliased clientIds still validate and the
+ * node's default-runtime mapping still applies to them.
  */
 function checkEffort(value, label, clientId, errors) {
   if (!isNonEmptyString(value)) {
     errors.push(`${label} must be a non-empty string when present`);
     return;
   }
-  if (!isNonEmptyString(clientId) || !Object.hasOwn(RUNTIME_EFFORTS, clientId)) return;
+  if (!isNonEmptyString(clientId) || !Object.hasOwn(RUNTIME_EFFORTS, clientId)) {
+    errors.push(
+      `${label} cannot be validated for clientId ${JSON.stringify(clientId ?? null)}: clientId does not name a launch runtime ` +
+        `(expected one of ${Object.keys(RUNTIME_EFFORTS).join(", ")}), so the effective runtime cannot be determined ` +
+        `and ${label} is unsupported for this clientId`,
+    );
+    return;
+  }
   const supported = RUNTIME_EFFORTS[clientId];
   if (supported === null) {
     errors.push(`${clientId} has no effort flag; ${label} is unsupported for ${clientId} (encode effort in the model string)`);
