@@ -16,7 +16,6 @@ permissions:
 
 jobs:
   test:
-    if: github.event.pull_request.draft != true
     timeout-minutes: 4
     runs-on: ubuntu-latest
 

@@ -755,33 +755,37 @@ export class SubmitClient {
    */
   async submit(job, { wakeTarget, timeoutMs = 0 } = {}) {
     const auth = this.#auth();
-    const check = validateJob(job);
+    // Strip legacy fields before validation (as createJob and the
+    // dispatcher do), so older submitters keep working while unknown
+    // fields are rejected by name.
+    const cleaned = isObject(job) ? cleanJob(job) : job;
+    const check = validateJob(cleaned);
     if (!check.ok) throw new TypeError(`invalid job: ${check.errors.join("; ")}`);
-    if (job.owner?.id !== this.#ownerId) {
+    if (cleaned.owner?.id !== this.#ownerId) {
       throw new OwnerAuthError("authenticated owner does not match job owner");
     }
     if (isObject(this.#grant)) {
-      const forGrant = validateJobForGrant(job, this.#grant, { now: this.#now });
+      const forGrant = validateJobForGrant(cleaned, this.#grant, { now: this.#now });
       if (!forGrant.ok) {
         throw new OwnerAuthError(`owner grant does not authorize job: ${forGrant.errors.join("; ")}`);
       }
-    } else if (this.#grantId !== undefined && job.grantId !== this.#grantId) {
+    } else if (this.#grantId !== undefined && cleaned.grantId !== this.#grantId) {
       throw new OwnerAuthError("authenticated grant does not match job grantId");
     }
     if (wakeTarget !== undefined && !(isNonEmptyString(wakeTarget) || isObject(wakeTarget) || Array.isArray(wakeTarget))) {
       throw new TypeError("wakeTarget must be a non-empty string or an opaque object when present");
     }
-    const payload = { job: cleanJob(job), auth };
+    const payload = { job: cleaned, auth };
     if (wakeTarget !== undefined) payload.wakeTarget = structuredClone(wakeTarget);
     const p = await this.#request(SUBMIT_TYPES.SUBMIT, payload, { timeoutMs });
     const result = this.#snapshotResult({
       contractVersion: CONTRACT_VERSION,
-      jobId: p.jobId ?? job.id,
+      jobId: p.jobId ?? cleaned.id,
       status: p.status ?? "queued",
       reason: p.reason ?? null,
       seq: p.seq ?? 1,
       ts: p.ts ?? this.#now(),
-      wakeTarget: p.wakeTarget ?? wakeTarget ?? job.callback?.ref,
+      wakeTarget: p.wakeTarget ?? wakeTarget ?? cleaned.callback?.ref,
     });
     return result;
   }

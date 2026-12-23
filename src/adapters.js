@@ -17,7 +17,7 @@ import { accessSync, constants as fsConstants } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { JOB_MODES } from "./protocol.js";
+import { JOB_MODES, RUNTIME_EFFORTS } from "./protocol.js";
 import { FAILURE_TAIL_MAX_BYTES, buildFailure, capFailureTail, sanitizeFailureTail, scrubFailureSecrets } from "./failure.js";
 
 export class AdapterRegistry {
@@ -169,32 +169,34 @@ function deepFreeze(value) {
 //   `claude --print`, `cursor-agent --print`).
 // - authEnv: the runtime's own provider credential variables. These are
 //   the only secret-shaped parent variables ever copied to the child.
-// - efforts: valid pins.effort values; null means the CLI has no effort
-//   flag (Cursor takes effort inside the model string instead).
+// - efforts: valid pins.effort values (RUNTIME_EFFORTS in protocol.js,
+//   the same table submit-time validation uses); null means the CLI
+//   has no effort flag (Cursor takes effort inside the model string
+//   instead).
 // - profile: whether pins.profile maps to a native flag.
 const RUNTIME_INFO = Object.freeze({
   claude: {
     binary: "claude",
     authEnv: ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
-    efforts: ["low", "medium", "high", "xhigh", "max"],
+    efforts: RUNTIME_EFFORTS.claude,
     profile: false,
   },
   codex: {
     binary: "codex",
     authEnv: ["OPENAI_API_KEY", "CODEX_HOME"],
-    efforts: ["minimal", "low", "medium", "high", "xhigh"],
+    efforts: RUNTIME_EFFORTS.codex,
     profile: true,
   },
   cursor: {
     binary: "cursor-agent",
     authEnv: ["CURSOR_API_KEY", "CURSOR_API_KEY_FILE"],
-    efforts: null,
+    efforts: RUNTIME_EFFORTS.cursor,
     profile: false,
   },
   muse: {
     binary: "muse",
     authEnv: [],
-    efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
+    efforts: RUNTIME_EFFORTS.muse,
     profile: true,
   },
 });

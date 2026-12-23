@@ -59,6 +59,28 @@ accepted, any other major fails validation):
 - **Job** — idempotency key, owner, client/account, prompt, mode
   (`readonly`/`edit`), deck/profile, workspace ref, constraints,
   resume affinity, outbox topics and an opaque callback reference.
+  `SCHEMAS.job` publishes the required fields plus the optional
+  `model`, `effort`, `outboxReturn` and retained `dealerJob` fields
+  (together: `SCHEMAS.job.fields`). The schema is closed:
+  `validateJob` rejects an unknown top-level field by name, so a typo
+  cannot queue a job whose setting would be silently ignored; the
+  declared `dealerJob` exception is likewise shape-checked (its
+  `effort` pin and `permissionPolicy` narrowing). `model` is passed
+  verbatim to the runtime CLI, and `effort` becomes that CLI's effort
+  pin at launch — Claude `--effort`, Codex
+  `-c model_reasoning_effort="…"`, Muse `--reasoning-effort`. Effort
+  is validated at submit against the runtime named by `clientId`:
+  a runtime with no effort flag (Cursor) or a value outside that
+  runtime's list (`RUNTIME_EFFORTS`, the same table the launch
+  adapters use) is refused at admission with a named error, never
+  silently dropped at launch. An effort pin (top-level `effort` or
+  retained `dealerJob.effort`) whose `clientId` does not name a launch
+  runtime (`claude`, `codex`, `cursor`, `muse`) — e.g. an aliased
+  deck client id — is likewise refused at admission: the launching
+  node would map that alias to its own configured default runtime,
+  which admission cannot determine (it may be Cursor, with no effort
+  flag), so the pin must not be admitted to fail only after claim.
+  Jobs without an effort pin are unaffected by this rule.
   `validateJob`, `validateJobForGrant`, `createJobMessage`.
 - **Grant** — subject, scopes (`job.readonly`, `job.edit`, `node.enrol`,
   `node.heartbeat`, `node.claim`, `events.read`, `events.write`,
@@ -440,7 +462,8 @@ but never required.
 
 Linux and Darwin track running job IDs for heartbeats and duplicate
 prevention. Older submitters may include `weight` or
-`constraints.maxDurationMs`. Both are discarded before storage.
+`constraints.maxDurationMs`. Both are discarded before validation
+and storage, so they never trip the closed job schema.
 `createLinuxUnitLauncher` records the job,
 preflights the slice via `systemctl --user show` (loaded, `CPUWeight`),
 and only then starts the unit — a failed preflight or launch releases the
@@ -1023,7 +1046,12 @@ submitted SHA. The agent commits its edits before exit. Claude edit sessions
 Skill and Deck reads. Bash can run arbitrary shell commands. Dealer's
 `worktreeWrite: false` narrows the launch to plan mode, and
 `outboundMutation: false` blocks the Deck service call tool on edits.
-Runner passes Dealer effort to Claude when supplied. For repository edits Runner pushes
+Runner passes Dealer effort to Claude when supplied (a retained
+`dealerJob.effort` still wins on Claude nodes), and a job's own
+top-level `effort` reaches every CLI as its effort pin (see Job
+above); an effort the named runtime cannot take — or whose
+`clientId` names no launch runtime, so the effective runtime cannot
+be determined at admission — is refused at submit. For repository edits Runner pushes
 the resulting HEAD to that branch at the original clone URL. The ref
 restriction is enforced by Runner. The GitHub token itself retains its
 configured permissions across jobs. Ambient `GH_TOKEN` and `GITHUB_TOKEN`

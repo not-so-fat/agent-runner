@@ -1703,11 +1703,14 @@ export class JobDispatcher {
     if (ownerFromJob && ownerFromJob !== ownerId) {
       fail("forbidden", `principal owner ${ownerId} may not submit a job owned by ${ownerFromJob}`);
     }
+    // Strip legacy fields (weight, constraints.maxDurationMs) before
+    // validation, as createJob does: older submitters keep working,
+    // while the closed schema then rejects unknown fields by name.
+    job = cleanJob(job);
     const check = effectiveGrant
       ? validateJobForGrant(job, effectiveGrant, { now: this.#now })
       : validateJob(job);
     if (!check.ok) fail("validation", `invalid job: ${check.errors.join("; ")}`);
-    job = cleanJob(job);
     let createdEvent = null;
     const record = this.#tx(() => {
       const existing = this.#db.prepare(

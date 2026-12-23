@@ -148,7 +148,7 @@ function fakeLauncher(budget, order, spawnFn) {
   return launcher;
 }
 
-async function setupWorker({ dispatcher, intervals, adapter, budget, launcher, workspaces, scratchRoot, runToken }) {
+async function setupWorker({ dispatcher, intervals, adapter, budget, launcher, workspaces, scratchRoot, runToken, skillServers = [{ name: "agent-deck", command: "deck-mcp" }] }) {
   const token = await dispatcher.createEnrolmentToken({ nodeId: "node-vps-1" });
   const pull = createPullNode({
     dispatcher,
@@ -174,7 +174,7 @@ async function setupWorker({ dispatcher, intervals, adapter, budget, launcher, w
     workspaces,
     scratchRoot,
     deck: { url: "https://deck.example.test", deckId: "node-default", ...(runToken ? { runToken } : {}) },
-    skillServers: [{ name: "agent-deck", command: "deck-mcp" }],
+    skillServers,
     grantReferences: { "grant-deck-edit-1": "grant-ref-deck-edit-1" },
     setIntervalFn: intervals.setIntervalFn,
     clearIntervalFn: intervals.clearIntervalFn,
@@ -1347,6 +1347,108 @@ test("a Linux claim never waits or fails for local room: it runs on the first cl
     assert.equal(budget.runningJobIds().length, 6);
   } finally {
     for (let i = 0; i < 6; i += 1) budget.release(`job-busy-${i}`);
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Each runtime gets its own test so a failure on one CLI never masks
+// another (red-first evidence per runtime, not a loop that stops early).
+async function runEffortJob(runtime, assertArgv) {
+  const root = tempRoot(`effort-${runtime}`);
+  const workspace = join(root, "ws");
+  const scratchRoot = join(root, "scratch");
+  const { dispatcher: d } = harness();
+  const intervals = intervalCapture();
+  const budget = createLinuxBudget();
+  const plans = [];
+  const cli = fakeCli({ onPlan: (plan) => plans.push(plan) });
+  const launcher = fakeLauncher(budget, [], cli);
+  const adapter = createLaunchAdapter(runtime, { parentEnv: PARENT_ENV, spawnFn: cli });
+  try {
+    const { worker } = await setupWorker({
+      dispatcher: d, intervals, adapter, budget, launcher,
+      workspaces: [root], scratchRoot, skillServers: [],
+    });
+    const job = makeJob(`job-effort-${runtime}`, `idem-effort-${runtime}`, workspace);
+    job.clientId = runtime;
+    job.effort = "high";
+    job.resumeAffinity = null;
+    await d.submit({ principal: OWNER, job });
+    const outcome = await worker.runNext();
+    assert.equal(outcome.status, "completed", `${runtime} outcome: ${outcome.reason ?? ""}`);
+    assert.equal(plans.length, 1, `${runtime} launched exactly once`);
+    assertArgv(plans[0].argv);
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("node submits {clientId: codex, effort: high} and argv contains -c model_reasoning_effort=\"high\"", async () => {
+  await runEffortJob("codex", (argv) => {
+    assert.ok(argv.includes('model_reasoning_effort="high"'), `codex argv: ${argv.join(" ")}`);
+    const i = argv.indexOf("-c");
+    assert.ok(i >= 0 && argv[i + 1] === 'model_reasoning_effort="high"', `codex argv: ${argv.join(" ")}`);
+  });
+});
+
+test("node submits {clientId: claude, effort: high} and argv contains --effort high", async () => {
+  await runEffortJob("claude", (argv) => {
+    const i = argv.indexOf("--effort");
+    assert.ok(i >= 0 && argv[i + 1] === "high", `claude argv: ${argv.join(" ")}`);
+  });
+});
+
+test("node submits {clientId: muse, effort: high} and argv contains --reasoning-effort high", async () => {
+  await runEffortJob("muse", (argv) => {
+    const i = argv.indexOf("--reasoning-effort");
+    assert.ok(i >= 0 && argv[i + 1] === "high", `muse argv: ${argv.join(" ")}`);
+  });
+});
+
+test("cursor effort is refused at submit with a named error", async () => {
+  // Cursor has no effort flag: refused at submit with a named validation
+  // error, never queued and then silently dropped at launch.
+  const root = tempRoot("effort-cursor");
+  const { dispatcher: d } = harness();
+  try {
+    const job = makeJob("job-effort-cursor", "idem-effort-cursor", join(root, "ws"));
+    job.clientId = "cursor";
+    job.effort = "high";
+    job.resumeAffinity = null;
+    await assert.rejects(
+      d.submit({ principal: OWNER, job }),
+      (error) => error?.code === "validation"
+        && /effort/.test(error.message)
+        && /cursor/.test(error.message)
+        && /no effort flag|unsupported/.test(error.message),
+    );
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("aliased clientId with effort is refused at submit (runtime cannot be determined)", async () => {
+  // Regression (NOT-1379 round 2): a non-runtime clientId such as
+  // "client-deck-1" must not bypass submit-time validation. The node
+  // maps it to its defaultRuntime (possibly Cursor), so admission
+  // refuses the effort instead of letting it fail after claim.
+  const root = tempRoot("effort-aliased");
+  const { dispatcher: d } = harness();
+  try {
+    const job = makeJob("job-effort-aliased", "idem-effort-aliased", join(root, "ws"));
+    job.clientId = "client-deck-1";
+    job.effort = "high";
+    job.resumeAffinity = null;
+    await assert.rejects(
+      d.submit({ principal: OWNER, job }),
+      (error) => error?.code === "validation"
+        && /effort/.test(error.message)
+        && /client-deck-1/.test(error.message),
+    );
+  } finally {
     d.close();
     rmSync(root, { recursive: true, force: true });
   }

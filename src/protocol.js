@@ -191,16 +191,42 @@ export function isSupportedContractVersion(version) {
   return parseContractVersion(version)?.major === CONTRACT_MAJOR;
 }
 
+/**
+ * Effort values each launch runtime accepts, keyed by the runtime named
+ * by `job.clientId`; `null` means the CLI has no effort flag (Cursor
+ * takes effort inside the model string instead). This is the single
+ * source the launch adapters (`src/adapters.js`) also build their
+ * per-runtime pins from, so submit-time and launch-time validation
+ * can never disagree.
+ */
+export const RUNTIME_EFFORTS = Object.freeze({
+  claude: Object.freeze(["low", "medium", "high", "xhigh", "max"]),
+  codex: Object.freeze(["minimal", "low", "medium", "high", "xhigh"]),
+  cursor: null,
+  muse: Object.freeze(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]),
+});
+
+const JOB_REQUIRED_FIELDS = Object.freeze([
+  "id", "idempotencyKey", "owner", "clientId", "accountId", "prompt",
+  "mode", "deckId", "profileId", "workspace", "constraints",
+  "resumeAffinity", "outbox", "callback", "requiredScopes", "grantId",
+  "createdAt",
+]);
+const JOB_OPTIONAL_FIELDS = Object.freeze([
+  "model", "effort", "outboxReturn", "dealerJob",
+]);
+const JOB_FIELDS = Object.freeze([
+  "contractVersion", ...JOB_REQUIRED_FIELDS, ...JOB_OPTIONAL_FIELDS,
+]);
+const KNOWN_JOB_FIELDS = new Set(JOB_FIELDS);
+
 /** Published schema descriptors: required fields per v1 contract object. */
 export const SCHEMAS = Object.freeze({
   job: Object.freeze({
     contractVersion: CONTRACT_VERSION,
-    required: Object.freeze([
-      "id", "idempotencyKey", "owner", "clientId", "accountId", "prompt",
-      "mode", "deckId", "profileId", "workspace", "constraints",
-      "resumeAffinity", "outbox", "callback", "requiredScopes", "grantId",
-      "createdAt",
-    ]),
+    required: JOB_REQUIRED_FIELDS,
+    optional: JOB_OPTIONAL_FIELDS,
+    fields: JOB_FIELDS,
   }),
   grant: Object.freeze({
     contractVersion: CONTRACT_VERSION,
@@ -303,6 +329,41 @@ function checkStringArray(value, field, errors) {
 }
 
 /**
+ * Validate an effort value for the runtime named by `clientId` (the
+ * submit-time twin of the launch adapters' pin check): a runtime with
+ * no effort flag, or a value outside that runtime's list, is a named
+ * admission error here rather than a silent drop at launch. A
+ * non-runtime (aliased) clientId is rejected the same way when an
+ * effort pin is present: the launching node maps such a clientId to
+ * its own configured default runtime — which admission cannot know and
+ * which may be Cursor (no effort flag) or reject the value — so the
+ * effective runtime cannot be determined before admission and the pin
+ * must fail here, named, instead of after claim. Jobs without an
+ * effort pin are unaffected: aliased clientIds still validate and the
+ * node's default-runtime mapping still applies to them.
+ */
+function checkEffort(value, label, clientId, errors) {
+  if (!isNonEmptyString(value)) {
+    errors.push(`${label} must be a non-empty string when present`);
+    return;
+  }
+  if (!isNonEmptyString(clientId) || !Object.hasOwn(RUNTIME_EFFORTS, clientId)) {
+    errors.push(
+      `${label} cannot be validated for clientId ${JSON.stringify(clientId ?? null)}: clientId does not name a launch runtime ` +
+        `(expected one of ${Object.keys(RUNTIME_EFFORTS).join(", ")}), so the effective runtime cannot be determined ` +
+        `and ${label} is unsupported for this clientId`,
+    );
+    return;
+  }
+  const supported = RUNTIME_EFFORTS[clientId];
+  if (supported === null) {
+    errors.push(`${clientId} has no effort flag; ${label} is unsupported for ${clientId} (encode effort in the model string)`);
+  } else if (!supported.includes(value)) {
+    errors.push(`${label} ${value} is not valid for ${clientId} (expected one of ${supported.join(", ")})`);
+  }
+}
+
+/**
  * The decks a grant is provisioned for, normalized to a list: the
  * provisioned `deckIds` when it is a valid non-empty list, else the
  * legacy singleton `[deckId]`, else `[]` (unbound). The binding always
@@ -346,6 +407,17 @@ export function validateJob(job) {
   const errors = [];
   checkContractVersion(job, errors);
   collectSecretKeys(job, "job", errors);
+  // The published job schema is closed: an unknown top-level field is
+  // rejected by name (a typo must not queue a job whose setting is
+  // silently ignored), except the declared optional fields — model,
+  // effort, outboxReturn and the retained dealerJob. Legacy fields
+  // such as `weight` are stripped by cleanJob before admission, so
+  // they never reach this validator on a stored job.
+  for (const field of Object.keys(job)) {
+    if (!KNOWN_JOB_FIELDS.has(field)) {
+      errors.push(`unknown top-level job field: ${field}`);
+    }
+  }
   for (const field of [
     "id", "idempotencyKey", "clientId", "accountId", "prompt",
     "deckId", "profileId", "grantId",
@@ -374,6 +446,43 @@ export function validateJob(job) {
   }
   if (!("resumeAffinity" in job) || !(job.resumeAffinity === null || isNonEmptyString(job.resumeAffinity))) {
     errors.push("resumeAffinity must be present and be a non-empty string or null");
+  }
+  // Optional launch pins carried on the job itself: `model` is passed
+  // verbatim to the runtime CLI and `effort` becomes that CLI's effort
+  // pin at launch (see src/node.js). Both are validated here, against
+  // the runtime named by clientId, so an unsupported effort fails at
+  // submit instead of silently vanishing at launch.
+  if (job.model !== undefined && !isNonEmptyString(job.model)) {
+    errors.push("model must be a non-empty string when present");
+  }
+  if (job.effort !== undefined) checkEffort(job.effort, "effort", job.clientId, errors);
+  // Declared dealerJob is retained on the stored job: the node reads
+  // its `effort` pin and `permissionPolicy` narrowing. Its shape is
+  // closed the same way, so a typo inside it is rejected by name too.
+  if (job.dealerJob !== undefined) {
+    if (!isObject(job.dealerJob)) {
+      errors.push("dealerJob must be an object when present");
+    } else {
+      for (const field of Object.keys(job.dealerJob)) {
+        if (field !== "effort" && field !== "permissionPolicy") {
+          errors.push(`dealerJob.${field} is not a supported dealerJob field`);
+        }
+      }
+      if (job.dealerJob.effort !== undefined) {
+        checkEffort(job.dealerJob.effort, "dealerJob.effort", job.clientId, errors);
+      }
+      if (job.dealerJob.permissionPolicy !== undefined) {
+        if (!isObject(job.dealerJob.permissionPolicy)) {
+          errors.push("dealerJob.permissionPolicy must be an object when present");
+        } else {
+          for (const field of Object.keys(job.dealerJob.permissionPolicy)) {
+            if (field !== "worktreeWrite" && field !== "outboundMutation") {
+              errors.push(`dealerJob.permissionPolicy.${field} is not a supported permissionPolicy field`);
+            }
+          }
+        }
+      }
+    }
   }
   checkStringArray(job.outbox, "outbox", errors);
   // Optional portable outbox return (src/outbox.js, wired through the
