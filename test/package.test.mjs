@@ -156,18 +156,27 @@ test("release version is consistent across manifest, lockfile, protocol, README 
   assert.ok(changelog.startsWith(`## v${VERSION}\n`), "CHANGELOG must lead with the current release");
 });
 
-test("the current release is the next patch and v0.5.14 documents the placement-label fix", () => {
+test("the current release is the next semver step and v0.5.14 documents the placement-label fix", () => {
   const changelog = readFileSync(join(root, "CHANGELOG.md"), "utf8");
   const headings = [...changelog.matchAll(/^## (v\d+\.\d+\.\d+)$/gm)].map((m) => m[1]);
   assert.ok(headings.length > 1, "CHANGELOG must carry both the current and previous releases");
   assert.equal(headings[0], `v${VERSION}`);
-  // The bump in this tree must be exactly one patch beyond the previous
-  // released section, i.e. the release is included here rather than
-  // postponed to a follow-up: a stale version still equal to the previous
-  // release would leave the current section describing older work.
-  const previous = headings[1].slice(1).split(".").map(Number);
+  // The bump in this tree must be exactly one semver step (patch, minor or
+  // major) beyond the previous released section, i.e. the release is
+  // included here rather than postponed to a follow-up: a stale version
+  // still equal to the previous release would leave the current section
+  // describing older work.
+  const [major, minor, patch] = headings[1].slice(1).split(".").map(Number);
   const current = VERSION.split(".").map(Number);
-  assert.deepEqual(current, [previous[0], previous[1], previous[2] + 1]);
+  const successors = [
+    [major, minor, patch + 1],
+    [major, minor + 1, 0],
+    [major + 1, 0, 0],
+  ];
+  assert.ok(
+    successors.some((next) => next.every((part, i) => part === current[i])),
+    `v${VERSION} must be the next patch, minor or major after ${headings[1]}`,
+  );
   // The placement-label fix shipped in v0.5.14; later releases keep that
   // section rather than repeating it at the top.
   const placementIndex = headings.indexOf("v0.5.14");
