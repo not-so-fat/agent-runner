@@ -128,8 +128,7 @@ const SIGNAL_NAME_BY_NUMBER = new Map(
  * signal-killed adapter arrives as a plain nonzero code with no close
  * signal on the systemd-run client; `ExecMainCode=signal` with
  * `ExecMainStatus` holding the signal number is how systemd reports
- * that death. Failed units are retained by systemd (no `--collect`
- * is passed), so the properties remain queryable after exit.
+ * that death if the unit has not yet been collected.
  */
 export function systemdMainProcessSignal(properties) {
   if (!isObject(properties)) return null;
@@ -137,6 +136,20 @@ export function systemdMainProcessSignal(properties) {
   const status = Number(properties.ExecMainStatus);
   if (!Number.isInteger(status) || status <= 0) return null;
   return SIGNAL_NAME_BY_NUMBER.get(status) ?? null;
+}
+
+// systemd-run --wait observes the main process before collection. Older
+// versions report code=killed/status=KILL, newer ones code=killed, status=9/KILL.
+// Use the final summary only. A numeric exit such as 137 alone proves no signal.
+function waitSignal(stderr) {
+  const marker = "Main processes terminated with: code=";
+  const index = stderr.lastIndexOf(marker);
+  if (index < 0) return null;
+  const match = /^(?:killed|dumped|signal)(?:\/|, )status=(\d+|[A-Z0-9]+)\b/.exec(stderr.slice(index + marker.length));
+  if (!match) return null;
+  const status = match[1];
+  const number = Number(status) || signalConstants.signals[status.startsWith("SIG") ? status : `SIG${status}`];
+  return SIGNAL_NAME_BY_NUMBER.get(number) ?? null;
 }
 
 /** Transient unit name for a job: `agent-deck-worker-<jobId>.service`. */
@@ -264,6 +277,7 @@ export function systemdRunArgv({ unitName, properties, command, wait = false, pi
   // cancellation all apply to the process inside the unit — the one and
   // only launch. `env`/`workingDirectory` become the unit's environment
   // and WorkingDirectory instead of the caller's process state.
+  argv.push("-p", "CollectMode=inactive-or-failed");
   if (wait) argv.push("--wait");
   if (pipe) argv.push("--pipe");
   if (env !== null && env !== undefined) {
@@ -587,17 +601,19 @@ export class LinuxUnitLauncher {
         // stop it first, and only release once it is down (else retain
         // the handle and reject `done` with it attached).
         let handle;
-        // `systemd-run --wait` reports the unit main process's status
-        // as its own NUMERIC exit code; its close signal (if any)
-        // describes the systemd-run client, not the adapter inside
-        // the unit. So when the contained run exits nonzero without
-        // a runner signal, recover the adapter's killing signal from
-        // the transient unit's ExecMainCode/ExecMainStatus instead.
-        const done = runOnce(this.#runner, argv, { onStdout, onStderr }).then(
+        // A streamed stderr is omitted from the outcome. Retain just the
+        // end for the wait summary, forwarding every chunk unchanged.
+        let waitTail = "";
+        const capture = typeof onStderr === "function" ? (chunk) => {
+          waitTail = (waitTail + chunk).slice(-4096);
+          onStderr(chunk);
+        } : null;
+        const done = runOnce(this.#runner, argv, { onStdout, onStderr: capture }).then(
           async (outcome) => {
             let signal = outcome.signal ?? null;
             if (!signal && outcome.code !== 0) {
-              signal = await this.#mainProcessSignal(properties.Unit);
+              signal = waitSignal(waitTail || outcome.stderr.slice(-4096))
+                ?? await this.#mainProcessSignal(properties.Unit);
             }
             if (this.#handles.has(jobId)) this.#finished.add(jobId);
             return Object.freeze({
