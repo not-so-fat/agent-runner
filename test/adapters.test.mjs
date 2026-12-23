@@ -93,7 +93,6 @@ test("snapshots argv, MCP and parsed events for claude, codex, cursor and muse",
       },
     })}`,
     "--strict-mcp-config",
-    "Fix the fixture.",
   ]);
 
   // codex exec resume has no --add-dir/--profile flags (verified against
@@ -121,8 +120,7 @@ test("snapshots argv, MCP and parsed events for claude, codex, cursor and muse",
     "-c", 'mcp_servers.agent-deck.env.AGENT_DECK_WORKSPACE_ROOT="/workspaces/fixture"',
     "-c", 'mcp_servers.agent-deck.env.AGENT_RUN_GRANT_REF="grant-ref-fixture"',
     "-c", 'mcp_servers.extra.url="https://mcp.example.test/sse"',
-    "thread-codex-1",
-    "Fix the fixture.",
+    "thread-codex-1", "-",
   ]);
 
   const cursor = buildLaunchPlan(
@@ -137,7 +135,6 @@ test("snapshots argv, MCP and parsed events for claude, codex, cursor and muse",
     "--force",
     "--trust", "--workspace", "/workspaces/fixture",
     "--add-dir", "/tmp/scratch-fixture",
-    "Fix the fixture.",
   ]);
 
   const muse = buildLaunchPlan(
@@ -150,7 +147,7 @@ test("snapshots argv, MCP and parsed events for claude, codex, cursor and muse",
     { parentEnv: PARENT_ENV },
   );
   assert.deepEqual(muse.argv, [
-    "muse", "exec", "--json",
+    "/bin/sh", join(import.meta.dirname, "../src/muse-stdin.sh"), "muse", "exec", "--json",
     "--model", "muse-fixture",
     "--reasoning-effort", "high",
     "--permission-profile", "profile-fixture",
@@ -158,12 +155,12 @@ test("snapshots argv, MCP and parsed events for claude, codex, cursor and muse",
     "--trust-workspace",
     "--session-id", MUSE_SESSION,
     "--disable-approval",
-    "Fix the fixture.",
   ]);
 
   // Preserved across all four: canonical MCP config, Deck binding env,
   // scratch TMPDIR (codex resume excepted above), workspace cwd.
   for (const plan of [claude, codex, cursor, muse]) {
+    assert.equal(plan.stdin, "Fix the fixture.");
     assert.deepEqual(plan.mcpConfig, EXPECTED_MCP_CONFIG, plan.runtime);
     assert.equal(plan.env.AGENT_DECK_URL, DECK.url, plan.runtime);
     assert.equal(plan.env.AGENT_DECK_ID, DECK.deckId, plan.runtime);
@@ -201,7 +198,7 @@ test("snapshots argv, MCP and parsed events for claude, codex, cursor and muse",
     "-c", 'mcp_servers.agent-deck.env.AGENT_DECK_WORKSPACE_ROOT="/workspaces/fixture"',
     "-c", 'mcp_servers.agent-deck.env.AGENT_RUN_GRANT_REF="grant-ref-fixture"',
     "-c", 'mcp_servers.extra.url="https://mcp.example.test/sse"',
-    "Fix the fixture.",
+    "-",
   ]);
   const claudeReadonly = buildLaunchPlan(
     baseSpec({ runtime: "claude", mode: "readonly", resumeId: undefined }),
@@ -438,7 +435,7 @@ test("run and send execute through spawn doubles behind the registry interface",
   );
   assert.deepEqual(museResult.events.map((e) => e.kind), ["session", "message", "result"]);
   assert.equal(museResult.sessionId, MUSE_SESSION);
-  assert.equal(museResult.plan.argv[0], "muse");
+  assert.equal(museResult.plan.argv[2], "muse");
 });
 
 test("boundaries: secrets stay out and unsupported combinations fail before spawn", async () => {
@@ -612,6 +609,7 @@ test("boundaries: secrets stay out and unsupported combinations fail before spaw
       '  writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\\n");',
       '  process.exit(process.env.FAKE_FAIL_MCP === "1" ? 1 : 0);',
       "}",
+      'if (readFileSync(argv[argv.indexOf("--prompt-file") + 1], "utf8") !== "Fix the fixture.") process.exit(2);',
       "if (process.env.CAPTURE_PATH) {",
       '  try { writeFileSync(process.env.CAPTURE_PATH, readFileSync(settingsPath, "utf8")); } catch {}',
       "}",
@@ -662,7 +660,7 @@ test("boundaries: secrets stay out and unsupported combinations fail before spaw
     writeFileSync(join(ws, ".muse", "settings.json"), priorMuseSettings);
     const museAdapter = createLaunchAdapter("muse", { parentEnv: PARENT_ENV });
     const museRun = await museAdapter.run(
-      baseSpec({ runtime: "muse", workspaceRoot: ws, cwd: cwdOverride, binary: museFake, resumeId: undefined, pins: {}, env: { CAPTURE_PATH: museCapture } }),
+      baseSpec({ runtime: "muse", workspaceRoot: ws, scratchDir: tmp, cwd: cwdOverride, binary: museFake, resumeId: undefined, pins: {}, env: { CAPTURE_PATH: museCapture } }),
     );
     assert.equal(museRun.exitCode, 0);
     const duringMuse = JSON.parse(readFileSync(museCapture, "utf8"));
@@ -673,7 +671,7 @@ test("boundaries: secrets stay out and unsupported combinations fail before spaw
 
     let museRegisterError = null;
     try {
-      await museAdapter.run(baseSpec({ runtime: "muse", workspaceRoot: ws, binary: museFake, resumeId: undefined, pins: {}, env: { FAKE_FAIL_MCP: "1" } }));
+      await museAdapter.run(baseSpec({ runtime: "muse", workspaceRoot: ws, scratchDir: tmp, binary: museFake, resumeId: undefined, pins: {}, env: { FAKE_FAIL_MCP: "1" } }));
     } catch (error) {
       museRegisterError = error;
     }
@@ -689,7 +687,7 @@ test("boundaries: secrets stay out and unsupported combinations fail before spaw
 
     rmSync(join(ws, ".muse"), { recursive: true, force: true });
     const museFail = await museAdapter.run(
-      baseSpec({ runtime: "muse", mode: "readonly", workspaceRoot: ws, binary: museFake, resumeId: undefined, pins: {}, env: { CAPTURE_PATH: museCapture, FAKE_FAIL: "1" } }),
+      baseSpec({ runtime: "muse", mode: "readonly", workspaceRoot: ws, scratchDir: tmp, binary: museFake, resumeId: undefined, pins: {}, env: { CAPTURE_PATH: museCapture, FAKE_FAIL: "1" } }),
     );
     assert.equal(museFail.exitCode, 1);
     assert.equal(JSON.parse(readFileSync(museCapture, "utf8")).mcpServers["agent-deck"].env.AGENT_DECK_RUN_TOKEN, DECK.runToken);
@@ -871,5 +869,29 @@ test("Deck worker HTTP skill server: bearer template never embeds the token in a
     );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Dealer readonly reviewer receives the full prompt via stdin on direct and Darwin launches", async () => {
+  const root = mkdtempSync(join(tmpdir(), "review-"));
+  try {
+    const binary = join(root, "codex");
+    const prompt = "Review this PR against the task below.\n" + "→\n".repeat(68177) + "end";
+    writeFileSync(binary, `#!${process.execPath}
+      const fs = require("node:fs");
+      fs.writeFileSync("received", fs.readFileSync(0));
+    `, { mode: 0o700 });
+    const result = await createLaunchAdapter("codex", { parentEnv: PARENT_ENV }).run({
+      binary, workspaceRoot: root, scratchDir: root, mode: "readonly", model: "gpt-5.6-sol", prompt,
+    });
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.plan.argv.at(-1), "-");
+    assert.equal(readFileSync(join(root, "received"), "utf8"), prompt);
+    writeFileSync(join(root, "received"), "");
+    const child = api.createDarwinSpawnChild()(result.plan.argv, { cwd: root, input: result.plan.stdin });
+    assert.equal((await child.done).exitCode, 0);
+    assert.equal(readFileSync(join(root, "received"), "utf8"), prompt);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
