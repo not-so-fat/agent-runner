@@ -11,6 +11,7 @@
 // side-effect free and throws LaunchAdapterError before any spawn on an
 // unsupported combination, so a bad spec can never reach a child process.
 
+import { sendInput } from "./worker-input.js";
 import { spawn, execFile, execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
@@ -100,7 +101,7 @@ export function createMemoryAdapter(name = "memory") {
 //
 // A launch spec names the preserved Deck client fields:
 //   runtime      "claude" | "codex" | "cursor" | "muse"
-//   prompt       non-empty prompt text (final argv element)
+//   prompt       non-empty prompt text (delivered via stdin)
 //   mode         "readonly" | "edit" (default "readonly")
 //   model        optional model id, preserved verbatim per runtime
 //   resumeId     optional session/thread/chat id to resume
@@ -420,7 +421,7 @@ export function buildChildEnv(runtime, spec, parentEnv = process.env) {
   if (isNonEmptyString(spec?.workspaceRoot)) env.AGENT_DECK_WORKSPACE_ROOT = spec.workspaceRoot;
   const deck = spec?.deck ?? {};
   if (isNonEmptyString(deck.url)) env.AGENT_DECK_URL = deck.url;
-  const deckId = deck.deckId ?? spec?.deckId;
+  const deckId = spec?.deckId ?? deck.deckId;
   if (isNonEmptyString(deckId)) env.AGENT_DECK_ID = deckId;
   if (isNonEmptyString(deck.runToken)) env.AGENT_DECK_RUN_TOKEN = deck.runToken;
   if (isNonEmptyString(spec?.grantRef)) env.AGENT_RUN_GRANT_REF = spec.grantRef;
@@ -648,7 +649,7 @@ function normalizeSpec(spec, parentEnv) {
       fail([`deck.mcpServerName must match ${MCP_NAME_RE}`]);
     }
   }
-  const resolvedDeckId = deck?.deckId ?? spec.deckId ?? null;
+  const resolvedDeckId = spec.deckId ?? deck?.deckId ?? null;
 
   const deniedValues = deniedParentValues(runtime, parentEnv);
   if (spec.env !== undefined) {
@@ -679,6 +680,7 @@ function normalizeSpec(spec, parentEnv) {
     sandbox,
     sandboxExplicit,
     scratchDir: spec.scratchDir ?? null,
+    jobDeckId: spec.deckId,
     pins: { effort: pins.effort ?? null, profile: pins.profile ?? null },
     deck: {
       url: deck?.url ?? null,
@@ -734,8 +736,15 @@ function mcpConfigOf(servers) {
 
 const tomlString = (value) => JSON.stringify(value);
 
-function codexMcpArgs(servers) {
+function codexMcpArgs({ extraMcpServers: servers, deck, jobDeckId }) {
   const args = [];
+  // Codex does not forward child env to HTTP MCP servers automatically.
+  // The inherited local Deck endpoint expects a UUID, not a grant alias
+  // such as "leader". Stdio servers already receive the binding env.
+  const server = servers.find((entry) => entry.name === deck.mcpServerName);
+  if (UUID_RE.test(jobDeckId) && !server?.command) {
+    args.push("-c", `mcp_servers.${deck.mcpServerName}.env_http_headers.x-agent-deck-deck-id="AGENT_DECK_ID"`);
+  }
   for (const server of servers) {
     const base = `mcp_servers.${server.name}`;
     if (server.command !== undefined) {
@@ -787,7 +796,6 @@ function argsForClaude(n) {
   if (n.extraMcpServers.length) {
     args.push(`--mcp-config=${JSON.stringify(claudeMcpConfig(n.extraMcpServers))}`, "--strict-mcp-config");
   }
-  args.push(n.prompt);
   return args;
 }
 
@@ -796,8 +804,8 @@ function argsForCodex(n) {
     const args = ["exec", "resume", "--json", "--skip-git-repo-check"];
     if (n.model) args.push("--model", n.model);
     if (n.pins.effort) args.push("-c", `model_reasoning_effort=${tomlString(n.pins.effort)}`);
-    args.push(...codexMcpArgs(n.extraMcpServers));
-    args.push(n.resumeId, n.prompt);
+    args.push(...codexMcpArgs(n));
+    args.push(n.resumeId, "-");
     return args;
   }
   // Runner already isolates every job (its own workspace, scratch dir and
@@ -810,8 +818,7 @@ function argsForCodex(n) {
   if (n.scratchDir) args.push("--add-dir", n.scratchDir);
   if (n.pins.profile) args.push("--profile", n.pins.profile);
   if (n.pins.effort) args.push("-c", `model_reasoning_effort=${tomlString(n.pins.effort)}`);
-  args.push(...codexMcpArgs(n.extraMcpServers));
-  args.push(n.prompt);
+  args.push(...codexMcpArgs(n), "-");
   return args;
 }
 
@@ -829,7 +836,6 @@ function argsForCursor(n) {
   if (n.mode === "edit") args.push("--force");
   args.push("--trust", "--workspace", n.workspaceRoot);
   if (n.scratchDir) args.push("--add-dir", n.scratchDir);
-  args.push(n.prompt);
   return args;
 }
 
@@ -850,7 +856,6 @@ function argsForMuse(n) {
     args.push("--disable-approval");
   }
   if (n.sandbox === "danger-full-access") args.push("--disable-sandbox");
-  args.push(n.prompt);
   return args;
 }
 
@@ -858,7 +863,7 @@ const ARGS_FOR = { claude: argsForClaude, codex: argsForCodex, cursor: argsForCu
 
 /**
  * Build a frozen launch plan `{ runtime, mode, sandbox, model, resumeId,
- * command, argv, cwd, env, mcpConfig, ... }` for a spec. Pure: performs no
+ * command, argv, stdin, cwd, env, mcpConfig, ... }` for a spec. Pure: performs no
  * I/O and spawns nothing. Throws LaunchAdapterError before any spawn on an
  * unsupported runtime, spec field, pin, sandbox/mode combination, MCP
  * server or secret-shaped environment request.
@@ -886,14 +891,17 @@ const ARGS_FOR = { claude: argsForClaude, codex: argsForCodex, cursor: argsForCu
 export function buildLaunchPlan(spec, { parentEnv = process.env, cursorSandboxAvailable: cursorSandbox = true } = {}) {
   const n = { ...normalizeSpec(spec, parentEnv), cursorSandboxAvailable: cursorSandbox };
   const args = ARGS_FOR[n.runtime](n);
+  const argv = [n.binary, ...args];
+  if (n.runtime === "muse") argv.unshift("/bin/sh", import.meta.dirname + "/muse-stdin.sh");
   const plan = {
     runtime: n.runtime,
     mode: n.mode,
     sandbox: n.sandbox,
     model: n.model,
     resumeId: n.resumeId,
-    command: n.binary,
-    argv: [n.binary, ...args],
+    command: argv[0],
+    argv,
+    stdin: n.prompt,
     cwd: n.cwd,
     workspaceRoot: n.workspaceRoot,
     env: buildChildEnv(n.runtime, n, parentEnv),
@@ -1614,9 +1622,12 @@ function defaultSpawn(plan, { parser, emit, signal, abortGraceMs, tailSecretValu
         const child = spawn(plan.command, plan.argv.slice(1), {
           cwd: plan.cwd,
           env: plan.env,
-          stdio: ["ignore", "pipe", "pipe"],
+          stdio: ["pipe", "pipe", "pipe"],
           detached: true,
         });
+        const inputFailed = sendInput(child, plan.stdin);
+        child.stdout.setEncoding("utf8");
+        child.stderr.setEncoding("utf8");
         let flushed = false;
         const flushParser = () => {
           if (flushed) return;
@@ -1668,10 +1679,10 @@ function defaultSpawn(plan, { parser, emit, signal, abortGraceMs, tailSecretValu
           // run observes every event the child produced.
           flushParser();
           resolvePromise({
-            exitCode: signal?.aborted ? 130 : (code ?? 1),
+            exitCode: signal?.aborted ? 130 : (code === 0 && inputFailed() ? 1 : code ?? 1),
             ...(closeSignal ? { signal: closeSignal } : {}),
             stdoutTail: stdoutCapture.toString(),
-            stderrTail: stderrCapture.toString(),
+            stderrTail: code === 0 && inputFailed() ? "Failed to deliver prompt to stdin" : stderrCapture.toString(),
           });
         });
   });

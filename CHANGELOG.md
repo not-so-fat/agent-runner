@@ -1,8 +1,26 @@
-## v0.5.12
+## v0.5.14
 
 Dispatcher legacy claims now enforce explicit job placement labels for every node kind, so a host:vps node never takes host:mac work and vice versa. Unlabelled jobs remain claimable by any otherwise eligible node.
 
-- Enforce job placement labels for every node kind on legacy claims
+- Enforce job placement labels for every node kind on legacy claims (#53)
+
+## v0.5.13
+
+Use the job’s Agent Deck when it differs from the node default. Codex now sends the selected deck in the MCP request header.
+
+- Honor the job deck through Runner launch and Codex HTTP binding (#58)
+
+## v0.5.12
+
+Send worker prompts through stdin on every launch path, regardless of prompt size. Muse reads the input from a private temporary file.
+
+- Send worker prompts through stdin across runtimes and launch paths (#56)
+
+## v0.5.11
+
+Send large Codex prompts through stdin on Linux so the reviewer can start when a prompt exceeds the argument size limit.
+
+- Pipe oversized Codex prompts through systemd-run stdin on Linux (NOT-1364) (#54)
 
 ## v0.5.10
 

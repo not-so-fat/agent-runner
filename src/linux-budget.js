@@ -26,6 +26,7 @@
 // supplied, delivers stdout/stderr chunks incrementally as they arrive
 // instead of buffering until exit.
 
+import { sendInput } from "./worker-input.js";
 import { spawn as defaultSpawn } from "node:child_process";
 import { constants as signalConstants } from "node:os";
 
@@ -411,11 +412,11 @@ export function createSpawnRunner({ spawn = defaultSpawn } = {}) {
     throw new TypeError("createSpawnRunner requires a spawn function");
   }
   return function spawnRunner(argv, callbacks = {}) {
-    const { onStdout = null, onStderr = null } = callbacks ?? {};
+    const { onStdout = null, onStderr = null, input = null } = callbacks ?? {};
     return new Promise((resolvePromise) => {
       let child;
       try {
-        child = spawn(argv[0], argv.slice(1), { stdio: ["ignore", "pipe", "pipe"] });
+        child = spawn(argv[0], argv.slice(1), { stdio: [input === null ? "ignore" : "pipe", "pipe", "pipe"] });
       } catch (error) {
         resolvePromise({ code: 1, stdout: "", stderr: String(error?.message ?? error) });
         return;
@@ -448,7 +449,12 @@ export function createSpawnRunner({ spawn = defaultSpawn } = {}) {
           stderr: typeof onStderr === "function" ? "" : stderr,
         });
       });
+      const inputFailed = sendInput(child, input);
       child.on("close", (code, closeSignal) => {
+        if (inputFailed() && code === 0) {
+          settle({ code: 1, stdout, stderr: "Failed to deliver prompt to stdin" });
+          return;
+        }
         settle({
           code: Number.isInteger(code) ? code : 1,
           stdout,
@@ -576,11 +582,15 @@ export class LinuxUnitLauncher {
    * unit's output incrementally during the run instead of only in the
    * settled `done` result.
    */
-  async launch({ jobId, command, wait = false, env = null, workingDirectory = null, cwd = null, onStdout = null, onStderr = null } = {}) {
+  async launch({ jobId, command, plan, wait = false, env = null, workingDirectory = null, cwd = null, onStdout = null, onStderr = null } = {}) {
     const properties = workerUnitProperties({ budget: this.#budget, jobId });
+    const input = plan?.stdin ?? null;
+    // Keep the pipe alive for prompt delivery even when the caller
+    // requests an immediate handle. Only done waits for unit exit.
+    const attached = Boolean(wait) || input !== null;
     const argv = systemdRunArgv({
       unitName: properties.Unit, properties, command,
-      wait: Boolean(wait), pipe: Boolean(wait), env,
+      wait: attached, pipe: attached, env,
       workingDirectory: workingDirectory ?? cwd,
     });
     const reservation = this.#budget.reserve({ jobId });
@@ -591,7 +601,7 @@ export class LinuxUnitLauncher {
     let sliceProperties = null;
     try {
       sliceProperties = await this.preflight();
-      if (wait) {
+      if (attached) {
         // Contained execution: start `systemd-run --wait --pipe` and hand
         // back the handle immediately, with `done` settling when the unit
         // exits. The caller can therefore `stop()` the unit mid-run (the
@@ -608,7 +618,7 @@ export class LinuxUnitLauncher {
           waitTail = (waitTail + chunk).slice(-4096);
           onStderr(chunk);
         } : null;
-        const done = runOnce(this.#runner, argv, { onStdout, onStderr: capture }).then(
+        const done = runOnce(this.#runner, argv, { onStdout, onStderr: capture, input }).then(
           async (outcome) => {
             let signal = outcome.signal ?? null;
             if (!signal && outcome.code !== 0) {

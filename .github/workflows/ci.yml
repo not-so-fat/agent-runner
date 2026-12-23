@@ -36,4 +36,8 @@ jobs:
       - run: node scripts/check-version.mjs
 
       - name: Run tests
-        run: node --test test/package.test.mjs test/protocol.test.mjs
+        run: npm test
+        env:
+          AGENT_RUNNER_OWNER_ID: ambient-owner
+          AGENT_RUNNER_LEADERS: invalid-ambient-config
+          AGENT_BOX_TEST_SENTINEL: ambient
