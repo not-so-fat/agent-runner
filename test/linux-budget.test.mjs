@@ -143,6 +143,7 @@ test("captured unit properties show no per-job MemoryMax or CPUQuota, no swap, O
     assert.ok(!runArgv.some((a) => a.startsWith("CPUQuota=")), `no per-job CPUQuota rendered for ${weight}`);
     assert.ok(runArgv.includes("MemorySwapMax=0"));
     assert.ok(runArgv.includes("OOMPolicy=kill"));
+    assert.ok(runArgv.includes("CollectMode=inactive-or-failed"));
     assert.ok(runArgv.includes("OOMScoreAdjust=1000"), "worker units are the first OOM victims");
     assert.deepEqual(runArgv.slice(runArgv.indexOf("--") + 1), command);
 
@@ -504,4 +505,41 @@ test("failed preflight never starts a bare process; OOM frees only the affected 
   // The freed units fit a replacement immediately; memory stays unreserved.
   await launcher.launch({ jobId: "job-replacement", weight: "standard", command });
   assert.equal(budget.runningJobIds().length, 2);
+});
+
+test("collected worker preserves exit status, streamed tail and killing signal without a retained unit", async () => {
+  for (const [summary, expected] of [
+    ["code=killed/status=KILL", "SIGKILL"],
+    ["code=killed, status=9/KILL", "SIGKILL"],
+    ["code=exited, status=137/n/a", undefined],
+  ]) {
+    const { runner } = fakeSystemd();
+    const stderr = [];
+    let launch;
+    const launcher = createLinuxUnitLauncher({
+      budget: createLinuxBudget(),
+      runner: async (argv, callbacks) => {
+        if (argv[0] !== "systemd-run") {
+          if (argv.some(a => a.includes("ExecMain"))) return { code: 1, stderr: "Unit not found" };
+          return runner(argv);
+        }
+        launch = argv;
+        callbacks.onStderr("failure tail\nFinished with result: signal\nMain processes term");
+        callbacks.onStderr(`inated with: ${summary}\n`);
+        return { code: 137, stdout: "partial output" };
+      },
+    });
+    const handle = await launcher.launch({
+      jobId: "job-collected", command: ["worker"], wait: true, onStderr: chunk => stderr.push(chunk),
+    });
+    const done = await handle.done;
+    assert.equal(done.exitCode, 137);
+    assert.equal(done.stdout, "partial output");
+    assert.match(stderr.join(""), /^failure tail/);
+    assert.equal(done.signal, expected);
+    for (const arg of ["--wait", "--pipe", "CollectMode=inactive-or-failed", "OOMScoreAdjust=1000"]) {
+      assert.ok(launch.includes(arg), arg);
+    }
+    await handle.stop();
+  }
 });
