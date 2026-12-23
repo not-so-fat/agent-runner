@@ -60,7 +60,7 @@ const FIXTURE_NODE_ID = "node-dealer-1";
  */
 export function createFleetFixtureSnapshot({ now = () => 1_700_000_000_000 } = {}) {
   const base = typeof now === "function" ? now() : now;
-  const account = { clientId: "client-deck-1", accountId: "acct-deck-1", status: "active", capWeight: 10, usedWeight: 2 };
+  const account = { clientId: "client-deck-1", accountId: "acct-deck-1", status: "active" };
   return buildFleetSnapshot({
     now: base,
     nodes: [

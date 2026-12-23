@@ -139,7 +139,6 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
           kind: "local-vps",
           labels: { host: "vps", pool: "local-vps" },
           capabilities: ["read", "write"],
-          capacity: { totalWeight: 10, availableWeight: 8 },
           os: "linux/x64",
           freeCpu: 4,
           freeRamMb: 4096,
@@ -161,7 +160,6 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
           kind: "local-vps",
           labels: { host: "vps", pool: "local-vps" },
           capabilities: ["read", "write"],
-          capacity: { totalWeight: 10, availableWeight: 10 },
           os: "linux/x64",
           freeCpu: 2,
           freeRamMb: 4096,
@@ -178,17 +176,17 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
       runningJobs: [
         {
           jobId: "job-fleet-1", status: "running", nodeId: "node-vps-1",
-          clientId: CLIENT, accountId: ACCOUNT, weight: 2, reason: null,
+          clientId: CLIENT, accountId: ACCOUNT, reason: null,
         },
       ],
       queuedJobs: [
         {
           jobId: "job-fleet-2", status: "queued", nodeId: null,
-          clientId: CLIENT, accountId: ACCOUNT, weight: 3, reason: "awaiting-capacity",
+          clientId: CLIENT, accountId: ACCOUNT, reason: "awaiting-capacity",
         },
         {
           jobId: "job-fleet-3", status: "queued", nodeId: null,
-          clientId: CLIENT, accountId: ACCOUNT, weight: 1, reason: "awaiting-capacity",
+          clientId: CLIENT, accountId: ACCOUNT, reason: "awaiting-capacity",
         },
       ],
       queuedByReason: { "awaiting-capacity": 2 },
@@ -197,7 +195,6 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
       accounts: [
         {
           clientId: CLIENT, accountId: ACCOUNT, status: "active",
-          capWeight: 10, usedWeight: 2, remainingWeight: 8,
           runningJobCount: 1, queuedJobCount: 2,
         },
       ],
@@ -378,7 +375,6 @@ test("client, MCP and fleet --json over the fixture return the same snapshot and
   assert.deepEqual(expected.accounts, [
     {
       clientId: CLIENT, accountId: ACCOUNT, status: "active",
-      capWeight: 10, usedWeight: 2, remainingWeight: 8,
       runningJobCount: 1, queuedJobCount: 1,
     },
   ]);
