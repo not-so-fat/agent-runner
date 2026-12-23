@@ -1,3 +1,9 @@
+## v0.5.7
+
+Remove job weights, node job caps, placement reserves and Darwin RSS termination. Keep provider-reported account caps.
+
+- Remove job weights, node concurrency caps and Darwin RSS termination (#45)
+
 ## v0.5.6
 
 Drop the default node job cap and the Mac unit budget, pressure pause and RSS kill
