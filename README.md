@@ -1018,7 +1018,11 @@ uncommitted-only working-tree edits (no push call is made) — nor for
 readonly runs, nor when the credential cannot push (an edit that
 cannot push still fails closed before launch); a salvage push failure
 is recorded as `publicationError` on the outcome and never masks the
-original terminal status or reason.
+original terminal status or reason. Salvage also fails closed when
+HEAD movement cannot be proven — a prepared workspace without
+`currentHead()`, or a missing pin/HEAD — recording a
+`publicationError` and making no push call, rather than treating an
+unknown HEAD as committed progress.
 
 Focused evidence: `node --test test/workspace.test.mjs` (deterministic
 cases on doubles and virtual time) — fake git checks

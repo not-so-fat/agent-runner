@@ -613,6 +613,58 @@ test("committed edits publish HEAD on timeout, failure and cancel without changi
     assert.equal(readonlyFailed.outcome.pushedSha, null);
     assert.equal(readonlyFailed.pushCalls, 0);
     assert.equal(readonlyFailed.remoteMain, SHA_A);
+
+    // Unknown HEAD (injected preparer without currentHead()): HEAD
+    // movement ahead of the pin cannot be proven, so an unchanged
+    // failed edit must fail closed — no push call, nothing reported
+    // published, and the original failure reason intact.
+    let unknownHeadPushCalls = 0;
+    const unknownHeadPreparer = {
+      async prepare() {
+        return {
+          kind: "github",
+          path: join(scratchRoot, "unknown-head-checkout"),
+          workspaceRoot: join(scratchRoot, "unknown-head-checkout"),
+          repository: REPO,
+          ref: "main",
+          branch: "main",
+          sha: SHA_A,
+          checkoutSha: SHA_A,
+          canPush: true,
+          // Deliberately no currentHead: this handle cannot prove
+          // HEAD moved ahead of its pin.
+          async push() { unknownHeadPushCalls += 1; return { sha: SHA_B }; },
+          async dispose() {},
+        };
+      },
+    };
+    const unknownHeadCompletions = [];
+    const unknownHeadWorker = createLocalWorker({
+      pullNode: stubPull(unknownHeadCompletions),
+      adapter: {
+        runtime: "claude",
+        buildLaunch() {},
+        async run() { return { exitCode: 1, stderrTail: "boom failure\n" }; },
+      },
+      workspacePreparer: unknownHeadPreparer,
+      scratchRoot: workerScratch,
+    });
+    const unknownHeadOutcome = await unknownHeadWorker.runClaimed({
+      jobId: "job-ws-salvage-unknown-head",
+      attemptId: "attempt-job-ws-salvage-unknown-head",
+      fencingToken: 7,
+      job: githubJob({ id: "job-ws-salvage-unknown-head" }),
+    });
+    assert.equal(unknownHeadOutcome.status, "failed");
+    assert.match(unknownHeadOutcome.reason, /^adapter exited 1: boom failure$/);
+    assert.equal(unknownHeadOutcome.published, false);
+    assert.equal(unknownHeadOutcome.pushedSha, null);
+    assert.equal(unknownHeadPushCalls, 0);
+    assert.equal(unknownHeadOutcome.publicationError.code, "workspace_push_failed");
+    assert.match(unknownHeadOutcome.publicationError.message, /cannot prove HEAD moved/);
+    assert.equal(unknownHeadCompletions.length, 1);
+    assert.equal(unknownHeadCompletions[0].status, "failed");
+    assert.equal(unknownHeadCompletions[0].reason, unknownHeadOutcome.reason);
   } finally {
     rmSync(scratchRoot, { recursive: true, force: true });
   }

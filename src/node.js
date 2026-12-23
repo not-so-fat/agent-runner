@@ -1254,7 +1254,11 @@ export class LocalWorker {
       // aborted, and finalization must still land the push. No salvage
       // push happens when HEAD equals the pin (unchanged or
       // uncommitted-only work — a push would publish nothing new), for
-      // readonly runs, or when the run never launched. A salvage push
+      // readonly runs, or when the run never launched. Movement must be
+      // *proven*: a prepared handle without currentHead(), or a
+      // missing/unproven pin or HEAD, fails closed (recorded as
+      // `publicationError`, no push call) rather than treating an
+      // unknown HEAD as committed progress. A salvage push
       // failure is recorded as `publicationError` and likewise never
       // masks the original terminal outcome.
       if (
@@ -1289,18 +1293,31 @@ export class LocalWorker {
         } else {
           try {
             const pin = prepared.sha ?? prepared.checkoutSha ?? outcome.checkoutSha ?? null;
-            // A preparer without currentHead cannot prove HEAD moved;
-            // fall back to its push() result sha (the real
-            // WorkspacePreparer always provides currentHead).
-            const head = typeof prepared.currentHead === "function"
-              ? await prepared.currentHead()
-              : null;
-            if (head !== null) outcome.head = head;
-            if (head === null || pin === null || head !== pin) {
-              const pushed = await prepared.push({});
-              outcome.pushedSha = pushed?.sha ?? head ?? pin;
-              outcome.head = outcome.pushedSha;
-              outcome.published = true;
+            // Fail closed unless HEAD movement ahead of the pin is
+            // proven: an injected preparer without currentHead(), or a
+            // missing pin/HEAD, proves nothing — never push on an
+            // unknown HEAD (that would publish unchanged work and
+            // falsely report published:true). The real
+            // WorkspacePreparer always provides currentHead().
+            if (typeof prepared.currentHead !== "function") {
+              outcome.publicationError = {
+                code: "workspace_push_failed",
+                message: "prepared workspace provides no currentHead(); cannot prove HEAD moved ahead of its checkout pin; committed HEAD not published",
+              };
+            } else {
+              const head = await prepared.currentHead();
+              if (typeof head !== "string" || head.length === 0 || typeof pin !== "string" || pin.length === 0) {
+                outcome.publicationError = {
+                  code: "workspace_push_failed",
+                  message: "cannot prove HEAD moved ahead of its checkout pin (missing HEAD or checkout pin); committed HEAD not published",
+                };
+              } else if (head !== pin) {
+                outcome.head = head;
+                const pushed = await prepared.push({});
+                outcome.pushedSha = pushed?.sha ?? head;
+                outcome.head = outcome.pushedSha;
+                outcome.published = true;
+              }
             }
           } catch (error) {
             outcome.publicationError = {
