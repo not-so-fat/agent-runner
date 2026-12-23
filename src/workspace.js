@@ -619,6 +619,26 @@ export function createFakeGit({ refs = {}, credentials = {} } = {}) {
   for (const [repository, branches] of remote) {
     knownShas.set(repository, new Set(branches.values()));
   }
+  // Commit graph per repository: sha -> parent shas. Remote branch
+  // tips start as roots; advanceHead()/replaceHead() record the
+  // parentage of commits an agent makes in a clone so
+  // `merge-base --is-ancestor` can answer ancestry questions.
+  const parentsByRepository = new Map();
+  for (const [repository, branches] of remote) {
+    const graph = new Map();
+    for (const sha of branches.values()) graph.set(sha.toLowerCase(), new Set());
+    parentsByRepository.set(repository, graph);
+  }
+  const recordCommit = (repository, sha, parents = []) => {
+    const normalized = sha.toLowerCase();
+    if (!knownShas.has(repository)) knownShas.set(repository, new Set());
+    knownShas.get(repository).add(normalized);
+    if (!parentsByRepository.has(repository)) parentsByRepository.set(repository, new Map());
+    const graph = parentsByRepository.get(repository);
+    graph.set(normalized, new Set([...parents].map((p) => String(p).toLowerCase())));
+    for (const parent of parents) knownShas.get(repository).add(String(parent).toLowerCase());
+    return normalized;
+  };
   const clones = new Map();
   const calls = [];
 
@@ -699,6 +719,38 @@ export function createFakeGit({ refs = {}, credentials = {} } = {}) {
       return { exitCode: 0, stdout: "", stderr: "" };
     }
 
+    if (command === "merge-base") {
+      const clone = findClone(cwd);
+      if (!clone) return { exitCode: 128, stdout: "", stderr: "fatal: not a git repository" };
+      if (!rest.includes("--is-ancestor")) {
+        return { exitCode: 128, stdout: "", stderr: `fatal: fake git: unsupported merge-base form ${rest.join(" ")}` };
+      }
+      const [ancestorRaw, descendantRaw] = rest.filter((a) => a !== "--is-ancestor");
+      const ancestor = String(ancestorRaw ?? "").toLowerCase();
+      const descendant = String(descendantRaw ?? "").toLowerCase();
+      const known = knownShas.get(clone.repository) ?? new Set();
+      if (!known.has(ancestor) || !known.has(descendant)) {
+        return { exitCode: 128, stdout: "", stderr: `fatal: Not a valid object name ${!known.has(ancestor) ? ancestorRaw : descendantRaw}` };
+      }
+      // Breadth-first walk from the descendant through recorded
+      // parents (including the descendant itself, matching git's
+      // `--is-ancestor` equality semantics).
+      const graph = parentsByRepository.get(clone.repository) ?? new Map();
+      const seen = new Set([descendant]);
+      const queue = [descendant];
+      let found = ancestor === descendant;
+      while (!found && queue.length > 0) {
+        const current = queue.shift();
+        for (const parent of graph.get(current) ?? []) {
+          if (parent === ancestor) { found = true; break; }
+          if (!seen.has(parent)) { seen.add(parent); queue.push(parent); }
+        }
+      }
+      return found
+        ? { exitCode: 0, stdout: "", stderr: "" }
+        : { exitCode: 1, stdout: "", stderr: "" };
+    }
+
     if (command === "push") {
       const clone = findClone(cwd);
       if (!clone) return { exitCode: 128, stdout: "", stderr: "fatal: not a git repository" };
@@ -740,18 +792,27 @@ export function createFakeGit({ refs = {}, credentials = {} } = {}) {
      * without pushing. A later push publishes exactly this HEAD;
      * writing files without advancing HEAD stays uncommitted-only.
      */
-    advanceHead(dir, sha) {
+    advanceHead(dir, sha, { parents } = {}) {
       const clone = findClone(dir);
       if (!clone) throw new Error(`advanceHead: no fake clone for ${dir}`);
       if (!isSha(sha)) throw new Error(`advanceHead: sha must be 40-hex, got ${sha}`);
-      const normalized = sha.toLowerCase();
+      // Default parentage: the new commit builds on the clone's
+      // previous HEAD, so the previous HEAD is its ancestor.
+      const normalized = recordCommit(clone.repository, sha, parents ?? [clone.sha]);
       clone.sha = normalized;
-      if (!knownShas.has(clone.repository)) knownShas.set(clone.repository, new Set());
-      knownShas.get(clone.repository).add(normalized);
       const cloneDir = cloneDirOf(clone);
       writeFileSync(join(cloneDir, ".git", "HEAD"), `${normalized}\n`);
       writeFileSync(join(cloneDir, "README.md"), `checked out ${normalized}\n`);
       return normalized;
+    },
+    /**
+     * Simulate the agent replacing HEAD with an unrelated or
+     * behind-the-pin commit (reset/rebase onto a foreign history):
+     * HEAD becomes `sha` with exactly `parents` (default: an
+     * unrelated root, so no checkout pin is its ancestor).
+     */
+    replaceHead(dir, sha, parents = []) {
+      return this.advanceHead(dir, sha, { parents });
     },
     /** Current remote branch SHAs as a plain nested object (a copy). */
     remoteRefs() {
