@@ -6,6 +6,7 @@ import { join } from "node:path";
 
 import { GOLDEN_VECTORS } from "../src/protocol.js";
 import { createJobDispatcher } from "../src/jobs.js";
+import { discoverLocalCapabilities } from "../src/adapters.js";
 import {
   DeckGrantManager,
   createPlacement,
@@ -80,6 +81,7 @@ async function addNode(d, nodeId, opts = {}) {
     ...(freeSlots !== undefined ? { freeSlots } : {}),
     ...(cliLogin !== undefined ? { cliLogin } : {}),
     ...(cliAccount !== undefined ? { cliAccount } : {}),
+    ...(opts.runtimeCapabilities !== undefined ? { runtimeCapabilities: opts.runtimeCapabilities } : {}),
   });
 }
 
@@ -843,5 +845,88 @@ test("pool boundaries, capped/unknown quota and Deck grants: absent resume node 
     await manager.renewDue();
     assert.equal(renewDeck.calls.renew.length, before);
   }
+  }
+});
+
+test("runtime capabilities: incapable node cannot claim, capable node outside the host label stays excluded, admission names the missing capability, heartbeat refresh re-enables", async () => {
+  const SENTINEL = "sentinel-meta-key-do-not-publish";
+  const installed = new Set(["claude", "codex", "cursor-agent", "muse"]);
+  const binaryAvailable = (name) => installed.has(name);
+  const capableView = () => discoverLocalCapabilities({
+    env: { HOME: "/home/fixture", META_API_KEY: SENTINEL },
+    binaryAvailable, fileExists: () => false,
+  });
+  const incapableView = () => discoverLocalCapabilities({
+    env: { HOME: "/home/fixture" },
+    binaryAvailable, fileExists: () => false,
+  });
+  assert.equal(capableView().ember, true);
+  assert.equal(incapableView().clients.claude.available, false);
+
+  const { dispatcher: d } = makeDispatcher();
+  try {
+    // host:vps node lacks the Claude auth/Meta capability; the capable
+    // node sits outside the job's host:vps label.
+    await addNode(d, "node-vps-1", { labels: { host: "vps" }, runtimeCapabilities: incapableView() });
+    await addNode(d, "node-mac-1", { labels: { host: "mac" }, runtimeCapabilities: capableView() });
+
+    // Registration reports the sanitized view only — sentinel never lands.
+    const listed = await d.listNodes();
+    assert.ok(!JSON.stringify(listed).includes(SENTINEL));
+    assert.equal(listed.find((n) => n.nodeId === "node-mac-1").runtimeCapabilities.ember, true);
+    assert.equal(listed.find((n) => n.nodeId === "node-vps-1").runtimeCapabilities.clients.claude.available, false);
+
+    const emberJob = (id) => {
+      const job = makeJob(id, { clientId: "claude", constraints: { labels: { host: "vps" } } });
+      job.model = "muse-ember-1.1";
+      return job;
+    };
+
+    // No eligible live node for host:vps Ember work: submission fails
+    // immediately, naming the missing capability (the capable Mac is
+    // excluded by the host label, the VPS node lacks client/model).
+    await assert.rejects(
+      d.submit({ principal: OWNER, job: emberJob("job-ember-1") }),
+      (error) => error.code === "missing_capability"
+        && /missing capability/.test(error.message)
+        && /model:muse-ember-\*/.test(error.message)
+        && !error.message.includes(SENTINEL),
+    );
+    assert.deepEqual(await d.list({ principal: OWNER }), []);
+
+    // Heartbeat refresh: the VPS node gains Ember capability (with a
+    // smuggled sentinel field that sanitization must drop).
+    const refreshed = await d.heartbeatNode({
+      nodeId: "node-vps-1",
+      runtimeCapabilities: { ...capableView(), token: SENTINEL, meta: { ...capableView().meta, api_key: SENTINEL } },
+    });
+    assert.equal(refreshed.runtimeCapabilities.ember, true);
+    assert.ok(!JSON.stringify(refreshed).includes(SENTINEL));
+    assert.ok(!JSON.stringify(await d.listNodes()).includes(SENTINEL));
+    const fleet = await d.fleetSnapshot({ principal: OWNER });
+    assert.equal(fleet.nodes.find((n) => n.nodeId === "node-vps-1").runtimeCapabilities.ember, true);
+    assert.ok(!JSON.stringify(fleet).includes(SENTINEL));
+
+    const submitted = await d.submit({ principal: OWNER, job: emberJob("job-ember-2") });
+    assert.equal(submitted.status, "queued");
+
+    // Capability lost again before claim: placement (checked inside the
+    // claim transaction against the current view) refuses the claim,
+    // and the capable Mac stays excluded by the host label.
+    await d.heartbeatNode({ nodeId: "node-vps-1", runtimeCapabilities: incapableView() });
+    const evaluation = await d.capacity({ job: submitted.job });
+    const vpsNode = nodeEval(evaluation, "node-vps-1");
+    assert.ok(vpsNode.reasons.includes("runtime_capability_missing"));
+    assert.ok(vpsNode.missingRuntimeCapabilities.includes("model:muse-ember-*"));
+    assert.ok(nodeEval(evaluation, "node-mac-1").reasons.includes("label_mismatch"));
+    assert.equal(await d.claimNext({ nodeId: "node-vps-1" }), null);
+    assert.equal(await d.claimNext({ nodeId: "node-mac-1" }), null);
+
+    // Capability restored: the label-fitting node claims.
+    await d.heartbeatNode({ nodeId: "node-vps-1", runtimeCapabilities: capableView() });
+    const claim = await d.claimNext({ nodeId: "node-vps-1" });
+    assert.equal(claim?.jobId, "job-ember-2");
+  } finally {
+    d.close();
   }
 });

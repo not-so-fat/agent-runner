@@ -829,6 +829,55 @@ function checkNodeSnapshotFields(obj, errors) {
   if (obj.cliAccount !== undefined && !isNonEmptyString(obj.cliAccount)) {
     errors.push("cliAccount must be a non-empty string when present");
   }
+  // Runtime capability view: booleans/provider names only (binary/auth/
+  // available per client, meta source name). Shape-only here; the
+  // allowlist sanitization happens before storage in jobs.js/adapters.js.
+  if (obj.runtimeCapabilities !== undefined && obj.runtimeCapabilities !== null) {
+    if (!isObject(obj.runtimeCapabilities)) {
+      errors.push("runtimeCapabilities must be an object when present");
+    } else {
+      const view = obj.runtimeCapabilities;
+      if (view.clients !== undefined && !isObject(view.clients)) {
+        errors.push("runtimeCapabilities.clients must be an object when present");
+      }
+      if (isObject(view.clients)) {
+        for (const [runtime, client] of Object.entries(view.clients)) {
+          if (!isObject(client)) {
+            errors.push(`runtimeCapabilities.clients.${runtime} must be an object`);
+            continue;
+          }
+          for (const field of ["binary", "auth", "available"]) {
+            if (client[field] !== undefined && typeof client[field] !== "boolean") {
+              errors.push(`runtimeCapabilities.clients.${runtime}.${field} must be a boolean when present`);
+            }
+          }
+          if (client.provider !== undefined && client.provider !== null && !isNonEmptyString(client.provider)) {
+            errors.push(`runtimeCapabilities.clients.${runtime}.provider must be a non-empty string or null when present`);
+          }
+          if (client.providers !== undefined
+            && (!Array.isArray(client.providers) || client.providers.some((p) => !isNonEmptyString(p)))) {
+            errors.push(`runtimeCapabilities.clients.${runtime}.providers must be an array of provider names when present`);
+          }
+        }
+      }
+      if (view.meta !== undefined) {
+        if (!isObject(view.meta)) {
+          errors.push("runtimeCapabilities.meta must be an object when present");
+        } else {
+          if (view.meta.available !== undefined && typeof view.meta.available !== "boolean") {
+            errors.push("runtimeCapabilities.meta.available must be a boolean when present");
+          }
+          if (view.meta.source !== undefined && view.meta.source !== null
+            && !["env", "muse-auth"].includes(view.meta.source)) {
+            errors.push('runtimeCapabilities.meta.source must be "env", "muse-auth" or null when present');
+          }
+        }
+      }
+      if (view.ember !== undefined && typeof view.ember !== "boolean") {
+        errors.push("runtimeCapabilities.ember must be a boolean when present");
+      }
+    }
+  }
 }
 
 export function validateNodeEnrol(enrol) {

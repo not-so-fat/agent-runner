@@ -37,7 +37,7 @@ import { createGrantStore } from "./grants.js";
 import { DEFAULT_DISPATCHER_ENDPOINT, createHttpNodeDispatcher, createRunnerHttpServer } from "./http.js";
 import { createPullNode } from "./leases.js";
 import { createLocalWorker } from "./node.js";
-import { LAUNCH_RUNTIMES, createLaunchAdapter, localClaudeDeckServer } from "./adapters.js";
+import { LAUNCH_RUNTIMES, capabilityStringsForView, createLaunchAdapter, discoverLocalCapabilities, localClaudeDeckServer, missingCapabilities, requiredCapabilitiesForLaunch } from "./adapters.js";
 import { resolveWorkerSkillBinding } from "./worker-skills.js";
 import { createFencedOutbox, sha256Hex, stagedArtifactRef } from "./outbox.js";
 
@@ -983,6 +983,7 @@ export async function runNodeService({
   spawnFn,
   grantReferences,
   runGrantCredentialFor,
+  capabilityDiscovery = null,
   log = (line) => process.stderr.write(`${line}\n`),
 } = {}) {
   if (runGrantCredentialFor !== undefined && runGrantCredentialFor !== null
@@ -1041,16 +1042,32 @@ export async function runNodeService({
     }
   }
   const snapshot = () => ({ runningJobIds: budget.runningJobIds() });
+  // Live capability discovery (binaries + usable auth per runtime, Meta
+  // via META_API_KEY or the Muse login): refreshed at registration and
+  // on every heartbeat snapshot, and re-checked at run setup through the
+  // same resolver. With an injected `spawnFn` the host binaries/auth do
+  // not govern launches (doubles/contained practice), so no view is
+  // reported unless a `capabilityDiscovery` override is supplied.
+  const discoverCapabilities = typeof capabilityDiscovery === "function"
+    ? capabilityDiscovery
+    : spawnFn
+      ? null
+      : () => discoverLocalCapabilities({ env });
+  const liveSnapshot = () => ({
+    ...snapshot(),
+    ...(discoverCapabilities ? { runtimeCapabilities: discoverCapabilities() } : {}),
+  });
   const enrolFields = {
     capabilities: ["read", "write"],
     labels: defaultLabels(),
     os: `${process.platform}/${process.arch}`,
+    ...(discoverCapabilities ? { runtimeCapabilities: discoverCapabilities() } : {}),
   };
   const credential = await nodeCredential({ name, endpoint, stateDir, enrolFields, env, log, signal });
   const adminToken = env.AGENT_RUNNER_ADMIN_TOKEN || readSecret(join(stateDir, "admin-token"));
   const dispatcher = createHttpNodeDispatcher({ endpoint, adminToken });
   const pull = createPullNode({
-    dispatcher, nodeId: name, credential, snapshot,
+    dispatcher, nodeId: name, credential, snapshot: liveSnapshot,
   });
   // Portable outbox return: jobs declaring `outboxReturn` stage their
   // result + transcript through this remote client over the
@@ -1123,6 +1140,20 @@ export async function runNodeService({
     skillServers: nodeSkillServers(runtime, env, skillBinding),
     skillPreflightFor: skillBinding ? (ctx) => skillBinding.clientFor(ctx) : undefined,
     outbox: remoteOutbox,
+    // Setup capability re-check through the shared discovery resolver
+    // (only when this node reports a live view; see above).
+    ...(discoverCapabilities
+      ? {
+        capabilityCheck: (spec) => {
+          const view = discoverCapabilities();
+          const missing = missingCapabilities(
+            capabilityStringsForView(view),
+            requiredCapabilitiesForLaunch(spec.runtime, spec.model ?? null),
+          );
+          return { ok: missing.length === 0, missing, capabilities: view };
+        },
+      }
+      : {}),
     // Default local mode: per-grant map, then the legacy node-wide
     // fallback. HTTP mode: only this claim's run-scoped credential
     // (claim/job-carried or provider-supplied above) — the per-grant

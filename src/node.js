@@ -21,6 +21,7 @@ import {
   TERMINAL_JOB_STATUSES,
 } from "./protocol.js";
 import { unitNameForJobId } from "./linux-budget.js";
+import { sanitizeRuntimeCapabilities } from "./adapters.js";
 import { RESULT_KIND, TRANSCRIPT_KIND } from "./outbox.js";
 import { buildFailure } from "./failure.js";
 import { WorkspaceError } from "./workspace.js";
@@ -37,7 +38,7 @@ export class Node {
   constructor({
     id = "node-1", capabilities = [], now = Date.now, idGenerator,
     os, labels, freeCpu, freeRamMb, freeSlots, load,
-    cliLogin, cliAccount, runningJobIds = [], budget,
+    cliLogin, cliAccount, runningJobIds = [], budget, runtimeCapabilities,
   } = {}) {
     if (typeof id !== "string" || id.length === 0) {
       throw new TypeError("node id must be a non-empty string");
@@ -60,6 +61,7 @@ export class Node {
     this.load = load;
     this.cliLogin = cliLogin;
     this.cliAccount = cliAccount;
+    this.runtimeCapabilities = sanitizeRuntimeCapabilities(runtimeCapabilities);
     this.runningJobIds = [...runningJobIds];
     this.#now = now;
     this.#idGenerator = idGenerator;
@@ -75,6 +77,7 @@ export class Node {
     };
     if (this.os !== undefined) described.os = this.os;
     if (this.labels !== undefined) described.labels = { ...this.labels };
+    if (this.runtimeCapabilities !== null) described.runtimeCapabilities = this.runtimeCapabilities;
     return described;
   }
 
@@ -97,6 +100,7 @@ export class Node {
     if (this.load !== undefined) payload.load = this.load;
     if (this.cliLogin !== undefined) payload.cliLogin = this.cliLogin;
     if (this.cliAccount !== undefined) payload.cliAccount = this.cliAccount;
+    if (this.runtimeCapabilities !== null) payload.runtimeCapabilities = this.runtimeCapabilities;
     return payload;
   }
 
@@ -361,6 +365,7 @@ export class LocalWorker {
   #grantReferences;
   #grantRefOption;
   #actorForJob;
+  #capabilityCheck;
   #setIntervalFn;
   #clearIntervalFn;
   #cancelPollMs;
@@ -380,6 +385,7 @@ export class LocalWorker {
     workspaces = [], workspacePreparer = null, scratchRoot = tmpdir(), deck, skillServers = [],
     deckRunToken = null, skillPreflightFor = null,
     grantReferences = {}, grantRef, actorForJob: actorFn,
+    capabilityCheck = null,
     setIntervalFn = setInterval, clearIntervalFn = clearInterval,
     cancelPollMs = 1_000, resultFileName = "result.json", outbox = null,
   } = {}) {
@@ -408,6 +414,9 @@ export class LocalWorker {
     if (workspacePreparer !== null && typeof workspacePreparer?.prepare !== "function") {
       throw new TypeError("workspacePreparer must provide prepare(job, options) (see createWorkspacePreparer)");
     }
+    if (capabilityCheck !== null && capabilityCheck !== undefined && typeof capabilityCheck !== "function") {
+      throw new TypeError("capabilityCheck must be a function (spec) => check result when present");
+    }
     this.#pull = pullNode;
     this.#adapter = adapter;
     this.#dispatcher = dispatcher;
@@ -429,6 +438,7 @@ export class LocalWorker {
     this.#grantReferences = { ...grantReferences };
     this.#grantRefOption = grantRef;
     this.#actorForJob = typeof actorFn === "function" ? actorFn : actorForJob;
+    this.#capabilityCheck = typeof capabilityCheck === "function" ? capabilityCheck : null;
     this.#setIntervalFn = setIntervalFn;
     this.#clearIntervalFn = clearIntervalFn;
     this.#cancelPollMs = cancelPollMs;
@@ -815,6 +825,22 @@ export class LocalWorker {
         // the adapter run (see spawnViaLauncher below): the contained
         // process IS the adapter process, launched exactly once.
         if (typeof this.#adapter.buildLaunch === "function") this.#adapter.buildLaunch(spec);
+        // Capability re-check at setup, sharing discovery's resolver: a
+        // binary/auth/model capability lost since the claim fails the run
+        // setup closed (naming the missing capability) before any spawn,
+        // instead of launching into a setup error.
+        if (this.#capabilityCheck) {
+          const check = this.#capabilityCheck(spec);
+          const missing = check === false
+            ? ["runtime-capability"]
+            : Array.isArray(check?.missing) ? check.missing : [];
+          if (check === false || check?.ok === false || missing.length > 0) {
+            throw new WorkerError(
+              "missing_capability",
+              `missing capability ${missing.join(", ") || "runtime-capability"} for runtime ${spec.runtime ?? "unknown"}${spec.model ? ` model ${spec.model}` : ""}; this node cannot run this job`,
+            );
+          }
+        }
         if (!this.#launcher && this.#budget) {
           reservation = this.#budget.reserve({ jobId });
         }
