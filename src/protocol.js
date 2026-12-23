@@ -371,12 +371,6 @@ export function validateJob(job) {
     if (job.constraints.capabilities !== undefined) {
       checkStringArray(job.constraints.capabilities, "constraints.capabilities", errors);
     }
-    if (
-      job.constraints.maxDurationMs !== undefined &&
-      (!isFiniteNumber(job.constraints.maxDurationMs) || job.constraints.maxDurationMs <= 0)
-    ) {
-      errors.push("constraints.maxDurationMs must be a positive finite number when present");
-    }
   }
   if (!("resumeAffinity" in job) || !(job.resumeAffinity === null || isNonEmptyString(job.resumeAffinity))) {
     errors.push("resumeAffinity must be present and be a non-empty string or null");
@@ -460,13 +454,15 @@ export function validateJobForGrant(job, grant, { now = Date.now } = {}) {
   return result(errors);
 }
 
-/** Build a validated, frozen v1 job. Throws TypeError when invalid. */
+/** Strip obsolete fields without mutating submissions from older clients. */
 export function cleanJob(fields) {
   const job = structuredClone(fields);
   delete job.weight;
+  if (isObject(job.constraints)) delete job.constraints.maxDurationMs;
   return job;
 }
 
+/** Build a validated, frozen v1 job. Throws TypeError when invalid. */
 export function createJob(fields, { now = Date.now } = {}) {
   const job = cleanJob(fields ?? {});
   job.contractVersion = CONTRACT_VERSION;
@@ -1466,7 +1462,7 @@ const goldenDeckReadonlyJob = {
   deckId: "deck-7eb62206-f3a3-44d1-99e5-8f40b39be084",
   profileId: "profile-readonly",
   workspace: { path: "/workspaces/deck-readonly", ref: "main" },
-  constraints: { capabilities: ["read"], maxDurationMs: 60_000 },
+  constraints: { capabilities: ["read"] },
   resumeAffinity: null,
   outbox: ["job-events:job-deck-readonly-1"],
   callback: { ref: "callback-ref-deck-readonly-1" },
@@ -1487,7 +1483,7 @@ const goldenDeckEditJob = {
   deckId: "deck-7eb62206-f3a3-44d1-99e5-8f40b39be084",
   profileId: "profile-edit",
   workspace: { path: "/workspaces/deck-edit", ref: "main" },
-  constraints: { capabilities: ["read", "write"], maxDurationMs: 120_000 },
+  constraints: { capabilities: ["read", "write"] },
   resumeAffinity: "session-deck-1",
   outbox: ["job-events:job-deck-edit-1"],
   callback: { ref: "callback-ref-deck-edit-1" },
