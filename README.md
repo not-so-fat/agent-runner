@@ -727,8 +727,8 @@ AGENT_RUNNER_GRANT_ID=grant-leader-personal-edit-1 AGENT_RUNNER_GRANT_REFERENCE=
 
 ### Deck worker skills over HTTP (remote nodes, opt-in)
 
-A remote node with no local Deck CLI can consume deck skills from the
-Deck worker MCP listener instead of the local `agent-deck` stdio command.
+A remote node with no local Deck can consume deck skills from the
+Deck worker MCP listener instead of the node's local Deck MCP endpoint.
 The contract is the producer's published one, unchanged (`agent-deck`
 `docs/WORKER_MCP_HTTP_CONTRACT.md`): streamable HTTP MCP at
 `POST http://<vps-tailnet-ip>:2211/mcp`, `Authorization: Bearer <per-run
@@ -752,11 +752,22 @@ AGENT_DECK_WORKER_MCP_URL=http://100.64.1.2:2211/mcp agent-runner node --name vp
   token never travels in a URL). An invalid endpoint fails node startup
   sanitized — there is no fallback.
 - The worker endpoint takes precedence over all local settings. Without it,
-  nodes hosting Deck can set `AGENT_RUNNER_CLAUDE_MCP_URL=http://127.0.0.1:1110/mcp`
-  for strict Claude MCP config in both modes. UUID deck IDs select a deck.
-  Aliases use the listener default. This local connection has no per-run grant.
-  Other local clients and Claude without that setting retain the stdio path
-  when `AGENT_DECK_URL` is set (`AGENT_DECK_MCP_COMMAND`, default `agent-deck`).
+  there is exactly one normal local Deck MCP endpoint, configured with
+  `AGENT_RUNNER_DECK_MCP_URL` (the legacy `AGENT_RUNNER_CLAUDE_MCP_URL`
+  still works as an alias for the same endpoint), for example
+  `AGENT_RUNNER_DECK_MCP_URL=http://127.0.0.1:1110/mcp`. Every runtime —
+  Claude, Codex, Cursor and Muse — launches against that endpoint with
+  the job's assigned deck always bound: `x-agent-deck-deck-id` carries the
+  job's deck name or UUID (via the `AGENT_DECK_ID` env template; Codex
+  sends it, and `x-agent-deck-workspace`, as `env_http_headers` naming the
+  child-env variables), and `x-agent-deck-workspace` carries the job
+  workspace. A named deck such as `planner` binds exactly like a UUID
+  deck — the header is never omitted, so a run can never fall back to the
+  node's inherited default deck. The local binding carries no
+  `Authorization`/admin header, no per-run grant or token, and does not
+  use port 2211. When no local endpoint is configured, no Deck MCP server
+  is launched: the former stdio `agent-deck` command fallback behind
+  `AGENT_DECK_URL`/`AGENT_DECK_MCP_COMMAND` is gone.
 - Authentication is per run, and HTTP mode accepts ONLY a credential
   scoped to the run itself: one carried on the authenticated
   claim/job for that run, or supplied by the node's per-claim

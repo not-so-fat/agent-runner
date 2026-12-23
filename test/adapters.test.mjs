@@ -612,7 +612,7 @@ test("boundaries: secrets stay out and unsupported combinations fail before spaw
     ["mcp env literal sentinel", baseSpec({ runtime: "claude", extraMcpServers: [{ name: "x", command: "/bin/x", env: { SAFE: SENTINEL_DAEMON } }] }), /must not embed a parent-environment secret/],
     ["mcp duplicate name", baseSpec({ runtime: "claude", extraMcpServers: [{ name: "x", command: "/bin/x" }, { name: "x", url: "https://mcp.example.test/" }] }), /duplicates MCP server/],
     ["mcp command and url", baseSpec({ runtime: "claude", extraMcpServers: [{ name: "x", command: "/bin/x", url: "https://mcp.example.test/" }] }), /exactly one of command or url/],
-    ["codex mcp headers", baseSpec({ runtime: "codex", extraMcpServers: [{ name: "x", url: "https://mcp.example.test/", headers: { A: "b" } }] }), /headers is unsupported for codex/],
+    ["codex mcp headers", baseSpec({ runtime: "codex", extraMcpServers: [{ name: "x", url: "https://mcp.example.test/", headers: { A: "b" } }] }), /unsupported for codex/],
     ["spec env linear key", baseSpec({ runtime: "claude", env: { LINEAR_API_KEY: "x" } }), /secret-shaped/],
     ["spec env literal sentinel", baseSpec({ runtime: "claude", env: { SAFE_KEY: SENTINEL_DAEMON } }), /must not embed a parent-environment secret/],
     ["spec env reserved binding", baseSpec({ runtime: "claude", env: { AGENT_DECK_RUN_TOKEN: "x" } }), /reserved/],
