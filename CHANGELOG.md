@@ -1,3 +1,9 @@
+## v0.5.11
+
+Send large Codex prompts through stdin on Linux so the reviewer can start when a prompt exceeds the argument size limit.
+
+- Pipe oversized Codex prompts through systemd-run stdin on Linux (NOT-1364) (#54)
+
 ## v0.5.10
 
 Allow Claude to run git add and git commit in writable GitHub checkouts. Runner still pushes the attempt branch.
