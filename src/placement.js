@@ -20,30 +20,16 @@
 // service: the client, clock, account provider and revoke store are all
 // injected, so tests run on doubles and virtual time.
 //
-// Placement pools (NOT-1311). The default pool is now the fleet: an
-// unlabelled job carries no required labels, so every healthy eligible
-// node fits it — local VPS nodes and, once a successful remote
-// rehearsal has been attested (`remoteRehearsal: true` in the placement
-// config, required before remote nodes join the default pool outside
-// fixtures), tailnet Mac nodes too. Explicit labels are preserved in
-// both pools: `host:vps` work fits only VPS-labelled nodes and
-// `host:mac` work only Mac-labelled nodes. A tailnet Mac still fits
-// explicitly remote-opted-in work (`constraints.remote` or
-// `constraints.allowRemote`) with matching labels in either pool, and
-// a Mac-labelled job without that flag fits no Mac
-// (`remote_not_opted_in`); unlabelled fleet work to an unrehearsed Mac
-// is `remote_rehearsal_required`. The migration override
-// `legacyOptIn: true` (or `pool: "legacy"`) restores the pre-fleet
-// default: unlabelled work defaults to `host:vps` and Macs fit only
-// explicitly opted-in work. Same-node resume affinity is honoured in
-// both pools: a resume target needs no label/remote re-opt-in.
+// Unlabelled work defaults to host:vps. An explicit fleet pool allows
+// unlabelled work on all eligible nodes, including tailnet Macs after
+// remote rehearsal. Explicit labels and resume affinity pin in both pools.
 
 import { TAILNET_NODE_KIND } from "./protocol.js";
 
 export const DEFAULT_PLACEMENT_LABELS = Object.freeze({ host: "vps" });
-/** Default pool: unlabelled work fits every healthy eligible node. */
+/** Opt-in fleet pool: unlabelled work fits every healthy eligible node. */
 export const PLACEMENT_POOL_FLEET = "fleet";
-/** Legacy pool: unlabelled work defaults to `host:vps` (opt-in setting). */
+/** Default pool: unlabelled work defaults to `host:vps`. */
 export const PLACEMENT_POOL_LEGACY = "legacy";
 export const GRANT_RENEW_FRACTION = 0.5;
 /** Heartbeat silence after which a node snapshot is stale for placement. */
@@ -115,19 +101,18 @@ export function isDealerWork(input) {
 }
 
 /**
- * Resolve the placement pool for a query/config pair: `"fleet"` (the
- * default — unlabelled work fits every healthy eligible node) or
- * `"legacy"` (unlabelled work defaults to `host:vps`, Macs fit only
- * explicitly opted-in work). The migration override `legacyOptIn: true`
- * (or `fleetByDefault: false`) forces the legacy pool on either a query
- * or the config, restoring the pre-fleet VPS default.
+ * Default to legacy unless fleet placement is explicitly enabled.
+ * Legacy overrides take precedence over either fleet selector.
  */
 export function resolvePlacementPool(query, config) {
   const rawPool = query?.pool ?? query?.placementPool ?? config?.pool ?? config?.placementPool;
   let pool = rawPool === undefined || rawPool === null ? null : String(rawPool).toLowerCase();
   if (query?.legacyOptIn === true || config?.legacyOptIn === true) pool = PLACEMENT_POOL_LEGACY;
   if (query?.fleetByDefault === false || config?.fleetByDefault === false) pool = PLACEMENT_POOL_LEGACY;
-  if (pool === null) return PLACEMENT_POOL_FLEET;
+  if (pool === null) {
+    return query?.fleetByDefault === true || config?.fleetByDefault === true
+      ? PLACEMENT_POOL_FLEET : PLACEMENT_POOL_LEGACY;
+  }
   if (pool !== PLACEMENT_POOL_FLEET && pool !== PLACEMENT_POOL_LEGACY) {
     throw new TypeError(`placement pool must be "${PLACEMENT_POOL_FLEET}" or "${PLACEMENT_POOL_LEGACY}", got ${JSON.stringify(rawPool)}`);
   }
@@ -359,7 +344,7 @@ function requiredRamMb(query) {
 }
 
 function evaluateNode(node, query, config, nowValue, poolCtx) {
-  const pool = poolCtx?.pool ?? PLACEMENT_POOL_FLEET;
+  const pool = poolCtx?.pool ?? PLACEMENT_POOL_LEGACY;
   const rehearsal = poolCtx?.remoteRehearsal === true;
   const explicitHost = poolCtx?.explicitHost === true;
   const reasons = [];
@@ -567,7 +552,7 @@ export function evaluatePlacement(...args) {
   let config = {};
   let queryArgs = args;
   const last = args[args.length - 1];
-  if (args.length > 1 && isObject(last) && !Array.isArray(last) && (last.manualCaps || last.accounts || last.accountProvider || last.defaultLabels || last.now || last.staleAfterMs || last.pool || last.placementPool || last.legacyOptIn !== undefined || last.remoteRehearsal !== undefined || last.remoteRehearsalPassed !== undefined)) {
+  if (args.length > 1 && isObject(last) && !Array.isArray(last) && (last.manualCaps || last.accounts || last.accountProvider || last.defaultLabels || last.now || last.staleAfterMs || last.pool || last.placementPool || last.fleetByDefault !== undefined || last.legacyOptIn !== undefined || last.remoteRehearsal !== undefined || last.remoteRehearsalPassed !== undefined)) {
     config = last;
     queryArgs = args.slice(0, -1);
   }

@@ -457,17 +457,15 @@ claims cannot start the same job. `release(jobId)` clears its record.
 A node fits only when every known dimension fits: health (active, not
 draining/offline, heartbeat within 60s), a signed-in CLI
 (`cliLogin` present, `cliAccount` matching the job account), capabilities,
-labels (explicit query/job labels always pin; the default pool is now
-the fleet, so unlabelled work requires no labels and fits every healthy
-eligible node, while the migration override `legacyOptIn: true` — or
-`pool: "legacy"` — restores the old `host:vps` default for unlabelled
-work), resume/affinity node, CPU (`freeCpu` cores against
+labels (unlabelled work defaults to `host:vps` in the default
+`legacy` pool, and explicit labels override defaults), resume/affinity node, CPU (`freeCpu` cores against
 `constraints.minFreeCpu`/`cpuMilliCores`), memory (`freeRamMb` against
 `minRamMb`). Reported free slots are diagnostic only.
 Leaders (`leader: true`, `role: "leader"`, or a `role=leader` label) rank
 first. Waiting Dealer and pinned jobs do not hold slots.
 
-In the fleet pool, tailnet Mac nodes join the default pool for
+Set `pool: "fleet"` to allow unlabelled work on any eligible local
+node. In that pool, tailnet Mac nodes become eligible for
 unlabelled work only once a successful remote rehearsal has been
 attested (`remoteRehearsal: true` in the placement config; without it
 they report `remote_rehearsal_required`).
@@ -504,11 +502,11 @@ In `JobDispatcher` placement is opt-in — pass a `Placement` instance or
 config as `placement`, manual caps as `accountCaps`/`manualCaps`, a live
 quota registry as `quotaRegistry` (consumed as the placement account
 provider unless an explicit `accountProvider` is given), and/or a
-Deck client as `deckGrants` — and the legacy claim path is unchanged
-without it, except that explicit job placement labels
-(`constraints.labels`, else top-level `labels`) pin work to matching
-nodes for every node kind on that path too, while unlabelled work
-remains claimable by any otherwise eligible node. When enabled, `claimNext` checks Deck grants only for jobs
+Deck client as `deckGrants`. Without placement, explicit job labels
+(`constraints.labels`, else top-level `labels`) must match for every node
+kind. New unlabelled jobs default to `host:vps` even when both hosts
+enrol as `local-vps`. Older local nodes without a host label remain
+eligible for unlabelled work. When enabled, `claimNext` checks Deck grants only for jobs
 that already fit the claiming node, then re-evaluates inside the
 serialized claim transaction: placement fit, the running transition and
 the job ID reservation prevent duplicate claims. The reservation and tracked grant
@@ -925,7 +923,7 @@ tailnet transport, which talks only to the node-RPC allowlist
 (submit, enrolment issuance, node removal and fleet traffic are
 refused there before dispatch). Placement completes the boundary: a `tailnet-mac`
 node fits work with `constraints.remote`/`allowRemote` whose
-labels match (e.g. `host:mac`), and — in the default fleet pool, after
+labels match (e.g. `host:mac`), and — in the opt-in fleet pool, after
 a remote rehearsal is attested in the placement config — unlabelled
 work as well. `host:vps` work stays pinned to the VPS. The legacy claim path
 keeps the explicit opt-in boundary, and lease renewal after a

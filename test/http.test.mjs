@@ -183,11 +183,10 @@ test("dispatcher --bind service enforces host placement labels for HTTP-enrolled
     assert.equal(await claim("macbook-pro-2021", macCredential), null, "host:mac node must not claim a host:vps job");
     assert.equal((await claim("vps", vpsCredential)).jobId, "rrun-label-vps-1");
 
-    // An unlabelled job remains claimable by any otherwise eligible node.
+    // The Mac polls first. The unlabelled job must stay queued for the VPS.
     await submit("rrun-label-free-1", null, 1_700_000_002_000);
-    await submit("rrun-label-free-2", null, 1_700_000_003_000);
-    assert.equal((await claim("macbook-pro-2021", macCredential)).jobId, "rrun-label-free-1");
-    assert.equal((await claim("vps", vpsCredential)).jobId, "rrun-label-free-2");
+    assert.equal(await claim("macbook-pro-2021", macCredential), null);
+    assert.equal((await claim("vps", vpsCredential)).jobId, "rrun-label-free-1");
   } finally {
     await service.close();
     rmSync(root, { recursive: true, force: true });

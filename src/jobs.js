@@ -140,9 +140,8 @@
 // placement account provider), and/or a Deck grant client as `deckGrants`.
 // When enabled, `claimNext` admits work only where placement fits (health,
 // signed-in CLI, affinity, labels, CPU, memory and
-// account quota). The default pool is now the fleet: unlabelled work
-// fits every healthy eligible node (Macs included once `remoteRehearsal`
-// is attested). Explicit labels pin work to matching hosts. Placement
+// account quota). Unlabelled work defaults to host:vps unless
+// the operator selects the fleet pool. Explicit labels pin hosts. Placement
 // prefers leaders and verifies grants before starting work. Terminal
 // commits revoke the job's Deck grant
 // (durable pending-revoke retry on outage; see placement.js). Without
@@ -2457,29 +2456,16 @@ export class JobDispatcher {
         const job = JSON.parse(candidate.job_json);
         const required = job.constraints?.capabilities ?? [];
         if (!required.every((cap) => capabilities.has(cap))) continue;
-        // Placement labels pin work to matching nodes on every claim
-        // path and for every node kind: every explicit job label
-        // (`constraints.labels`, else top-level `labels`) must equal
-        // the node's label. An unlabelled job carries no required
-        // labels, so any otherwise eligible node may claim it. The
-        // placed path enforces the same rule via Placement evaluation.
         const nodeLabels = JSON.parse(node.labels_json ?? "{}");
         const jobLabels = isPlainLabelObject(job.constraints?.labels) ? job.constraints.labels
           : isPlainLabelObject(job.labels) ? job.labels : {};
-        if ((node.kind ?? DEFAULT_NODE_KIND) === TAILNET_NODE_KIND) {
-          if (!isRemoteOptInJob(job)) continue;
-          // Placement-disabled remote claims keep the legacy label
-          // boundary on top of the explicit-label rule above:
-          // effective labels (the `host:vps` default overlaid with the
-          // job's) must match the node's labels, so a Mac never takes
-          // default/host:vps work here. Fleet-by-default remote
-          // placement is a placement-config behaviour (it needs the
-          // rehearsal attestation), so it lives on the placed path.
-          const effectiveLabels = { ...DEFAULT_PLACEMENT_LABELS, ...jobLabels };
-          if (!Object.entries(effectiveLabels).every(([key, value]) => nodeLabels[key] === value)) continue;
-        } else if (!Object.entries(jobLabels).every(([key, value]) => nodeLabels[key] === value)) {
-          continue;
-        }
+        const remote = (node.kind ?? DEFAULT_NODE_KIND) === TAILNET_NODE_KIND;
+        if (remote && !isRemoteOptInJob(job)) continue;
+        // HTTP-enrolled Macs also use local-vps. Check host labels regardless
+        // of kind, retaining hostless local nodes for pre-label installations.
+        const defaultHost = !candidate.original_node_id && (remote || nodeLabels.host !== undefined);
+        const requiredLabels = defaultHost ? { ...DEFAULT_PLACEMENT_LABELS, ...jobLabels } : jobLabels;
+        if (!Object.entries(requiredLabels).every(([key, value]) => nodeLabels[key] === value)) continue;
         // Resume affinity: a queued job that already ran is only claimable
         // by its recorded node.
         if (candidate.original_node_id && candidate.original_node_id !== nodeId) continue;
