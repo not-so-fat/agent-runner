@@ -1003,7 +1003,7 @@ test("runtime capabilities: legacy claim fails closed when the node has reported
     await legacy.enrollNode({ nodeId: "legacy-node", capabilities: ["read", "write"] });
     await legacy.enrollNode({ nodeId: "reporting-node", capabilities: ["read", "write"], runtimeCapabilities: metaView });
     const listed = await legacy.listNodes();
-    assert.equal(listed.find((n) => n.nodeId === "reporting-node").runtimeCapabilities.ember, true);
+    assert.equal(listed.find((n) => n.nodeId === "reporting-node")?.runtimeCapabilities?.ember, true);
     assert.ok(!JSON.stringify(listed).includes("sentinel-meta-key-do-not-publish"));
     const legacyJob = makeJob("job-legacy-claude", { clientId: "claude" });
     delete legacyJob.model;
