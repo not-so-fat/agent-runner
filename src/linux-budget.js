@@ -411,11 +411,11 @@ export function createSpawnRunner({ spawn = defaultSpawn } = {}) {
     throw new TypeError("createSpawnRunner requires a spawn function");
   }
   return function spawnRunner(argv, callbacks = {}) {
-    const { onStdout = null, onStderr = null } = callbacks ?? {};
+    const { onStdout = null, onStderr = null, input = null } = callbacks ?? {};
     return new Promise((resolvePromise) => {
       let child;
       try {
-        child = spawn(argv[0], argv.slice(1), { stdio: ["ignore", "pipe", "pipe"] });
+        child = spawn(argv[0], argv.slice(1), { stdio: [input === null ? "ignore" : "pipe", "pipe", "pipe"] });
       } catch (error) {
         resolvePromise({ code: 1, stdout: "", stderr: String(error?.message ?? error) });
         return;
@@ -448,7 +448,17 @@ export function createSpawnRunner({ spawn = defaultSpawn } = {}) {
           stderr: typeof onStderr === "function" ? "" : stderr,
         });
       });
+      let inputError;
+      if (input !== null) {
+        // systemd-run may exit before reading its input (e.g. failed unit).
+        child.stdin.on("error", (error) => { inputError = error; });
+        child.stdin.end(input);
+      }
       child.on("close", (code, closeSignal) => {
+        if (inputError && code === 0) {
+          settle({ code: 1, stdout, stderr: "Failed to deliver prompt to stdin" });
+          return;
+        }
         settle({
           code: Number.isInteger(code) ? code : 1,
           stdout,
@@ -576,8 +586,16 @@ export class LinuxUnitLauncher {
    * unit's output incrementally during the run instead of only in the
    * settled `done` result.
    */
-  async launch({ jobId, command, wait = false, env = null, workingDirectory = null, cwd = null, onStdout = null, onStderr = null } = {}) {
+  async launch({ jobId, command, plan, wait = false, env = null, workingDirectory = null, cwd = null, onStdout = null, onStderr = null } = {}) {
     const properties = workerUnitProperties({ budget: this.#budget, jobId });
+    // Linux limits each argv string to 32 pages including the terminator.
+    // Codex exec and exec resume both accept "-" for the final prompt.
+    let input = null;
+    if (wait && plan?.runtime === "codex" && typeof command?.at(-1) === "string"
+        && Buffer.byteLength(command.at(-1)) >= 128 * 1024) {
+      input = command.at(-1);
+      command = [...command.slice(0, -1), "-"];
+    }
     const argv = systemdRunArgv({
       unitName: properties.Unit, properties, command,
       wait: Boolean(wait), pipe: Boolean(wait), env,
@@ -608,7 +626,7 @@ export class LinuxUnitLauncher {
           waitTail = (waitTail + chunk).slice(-4096);
           onStderr(chunk);
         } : null;
-        const done = runOnce(this.#runner, argv, { onStdout, onStderr: capture }).then(
+        const done = runOnce(this.#runner, argv, { onStdout, onStderr: capture, input }).then(
           async (outcome) => {
             let signal = outcome.signal ?? null;
             if (!signal && outcome.code !== 0) {
