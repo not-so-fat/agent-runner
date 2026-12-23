@@ -76,8 +76,9 @@
 // enrolment must present a peer-bound token (an unbound token is
 // refused for remote enrolment; local enrolment retains unbound
 // tokens) plus that peer and a configured worker MCP endpoint, both
-// stored on the node row. Remote claims enforce explicit opt-in and
-// label matching on the legacy claim path; the placed path follows the
+// stored on the node row. Remote claims enforce explicit opt-in on
+// the legacy claim path, and every claim path enforces explicit job
+// label matching for every node kind; the placed path follows the
 // placement pool (see below): unlabelled fleet work may land on a Mac
 // only after a remote rehearsal is attested in the placement config,
 // while explicit labels always pin. Every
@@ -145,7 +146,9 @@
 // prefers leaders and verifies grants before starting work. Terminal
 // commits revoke the job's Deck grant
 // (durable pending-revoke retry on outage; see placement.js). Without
-// placement options, claim behaviour is exactly the legacy path above.
+// placement options, claim behaviour is exactly the legacy path above
+// (capabilities, resume affinity, and explicit-label matching for
+// every node kind).
 
 import { createRequire } from "node:module";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
@@ -2454,19 +2457,28 @@ export class JobDispatcher {
         const job = JSON.parse(candidate.job_json);
         const required = job.constraints?.capabilities ?? [];
         if (!required.every((cap) => capabilities.has(cap))) continue;
+        // Placement labels pin work to matching nodes on every claim
+        // path and for every node kind: every explicit job label
+        // (`constraints.labels`, else top-level `labels`) must equal
+        // the node's label. An unlabelled job carries no required
+        // labels, so any otherwise eligible node may claim it. The
+        // placed path enforces the same rule via Placement evaluation.
+        const nodeLabels = JSON.parse(node.labels_json ?? "{}");
+        const jobLabels = isPlainLabelObject(job.constraints?.labels) ? job.constraints.labels
+          : isPlainLabelObject(job.labels) ? job.labels : {};
         if ((node.kind ?? DEFAULT_NODE_KIND) === TAILNET_NODE_KIND) {
           if (!isRemoteOptInJob(job)) continue;
           // Placement-disabled remote claims keep the legacy label
-          // boundary: effective labels (the `host:vps` default overlaid
-          // with the job's) must match the node's labels, so a Mac never
-          // takes default/host:vps work here. Fleet-by-default remote
+          // boundary on top of the explicit-label rule above:
+          // effective labels (the `host:vps` default overlaid with the
+          // job's) must match the node's labels, so a Mac never takes
+          // default/host:vps work here. Fleet-by-default remote
           // placement is a placement-config behaviour (it needs the
           // rehearsal attestation), so it lives on the placed path.
-          const nodeLabels = JSON.parse(node.labels_json ?? "{}");
-          const jobLabels = isPlainLabelObject(job.constraints?.labels) ? job.constraints.labels
-            : isPlainLabelObject(job.labels) ? job.labels : {};
           const effectiveLabels = { ...DEFAULT_PLACEMENT_LABELS, ...jobLabels };
           if (!Object.entries(effectiveLabels).every(([key, value]) => nodeLabels[key] === value)) continue;
+        } else if (!Object.entries(jobLabels).every(([key, value]) => nodeLabels[key] === value)) {
+          continue;
         }
         // Resume affinity: a queued job that already ran is only claimable
         // by its recorded node.

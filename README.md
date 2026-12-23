@@ -505,7 +505,10 @@ config as `placement`, manual caps as `accountCaps`/`manualCaps`, a live
 quota registry as `quotaRegistry` (consumed as the placement account
 provider unless an explicit `accountProvider` is given), and/or a
 Deck client as `deckGrants` — and the legacy claim path is unchanged
-without it. When enabled, `claimNext` checks Deck grants only for jobs
+without it, except that explicit job placement labels
+(`constraints.labels`, else top-level `labels`) pin work to matching
+nodes for every node kind on that path too, while unlabelled work
+remains claimable by any otherwise eligible node. When enabled, `claimNext` checks Deck grants only for jobs
 that already fit the claiming node, then re-evaluates inside the
 serialized claim transaction: placement fit, the running transition and
 the job ID reservation prevent duplicate claims. The reservation and tracked grant
