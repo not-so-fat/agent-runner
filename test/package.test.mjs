@@ -46,6 +46,15 @@ function tempDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 
+test("CI runs on draft pull requests so [ci] criteria are judged on every head", () => {
+  const ci = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
+  // Draft PR heads are the reviewable heads in the repair loop; a job-level
+  // `if: ...draft != true` gate leaves their checks `skipped`, so no [ci]
+  // acceptance criterion can be established from PR check status.
+  assert.ok(!/pull_request\.draft/.test(ci), "ci.yml must not gate the test job on draft status");
+  assert.match(ci, /pull_request:/, "ci.yml must trigger on pull requests without a draft gate");
+});
+
 test("test processes start without ambient Runner or Box configuration", () => {
   assert.deepEqual(Object.keys(process.env).filter((key) => /^AGENT_(RUNNER|BOX)_/.test(key)), []);
 });
