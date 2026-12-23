@@ -1,4 +1,5 @@
 // Darwin worker lifecycle, memory pressure telemetry and keep-awake leases.
+import { sendInput } from "./worker-input.js";
 import { spawn as defaultSpawn } from "node:child_process";
 
 import {
@@ -471,14 +472,15 @@ export function createKeepAwakeLeaseManager(options) {
  */
 export function createDarwinSpawnChild({ spawn = defaultSpawn } = {}) {
   if (typeof spawn !== "function") throw new TypeError("createDarwinSpawnChild requires a spawn function");
-  return function spawnChild(command, { env = null, cwd = null, onStdout = null, onStderr = null } = {}) {
+  return function spawnChild(command, { input = null, env = null, cwd = null, onStdout = null, onStderr = null } = {}) {
     validateArgv(command, "command");
     const child = spawn(command[0], command.slice(1), {
       ...(cwd ? { cwd } : {}),
       ...(env ? { env } : {}),
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [input === null ? "ignore" : "pipe", "pipe", "pipe"],
       detached: true,
     });
+    const inputFailed = sendInput(child, input);
     let stdout = "";
     let stderr = "";
     child.stdout?.on("data", (chunk) => {
@@ -495,9 +497,9 @@ export function createDarwinSpawnChild({ spawn = defaultSpawn } = {}) {
       child.on("error", rejectPromise);
       child.on("close", (code, closeSignal) => {
         resolvePromise(Object.freeze({
-          exitCode: Number.isInteger(code) ? code : 1,
+          exitCode: code === 0 && inputFailed() ? 1 : code ?? 1,
           stdout,
-          stderr,
+          stderr: code === 0 && inputFailed() ? "Failed to deliver prompt to stdin" : stderr,
           ...(typeof closeSignal === "string" && closeSignal ? { signal: closeSignal } : {}),
         }));
       });
@@ -618,7 +620,7 @@ export class DarwinLauncher {
   }
 
   async launch({
-    jobId, command, wait = true, env = null, workingDirectory = null, cwd = null,
+    jobId, command, plan, wait = true, env = null, workingDirectory = null, cwd = null,
     onStdout = null, onStderr = null, signal = null,
   } = {}) {
     validateArgv(command, "command");
@@ -629,6 +631,7 @@ export class DarwinLauncher {
     try {
       lease = this.#keepAwake.acquire(jobId);
       const child = await this.#spawnChild([...command], {
+        input: plan?.stdin ?? null,
         env,
         cwd: workingDirectory ?? cwd,
         onStdout,

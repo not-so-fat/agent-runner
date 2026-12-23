@@ -26,6 +26,7 @@
 // supplied, delivers stdout/stderr chunks incrementally as they arrive
 // instead of buffering until exit.
 
+import { sendInput } from "./worker-input.js";
 import { spawn as defaultSpawn } from "node:child_process";
 import { constants as signalConstants } from "node:os";
 
@@ -448,14 +449,9 @@ export function createSpawnRunner({ spawn = defaultSpawn } = {}) {
           stderr: typeof onStderr === "function" ? "" : stderr,
         });
       });
-      let inputError;
-      if (input !== null) {
-        // systemd-run may exit before reading its input (e.g. failed unit).
-        child.stdin.on("error", (error) => { inputError = error; });
-        child.stdin.end(input);
-      }
+      const inputFailed = sendInput(child, input);
       child.on("close", (code, closeSignal) => {
-        if (inputError && code === 0) {
+        if (inputFailed() && code === 0) {
           settle({ code: 1, stdout, stderr: "Failed to deliver prompt to stdin" });
           return;
         }
@@ -588,17 +584,13 @@ export class LinuxUnitLauncher {
    */
   async launch({ jobId, command, plan, wait = false, env = null, workingDirectory = null, cwd = null, onStdout = null, onStderr = null } = {}) {
     const properties = workerUnitProperties({ budget: this.#budget, jobId });
-    // Linux limits each argv string to 32 pages including the terminator.
-    // Codex exec and exec resume both accept "-" for the final prompt.
-    let input = null;
-    if (wait && plan?.runtime === "codex" && typeof command?.at(-1) === "string"
-        && Buffer.byteLength(command.at(-1)) >= 128 * 1024) {
-      input = command.at(-1);
-      command = [...command.slice(0, -1), "-"];
-    }
+    const input = plan?.stdin ?? null;
+    // Keep the pipe alive for prompt delivery even when the caller
+    // requests an immediate handle. Only done waits for unit exit.
+    const attached = Boolean(wait) || input !== null;
     const argv = systemdRunArgv({
       unitName: properties.Unit, properties, command,
-      wait: Boolean(wait), pipe: Boolean(wait), env,
+      wait: attached, pipe: attached, env,
       workingDirectory: workingDirectory ?? cwd,
     });
     const reservation = this.#budget.reserve({ jobId });
@@ -609,7 +601,7 @@ export class LinuxUnitLauncher {
     let sliceProperties = null;
     try {
       sliceProperties = await this.preflight();
-      if (wait) {
+      if (attached) {
         // Contained execution: start `systemd-run --wait --pipe` and hand
         // back the handle immediately, with `done` settling when the unit
         // exits. The caller can therefore `stop()` the unit mid-run (the
