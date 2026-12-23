@@ -207,6 +207,25 @@ test("capability discovery agrees with launch setup: missing binary/auth removes
     assert.equal(noAuth.clients.muse.available, false);
     assert.ok(checkLaunchCapability("claude", "claude-opus-5-5", { env: noAuthEnv, binaryAvailable, fileExists: () => false }).missing.includes("provider:anthropic"));
 
+    // The Claude CLI's own subscription login (`claude login` writes
+    // <CLAUDE_CONFIG_DIR>/.credentials.json) is Anthropic auth even with no
+    // env token; unusable files are not, and contents never enter the view.
+    const SENTINEL_CLAUDE_FILE = "sentinel-claude-login-do-not-publish";
+    const claudeDir = join(tmp, "claude-config");
+    mkdirSync(claudeDir, { recursive: true });
+    const claudeFile = join(claudeDir, ".credentials.json");
+    const claudeEnv = { ...noAuthEnv, CLAUDE_CONFIG_DIR: claudeDir };
+    writeFileSync(claudeFile, JSON.stringify({ claudeAiOauth: { accessToken: SENTINEL_CLAUDE_FILE, refreshToken: SENTINEL_CLAUDE_FILE } }));
+    const viaClaudeLogin = discoverLocalCapabilities({ env: claudeEnv, binaryAvailable });
+    assert.equal(viaClaudeLogin.clients.claude.available, true);
+    assert.deepEqual(viaClaudeLogin.clients.claude.providers, ["anthropic"]);
+    assert.ok(!JSON.stringify(viaClaudeLogin).includes(SENTINEL_CLAUDE_FILE), "Claude login contents leaked into capability view");
+    assert.equal(checkLaunchCapability("claude", "claude-opus-5-5", { env: claudeEnv, binaryAvailable }).ok, true);
+    for (const bad of ["", "{not json", "{}", JSON.stringify({ claudeAiOauth: { accessToken: " ", refreshToken: null } })]) {
+      writeFileSync(claudeFile, bad);
+      assert.equal(discoverLocalCapabilities({ env: claudeEnv, binaryAvailable }).clients.claude.auth, false, `unusable Claude login (${JSON.stringify(bad.slice(0, 20))}) must not count as auth`);
+    }
+
     // File-backed Codex/Cursor credentials must contain usable auth, not
     // merely exist: empty, whitespace-only, malformed, credential-less or
     // missing files leave the client unavailable in discovery and in the

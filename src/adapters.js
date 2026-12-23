@@ -478,6 +478,27 @@ function codexAuthFileHasUsableAuth(path, readFile) {
 }
 
 /**
+ * Whether the Claude CLI's own login file (`<CLAUDE_CONFIG_DIR or
+ * ~/.claude>/.credentials.json`, written by `claude login`) holds a
+ * usable Anthropic subscription login: a non-empty `claudeAiOauth`
+ * access or refresh token. Missing, empty or malformed files are not
+ * auth. Contents are never returned.
+ */
+function claudeLoginFileHasUsableAuth(path, readFile) {
+  const text = readCredentialText(path, readFile);
+  if (!usableCredentialString(text)) return false;
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  const oauth = isObject(parsed) ? parsed.claudeAiOauth : null;
+  if (!isObject(oauth)) return false;
+  return [oauth.accessToken, oauth.refreshToken].some(usableCredentialString);
+}
+
+/**
  * Whether a `CURSOR_API_KEY_FILE` contains a usable Cursor credential:
  * either one non-empty credential token (the plain key-file form,
  * optionally newline-terminated) or a JSON object carrying a non-empty
@@ -558,13 +579,18 @@ export function discoverLocalCapabilities({
   const home = env?.HOME || homedir();
   const codexHome = usableCredentialString(env?.CODEX_HOME) ? env.CODEX_HOME.trim() : join(home, ".codex");
   const cursorFile = usableCredentialString(env?.CURSOR_API_KEY_FILE) ? env.CURSOR_API_KEY_FILE : null;
+  const claudeConfigDir = usableCredentialString(env?.CLAUDE_CONFIG_DIR) ? env.CLAUDE_CONFIG_DIR.trim() : join(home, ".claude");
+  // Anthropic auth: an env key/token, or the CLI's own subscription login.
+  const anthropicAvailable = isNonEmptyString(env?.ANTHROPIC_API_KEY?.trim())
+    || isNonEmptyString(env?.CLAUDE_CODE_OAUTH_TOKEN?.trim())
+    || claudeLoginFileHasUsableAuth(join(claudeConfigDir, ".credentials.json"), readFile);
   const authOf = {
     claude: {
       // Usable Claude auth is Anthropic auth and/or Meta (Ember models
       // route to Meta); the provider list says which, per model.
-      auth: isNonEmptyString(env?.ANTHROPIC_API_KEY?.trim()) || isNonEmptyString(env?.CLAUDE_CODE_OAUTH_TOKEN?.trim()) || metaAvailable,
+      auth: anthropicAvailable || metaAvailable,
       providers: [
-        ...(isNonEmptyString(env?.ANTHROPIC_API_KEY?.trim()) || isNonEmptyString(env?.CLAUDE_CODE_OAUTH_TOKEN?.trim()) ? ["anthropic"] : []),
+        ...(anthropicAvailable ? ["anthropic"] : []),
         ...(metaAvailable ? ["meta"] : []),
       ],
     },
