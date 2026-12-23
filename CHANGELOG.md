@@ -1,3 +1,9 @@
+## v0.5.4
+
+Launch codex jobs outside git repos and cursor jobs on hosts where AppArmor blocks its sandbox
+
+- Launch codex outside git repos and cursor where its sandbox cannot start (#39)
+
 ## v0.5.3
 
 Claude launches on Meta models (muse-ember-*) route to Meta's API
