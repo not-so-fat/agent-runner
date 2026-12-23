@@ -968,29 +968,36 @@ test("runtime capabilities: incapable node cannot claim, capable node outside th
     const defaultSubmitted = await d.submit({ principal: OWNER, job: defaultModelJob("job-default-2") });
     assert.equal(defaultSubmitted.status, "queued");
     assert.equal((await d.claimNext({ nodeId: "node-vps-1" }))?.jobId, "job-default-2");
-
-    // Legacy claim path (no placement configured) fails closed when
-    // the node has never reported a capability view: a migrated node
-    // with a null view cannot claim runtime/model work until a
-    // heartbeat reports current capability.
-    const legacy = createJobDispatcher({
-      path: ":memory:",
-      now: makeClock().now,
-      idGenerator: (() => { let n = 0; return () => `legacy-id-${++n}`; })(),
-    });
-    try {
-      await legacy.enrollNode({ nodeId: "legacy-node", capabilities: ["read", "write"] });
-      const legacyJob = makeJob("job-legacy-claude", { clientId: "claude" });
-      delete legacyJob.model;
-      await legacy.submit({ principal: OWNER, job: legacyJob });
-      assert.equal((await legacy.listNodes()).find((n) => n.nodeId === "legacy-node").runtimeCapabilities, null);
-      assert.equal(await legacy.claimNext({ nodeId: "legacy-node" }), null);
-      await legacy.heartbeatNode({ nodeId: "legacy-node", runtimeCapabilities: anthropicView() });
-      assert.equal((await legacy.claimNext({ nodeId: "legacy-node" }))?.jobId, "job-legacy-claude");
-    } finally {
-      legacy.close();
-    }
   } finally {
     d.close();
+  }
+});
+
+test("runtime capabilities: legacy claim fails closed when the node has reported no capability view", async () => {
+  assert.equal(typeof discoverLocalCapabilities, "function", "node discovery shares the launch-setup resolver and feeds registration/heartbeat reports");
+  const anthropicView = discoverLocalCapabilities({
+    env: { HOME: "/home/fixture", ANTHROPIC_API_KEY: "sentinel-anthropic-key-do-not-publish" },
+    binaryAvailable: () => true, fileExists: () => false,
+  });
+  // Legacy claim path (no placement configured): a migrated node
+  // whose stored view is still null (never re-registered/heartbeated
+  // since the capability column landed) cannot claim runtime/model
+  // work until a heartbeat reports current capability.
+  const legacy = createJobDispatcher({
+    path: ":memory:",
+    now: makeClock().now,
+    idGenerator: (() => { let n = 0; return () => `legacy-id-${++n}`; })(),
+  });
+  try {
+    await legacy.enrollNode({ nodeId: "legacy-node", capabilities: ["read", "write"] });
+    const legacyJob = makeJob("job-legacy-claude", { clientId: "claude" });
+    delete legacyJob.model;
+    await legacy.submit({ principal: OWNER, job: legacyJob });
+    assert.equal((await legacy.listNodes()).find((n) => n.nodeId === "legacy-node").runtimeCapabilities, null);
+    assert.equal(await legacy.claimNext({ nodeId: "legacy-node" }), null);
+    await legacy.heartbeatNode({ nodeId: "legacy-node", runtimeCapabilities: anthropicView });
+    assert.equal((await legacy.claimNext({ nodeId: "legacy-node" }))?.jobId, "job-legacy-claude");
+  } finally {
+    legacy.close();
   }
 });
