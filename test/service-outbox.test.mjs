@@ -357,10 +357,18 @@ exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=htt
         assert.ok(!JSON.stringify(plan.env).includes(fixtureToken));
         assert.ok(!readFileSync(join(plan.cwd, ".git/config"), "utf8").includes(fixtureToken));
         writeFileSync(join(plan.cwd, "change"), "edited");
-        git(plan.cwd, "add", "change");
-        git(plan.cwd, "commit", "-m", "edit");
+        // A noninteractive session can edit and exit zero even when
+        // staging needs approval. Only commit with explicit CLI grants.
+        const index = plan.argv.indexOf("--allowedTools");
+        if (index !== -1) {
+          assert.equal(plan.argv[index + 1], "Bash(git add:*),Bash(git commit:*)");
+          git(plan.cwd, "add", "change");
+          git(plan.cwd, "commit", "-m", "edit");
+        }
         // Job-local remote settings must not redirect the credentialed push.
         git(plan.cwd, "remote", "set-url", "--push", "origin", "file:///missing");
+      } else {
+        assert.ok(!plan.argv.includes("--allowedTools"));
       }
       return ordinaryCli(plan);
     };
