@@ -251,13 +251,13 @@ test("snapshots argv, MCP and parsed events for claude, codex, cursor and muse",
     claude: [
       '{"type":"system","subtype":"init","session_id":"session-claude-1"}',
       '{"type":"assistant","message":{"content":[{"type":"text","text":"Working."},{"type":"tool_use","name":"Read","input":{"path":"a.md"}}]},"session_id":"session-claude-1"}',
-      '{"type":"result","subtype":"success","result":"Done.","session_id":"session-claude-1"}',
+      '{"type":"result","subtype":"success","result":"Done.","session_id":"session-claude-1","is_error":false,"total_cost_usd":0,"usage":{"input_tokens":11,"output_tokens":7,"cache_read_input_tokens":3}}',
     ],
     codex: [
       '{"type":"thread.started","thread_id":"thread-codex-1"}',
       '{"type":"item.completed","item":{"type":"agent_message","text":"Working."}}',
       '{"type":"item.completed","item":{"type":"command_execution","command":"git status","aggregated_output":"clean","exit_code":0}}',
-      '{"type":"turn.completed","usage":{}}',
+      '{"type":"turn.completed","usage":{"input_tokens":0,"output_tokens":9,"cached_input_tokens":0}}',
     ],
     cursor: [
       '{"type":"system","subtype":"init","session_id":"chat-cursor-1"}',
@@ -275,13 +275,13 @@ test("snapshots argv, MCP and parsed events for claude, codex, cursor and muse",
       { runtime: "claude", kind: "session", sessionId: "session-claude-1", subtype: "init" },
       { runtime: "claude", kind: "message", text: "Working.", sessionId: "session-claude-1" },
       { runtime: "claude", kind: "tool", text: '{"path":"a.md"}', sessionId: "session-claude-1", toolName: "Read" },
-      { runtime: "claude", kind: "result", text: "Done.", sessionId: "session-claude-1", subtype: "success" },
+      { runtime: "claude", kind: "result", text: "Done.", sessionId: "session-claude-1", subtype: "success", usage: { input_tokens: 11, output_tokens: 7, cache_read_input_tokens: 3 }, total_cost_usd: 0, is_error: false },
     ],
     codex: [
       { runtime: "codex", kind: "session", sessionId: "thread-codex-1" },
       { runtime: "codex", kind: "message", text: "Working." },
       { runtime: "codex", kind: "tool", text: "clean", toolName: "command_execution", exitCode: 0 },
-      { runtime: "codex", kind: "result" },
+      { runtime: "codex", kind: "result", usage: { input_tokens: 0, output_tokens: 9, cached_input_tokens: 0 } },
     ],
     cursor: [
       { runtime: "cursor", kind: "session", sessionId: "chat-cursor-1", subtype: "init" },
@@ -307,6 +307,43 @@ test("snapshots argv, MCP and parsed events for claude, codex, cursor and muse",
     ...parser.flush(),
   ];
   assert.deepEqual(chunked, expected.claude.slice(0, 3));
+
+  // Result accounting: normalized result events retain the native
+  // usage / total_cost_usd / is_error values — including 0 and false —
+  // under their native names, so Dealer's extractSpawnUsage can read
+  // them straight off the decoded event instead of the raw native line.
+  // (This mirrors that extractor's reads: usage token fields,
+  // total_cost_usd with a 0 default, is_error defaulting to false.)
+  const extractSpawnUsage = (events) => {
+    const result = events.find((e) => e.kind === "result");
+    if (!result) return null;
+    return {
+      inputTokens: result.usage?.input_tokens ?? 0,
+      outputTokens: result.usage?.output_tokens ?? 0,
+      totalCostUsd: result.total_cost_usd ?? 0,
+      isError: result.is_error ?? false,
+    };
+  };
+  const byRuntime = Object.fromEntries(
+    LAUNCH_RUNTIMES.map((runtime) => [runtime, lines[runtime].flatMap((l) => parseRuntimeLine(runtime, l))]),
+  );
+  assert.deepEqual(extractSpawnUsage(byRuntime.claude), { inputTokens: 11, outputTokens: 7, totalCostUsd: 0, isError: false });
+  assert.deepEqual(extractSpawnUsage(byRuntime.codex), { inputTokens: 0, outputTokens: 9, totalCostUsd: 0, isError: false });
+  // Zero/false are present, not merely defaulted by the extractor.
+  const claudeResult = byRuntime.claude.at(-1);
+  assert.ok("total_cost_usd" in claudeResult && claudeResult.total_cost_usd === 0, "zero cost preserved");
+  assert.ok("is_error" in claudeResult && claudeResult.is_error === false, "false is_error preserved");
+  // Codex turn.completed carries usage only: absent native fields stay
+  // absent on the normalized event rather than being invented as 0/false.
+  const codexResult = byRuntime.codex.at(-1);
+  assert.ok(!("total_cost_usd" in codexResult) && !("is_error" in codexResult), "absent cost/error stay absent");
+  // Non-zero/true values pass through the same fields.
+  const [priced] = parseRuntimeLine("claude", '{"type":"result","result":"Done.","is_error":true,"total_cost_usd":0.5,"usage":{"input_tokens":1,"output_tokens":2}}');
+  assert.deepEqual(extractSpawnUsage([priced]), { inputTokens: 1, outputTokens: 2, totalCostUsd: 0.5, isError: true });
+  // Non-native shapes are dropped by the type guards, not coerced into
+  // accounting numbers.
+  const [bogus] = parseRuntimeLine("claude", '{"type":"result","result":"Done.","is_error":"false","total_cost_usd":"0","usage":"11"}');
+  assert.deepEqual(bogus, { runtime: "claude", kind: "result", text: "Done." });
 });
 
 test("codex launches outside a git repo and cursor drops its sandbox where the host blocks it", () => {
