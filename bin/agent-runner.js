@@ -533,7 +533,7 @@ async function runNodeCommand(rest, flags) {
       let pressureTimer = null;
       if (isDarwin) {
         await budget.refreshPressure();
-        pressureTimer = setInterval(() => { void budget.refreshPressure(); }, budget.config.watchdogIntervalMs);
+        pressureTimer = setInterval(() => { void budget.refreshPressure(); }, budget.config.pressureIntervalMs);
         pressureTimer.unref?.();
       }
       worker.start();

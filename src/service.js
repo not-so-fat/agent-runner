@@ -984,7 +984,7 @@ export async function runNodeService({
       budget = createDarwinBudget({ pressureSampler: createMemoryPressureSampler() });
       launcher = launcher ?? createDarwinLauncher({ budget });
       await budget.refreshPressure();
-      pressureTimer = setInterval(() => { void budget.refreshPressure(); }, budget.config.watchdogIntervalMs);
+      pressureTimer = setInterval(() => { void budget.refreshPressure(); }, budget.config.pressureIntervalMs);
       pressureTimer.unref?.();
     } else {
       const { createLinuxBudget, createLinuxUnitLauncher, createSpawnRunner } = await import("./linux-budget.js");

@@ -1192,13 +1192,11 @@ test("failed adapter keeps a capped, redacted stdout/stderr tail in the job fail
     await linuxHandle.stop();
 
     // Darwin contained launcher over the real spawn child (fake
-    // watchdog/keep-awake so no caffeinate/timers are needed).
+    // keep-awake so no caffeinate/timers are needed).
     const darwinBudget = createDarwinBudget({ totalUnits: 4, pressureSampler: () => ({ freePercent: 60 }) });
     const darwinLauncher = createDarwinLauncher({
       budget: darwinBudget,
-      watchdog: { track() {}, untrack() {}, start() {}, stop() {}, sampleOnce: async () => null },
       keepAwake: { acquire: () => ({ release() {} }) },
-      autoStartWatchdog: false,
     });
     const darwinHandle = await darwinLauncher.launch({
       jobId: "job-fail-signal-darwin", weight: "light", wait: true,
@@ -1231,9 +1229,7 @@ test("failed adapter keeps a capped, redacted stdout/stderr tail in the job fail
     const signalBudget = createDarwinBudget({ totalUnits: 4, pressureSampler: () => ({ freePercent: 60 }) });
     const signalLauncher = createDarwinLauncher({
       budget: signalBudget,
-      watchdog: { track() {}, untrack() {}, start() {}, stop() {}, sampleOnce: async () => null },
       keepAwake: { acquire: () => ({ release() {} }) },
-      autoStartWatchdog: false,
     });
     const signalWorker = createLocalWorker({
       pullNode: pull,

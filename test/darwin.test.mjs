@@ -1,65 +1,23 @@
-// Focused Darwin worker-budget checks for @not-so-fat/agent-runner/darwin.
-//
-// Deterministic cases, doubles and virtual time only, no live
-// service calls: (1) the launcher tracks no per-job soft cap by
-// default (no job is ever killed for memory); an explicitly tracked
-// tree in the opt-in watchdog still counts children and the 2s
-// watchdog kills only that tree — a kill that cannot be delivered is
-// retried, a delivered SIGTERM a tree ignores escalates to SIGKILL,
-// and tracking ends only once exit/disappearance is observed; (2)
-// there is no local budget: memory pressure and unit counts never
-// refuse or pause a claim (pressure is reported only), including
-// through the production `memory_pressure` sampler; (3) the shared
-// fake caffeinate handle exists only while leases are live and is
-// released after completion, crash, and cancel, respawns when the
-// caffeinate process exits unexpectedly while a lease is live (but
-// not on its deliberate last-lease termination), and stop() escalates
-// SIGTERM→SIGKILL within bounded grace waits, failing retained
-// (never fake-success) when the tree survives both.
-
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import * as api from "../src/index.js";
-import * as darwinModule from "../src/darwin.js";
-
-const MiB = 1024 ** 2;
-const GiB = 1024 ** 3;
 const NOW = 1_700_000_000_000;
 const now = () => NOW;
 
 const {
   createDarwinBudget,
   createDarwinLauncher,
-  createDarwinWatchdog,
-  aggregateProcessTree,
-  parsePsOutput,
   parseMemoryPressureOutput,
   createMemoryPressureSampler,
   createKeepAwakeLeaseManager,
   createNode,
-  validateCapacity,
   validateNodeHeartbeat,
 } = api;
 
 async function flush() {
   for (let i = 0; i < 3; i += 1) await new Promise((resolvePromise) => setImmediate(resolvePromise));
-}
-
-function fakeScheduler() {
-  const timers = [];
-  return {
-    timers,
-    setIntervalFn(fn, ms) {
-      const timer = { fn, ms, cleared: false, unref() {} };
-      timers.push(timer);
-      return timer;
-    },
-    clearIntervalFn(timer) {
-      if (timer) timer.cleared = true;
-    },
-  };
 }
 
 function fakeChildren(startPid = 100) {
@@ -150,264 +108,6 @@ function fakeCaffeinate() {
   return { spawnCaffeinate, spawned };
 }
 
-test("no per-job memory cap by default; the opt-in watchdog kills only an explicitly tracked over-cap tree", async () => {
-  assert.equal(api.createDarwinBudget, darwinModule.createDarwinBudget);
-  assert.equal(api.createDarwinLauncher, darwinModule.createDarwinLauncher);
-  assert.equal(api.DARWIN_DEFAULT_TOTAL_UNITS, 1_000_000, "no local unit budget: the dispatcher's no-limit weight");
-  assert.equal(api.DEFAULT_WATCHDOG_INTERVAL_MS, 2_000);
-
-  // Pure sampling surface: ps output (KiB) and tree aggregation edges.
-  const parsed = parsePsOutput("  100     1 600000\n 101   100 500000\n");
-  assert.deepEqual(parsed.map((p) => [p.pid, p.ppid, p.rssBytes]), [
-    [100, 1, 600_000 * 1024],
-    [101, 100, 500_000 * 1024],
-  ]);
-  assert.equal(aggregateProcessTree(parsed, 999).found, false);
-  assert.equal(aggregateProcessTree(parsed, 999).childCount, 0);
-  assert.equal(aggregateProcessTree(parsed, 999).totalRssBytes, 0);
-
-  let samples = [];
-  const scheduler = fakeScheduler();
-  const children = fakeChildren(100);
-  const { killTree, kills } = fakeKillTree(children);
-  const overBudgetEvents = [];
-  const budget = createDarwinBudget({ totalUnits: 4 });
-  const watchdog = createDarwinWatchdog({
-    intervalMs: 2_000,
-    sampleProcesses: async () => samples,
-    killTree,
-    setIntervalFn: scheduler.setIntervalFn,
-    clearIntervalFn: scheduler.clearIntervalFn,
-    now,
-    budget,
-    onOverBudget: (info) => overBudgetEvents.push(info),
-  });
-  const { spawnCaffeinate } = fakeCaffeinate();
-  const launcher = createDarwinLauncher({
-    budget,
-    spawnChild: children.spawnChild,
-    killTree,
-    watchdog,
-    keepAwake: createKeepAwakeLeaseManager({ spawnCaffeinate }),
-  });
-
-  const heavyJobRoot = 100;
-  const lightJobRoot = 200;
-  const jobA = await launcher.launch({ jobId: "job-a", weight: "light", command: ["worker", "a"] });
-  const jobB = await launcher.launch({ jobId: "job-b", weight: "standard", command: ["worker", "b"] });
-  assert.equal(jobA.pid, heavyJobRoot);
-  assert.equal(jobB.pid, lightJobRoot);
-  assert.equal(jobA.softCapBytes, null, "no per-job soft cap by default");
-  assert.equal(jobB.softCapBytes, null);
-  assert.equal(jobA.reservation.enforcement, "soft", "no per-process RSS hard limit is claimed");
-  assert.equal(watchdog.has("job-a"), false, "the launcher tracks no job: nothing is killed for memory by default");
-  assert.equal(watchdog.has("job-b"), false);
-  // Opt-in: a caller may still track a tree against an explicit cap.
-  watchdog.track({ jobId: "job-a", rootPid: jobA.pid, softCapBytes: GiB });
-  watchdog.track({ jobId: "job-b", rootPid: jobB.pid, softCapBytes: 2 * GiB });
-  assert.equal(scheduler.timers.length, 1, "watchdog started once");
-  assert.equal(scheduler.timers[0].ms, 2_000, "watchdog samples every 2s");
-
-  const tick = scheduler.timers[0].fn;
-  const tree = (aRootMiB, aChildMiB, aGrandMiB) => [
-    { pid: 100, ppid: 1, rssBytes: aRootMiB * MiB },
-    { pid: 101, ppid: 100, rssBytes: aChildMiB * MiB },
-    { pid: 102, ppid: 101, rssBytes: aGrandMiB * MiB },
-    // Duplicate pid: counted once, never double-counted toward the cap.
-    { pid: 101, ppid: 100, rssBytes: 900 * MiB },
-    { pid: 200, ppid: 1, rssBytes: 500 * MiB },
-    { pid: 201, ppid: 200, rssBytes: 100 * MiB },
-    // Unrelated host process far over any cap: never attributed to a job.
-    { pid: 999, ppid: 1, rssBytes: 64 * GiB },
-  ];
-
-  // Exactly at the soft cap: strictly-over enforcement leaves it running.
-  samples = tree(600, 390, 34); // 1024 MiB == 1 GiB light cap
-  tick();
-  await flush();
-  assert.deepEqual(kills, [], "a tree exactly at its soft cap is not killed");
-  assert.equal(children.byPid.get(100).closed, false);
-
-  // Children push job-a over its cap although every single process is
-  // under it (max 600 MiB individual RSS): the aggregate tree is killed.
-  samples = tree(600, 500, 10); // 1110 MiB over the 1 GiB cap, 2 descendants
-  tick();
-  await flush();
-  assert.deepEqual(kills, [{ pid: 100, signal: "SIGTERM" }], "only the over-budget job is killed");
-  assert.deepEqual(overBudgetEvents.map((e) => e.jobId), ["job-a"]);
-  assert.equal(overBudgetEvents[0].childCount, 2);
-  assert.equal(overBudgetEvents[0].processCount, 3);
-  assert.equal(overBudgetEvents[0].totalRssBytes, 1110 * MiB);
-  assert.equal(launcher.isOverBudget("job-a"), true);
-  assert.equal(launcher.isOverBudget("job-b"), false);
-  assert.equal(children.byPid.get(100).closed, true, "killed tree's child settles");
-  assert.equal(children.byPid.get(200).closed, false, "sibling job untouched");
-
-  const record = watchdog.lastSample;
-  const sampleA = record.samples.find((s) => s.jobId === "job-a");
-  assert.equal(sampleA.childCount, 2, "sample counts children (grandchild included)");
-  assert.equal(sampleA.processCount, 3);
-  assert.equal(sampleA.totalRssBytes, 1110 * MiB);
-  assert.equal(sampleA.killed, true);
-  const sampleB = record.samples.find((s) => s.jobId === "job-b");
-  assert.equal(sampleB.childCount, 1);
-  assert.equal(sampleB.totalRssBytes, 600 * MiB);
-  assert.equal(sampleB.overBudget, false);
-  assert.equal(sampleB.killed, false);
-  assert.equal(record.killedJobIds.length, 1);
-  assert.equal(record.killedJobIds[0], "job-a");
-  assert.equal(watchdog.has("job-a"), false, "killed job untracked once its exit settles the child");
-  assert.equal(watchdog.has("job-b"), true);
-
-  // The killed job's reservation is freed only by stop(); the sibling's is live.
-  assert.equal(budget.has("job-a"), true);
-  assert.equal(await jobA.stop(), true);
-  assert.equal(budget.has("job-a"), false);
-  assert.equal(budget.has("job-b"), true);
-  assert.equal(budget.freeForOverBudget("job-b").reason, "over_budget");
-  assert.equal(budget.has("job-b"), false);
-
-  children.byPid.get(200).close(0);
-  await jobB.done;
-  await jobB.stop();
-  watchdog.stop();
-  assert.equal(scheduler.timers[0].cleared, true);
-
-  // A delivered SIGTERM that the tree ignores (kill accepted, process
-  // stays): the job stays tracked, the next tick escalates to SIGKILL,
-  // and tracking ends only when disappearance is observed.
-  {
-    let samplesB = [];
-    const schedulerB = fakeScheduler();
-    const childrenB = fakeChildren(100);
-    const killsB = [];
-    const killTreeB = (pid, signal) => { killsB.push({ pid, signal }); return true; };
-    const eventsB = [];
-    const budgetB = createDarwinBudget({ totalUnits: 4 });
-    const watchdogB = createDarwinWatchdog({
-      intervalMs: 2_000,
-      sampleProcesses: async () => samplesB,
-      killTree: killTreeB,
-      setIntervalFn: schedulerB.setIntervalFn,
-      clearIntervalFn: schedulerB.clearIntervalFn,
-      now,
-      budget: budgetB,
-      onOverBudget: (info) => eventsB.push(info),
-    });
-    const { spawnCaffeinate: spawnCaffeinateB } = fakeCaffeinate();
-    const launcherB = createDarwinLauncher({
-      budget: budgetB,
-      spawnChild: childrenB.spawnChild,
-      killTree: killTreeB,
-      watchdog: watchdogB,
-      keepAwake: createKeepAwakeLeaseManager({ spawnCaffeinate: spawnCaffeinateB }),
-    });
-    const stubborn = await launcherB.launch({ jobId: "job-stubborn", weight: "light", command: ["worker", "stubborn"] });
-    watchdogB.track({ jobId: "job-stubborn", rootPid: stubborn.pid, softCapBytes: GiB });
-    samplesB = [
-      { pid: 100, ppid: 1, rssBytes: 600 * MiB },
-      { pid: 101, ppid: 100, rssBytes: 500 * MiB },
-    ];
-    const tickB = schedulerB.timers[0].fn;
-    tickB();
-    await flush();
-    assert.deepEqual(killsB, [{ pid: 100, signal: "SIGTERM" }]);
-    assert.equal(watchdogB.lastSample.samples[0].killed, true);
-    assert.equal(watchdogB.lastSample.samples[0].terminating, true);
-    assert.equal(watchdogB.has("job-stubborn"), true, "delivered SIGTERM does not untrack a tree not yet observed gone");
-    assert.equal(childrenB.byPid.get(100).closed, false, "SIGTERM was ignored");
-    assert.deepEqual(eventsB.map((e) => e.jobId), ["job-stubborn"]);
-    assert.equal(launcherB.isOverBudget("job-stubborn"), true);
-
-    tickB();
-    await flush();
-    assert.deepEqual(killsB.at(-1), { pid: 100, signal: "SIGKILL" }, "still-present tree escalates to SIGKILL");
-    assert.equal(watchdogB.has("job-stubborn"), true, "still tracked while present after SIGKILL");
-    assert.equal(eventsB.length, 1, "over-budget notified once, not per escalation tick");
-
-    samplesB = [];
-    tickB();
-    await flush();
-    assert.equal(watchdogB.lastSample.samples[0].found, false);
-    assert.equal(watchdogB.has("job-stubborn"), false, "untracked once disappearance is observed");
-
-    childrenB.byPid.get(100).close(0);
-    await stubborn.done;
-    assert.equal(await stubborn.stop(), true);
-    watchdogB.stop();
-  }
-
-  // A kill that cannot be delivered at all stays tracked and is
-  // retried on the next tick (the earlier failed-kill regression).
-  {
-    let samplesC = [];
-    const schedulerC = fakeScheduler();
-    const childrenC = fakeChildren(100);
-    const killAttemptsC = [];
-    let deliverC = false;
-    const killTreeC = (pid, signal) => {
-      killAttemptsC.push({ pid, signal });
-      if (!deliverC) return false;
-      childrenC.byPid.get(pid)?.close(143);
-      return true;
-    };
-    const eventsC = [];
-    const budgetC = createDarwinBudget({ totalUnits: 4 });
-    const watchdogC = createDarwinWatchdog({
-      intervalMs: 2_000,
-      sampleProcesses: async () => samplesC,
-      killTree: killTreeC,
-      setIntervalFn: schedulerC.setIntervalFn,
-      clearIntervalFn: schedulerC.clearIntervalFn,
-      now,
-      budget: budgetC,
-      onOverBudget: (info) => eventsC.push(info),
-    });
-    const { spawnCaffeinate: spawnCaffeinateC } = fakeCaffeinate();
-    const launcherC = createDarwinLauncher({
-      budget: budgetC,
-      spawnChild: childrenC.spawnChild,
-      killTree: killTreeC,
-      watchdog: watchdogC,
-      keepAwake: createKeepAwakeLeaseManager({ spawnCaffeinate: spawnCaffeinateC }),
-    });
-    const jobC = await launcherC.launch({ jobId: "job-c", weight: "light", command: ["worker", "c"] });
-    watchdogC.track({ jobId: "job-c", rootPid: jobC.pid, softCapBytes: GiB });
-    samplesC = [
-      { pid: 100, ppid: 1, rssBytes: 600 * MiB },
-      { pid: 101, ppid: 100, rssBytes: 500 * MiB },
-    ];
-    const tickC = schedulerC.timers[0].fn;
-    tickC();
-    await flush();
-    assert.deepEqual(killAttemptsC, [{ pid: 100, signal: "SIGTERM" }]);
-    assert.equal(watchdogC.lastSample.samples[0].killed, false, "undelivered kill is not a successful kill");
-    assert.match(watchdogC.lastSample.samples[0].killError, /could not signal/);
-    assert.deepEqual(watchdogC.lastSample.killedJobIds, []);
-    assert.equal(watchdogC.has("job-c"), true, "failed kill keeps the job tracked for retry");
-    assert.deepEqual(eventsC, [], "no over-budget kill is reported for a failed signal");
-    assert.equal(launcherC.isOverBudget("job-c"), false);
-    assert.equal(childrenC.byPid.get(100).closed, false, "the tree is still running");
-    assert.equal(budgetC.has("job-c"), true);
-
-    deliverC = true;
-    tickC();
-    await flush();
-    assert.equal(killAttemptsC.length, 2, "later sample retries the kill");
-    assert.deepEqual(killAttemptsC[1], { pid: 100, signal: "SIGTERM" });
-    assert.equal(watchdogC.lastSample.samples[0].killed, true);
-    assert.deepEqual(watchdogC.lastSample.killedJobIds, ["job-c"]);
-    assert.equal(watchdogC.has("job-c"), false, "delivered kill untracks once exit settles");
-    assert.deepEqual(eventsC.map((e) => e.jobId), ["job-c"]);
-    assert.equal(launcherC.isOverBudget("job-c"), true);
-    assert.equal(childrenC.byPid.get(100).closed, true);
-
-    assert.equal(await jobC.stop(), true);
-    assert.equal(budgetC.has("job-c"), false);
-    watchdogC.stop();
-  }
-});
-
 test("no local budget: memory pressure and unit counts never refuse or pause a claim", async () => {
   // Pressure parsing: percentages map through the warn/critical thresholds (reported only).
   assert.deepEqual(parseMemoryPressureOutput("System-wide memory free percentage: 42%"), { level: "normal", freePercent: 42 });
@@ -426,43 +126,30 @@ test("no local budget: memory pressure and unit counts never refuse or pause a c
     spawnChild: children.spawnChild,
     killTree,
     keepAwake: createKeepAwakeLeaseManager({ spawnCaffeinate }),
-    autoStartWatchdog: false,
   });
 
   // No unit budget: far more heavy jobs than the old 8-unit total all fit.
-  for (let i = 0; i < 20; i += 1) budget.reserve({ jobId: `heavy-${i}`, weight: "heavy" });
-  assert.equal(budget.residual().reservedUnits, 80);
-  assert.equal(budget.check("heavy").ok, true);
+  for (let i = 0; i < 20; i += 1) budget.reserve({ jobId: `heavy-${i}` });
+  assert.equal(budget.runningJobIds().length, 20);
   for (let i = 0; i < 20; i += 1) budget.release(`heavy-${i}`);
 
   for (const [percent, level] of [[20, "warn"], [5, "critical"]]) {
     freePercent = percent;
-    const fit = budget.check("heavy");
-    assert.equal(fit.ok, true, `${level}: pressure never refuses`);
-    assert.equal(fit.pressure, level, "pressure is still reported");
-    assert.equal(fit.claimsPaused, false);
-    assert.equal(budget.claimsPaused(), false);
-    const snapshot = budget.capacitySnapshot();
-    assert.ok(snapshot.availableWeight > 0, `${level}: capacity stays advertised`);
-    assert.deepEqual(snapshot.fits, { light: true, standard: true, heavy: true });
-    assert.equal(snapshot.pressure, level);
-    assert.deepEqual(validateCapacity(snapshot), { ok: true, errors: [] });
+    assert.equal(budget.pressure(), level);
 
     // A launch under pressure starts the job.
-    const job = await launcher.launch({ jobId: `job-${level}`, weight: "heavy", command: ["worker", level] });
-    assert.equal(job.softCapBytes, null);
+    const job = await launcher.launch({ jobId: `job-${level}`, command: ["worker", level] });
+    assert.equal("softCapBytes" in job, false);
     children.byPid.get(job.pid).close(0);
     await job.done;
     assert.equal(await job.stop(), true);
   }
   assert.equal(spawned.length, 2, "each launch under pressure took a keep-awake lease");
 
-  // The heartbeat under pressure advertises capacity, not a pause.
   freePercent = 5;
   const node = createNode({ id: "node-mac-1", now, budget });
   const heartbeat = node.heartbeat();
-  assert.ok(heartbeat.payload.capacity.availableWeight > 0);
-  assert.equal(heartbeat.payload.capacity.claimsPaused, false);
+  assert.equal("capacity" in heartbeat.payload, false);
   assert.deepEqual(validateNodeHeartbeat(heartbeat.payload), { ok: true, errors: [] });
 
   // The production async sampler still reads `memory_pressure` and
@@ -480,18 +167,13 @@ test("no local budget: memory pressure and unit counts never refuse or pause a c
     await prodBudget.refreshPressure();
     assert.deepEqual(prodRunnerCalls.at(-1), ["memory_pressure"]);
     assert.equal(prodBudget.pressure(), "critical");
-    assert.equal(prodBudget.claimsPaused(), false);
-    assert.equal(prodBudget.check("light").ok, true);
     prodSamplerFails = true;
     await prodBudget.refreshPressure();
     assert.equal(prodBudget.pressure(), "warn");
-    assert.equal(prodBudget.check("light").ok, true);
-    assert.ok(prodBudget.capacitySnapshot().availableWeight > 0);
   }
 
   // Production wiring: the Darwin branch attaches this sampler, keeps
-  // the cached sample fresh while idle, and awaits the first sample and
-  // publishes the heartbeat before any claim.
+  // the cached sample fresh while idle.
   const binSource = readFileSync(new URL("../bin/agent-runner.js", import.meta.url), "utf8");
   assert.match(
     binSource,
@@ -501,14 +183,8 @@ test("no local budget: memory pressure and unit counts never refuse or pause a c
   assert.match(
     binSource,
     /setInterval\(\(\) => \{ void budget\.refreshPressure\(\); \}/,
-    "idle hosts refresh cached pressure so heartbeats advertise the pause",
+    "idle hosts refresh cached pressure",
   );
-  const refreshAt = binSource.indexOf("await budget.refreshPressure()");
-  const publishAt = binSource.indexOf("await worker.heartbeatNow()");
-  const gateAt = binSource.indexOf("budget.claimsPaused()");
-  const claimAt = binSource.indexOf("worker.runNext()");
-  assert.ok(refreshAt >= 0 && publishAt > refreshAt, "initial pressure sample is awaited before publishing");
-  assert.ok(gateAt > publishAt && claimAt > gateAt, "published heartbeat and local pressure gate precede any claim");
 });
 
 test("fake caffeinate handle exists only while leases are live; bounded stop escalates and retains on failure", async () => {
@@ -523,13 +199,12 @@ test("fake caffeinate handle exists only while leases are live; bounded stop esc
     spawnChild: children.spawnChild,
     killTree,
     keepAwake,
-    autoStartWatchdog: false,
   });
   assert.equal(keepAwake.handle, null, "no handle before any lease");
   assert.equal(keepAwake.hasHandle(), false);
 
   // Completion: done settling releases the lease even before stop().
-  const done = await launcher.launch({ jobId: "job-done", weight: "light", command: ["worker", "done"] });
+  const done = await launcher.launch({ jobId: "job-done", command: ["worker", "done"] });
   assert.equal(spawned.length, 1);
   assert.deepEqual(spawned[0].command, ["caffeinate", "-dimsu"]);
   assert.equal(keepAwake.hasHandle(), true);
@@ -546,7 +221,7 @@ test("fake caffeinate handle exists only while leases are live; bounded stop esc
   assert.equal(await done.stop(), false, "stop is idempotent once freed");
 
   // Crash: a rejecting child also releases the handle before stop().
-  const crashed = await launcher.launch({ jobId: "job-crash", weight: "light", command: ["worker", "crash"] });
+  const crashed = await launcher.launch({ jobId: "job-crash", command: ["worker", "crash"] });
   assert.equal(spawned.length, 2, "a fresh lease spawns a fresh handle");
   assert.equal(keepAwake.hasHandle(), true);
   children.byPid.get(crashed.pid).crash(new Error("child exploded"));
@@ -560,7 +235,7 @@ test("fake caffeinate handle exists only while leases are live; bounded stop esc
   // Cancel: aborting the launch signal terminates the tree and the lease.
   const controller = new AbortController();
   const canceled = await launcher.launch({
-    jobId: "job-cancel", weight: "light", command: ["worker", "cancel"], signal: controller.signal,
+    jobId: "job-cancel", command: ["worker", "cancel"], signal: controller.signal,
   });
   assert.equal(keepAwake.hasHandle(), true);
   controller.abort();
@@ -573,8 +248,8 @@ test("fake caffeinate handle exists only while leases are live; bounded stop esc
 
   // Overlap: two live jobs share one handle; it survives the first
   // completion and is released only with the last lease.
-  const first = await launcher.launch({ jobId: "job-one", weight: "light", command: ["worker", "one"] });
-  const second = await launcher.launch({ jobId: "job-two", weight: "light", command: ["worker", "two"] });
+  const first = await launcher.launch({ jobId: "job-one", command: ["worker", "one"] });
+  const second = await launcher.launch({ jobId: "job-two", command: ["worker", "two"] });
   assert.equal(spawned.length, 4, "overlapping leases share a single caffeinate handle");
   assert.equal(keepAwake.leaseCount, 2);
   children.byPid.get(first.pid).close(0);
@@ -592,7 +267,6 @@ test("fake caffeinate handle exists only while leases are live; bounded stop esc
 
   // Memory pressure never refuses a claim (reported only).
   freePercent = 10;
-  assert.equal(budget.check("light").ok, true);
   assert.equal(keepAwake.handle, null);
   assert.equal(spawned.length, 4);
   freePercent = 60;
@@ -601,7 +275,7 @@ test("fake caffeinate handle exists only while leases are live; bounded stop esc
   // respawned (the job keeps its keep-awake cover); the deliberate
   // termination on last-lease release does not respawn.
   {
-    const awake = await launcher.launch({ jobId: "job-awake", weight: "light", command: ["worker", "awake"] });
+    const awake = await launcher.launch({ jobId: "job-awake", command: ["worker", "awake"] });
     assert.equal(spawned.length, 5);
     assert.equal(keepAwake.hasHandle(), true);
     assert.equal(keepAwake.handle.pid, spawned[4].pid);
@@ -647,14 +321,13 @@ test("fake caffeinate handle exists only while leases are live; bounded stop esc
       spawnChild: stopChildren.spawnChild,
       killTree: stopKillTree,
       keepAwake: stopKeepAwake,
-      autoStartWatchdog: false,
       terminateGraceMs: 1_000,
       setTimeoutFn: stopTimers.setTimeoutFn,
       clearTimeoutFn: stopTimers.clearTimeoutFn,
     });
 
     // SIGTERM ignored: grace expiry escalates to SIGKILL, stop succeeds.
-    const stubborn = await stopLauncher.launch({ jobId: "job-stubborn", weight: "light", command: ["worker", "stubborn"] });
+    const stubborn = await stopLauncher.launch({ jobId: "job-stubborn", command: ["worker", "stubborn"] });
     assert.equal(stopKeepAwake.hasHandle(), true);
     const stopping = stubborn.stop();
     await flush();
@@ -674,9 +347,9 @@ test("fake caffeinate handle exists only while leases are live; bounded stop esc
     assert.deepEqual(spawnedS.at(-1).signals, ["SIGTERM"]);
 
     // Even SIGKILL ignored: stop fails (bounded, never hangs) and
-    // retains handle, reservation and lease (no watchdog tracking by default).
+    // retains handle, reservation and lease.
     stopMode = "ignore-all";
-    const immortal = await stopLauncher.launch({ jobId: "job-immortal", weight: "light", command: ["worker", "immortal"] });
+    const immortal = await stopLauncher.launch({ jobId: "job-immortal", command: ["worker", "immortal"] });
     let settled = false;
     const stoppingImmortal = immortal.stop().then(
       (value) => { settled = true; return value; },
@@ -697,7 +370,6 @@ test("fake caffeinate handle exists only while leases are live; bounded stop esc
     assert.equal(immortal.lease.released, false, "keep-awake lease retained while tree alive");
     assert.equal(stopKeepAwake.hasHandle(), true, "caffeinate handle retained while tree alive");
     assert.equal(stopLauncher.hasHandle("job-immortal"), true, "handle retained for reconciliation");
-    assert.equal(stopLauncher.watchdog.has("job-immortal"), false, "no per-job memory tracking by default");
 
     // Reconcile: the tree is finally observed down; a retried stop
     // releases containment and stays idempotent afterwards.
@@ -708,7 +380,6 @@ test("fake caffeinate handle exists only while leases are live; bounded stop esc
     assert.equal(immortal.lease.released, true);
     assert.equal(stopKeepAwake.handle, null);
     assert.equal(stopLauncher.hasHandle("job-immortal"), false);
-    assert.equal(stopLauncher.watchdog.has("job-immortal"), false);
     assert.equal(await immortal.stop(), false, "stop stays idempotent after successful retry");
   }
 });
