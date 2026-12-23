@@ -66,9 +66,6 @@ test("probes dedupe per account and two machines share one allowance; a cap on e
   assert.equal(calls, 1);
   for (const view of [first, second, third]) {
     assert.equal(view.status, "active");
-    assert.equal(view.capWeight, 10);
-    assert.equal(view.usedWeight, 2);
-    assert.equal(view.remainingWeight, 8);
     assert.equal(view.fresh, true);
   }
   await registry.refresh(CLIENT, ACCOUNT);
@@ -90,10 +87,8 @@ test("probes dedupe per account and two machines share one allowance; a cap on e
   });
   const shared = registry.observation(CLIENT, ACCOUNT);
   assert.equal(shared.status, "active");
-  assert.equal(shared.remainingWeight, 8);
   assert.deepEqual(shared.nodeIds, ["node-vps-1", "node-vps-2"]);
-  assert.equal(registry.canGrant(CLIENT, ACCOUNT, 8), true);
-  assert.equal(registry.canGrant(CLIENT, ACCOUNT, 9), false);
+  assert.equal(registry.canGrant(CLIENT, ACCOUNT), true);
   const diag = registry.diagnostics();
   assert.equal(diag.accounts.filter((a) => a.accountId === ACCOUNT).length, 1);
   assertNoSecrets(diag, "diagnostics");
@@ -108,10 +103,8 @@ test("probes dedupe per account and two machines share one allowance; a cap on e
   });
   const capped = registry.observation(CLIENT, ACCOUNT);
   assert.equal(capped.status, "capped");
-  assert.equal(capped.remainingWeight, 0);
-  assert.equal(capped.usedWeight, 10);
   assert.deepEqual(capped.nodeIds, ["node-vps-1", "node-vps-2"]);
-  assert.equal(registry.canGrant(CLIENT, ACCOUNT, 1), false);
+  assert.equal(registry.canGrant(CLIENT, ACCOUNT), false);
 
   // The cap is sticky across machines: the other node's later active
   // reading (rosier usage, before the reset) does not clear node-vps-2's
@@ -123,41 +116,18 @@ test("probes dedupe per account and two machines share one allowance; a cap on e
   });
   const stillCapped = registry.observation(CLIENT, ACCOUNT);
   assert.equal(stillCapped.status, "capped");
-  assert.equal(stillCapped.remainingWeight, 0);
-  assert.equal(registry.canGrant(CLIENT, ACCOUNT, 1), false);
-  assert.deepEqual(registry.accountProvider(CLIENT, ACCOUNT), { status: "capped", capWeight: 0, usedWeight: 10, probedAt: NOW + 3_000 });
+  assert.equal(registry.canGrant(CLIENT, ACCOUNT), false);
+  assert.deepEqual(registry.accountProvider(CLIENT, ACCOUNT), { status: "capped" });
 
-  // At/after the reset a fresh active reading supersedes the cap, and
-  // placement consumes the observed remainder: cap 10 with 9 already
-  // consumed leaves 1, so weight 2 is capped and weight 1 fits — the
-  // full cap must not be re-spent by placement.
+  // A fresh active reading after reset allows work regardless of counters.
   t = NOW + 120_000;
   registry.observeNode("node-vps-1", {
     clientId: CLIENT, accountId: ACCOUNT, status: "active",
     capWeight: 10, usedWeight: 9,
   });
-  assert.equal(registry.canGrant(CLIENT, ACCOUNT, 2), false);
-  assert.equal(registry.canGrant(CLIENT, ACCOUNT, 1), true);
-  assert.deepEqual(registry.accountProvider(CLIENT, ACCOUNT), { status: "active", capWeight: 10, usedWeight: 9, probedAt: NOW + 120_000 });
+  assert.equal(registry.canGrant(CLIENT, ACCOUNT), true);
+  assert.deepEqual(registry.accountProvider(CLIENT, ACCOUNT), { status: "active" });
   const providerFor = (c, a) => registry.accountProvider(c, a);
-  const overObserved = evaluatePlacement(
-    { clientId: CLIENT, accountId: ACCOUNT, weight: 2, nodes: [] },
-    { accountProvider: providerFor },
-  );
-  assert.equal(overObserved.account.remainingWeight, 1);
-  assert.equal(overObserved.status, "capped");
-  assert.equal(overObserved.availableWeight, 0);
-  const withinObserved = evaluatePlacement(
-    { clientId: CLIENT, accountId: ACCOUNT, weight: 1, nodes: [] },
-    { accountProvider: providerFor },
-  );
-  assert.equal(withinObserved.account.remainingWeight, 1);
-  assert.notEqual(withinObserved.status, "capped");
-
-  // The final observed unit can be spent exactly once through the
-  // stateful placement ledger: after reserving it, a second weight-1
-  // reservation is capped (observed 9 + 1 granted after the reading),
-  // even though local ledger usage alone is only 1.
   t += 1_000;
   const placement = new Placement({ now: () => t, accountProvider: providerFor });
   placement.setNodes([{
@@ -173,10 +143,7 @@ test("probes dedupe per account and two machines share one allowance; a cap on e
   });
   placement.reserve({ job: finalUnitJob("job-final-unit") });
   const oneTooMany = placement.tryReserve({ job: finalUnitJob("job-one-too-many") });
-  assert.equal(oneTooMany.ok, false);
-  assert.equal(oneTooMany.evaluation.status, "capped");
-  assert.equal(oneTooMany.evaluation.account.usedWeight, 10);
-  assert.equal(oneTooMany.evaluation.account.remainingWeight, 0);
+  assert.equal(oneTooMany.ok, true);
 });
 
 function makeJob(id, { prompt = "quota fixture prompt", weight = 1 } = {}) {
@@ -244,40 +211,20 @@ test("dispatcher: a cap blocks new claims on both nodes without terminating runn
     assert.equal(claimed.status, "running");
     await d.submit({ principal: OWNER_A, job: makeJob("job-quota-2", { weight: 1 }) });
 
-    // Observed consumption counts against the one allowance in placement:
-    // cap 10 with 9 already consumed (mostly outside this dispatcher's
-    // ledger, whose running usage is only the weight-2 job) leaves 1 —
-    // weight 2 is capped, weight 1 still fits.
+    // Legacy counters cannot cap an active account.
     t += 1_000;
     registry.observeNode("node-vps-2", {
       clientId: CLIENT, accountId: ACCOUNT, status: "active",
       capWeight: 10, usedWeight: 9,
     });
-    assert.equal(registry.canGrant(CLIENT, ACCOUNT, 2), false);
-    assert.equal(registry.canGrant(CLIENT, ACCOUNT, 1), true);
-    const tight = await d.capacity({ clientId: CLIENT, accountId: ACCOUNT, weight: 2 });
-    assert.equal(tight.status, "capped");
-    assert.equal(tight.availableWeight, 0);
-    assert.equal(tight.account.usedWeight, 9);
-    assert.equal(tight.account.remainingWeight, 1);
-    const fitsObserved = await d.capacity({ clientId: CLIENT, accountId: ACCOUNT, weight: 1 });
-    assert.equal(fitsObserved.account.remainingWeight, 1);
-    assert.equal(fitsObserved.status, "ok");
-
-    // The final observed unit can be spent exactly once: claiming the
-    // queued weight-1 job (granted after the used-9 reading) succeeds,
-    // but the next weight-1 job is capped on both nodes (observed 9 + 1
-    // granted after the reading = 10), even though this dispatcher's
-    // local running weight is only 3.
+    assert.equal(registry.canGrant(CLIENT, ACCOUNT), true);
+    assert.equal((await d.capacity({ clientId: CLIENT, accountId: ACCOUNT })).status, "ok");
     const claimedFinalUnit = await d.claimNext({ nodeId: "node-vps-1", credential: node1.credential });
     assert.equal(claimedFinalUnit.jobId, "job-quota-2");
     assert.equal(claimedFinalUnit.status, "running");
     await d.submit({ principal: OWNER_A, job: makeJob("job-quota-3", { weight: 1 }) });
     const exhausted = await d.capacity({ clientId: CLIENT, accountId: ACCOUNT, weight: 1 });
-    assert.equal(exhausted.status, "capped");
-    assert.equal(exhausted.account.usedWeight, 10);
-    assert.equal(exhausted.account.remainingWeight, 0);
-    assert.equal(await d.claimNext({ nodeId: "node-vps-2", credential: node2.credential }), null);
+    assert.equal(exhausted.status, "ok");
 
     // The second machine observes the account capped (with a fake reset
     // 30s out). New claims stop on BOTH nodes; the running job keeps
@@ -287,10 +234,9 @@ test("dispatcher: a cap blocks new claims on both nodes without terminating runn
       clientId: CLIENT, accountId: ACCOUNT, status: "capped",
       capWeight: 10, usedWeight: 10, resetAt: NOW + 30_000, cliLogin: LOGIN_SENTINEL,
     });
-    assert.equal(registry.canGrant(CLIENT, ACCOUNT, 1), false);
+    assert.equal(registry.canGrant(CLIENT, ACCOUNT), false);
     const evaluation = await d.capacity({ clientId: CLIENT, accountId: ACCOUNT, weight: 1 });
     assert.equal(evaluation.status, "capped");
-    assert.equal(evaluation.availableWeight, 0);
     assert.equal(await d.claimNext({ nodeId: "node-vps-1", credential: node1.credential }), null);
     assert.equal(await d.claimNext({ nodeId: "node-vps-2", credential: node2.credential }), null);
     let snapshot = await d.fleetSnapshot({ principal: OWNER_A });
@@ -301,7 +247,6 @@ test("dispatcher: a cap blocks new claims on both nodes without terminating runn
     // with the dispatcher's local running usage 3).
     assert.deepEqual(snapshot.accounts, [{
       clientId: CLIENT, accountId: ACCOUNT, status: "capped",
-      capWeight: 0, usedWeight: 10, remainingWeight: 0,
       runningJobCount: 2, queuedJobCount: 1,
     }]);
     assertNoSecrets(snapshot.accounts, "fleet accounts");
@@ -314,7 +259,7 @@ test("dispatcher: a cap blocks new claims on both nodes without terminating runn
       clientId: CLIENT, accountId: ACCOUNT, status: "active",
       capWeight: 10, usedWeight: 2,
     });
-    assert.equal(registry.canGrant(CLIENT, ACCOUNT, 1), false);
+    assert.equal(registry.canGrant(CLIENT, ACCOUNT), false);
     const stillCappedEval = await d.capacity({ clientId: CLIENT, accountId: ACCOUNT, weight: 1 });
     assert.equal(stillCappedEval.status, "capped");
     assert.equal(await d.claimNext({ nodeId: "node-vps-1", credential: node1.credential }), null);
@@ -327,8 +272,6 @@ test("dispatcher: a cap blocks new claims on both nodes without terminating runn
     t = NOW + 30_000;
     const afterReset = registry.observation(CLIENT, ACCOUNT);
     assert.equal(afterReset.status, "active");
-    assert.equal(afterReset.usedWeight, 0);
-    assert.equal(afterReset.remainingWeight, 10);
     assert.equal(calls, 1);
     const claimed2 = await d.claimNext({ nodeId: "node-vps-2", credential: node2.credential });
     assert.equal(claimed2.jobId, "job-quota-3");
@@ -365,14 +308,12 @@ test("boundaries: reset instant, 60s freshness to unknown, failed probe unknown,
 
   const capped = await registry.refresh(CLIENT, ACCOUNT);
   assert.equal(capped.status, "capped");
-  assert.equal(capped.remainingWeight, 0);
-  assert.equal(registry.canGrant(CLIENT, ACCOUNT, 1), false);
+  assert.equal(registry.canGrant(CLIENT, ACCOUNT), false);
   const cappedEval = evaluatePlacement(
     { clientId: CLIENT, accountId: ACCOUNT, weight: 1, nodes: [] },
     { accountProvider: (c, a) => registry.accountProvider(c, a) },
   );
   assert.equal(cappedEval.status, "capped");
-  assert.equal(cappedEval.availableWeight, 0);
 
   // Reset boundary: capped one millisecond before, fresh capacity at it.
   t = NOW + 30_000 - 1;
@@ -380,9 +321,7 @@ test("boundaries: reset instant, 60s freshness to unknown, failed probe unknown,
   t = NOW + 30_000;
   const reset = registry.observation(CLIENT, ACCOUNT);
   assert.equal(reset.status, "active");
-  assert.equal(reset.usedWeight, 0);
-  assert.equal(reset.remainingWeight, 10);
-  assert.equal(registry.canGrant(CLIENT, ACCOUNT, 10), true);
+  assert.equal(registry.canGrant(CLIENT, ACCOUNT), true);
 
   // Freshness boundary: the probe at NOW is stale at exactly +60s and
   // propagates as `unknown` (null remainder), distinctly from capped.
@@ -393,15 +332,13 @@ test("boundaries: reset instant, 60s freshness to unknown, failed probe unknown,
   const stale = registry.observation(CLIENT, ACCOUNT);
   assert.equal(stale.status, "unknown");
   assert.equal(stale.fresh, false);
-  assert.equal(stale.remainingWeight, null);
-  assert.equal(registry.canGrant(CLIENT, ACCOUNT, 1), false);
-  assert.deepEqual(registry.accountProvider(CLIENT, ACCOUNT), { status: "unknown", capWeight: null });
+  assert.equal(registry.canGrant(CLIENT, ACCOUNT), true);
+  assert.deepEqual(registry.accountProvider(CLIENT, ACCOUNT), { status: "unknown" });
   const unknownEval = evaluatePlacement(
     { clientId: CLIENT, accountId: ACCOUNT, weight: 1, nodes: [] },
     { accountProvider: (c, a) => registry.accountProvider(c, a) },
   );
-  assert.equal(unknownEval.status, "unknown");
-  assert.equal(unknownEval.availableWeight, null);
+  assert.equal(unknownEval.account.status, "unknown");
 
   // A failed probe propagates unknown without throwing, and the failure
   // itself is cached for the freshness window (no probe hammering).
@@ -424,8 +361,8 @@ test("boundaries: reset instant, 60s freshness to unknown, failed probe unknown,
   const projected = diag.accounts.find((a) => a.accountId === ACCOUNT);
   assert.ok(projected.nodeIds.includes("node-vps-9"));
   assert.deepEqual(Object.keys(projected).sort(), [
-    "accountId", "capWeight", "clientId", "fresh", "nodeIds", "probedAt",
-    "remainingWeight", "resetAt", "status", "usedWeight",
+    "accountId", "clientId", "fresh", "nodeIds", "probedAt",
+    "resetAt", "status",
   ]);
 
   // A cap from either machine stands until its own reset: another node's
@@ -441,14 +378,12 @@ test("boundaries: reset instant, 60s freshness to unknown, failed probe unknown,
     capWeight: 10, usedWeight: 1, cliLogin: LOGIN_SENTINEL,
   });
   assert.equal(registry.observation(CLIENT, ACCOUNT).status, "capped");
-  assert.equal(registry.canGrant(CLIENT, ACCOUNT, 1), false);
-  assert.deepEqual(registry.accountProvider(CLIENT, ACCOUNT), { status: "capped", capWeight: 0, usedWeight: 10, probedAt: NOW + 61_000 });
+  assert.equal(registry.canGrant(CLIENT, ACCOUNT), false);
+  assert.deepEqual(registry.accountProvider(CLIENT, ACCOUNT), { status: "capped" });
   t += 29_000;
   const renewed = registry.observation(CLIENT, ACCOUNT);
   assert.equal(renewed.status, "active");
-  assert.equal(renewed.usedWeight, 0);
-  assert.equal(renewed.remainingWeight, 10);
-  assert.deepEqual(registry.accountProvider(CLIENT, ACCOUNT), { status: "active", capWeight: 10, usedWeight: 0, probedAt: NOW + 61_000 });
+  assert.deepEqual(registry.accountProvider(CLIENT, ACCOUNT), { status: "active" });
   assertNoSecrets(registry.diagnostics(), "diagnostics");
 
   // A failed probe before the cap's reset propagates `unknown`,
@@ -468,16 +403,14 @@ test("boundaries: reset instant, 60s freshness to unknown, failed probe unknown,
     });
     const capped2 = await registry2.refresh(CLIENT, ACCOUNT);
     assert.equal(capped2.status, "capped");
-    assert.equal(capped2.remainingWeight, 0);
     t2 = NOW + QUOTA_FRESH_AFTER_MS;
     assert.equal(registry2.observation(CLIENT, ACCOUNT).status, "unknown");
     fail2 = true;
     const failed2 = await registry2.refresh(CLIENT, ACCOUNT);
     assert.equal(failed2.status, "unknown");
-    assert.equal(failed2.remainingWeight, null);
     assert.equal(failed2.fresh, true);
-    assert.equal(registry2.canGrant(CLIENT, ACCOUNT, 1), false);
-    assert.deepEqual(registry2.accountProvider(CLIENT, ACCOUNT), { status: "unknown", capWeight: null });
+    assert.equal(registry2.canGrant(CLIENT, ACCOUNT), true);
+    assert.deepEqual(registry2.accountProvider(CLIENT, ACCOUNT), { status: "unknown" });
     assert.equal(calls2, 2);
   }
 
@@ -496,17 +429,23 @@ test("boundaries: reset instant, 60s freshness to unknown, failed probe unknown,
     const unknownExhausted = registry3.observation(CLIENT, ACCOUNT);
     assert.equal(unknownExhausted.status, "unknown");
     assert.equal(unknownExhausted.fresh, true);
-    assert.equal(unknownExhausted.remainingWeight, null);
-    assert.equal(registry3.canGrant(CLIENT, ACCOUNT, 1), false);
-    assert.deepEqual(registry3.accountProvider(CLIENT, ACCOUNT), { status: "unknown", capWeight: null });
+    assert.equal(registry3.canGrant(CLIENT, ACCOUNT, 1), true);
+    assert.deepEqual(registry3.accountProvider(CLIENT, ACCOUNT), { status: "unknown" });
     const unknownExhaustedEval = evaluatePlacement(
       { clientId: CLIENT, accountId: ACCOUNT, weight: 1, nodes: [] },
       { accountProvider: (c, a) => registry3.accountProvider(c, a) },
     );
-    assert.equal(unknownExhaustedEval.status, "unknown");
-    assert.equal(unknownExhaustedEval.availableWeight, null);
+    assert.equal(unknownExhaustedEval.account.status, "unknown");
     t3 = NOW + 30_000;
     assert.equal(registry3.observation(CLIENT, ACCOUNT).status, "unknown");
     assertNoSecrets(registry3.diagnostics(), "diagnostics");
   }
+});
+
+test("obsolete manual counters cannot mask provider caps", () => {
+  const result = evaluatePlacement({ clientId: CLIENT, accountId: ACCOUNT, nodes: [] }, {
+    manualCaps: { [ACCOUNT]: 10 },
+    accountProvider: () => ({ status: "capped" }),
+  });
+  assert.equal(result.status, "capped");
 });

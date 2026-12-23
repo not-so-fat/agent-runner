@@ -21,6 +21,7 @@ import {
   replayEvents,
   validateAttemptCompletion,
   validateGrant,
+  cleanJob,
   validateJob,
 } from "./protocol.js";
 import { SUBMIT_TYPES } from "./client.js";
@@ -49,7 +50,6 @@ function idempotencyScope(job) {
 }
 
 const FIXTURE_NODE_ID = "node-dealer-1";
-const FIXTURE_CAPACITY = Object.freeze({ totalWeight: 10, availableWeight: 7 });
 
 /**
  * The two-node fleet fixture: one healthy node running a job and one
@@ -60,14 +60,14 @@ const FIXTURE_CAPACITY = Object.freeze({ totalWeight: 10, availableWeight: 7 });
  */
 export function createFleetFixtureSnapshot({ now = () => 1_700_000_000_000 } = {}) {
   const base = typeof now === "function" ? now() : now;
-  const account = { clientId: "client-deck-1", accountId: "acct-deck-1", status: "active", capWeight: 10, usedWeight: 2 };
+  const account = { clientId: "client-deck-1", accountId: "acct-deck-1", status: "active" };
   return buildFleetSnapshot({
     now: base,
     nodes: [
       {
         nodeId: "node-dealer-1", state: "active", draining: false, available: true,
         kind: "local-vps", labels: { host: "vps", pool: "local-vps" },
-        capabilities: ["read", "write"], capacity: { totalWeight: 10, availableWeight: 7 },
+        capabilities: ["read", "write"],
         os: "linux/x64", freeCpu: 3, freeRamMb: 3072, freeSlots: 2, load: 0.4,
         cliLogin: "runner", cliAccount: "acct-deck-1",
         enrolledAt: base - 120_000, heartbeatAt: base - 5_000,
@@ -75,7 +75,7 @@ export function createFleetFixtureSnapshot({ now = () => 1_700_000_000_000 } = {
       {
         nodeId: "node-vps-2", state: "draining", draining: true, available: false,
         kind: "local-vps", labels: { host: "vps", pool: "local-vps" },
-        capabilities: ["read", "write"], capacity: { totalWeight: 10, availableWeight: 10 },
+        capabilities: ["read", "write"],
         os: "linux/x64", freeCpu: 4, freeRamMb: 4096, freeSlots: 3, load: 0.1,
         cliLogin: "runner", cliAccount: "acct-deck-1",
         enrolledAt: base - 240_000, heartbeatAt: base - 10_000,
@@ -84,11 +84,11 @@ export function createFleetFixtureSnapshot({ now = () => 1_700_000_000_000 } = {
     jobs: [
       {
         jobId: "job-fleet-running-1", status: "running", reason: null,
-        nodeId: "node-dealer-1", clientId: "client-deck-1", accountId: "acct-deck-1", weight: 2,
+        nodeId: "node-dealer-1", clientId: "client-deck-1", accountId: "acct-deck-1",
       },
       {
         jobId: "job-fleet-queued-1", status: "queued", reason: "awaiting-capacity",
-        originalNodeId: "node-vps-2", clientId: "client-deck-1", accountId: "acct-deck-1", weight: 3,
+        originalNodeId: "node-vps-2", clientId: "client-deck-1", accountId: "acct-deck-1",
       },
     ],
     // The same account projected once per node: counted once, used 2.
@@ -432,7 +432,7 @@ export class FixtureTransport {
             existed = true;
           } else {
             record = {
-              job: clone(job),
+              job: cleanJob(job),
               wakeTarget: clone(wakeTarget ?? job.callback?.ref),
               events: [],
               pending: [],
@@ -541,8 +541,7 @@ export class FixtureTransport {
         const authError = this.#authError(payload.auth);
         if (authError) return this.#fail(request, authError.code, authError.message, {});
         return ok({
-          capacity: clone(FIXTURE_CAPACITY),
-          nodes: [{ nodeId: FIXTURE_NODE_ID, capacity: clone(FIXTURE_CAPACITY) }],
+          nodes: [{ nodeId: FIXTURE_NODE_ID }],
         });
       }
       case SUBMIT_TYPES.DRAIN: {
@@ -556,7 +555,6 @@ export class FixtureTransport {
           runningJobIds: [...this.#records.values()]
             .filter((r) => !TERMINAL_JOB_STATUSES.includes(r.snapshot.status))
             .map((r) => r.job.id),
-          capacity: clone(FIXTURE_CAPACITY),
         });
       }
       case SUBMIT_TYPES.TRANSFER: {

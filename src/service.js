@@ -33,7 +33,7 @@ import { createJobDispatcher } from "./jobs.js";
 import { createGrantStore } from "./grants.js";
 import { DEFAULT_DISPATCHER_ENDPOINT, createHttpNodeDispatcher, createRunnerHttpServer } from "./http.js";
 import { createPullNode } from "./leases.js";
-import { createLocalWorker, budgetMemoryShortfall } from "./node.js";
+import { createLocalWorker } from "./node.js";
 import { LAUNCH_RUNTIMES, createLaunchAdapter } from "./adapters.js";
 import { resolveWorkerSkillBinding } from "./worker-skills.js";
 import { createFencedOutbox, sha256Hex, stagedArtifactRef } from "./outbox.js";
@@ -923,8 +923,7 @@ export function createRemoteOutboxClient(options) {
 
 /**
  * Run the pull-node daemon until `signal` aborts. Claims queued work
- * outbound, runs jobs concurrently with no cap unless `maxJobs` is a
- * positive integer (each through the real
+ * outbound and runs jobs concurrently (each through the real
  * launch adapter for the job's client and the platform launcher), and
  * heartbeats every 15s.
  */
@@ -933,7 +932,6 @@ export async function runNodeService({
   endpoint = DEFAULT_DISPATCHER_ENDPOINT,
   stateDir = defaultStateDir(),
   workspaces,
-  maxJobs = Infinity,
   pollMs = 2_000,
   defaultRuntime = "claude",
   env = process.env,
@@ -984,7 +982,7 @@ export async function runNodeService({
       budget = createDarwinBudget({ pressureSampler: createMemoryPressureSampler() });
       launcher = launcher ?? createDarwinLauncher({ budget });
       await budget.refreshPressure();
-      pressureTimer = setInterval(() => { void budget.refreshPressure(); }, budget.config.watchdogIntervalMs);
+      pressureTimer = setInterval(() => { void budget.refreshPressure(); }, budget.config.pressureIntervalMs);
       pressureTimer.unref?.();
     } else {
       const { createLinuxBudget, createLinuxUnitLauncher, createSpawnRunner } = await import("./linux-budget.js");
@@ -1000,10 +998,9 @@ export async function runNodeService({
       }
     }
   }
-  const snapshot = () => ({ capacity: budget.capacitySnapshot(), runningJobIds: budget.runningJobIds() });
+  const snapshot = () => ({ runningJobIds: budget.runningJobIds() });
   const enrolFields = {
     capabilities: ["read", "write"],
-    capacity: budget.capacitySnapshot(),
     labels: defaultLabels(),
     os: `${process.platform}/${process.arch}`,
   };
@@ -1012,11 +1009,6 @@ export async function runNodeService({
   const dispatcher = createHttpNodeDispatcher({ endpoint, adminToken });
   const pull = createPullNode({
     dispatcher, nodeId: name, credential, snapshot,
-    // Memory-wait gate for this loop's direct pull claims: after a
-    // memory-only refusal releases a job back to queued, claimNext
-    // stays idle while the budget still reports a memory-only
-    // shortfall, re-checking on each poll/completion wake below.
-    memoryShortfall: (weight) => budgetMemoryShortfall(budget, weight),
   });
   // Portable outbox return: jobs declaring `outboxReturn` stage their
   // result + transcript through this remote client over the
@@ -1126,14 +1118,9 @@ export async function runNodeService({
     }
   }
   pull.start();
-  log(`agent-runner node ${name}: pulling from ${endpoint} (host ${hostname()}, ${Number.isFinite(maxJobs) ? `max ${maxJobs} jobs` : "no job cap"})`);
-
+  log(`agent-runner node ${name}: pulling from ${endpoint} (host ${hostname()})`);
   try {
     while (!signal?.aborted) {
-      if (running.size >= maxJobs) {
-        await idle();
-        continue;
-      }
       let claim = null;
       try {
         claim = await pull.claimNext();

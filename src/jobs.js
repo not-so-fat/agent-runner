@@ -132,26 +132,18 @@
 // they are not worker successes, and their staged partials stay
 // inspectable in the outbox.
 //
-// Weighted placement (src/placement.js) is opt-in — pass a `Placement`
+// Placement (src/placement.js) is opt-in — pass a `Placement`
 // instance or placement config as `placement`, manual account caps as
 // `accountCaps`/`manualCaps`, a live quota registry as `quotaRegistry`
 // (src/quota.js: deduplicated per-account probes consumed here as the
 // placement account provider), and/or a Deck grant client as `deckGrants`.
 // When enabled, `claimNext` admits work only where placement fits (health,
-// signed-in CLI, affinity, labels, CPU, memory, free slot/weight and
+// signed-in CLI, affinity, labels, CPU, memory and
 // account quota). The default pool is now the fleet: unlabelled work
 // fits every healthy eligible node (Macs included once `remoteRehearsal`
-// is attested), explicit labels pin as before, the configured pinned
-// VPS capacity (`vpsReserveSlots`/`vpsReserveWeight`) is held for
-// waiting `host:vps` work, and `legacyOptIn: true` restores the old
-// `host:vps` default. Placement prefers leaders, holds one slot
-// for waiting Dealer work, and checks the job's Deck grant before starting
-// (explicit denial fails closed; an outage leaves the job queued). The
-// capacity check and the in-node weight and free-slot decrements land in
-// the same serialized claim transaction, so contending claims cannot
-// both take the same capacity. Terminal commits free node weight and
-// the reserved slot and the placement reservation, then revoke the
-// job's Deck grant through the grant manager
+// is attested). Explicit labels pin work to matching hosts. Placement
+// prefers leaders and verifies grants before starting work. Terminal
+// commits revoke the job's Deck grant
 // (durable pending-revoke retry on outage; see placement.js). Without
 // placement options, claim behaviour is exactly the legacy path above.
 
@@ -175,6 +167,7 @@ import {
   createTerminalEvent,
   encodeCursor,
   parseCursor,
+  cleanJob,
   validateJob,
   validateJobForGrant,
   validateNodeEnrol,
@@ -184,7 +177,6 @@ import {
   DEFAULT_PLACEMENT_LABELS,
   DeckGrantManager,
   Placement,
-  isDealerWork,
   isRemoteOptInJob,
   normalizePlacementQuery,
 } from "./placement.js";
@@ -310,7 +302,6 @@ CREATE TABLE IF NOT EXISTS jobs (
   lease_id TEXT,
   lease_acquired_at INTEGER,
   lease_expires_at INTEGER,
-  slot_reserved INTEGER NOT NULL DEFAULT 0,
   fencing_token INTEGER NOT NULL,
   next_seq INTEGER NOT NULL DEFAULT 1,
   wake_target_json TEXT,
@@ -355,8 +346,6 @@ CREATE TABLE IF NOT EXISTS nodes (
   node_id TEXT PRIMARY KEY,
   capabilities_json TEXT NOT NULL DEFAULT '[]',
   available INTEGER NOT NULL DEFAULT 1,
-  total_weight REAL,
-  available_weight REAL,
   enrolled_at INTEGER NOT NULL,
   heartbeat_at INTEGER,
   credential_hash TEXT,
@@ -566,7 +555,7 @@ export class JobDispatcher {
     this.#ensureCallbackArtifacts();
     this.#ensureNodeColumns();
 
-    // Weighted placement is opt-in (see the module header). A plain-object
+    // Placement is opt-in (see the module header). A plain-object
     // `placement` config, manual-cap shorthands, or a Deck grant client
     // enable it; a supplied Placement/DeckGrantManager instance is used
     // as-is. The dispatcher-created manager persists pending revokes in
@@ -734,12 +723,7 @@ export class JobDispatcher {
     if (!columns.has("lease_expires_at")) {
       this.#db.exec("ALTER TABLE jobs ADD COLUMN lease_expires_at INTEGER");
     }
-    // Placed claims durably mark the one free slot they reserved, so the
-    // matching terminal restore releases exactly that slot — even after
-    // a restart. Legacy claims never reserved one (the column stays 0).
-    if (!columns.has("slot_reserved")) {
-      this.#db.exec("ALTER TABLE jobs ADD COLUMN slot_reserved INTEGER NOT NULL DEFAULT 0");
-    }
+    if (columns.has("slot_reserved")) this.#db.exec("ALTER TABLE jobs DROP COLUMN slot_reserved");
     // Failed adapter runs persist their structured failure (exit code /
     // signal plus capped, scrubbed stdout/stderr tails) so a later
     // status read can explain the failure. Legacy rows keep null.
@@ -785,6 +769,18 @@ export class JobDispatcher {
     const columns = new Set(
       this.#db.prepare("PRAGMA table_info(nodes)").all().map((row) => row.name),
     );
+    // Upgrade legacy databases atomically, including queued jobs that
+    // will be claimed without passing through submit again.
+    const obsolete = ["total_weight", "available_weight"].filter((key) => columns.has(key));
+    if (obsolete.length) {
+      this.#tx(() => {
+        for (const column of obsolete) this.#db.exec(`ALTER TABLE nodes DROP COLUMN ${column}`);
+        this.#db.exec(`UPDATE jobs
+          SET job_json = json_remove(job_json, '$.weight', '$.constraints.maxDurationMs')
+          WHERE json_valid(job_json) AND (json_type(job_json, '$.weight') IS NOT NULL
+            OR json_type(job_json, '$.constraints.maxDurationMs') IS NOT NULL)`);
+      });
+    }
     const additions = [
       ["credential_hash", "TEXT"],
       ["draining", "INTEGER NOT NULL DEFAULT 0"],
@@ -915,9 +911,6 @@ export class JobDispatcher {
       state: row.state ?? "active",
       draining: this.#isDraining(row),
       available: row.available === 1,
-      capacity: row.total_weight === null
-        ? null
-        : { totalWeight: row.total_weight, availableWeight: row.available_weight },
       os: row.os ?? null,
       freeCpu: row.free_cpu ?? null,
       freeRamMb: row.free_ram_mb ?? null,
@@ -1011,7 +1004,7 @@ export class JobDispatcher {
     });
     this.#persistJob(row);
     this.#insertOutboxRow(row, { seq: event.seq, status: "lost" });
-    this.#restoreCapacity(row);
+    this.#placement?.release(row.job_id);
     return event;
   }
 
@@ -1227,13 +1220,13 @@ export class JobDispatcher {
     this.#db.prepare(
       `UPDATE jobs SET owner_id = ?, job_json = ?, status = ?, status_reason = ?, original_node_id = ?,
          current_node_id = ?, attempt_id = ?, lease_id = ?,
-         lease_acquired_at = ?, lease_expires_at = ?, slot_reserved = ?,
+         lease_acquired_at = ?, lease_expires_at = ?,
          fencing_token = ?, next_seq = ?, wake_target_json = ?, failure_json = ?, updated_at = ? WHERE job_id = ?`,
     ).run(
       row.owner_id, row.job_json,
       row.status, row.status_reason ?? null, row.original_node_id ?? null,
       row.current_node_id ?? null, row.attempt_id ?? null, row.lease_id ?? null,
-      row.lease_acquired_at ?? null, row.lease_expires_at ?? null, row.slot_reserved === 1 ? 1 : 0,
+      row.lease_acquired_at ?? null, row.lease_expires_at ?? null,
       row.fencing_token, row.next_seq, row.wake_target_json ?? null, row.failure_json ?? null, row.updated_at, row.job_id,
     );
   }
@@ -1242,7 +1235,7 @@ export class JobDispatcher {
   // transaction: terminal event, status fields and the one outbox
   // delivery land atomically (the transactional outbox). Callers set the
   // final fencing token on the row first (complete keeps the holder's,
-  // cancel and the lost sweep bump it) and persist capacity afterwards.
+  // cancel and the lost sweep bump it) and persist the job afterwards.
   // `callbackStatus`/`descriptors` are complete()'s deferred-publication
   // gate: with descriptors the delivery starts `held` and the durable
   // descriptors land in the same transaction, so a crash after the
@@ -1350,106 +1343,25 @@ export class JobDispatcher {
     }
   }
 
-  #restoreCapacity(row) {
-    // Every terminal commit frees the placement reservation too (idempotent:
-    // a job claimed before placement was enabled simply has none), so node
-    // weight and account quota are usable by the next claim immediately —
-    // including while a Deck grant revoke is still retrying (see the
-    // terminal hooks, which run after this transaction commits). A placed
-    // claim also reserved one free slot (marked durably on the job row);
-    // its terminal releases exactly that slot, whatever the weight path
-    // does. Legacy claims reserved no slot and release none.
-    this.#placement?.release(row.job_id);
-    const nodeId = row.current_node_id;
-    if (!nodeId) return;
-    const hadSlot = row.slot_reserved === 1;
-    if (hadSlot) {
-      row.slot_reserved = 0;
-      this.#db.prepare("UPDATE jobs SET slot_reserved = 0 WHERE job_id = ?").run(row.job_id);
-    }
-    const node = this.#db.prepare("SELECT * FROM nodes WHERE node_id = ?").get(nodeId);
-    if (!node) return;
-    if (node.available_weight !== null && node.total_weight !== null) {
-      const job = JSON.parse(row.job_json);
-      const restored = Math.min(node.total_weight, node.available_weight + (job.weight ?? 0));
-      this.#db.prepare("UPDATE nodes SET available_weight = ? WHERE node_id = ?").run(restored, nodeId);
-    }
-    if (hadSlot && node.free_slots !== null) {
-      this.#db.prepare("UPDATE nodes SET free_slots = free_slots + 1 WHERE node_id = ?").run(nodeId);
-    }
-  }
 
-  // -- weighted placement / Deck grants -----------------------------------------
+  // -- placement / Deck grants -----------------------------------------
 
-  // Fresh placement inputs from the durable rows: node snapshots, account
-  // usage summed over running jobs, and queued Dealer work awaiting a slot.
   // Read inside the claim transaction for the authoritative decision, and
   // outside it only to decide which jobs are worth a Deck grant check.
   #placementContext() {
     const nodes = this.#db.prepare("SELECT * FROM nodes ORDER BY enrolled_at ASC, node_id ASC")
       .all().map((row) => this.#nodeRecord(row));
-    const accountUsage = {};
-    const accountUsageEntries = [];
-    for (const row of this.#db.prepare("SELECT job_json, lease_acquired_at FROM jobs WHERE status = 'running'").all()) {
-      const job = JSON.parse(row.job_json);
-      const key = `${job.clientId}:${job.accountId}`;
-      accountUsage[key] = (accountUsage[key] ?? 0) + (job.weight ?? 0);
-      // Timed split for placement: a quota reading already counts work
-      // granted before it was taken, so placement adds only grants at/
-      // after the reading on top of the observed usage.
-      accountUsageEntries.push({
-        clientId: job.clientId ?? null,
-        accountId: job.accountId ?? null,
-        weight: job.weight ?? 0,
-        startedAt: row.lease_acquired_at ?? null,
-      });
-    }
-    let waitingDealerCount = 0;
-    let waitingDealerWeight = 0;
-    const waitingDealerJobs = [];
-    const waitingPinnedJobs = [];
-    for (const row of this.#db.prepare(
-      "SELECT job_json, original_node_id FROM jobs WHERE status = 'queued'",
-    ).all()) {
-      const job = JSON.parse(row.job_json);
-      const withAffinity = () => {
-        const copy = { ...job };
-        if (row.original_node_id && !job.constraints?.affinityNodeId && !job.constraints?.nodeId) {
-          copy.constraints = { ...(job.constraints ?? {}), affinityNodeId: row.original_node_id };
-        }
-        return copy;
-      };
-      if (isDealerWork(job)) {
-        waitingDealerCount += 1;
-        waitingDealerWeight += job.weight ?? 0;
-        // Carry the recorded-node affinity into the job so per-node
-        // Dealer eligibility sees exactly what a claim on that node sees.
-        waitingDealerJobs.push(withAffinity());
-      }
-      // Explicitly `host:vps`-pinned queued work holds the configured
-      // fleet-pool VPS reserve on nodes it actually fits (NOT-1311).
-      const jobLabels = isPlainLabelObject(job.constraints?.labels) ? job.constraints.labels
-        : isPlainLabelObject(job.labels) ? job.labels : {};
-      if (jobLabels.host === "vps") waitingPinnedJobs.push(withAffinity());
-    }
-    return { nodes, accountUsage, accountUsageEntries, waitingDealerCount, waitingDealerWeight, waitingDealerJobs, waitingPinnedJobs };
+    return { nodes };
   }
 
-  #placementEvaluate({ job, jobId, nodeId, affinityNodeId, context, grantStatus, waitingDealerJobs, waitingPinnedJobs }) {
+  #placementEvaluate({ job, jobId, nodeId, affinityNodeId, context, grantStatus }) {
     return this.#placement.evaluate({
       job,
       jobId,
       nodeId,
       affinityNodeId: affinityNodeId ?? null,
       nodes: context.nodes,
-      accountUsage: context.accountUsage,
-      accountUsageEntries: context.accountUsageEntries,
-      waitingDealerCount: context.waitingDealerCount,
-      waitingDealerWeight: context.waitingDealerWeight,
-      waitingDealerJobs: waitingDealerJobs ?? context.waitingDealerJobs,
-      waitingPinnedJobs: waitingPinnedJobs ?? context.waitingPinnedJobs,
       grantStatus,
-      useReservations: false,
     });
   }
 
@@ -1473,8 +1385,8 @@ export class JobDispatcher {
   }
 
   /**
-   * Weighted capacity for `capacity(client, account, weight, labels)` or a
-   * query/job object, against the enrolled nodes and running account usage
+   * Placement for `capacity(client, account, labels)` or a
+   * query/job object, against the enrolled nodes
    * in this dispatcher. With placement enabled this is the same evaluation
    * `claimNext` admits by; without it, account status reports `unknown`
    * (distinctly from a capped zero) rather than inventing a quota. When a
@@ -1492,53 +1404,20 @@ export class JobDispatcher {
       const check = await manager.check({ jobId: query.jobId, job: query.job, grantId: query.grantId });
       grantStatus = check.status;
     }
-    // A waiting Dealer job whose grant Deck explicitly denies can never
-    // take the held slot, so it reserves nothing; an unknown (outage)
-    // result keeps the hold. Only the dispatcher's own queued list is
-    // filtered — a caller-supplied list is taken as given.
-    let waitingDealerJobs = query.waitingDealerJobs ?? context.waitingDealerJobs;
-    let waitingPinnedJobs = query.waitingPinnedJobs ?? context.waitingPinnedJobs;
-    if (manager && query.waitingDealerJobs === undefined && waitingDealerJobs.length > 0) {
-      const kept = [];
-      for (const dealerJob of waitingDealerJobs) {
-        const check = await manager.check({ jobId: dealerJob.id, job: dealerJob, grantId: dealerJob.grantId });
-        if (check.status !== "denied") kept.push(dealerJob);
-      }
-      waitingDealerJobs = kept;
-    }
-    // A pinned job whose grant Deck explicitly denies can never take
-    // the reserved VPS capacity, so it holds no reserve either.
-    if (manager && query.waitingPinnedJobs === undefined && waitingPinnedJobs.length > 0) {
-      const kept = [];
-      for (const pinnedJob of waitingPinnedJobs) {
-        const check = await manager.check({ jobId: pinnedJob.id, job: pinnedJob, grantId: pinnedJob.grantId });
-        if (check.status !== "denied") kept.push(pinnedJob);
-      }
-      waitingPinnedJobs = kept;
-    }
     return placement.evaluate({
       ...query,
       nodes: query.nodes ?? context.nodes,
-      accountUsage: query.accountUsage ?? context.accountUsage,
-      accountUsageEntries: query.accountUsageEntries ?? context.accountUsageEntries,
-      waitingDealerCount: query.waitingDealerCount ?? context.waitingDealerCount,
-      waitingDealerWeight: query.waitingDealerWeight ?? context.waitingDealerWeight,
-      waitingDealerJobs,
-      waitingPinnedJobs,
       grantStatus,
-      useReservations: false,
     });
   }
 
   // -- fleet snapshot / health events -------------------------------------------
   //
-  // The fleet projection reads only ids, statuses, reasons, weights and
-  // quota numbers from the stored rows: job JSON is narrowed to
-  // client/account/weight before it reaches the builder, so prompts,
+  // The fleet projection reads only ids, statuses, reasons and
+  // account status from the stored rows: job JSON is narrowed to
+  // client/account before it reaches the builder, so prompts,
   // wake targets and grant references never enter a snapshot. Accounts
-  // are resolved once per (client, account) through placement against
-  // running usage, so each account is counted once however many nodes
-  // or jobs name it.
+  // are resolved once per (client, account) through placement.
 
   #buildFleetSnapshot() {
     const at = this.#now();
@@ -1556,7 +1435,6 @@ export class JobDispatcher {
         originalNodeId: row.original_node_id ?? null,
         clientId: job.clientId ?? null,
         accountId: job.accountId ?? null,
-        weight: job.weight ?? 1,
       };
     });
     const placement = this.#placement ?? new Placement({ now: this.#now });
@@ -1595,18 +1473,12 @@ export class JobDispatcher {
       const evaluation = placement.evaluate({
         clientId,
         accountId,
-        weight: 1,
         nodes: context.nodes,
-        accountUsage: context.accountUsage,
-        accountUsageEntries: context.accountUsageEntries,
-        useReservations: false,
       });
       accounts.push({
         clientId: evaluation.account.clientId,
         accountId: evaluation.account.accountId,
         status: evaluation.account.status,
-        capWeight: evaluation.account.capWeight,
-        usedWeight: evaluation.account.usedWeight,
       });
     }
     return projectFleetSnapshot({ nodes: context.nodes, jobs, accounts, now: at });
@@ -1766,7 +1638,7 @@ export class JobDispatcher {
       ? validateJobForGrant(job, effectiveGrant, { now: this.#now })
       : validateJob(job);
     if (!check.ok) fail("validation", `invalid job: ${check.errors.join("; ")}`);
-
+    job = cleanJob(job);
     let createdEvent = null;
     const record = this.#tx(() => {
       const existing = this.#db.prepare(
@@ -1964,7 +1836,7 @@ export class JobDispatcher {
       if (TERMINAL.has(row.status)) return this.#record(row, { deduplicated: true });
       row.fencing_token += 1;
       appended = this.#commitTerminal(row, { status: "canceled", reason });
-      this.#restoreCapacity(row);
+      this.#placement?.release(row.job_id);
       return this.#record(row, { deduplicated: false, event: appended });
     });
     if (appended) {
@@ -2068,7 +1940,7 @@ export class JobDispatcher {
    * again under a fresh token.
    */
   async enrolNodeWithToken({
-    enrolmentToken, nodeId, capabilities = [], capacity, labels = {}, os, kind,
+    enrolmentToken, nodeId, capabilities = [], labels = {}, os, kind,
     freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, peerId, mcpEndpoint,
   } = {}) {
     if (typeof enrolmentToken !== "string" || enrolmentToken.length === 0) {
@@ -2081,7 +1953,7 @@ export class JobDispatcher {
     const boundMcpEndpoint = kind === TAILNET_NODE_KIND ? mcpEndpoint : null;
     const at = this.#now();
     const enrolCheck = validateNodeEnrol({
-      contractVersion: CONTRACT_VERSION, nodeId, capabilities, capacity, labels, enrolledAt: at,
+      contractVersion: CONTRACT_VERSION, nodeId, capabilities, labels, enrolledAt: at,
       ...(kind !== undefined ? { kind } : {}),
       ...(os !== undefined ? { os } : {}),
     });
@@ -2121,19 +1993,18 @@ export class JobDispatcher {
           `UPDATE nodes SET capabilities_json = ?, labels_json = ?, kind = ?, os = ?,
              free_cpu = ?, free_ram_mb = ?, free_slots = ?, load = ?, cli_login = ?, cli_account = ?,
              credential_hash = ?, peer_id = ?, mcp_endpoint = ?, state = 'active', draining = 0, available = 1,
-             total_weight = ?, available_weight = ?, enrolled_at = ?, heartbeat_at = ?
+             enrolled_at = ?, heartbeat_at = ?
            WHERE node_id = ?`,
         ).run(JSON.stringify(capabilities), snap.labelsJson, snap.kind, snap.os,
           snap.freeCpu, snap.freeRamMb, snap.freeSlots, snap.load, snap.cliLogin, snap.cliAccount,
-          credentialHash, boundPeerId, boundMcpEndpoint, capacity.totalWeight, capacity.availableWeight ?? capacity.totalWeight, at, at, nodeId);
+          credentialHash, boundPeerId, boundMcpEndpoint, at, at, nodeId);
       } else {
         this.#db.prepare(
-          `INSERT INTO nodes (node_id, capabilities_json, available, total_weight, available_weight,
+          `INSERT INTO nodes (node_id, capabilities_json, available,
              enrolled_at, heartbeat_at, credential_hash, state, kind, labels_json, os,
              free_cpu, free_ram_mb, free_slots, load, cli_login, cli_account, peer_id, mcp_endpoint)
-           VALUES (?, ?, 1, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        ).run(nodeId, JSON.stringify(capabilities), capacity.totalWeight,
-          capacity.availableWeight ?? capacity.totalWeight, at, at, credentialHash, snap.kind,
+           VALUES (?, ?, 1, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(nodeId, JSON.stringify(capabilities), at, at, credentialHash, snap.kind,
           snap.labelsJson, snap.os, snap.freeCpu, snap.freeRamMb, snap.freeSlots, snap.load,
           snap.cliLogin, snap.cliAccount, boundPeerId, boundMcpEndpoint);
       }
@@ -2150,7 +2021,7 @@ export class JobDispatcher {
    * single-use token (`unauthorized`). New pull nodes should use
    * `createEnrolmentToken` + `enrolNodeWithToken` instead.
    */
-  async enrollNode({ nodeId, capabilities = [], capacity, labels, os, kind, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, peerId, mcpEndpoint } = {}) {
+  async enrollNode({ nodeId, capabilities = [], labels, os, kind, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, peerId, mcpEndpoint } = {}) {
     if (typeof nodeId !== "string" || nodeId.length === 0) fail("validation", "nodeId must be a non-empty string");
     this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind });
     this.#requireRemoteEnrolment(kind, peerId, mcpEndpoint);
@@ -2162,19 +2033,18 @@ export class JobDispatcher {
       }
       const snap = this.#snapshotColumns({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind });
       this.#db.prepare(
-        `INSERT INTO nodes (node_id, capabilities_json, available, total_weight, available_weight, enrolled_at, heartbeat_at,
+        `INSERT INTO nodes (node_id, capabilities_json, available, enrolled_at, heartbeat_at,
            state, kind, labels_json, os, free_cpu, free_ram_mb, free_slots, load, cli_login, cli_account, peer_id, mcp_endpoint)
-         VALUES (?, ?, 1, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, 1, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(node_id) DO UPDATE SET capabilities_json = excluded.capabilities_json,
-           available = 1, state = 'active', draining = 0, total_weight = excluded.total_weight,
-           available_weight = excluded.available_weight, heartbeat_at = excluded.heartbeat_at,
+           available = 1, state = 'active', draining = 0,
+           heartbeat_at = excluded.heartbeat_at,
            kind = excluded.kind, labels_json = excluded.labels_json, os = excluded.os,
            free_cpu = excluded.free_cpu, free_ram_mb = excluded.free_ram_mb,
            free_slots = excluded.free_slots, load = excluded.load,
            cli_login = excluded.cli_login, cli_account = excluded.cli_account,
            peer_id = excluded.peer_id, mcp_endpoint = excluded.mcp_endpoint`,
-      ).run(nodeId, JSON.stringify(capabilities), capacity?.totalWeight ?? null,
-        capacity?.availableWeight ?? capacity?.totalWeight ?? null, at, at, snap.kind,
+      ).run(nodeId, JSON.stringify(capabilities), at, at, snap.kind,
         snap.labelsJson ?? "{}", snap.os, snap.freeCpu, snap.freeRamMb, snap.freeSlots,
         snap.load, snap.cliLogin, snap.cliAccount,
         kind === TAILNET_NODE_KIND ? peerId : null,
@@ -2286,7 +2156,7 @@ export class JobDispatcher {
 
   /**
    * Record a pull-node heartbeat: OS, labels, free CPU/RAM/slots, load,
-   * CLI login/account and capacity when supplied (partial snapshots merge
+   * CLI login/account when supplied (partial snapshots merge
    * into the stored record). Renews the lease (`now + leaseMs`) of each
    * reported running job still held unexpired by this node; an already
    * expired lease is never resurrected. A heartbeat revives an offline
@@ -2294,7 +2164,7 @@ export class JobDispatcher {
    * drained node that went offline heartbeats back to `draining`.
    */
   async heartbeatNode({
-    nodeId, credential, peerId, capacity, runningJobIds = [], os, labels, freeCpu, freeRamMb,
+    nodeId, credential, peerId, runningJobIds = [], os, labels, freeCpu, freeRamMb,
     freeSlots, load, cliLogin, cliAccount, ts,
   } = {}) {
     if (ts !== undefined && !Number.isFinite(ts)) fail("validation", "ts must be a finite number when present");
@@ -2308,32 +2178,8 @@ export class JobDispatcher {
       this.#checkNodeCredential(row, credential, peerId);
       const state = this.#isDraining(row) ? "draining" : "active";
       const available = state === "draining" ? 0 : 1;
-      // Weight reconcile: a placed claim decremented available weight
-      // locally, so a heartbeat snapshot cannot resurrect that weight
-      // while the job is still running here — it can only lower the
-      // count (and never above total minus the running placed weight).
-      // With no placed weight outstanding (or without placement), the
-      // reported count is stored verbatim and fully reconciles the node.
-      const reportedTotalWeight = capacity?.totalWeight ?? null;
-      let effectiveAvailableWeight = capacity?.availableWeight ?? null;
-      if (this.#placement && (effectiveAvailableWeight !== null || reportedTotalWeight !== null)) {
-        const reservedWeight = this.#db.prepare(
-          "SELECT job_json FROM jobs WHERE status = 'running' AND current_node_id = ? AND slot_reserved = 1",
-        ).all(nodeId).reduce((sum, r) => sum + (JSON.parse(r.job_json).weight ?? 0), 0);
-        if (reservedWeight > 0) {
-          const newTotalWeight = reportedTotalWeight ?? row.total_weight;
-          const caps = [];
-          if (effectiveAvailableWeight !== null) caps.push(effectiveAvailableWeight);
-          if (row.available_weight !== null) caps.push(row.available_weight);
-          if (newTotalWeight !== null && newTotalWeight !== undefined) {
-            caps.push(Math.max(0, newTotalWeight - reservedWeight));
-          }
-          effectiveAvailableWeight = Math.max(0, Math.min(...caps));
-        }
-      }
-      const sets = ["state = ?", "available = ?", "heartbeat_at = ?",
-        "total_weight = COALESCE(?, total_weight)", "available_weight = COALESCE(?, available_weight)"];
-      const params = [state, available, at, reportedTotalWeight, effectiveAvailableWeight];
+      const sets = ["state = ?", "available = ?", "heartbeat_at = ?"];
+      const params = [state, available, at];
       const put = (column, value) => {
         if (value !== undefined) { sets.push(`${column} = ?`); params.push(value); }
       };
@@ -2341,19 +2187,7 @@ export class JobDispatcher {
       if (labels !== undefined) { sets.push("labels_json = ?"); params.push(JSON.stringify(labels)); }
       put("free_cpu", freeCpu);
       put("free_ram_mb", freeRamMb);
-      // Slot reconcile: a placed claim reserved a slot locally, so a
-      // heartbeat snapshot cannot resurrect it while that job is still
-      // running here — it can only lower the count. With no reserved
-      // slot outstanding (or without placement), the reported count is
-      // stored verbatim and fully reconciles the node.
-      let effectiveFreeSlots = freeSlots;
-      if (freeSlots !== undefined && this.#placement && row.free_slots !== null) {
-        const reservedRunning = this.#db.prepare(
-          "SELECT COUNT(*) AS n FROM jobs WHERE status = 'running' AND current_node_id = ? AND slot_reserved = 1",
-        ).get(nodeId).n;
-        if (reservedRunning > 0) effectiveFreeSlots = Math.min(freeSlots, row.free_slots);
-      }
-      put("free_slots", effectiveFreeSlots);
+      put("free_slots", freeSlots);
       put("load", load);
       put("cli_login", cliLogin);
       put("cli_account", cliAccount);
@@ -2446,7 +2280,7 @@ export class JobDispatcher {
   /**
    * Atomic claim hook: serialized on a promise chain + BEGIN IMMEDIATE.
    * Picks the oldest queued job whose required capabilities the node has
-   * (and whose weight fits). Records the original node on first claim.
+   *. Records the original node on first claim.
    */
   async claimNext({ nodeId, credential, peerId } = {}) {
     const run = async () => {
@@ -2490,8 +2324,8 @@ export class JobDispatcher {
    * Placed claim: serialized on the claim chain (so the async Deck grant
    * check cannot interleave with a contending claim), then re-evaluated
    * and reserved inside one BEGIN IMMEDIATE transaction — the placement
-   * fit check, the job's running transition and the node's weight
-   * decrement commit atomically, so only fitting work starts. Grant
+   * fit check and the job's running transition
+   * commit atomically, so only fitting work starts. Grant
    * checks run only for jobs that already fit this node: an explicit
    * denial fails closed (the job stays queued, unstarted) and a Deck
    * outage reports unknown and likewise leaves it queued — one queued
@@ -2503,48 +2337,23 @@ export class JobDispatcher {
     this.#requireClaimableNode(nodeId, credential, peerId);
     const manager = this.grantManager;
     const allowed = new Map();
-    // Jobs Deck explicitly denied. A denied Dealer job can never take
-    // the slot it would otherwise hold, so once a denial is known the
-    // pre-check re-evaluates with that job removed from the waiting
-    // Dealer list — otherwise an admissible normal job behind the hold
-    // would never even reach its own grant check. An outage (unknown)
-    // keeps the hold: that Dealer job may become claimable on recovery.
-    const grantDenied = new Set();
     {
       const context = this.#placementContext();
       const candidates = this.#db.prepare(
         "SELECT * FROM jobs WHERE status = 'queued' ORDER BY created_at ASC, job_id ASC",
       ).all();
-      const checked = new Set();
-      const checkAdmissible = async (waitingDealerJobs, waitingPinnedJobs) => {
-        for (const candidate of candidates) {
-          if (checked.has(candidate.job_id)) continue;
-          const job = JSON.parse(candidate.job_json);
-          const evaluation = this.#placementEvaluate({
-            job, jobId: candidate.job_id, nodeId,
-            affinityNodeId: candidate.original_node_id ?? undefined, context,
-            waitingDealerJobs,
-            waitingPinnedJobs,
-          });
-          if (!evaluation.admissible) continue;
-          checked.add(candidate.job_id);
-          const grantCheck = manager
-            ? await manager.check({ jobId: candidate.job_id, job, grantId: job.grantId })
-            : { status: "allowed", grant: null };
-          if (grantCheck.status === "denied") grantDenied.add(candidate.job_id);
-          if (grantCheck.status !== "allowed") continue;
-          allowed.set(candidate.job_id, grantCheck);
-        }
-      };
-      await checkAdmissible(context.waitingDealerJobs, context.waitingPinnedJobs);
-      while (manager && grantDenied.size > 0) {
-        const filtered = context.waitingDealerJobs.filter((job) => !grantDenied.has(job.id));
-        const filteredPinned = context.waitingPinnedJobs.filter((job) => !grantDenied.has(job.id));
-        if (filtered.length === context.waitingDealerJobs.length
-          && filteredPinned.length === context.waitingPinnedJobs.length) break;
-        const before = checked.size;
-        await checkAdmissible(filtered, filteredPinned);
-        if (checked.size === before) break;
+      for (const candidate of candidates) {
+        const job = JSON.parse(candidate.job_json);
+        const evaluation = this.#placementEvaluate({
+          job, jobId: candidate.job_id, nodeId,
+          affinityNodeId: candidate.original_node_id ?? undefined, context,
+        });
+        if (!evaluation.admissible) continue;
+        const grantCheck = manager
+          ? await manager.check({ jobId: candidate.job_id, job, grantId: job.grantId })
+          : { status: "allowed", grant: null };
+        if (grantCheck.status !== "allowed") continue;
+        allowed.set(candidate.job_id, grantCheck);
       }
     }
     if (allowed.size === 0 && manager) return null;
@@ -2559,12 +2368,6 @@ export class JobDispatcher {
       const candidates = this.#db.prepare(
         "SELECT * FROM jobs WHERE status = 'queued' ORDER BY created_at ASC, job_id ASC",
       ).all();
-      const reserveDealerJobs = context.waitingDealerJobs.filter(
-        (job) => !grantDenied.has(job.id),
-      );
-      const reservePinnedJobs = context.waitingPinnedJobs.filter(
-        (job) => !grantDenied.has(job.id),
-      );
       for (const candidate of candidates) {
         if (manager && !allowed.has(candidate.job_id)) continue;
         const job = JSON.parse(candidate.job_json);
@@ -2572,8 +2375,6 @@ export class JobDispatcher {
           job, jobId: candidate.job_id, nodeId,
           affinityNodeId: candidate.original_node_id ?? undefined, context,
           grantStatus: "allowed",
-          waitingDealerJobs: reserveDealerJobs,
-          waitingPinnedJobs: reservePinnedJobs,
         });
         if (!evaluation.admissible) continue;
         const row = { ...candidate };
@@ -2587,19 +2388,6 @@ export class JobDispatcher {
         row.original_node_id = row.original_node_id ?? nodeId;
         row.status = "running";
         row.status_reason = null;
-        // Reserve weight and one free slot in the same conditional update
-        // as the fitting check, inside this transaction: a contending
-        // claim that serialized after us re-reads free_slots = 0 and
-        // cannot start. The slot marker on the job row pairs this
-        // decrement with its release on the terminal commit.
-        const reserved = this.#db.prepare(
-          `UPDATE nodes
-             SET available_weight = available_weight - ?, free_slots = free_slots - 1
-           WHERE node_id = ? AND free_slots IS NOT NULL AND free_slots >= 1
-             AND (available_weight IS NULL OR available_weight >= ?)`,
-        ).run(job.weight, nodeId, job.weight);
-        if (Number(reserved.changes) !== 1) continue;
-        row.slot_reserved = 1;
         appended = this.#insertEvent(row, {
           kind: "status", status: "running",
           attemptId: row.attempt_id, nodeId, fencingToken: row.fencing_token,
@@ -2613,21 +2401,18 @@ export class JobDispatcher {
         const enrol = {
           contractVersion: CONTRACT_VERSION, nodeId,
           capabilities: [...capabilities],
-          capacity: node.total_weight === null
-            ? { totalWeight: 1_000_000, availableWeight: 1_000_000 }
-            : { totalWeight: node.total_weight, availableWeight: Math.max(node.available_weight, job.weight) },
           labels: JSON.parse(node.labels_json ?? "{}"),
           enrolledAt: node.enrolled_at,
         };
         claimOut = createClaim({
           claimId: this.#generateId("claim"), nodeId, jobId: row.job_id,
-          weight: job.weight, lease,
+          lease,
         }, { job, node: enrol, now: this.#now });
         planned = {
           jobId: row.job_id, nodeId,
           clientId: job.clientId, accountId: job.accountId,
           grantId: job.grantId ?? null,
-          weight: job.weight, labels: { ...evaluation.labels },
+          labels: { ...evaluation.labels },
           reservedAt: at,
         };
         grantForClaim = allowed.get(row.job_id) ?? null;
@@ -2683,7 +2468,6 @@ export class JobDispatcher {
           const effectiveLabels = { ...DEFAULT_PLACEMENT_LABELS, ...jobLabels };
           if (!Object.entries(effectiveLabels).every(([key, value]) => nodeLabels[key] === value)) continue;
         }
-        if (node.available_weight !== null && job.weight > node.available_weight) continue;
         // Resume affinity: a queued job that already ran is only claimable
         // by its recorded node.
         if (candidate.original_node_id && candidate.original_node_id !== nodeId) continue;
@@ -2703,10 +2487,6 @@ export class JobDispatcher {
           attemptId: row.attempt_id, nodeId, fencingToken: row.fencing_token,
         });
         this.#persistJob(row);
-        if (node.available_weight !== null) {
-          this.#db.prepare("UPDATE nodes SET available_weight = available_weight - ? WHERE node_id = ?")
-            .run(job.weight, nodeId);
-        }
         const lease = createLeaseFence({
           leaseId: row.lease_id, jobId: row.job_id, nodeId,
           fencingToken: row.fencing_token,
@@ -2715,14 +2495,11 @@ export class JobDispatcher {
         const enrol = {
           contractVersion: CONTRACT_VERSION, nodeId,
           capabilities: [...capabilities],
-          capacity: node.total_weight === null
-            ? { totalWeight: 1_000_000, availableWeight: 1_000_000 }
-            : { totalWeight: node.total_weight, availableWeight: Math.max(node.available_weight, job.weight) },
           labels: JSON.parse(node.labels_json ?? "{}"), enrolledAt: node.enrolled_at,
         };
         claimOut = createClaim({
           claimId: this.#generateId("claim"), nodeId, jobId: row.job_id,
-          weight: job.weight, lease,
+          lease,
         }, { job, node: enrol, now: this.#now });
         return this.#record(row);
       }
@@ -3012,7 +2789,7 @@ export class JobDispatcher {
           callbackStatus: gated ? "held" : "pending",
           descriptors: gated ? deferred.map((entry) => entry.descriptor) : null,
         });
-        this.#restoreCapacity(row);
+        this.#placement?.release(row.job_id);
         return this.#record(row, { event, artifactRefs });
       });
     } catch (error) {
@@ -3073,7 +2850,7 @@ export class JobDispatcher {
    * so the job must wait, never fail. Under the current fence + node
    * credential the claim is unwound in one transaction — fencing token
    * bumped (late worker writes fail `stale_fence`), lease and holding
-   * node cleared, any placed slot/weight reservation restored exactly
+   * node cleared, any placement reservation released exactly
    * as a terminal commit would — and the job returns to `queued` with
    * the caller's wait reason (e.g. "awaiting memory: slice headroom …
    * below the …-byte floor"), preserving its queue position. No
@@ -3098,17 +2875,13 @@ export class JobDispatcher {
       }
       releasingNodeId = row.current_node_id;
       row.fencing_token += 1;
-      // Restore placed weight/slot and the placement reservation while
-      // the holding node is still recorded (restore reads it), exactly
-      // as the terminal commits do — no capacity is leaked by the wait.
-      this.#restoreCapacity(row);
+      this.#placement?.release(row.job_id);
       row.status = "queued";
       row.status_reason = waitReason;
       row.current_node_id = null;
       row.lease_id = null;
       row.lease_acquired_at = null;
       row.lease_expires_at = null;
-      row.slot_reserved = 0;
       appended = this.#insertEvent(row, {
         kind: "status", status: "queued", reason: waitReason,
         attemptId: row.attempt_id, nodeId: releasingNodeId ?? UNASSIGNED_NODE,
@@ -3149,7 +2922,7 @@ export class JobDispatcher {
         const row = { ...candidate };
         row.fencing_token += 1;
         const event = this.#commitTerminal(row, { status: "lost", reason });
-        this.#restoreCapacity(row);
+        this.#placement?.release(row.job_id);
         lost.push(row.job_id);
         swept.push({ ...this.#record(row, { event }), snapshot: this.#statusSnapshot(row) });
       }
@@ -3491,7 +3264,7 @@ export class JobDispatcher {
    *   POST /enrolments              issue a single-use enrolment token (authenticated principal required; body: { nodeId, ttlMs? })
    *   POST /nodes/enrol             enrol with token (body: { enrolmentToken, nodeId, ... })
    *   GET  /nodes/:id               node record (state + last heartbeat snapshot)
-   *   POST /nodes/:id/heartbeat     heartbeat (body: { credential?, capacity?, ...snapshot })
+   *   POST /nodes/:id/heartbeat     heartbeat (body: { credential?, ...snapshot })
    *   POST /nodes/:id/drain         drain (body: { credential? })
    *   POST /nodes/:id/undrain       clear drain (body: { credential? })
    *   POST /nodes/:id/remove        remove (body: { credential? })
@@ -3599,7 +3372,6 @@ export class JobDispatcher {
           body: await this.capacity({
             clientId: query.clientId,
             accountId: query.accountId,
-            weight: query.weight !== undefined ? Number(query.weight) : 1,
             labels,
             jobId: query.jobId,
           }),

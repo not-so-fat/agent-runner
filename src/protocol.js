@@ -197,7 +197,7 @@ export const SCHEMAS = Object.freeze({
     contractVersion: CONTRACT_VERSION,
     required: Object.freeze([
       "id", "idempotencyKey", "owner", "clientId", "accountId", "prompt",
-      "mode", "deckId", "profileId", "workspace", "weight", "constraints",
+      "mode", "deckId", "profileId", "workspace", "constraints",
       "resumeAffinity", "outbox", "callback", "requiredScopes", "grantId",
       "createdAt",
     ]),
@@ -211,11 +211,11 @@ export const SCHEMAS = Object.freeze({
   }),
   nodeEnrol: Object.freeze({
     contractVersion: CONTRACT_VERSION,
-    required: Object.freeze(["nodeId", "capabilities", "capacity", "labels", "enrolledAt"]),
+    required: Object.freeze(["nodeId", "capabilities", "labels", "enrolledAt"]),
   }),
   nodeHeartbeat: Object.freeze({
     contractVersion: CONTRACT_VERSION,
-    required: Object.freeze(["nodeId", "ts", "capacity", "runningJobIds"]),
+    required: Object.freeze(["nodeId", "ts", "runningJobIds"]),
   }),
   leaseFence: Object.freeze({
     contractVersion: CONTRACT_VERSION,
@@ -225,7 +225,7 @@ export const SCHEMAS = Object.freeze({
   }),
   claim: Object.freeze({
     contractVersion: CONTRACT_VERSION,
-    required: Object.freeze(["claimId", "nodeId", "jobId", "weight", "lease"]),
+    required: Object.freeze(["claimId", "nodeId", "jobId", "lease"]),
   }),
   event: Object.freeze({
     contractVersion: CONTRACT_VERSION,
@@ -365,20 +365,11 @@ export function validateJob(job) {
   } else if (job.workspace.path !== undefined && !isNonEmptyString(job.workspace.path)) {
     errors.push("workspace.path must be a non-empty string when present");
   }
-  if (!isFiniteNumber(job.weight) || job.weight <= 0) {
-    errors.push("weight must be a positive finite number");
-  }
   if (!isObject(job.constraints)) {
     errors.push("constraints must be an object");
   } else {
     if (job.constraints.capabilities !== undefined) {
       checkStringArray(job.constraints.capabilities, "constraints.capabilities", errors);
-    }
-    if (
-      job.constraints.maxDurationMs !== undefined &&
-      (!isFiniteNumber(job.constraints.maxDurationMs) || job.constraints.maxDurationMs <= 0)
-    ) {
-      errors.push("constraints.maxDurationMs must be a positive finite number when present");
     }
   }
   if (!("resumeAffinity" in job) || !(job.resumeAffinity === null || isNonEmptyString(job.resumeAffinity))) {
@@ -463,9 +454,17 @@ export function validateJobForGrant(job, grant, { now = Date.now } = {}) {
   return result(errors);
 }
 
+/** Strip obsolete fields without mutating submissions from older clients. */
+export function cleanJob(fields) {
+  const job = structuredClone(fields);
+  delete job.weight;
+  if (isObject(job.constraints)) delete job.constraints.maxDurationMs;
+  return job;
+}
+
 /** Build a validated, frozen v1 job. Throws TypeError when invalid. */
 export function createJob(fields, { now = Date.now } = {}) {
-  const job = structuredClone(fields ?? {});
+  const job = cleanJob(fields ?? {});
   job.contractVersion = CONTRACT_VERSION;
   job.createdAt = job.createdAt ?? now();
   job.constraints = job.constraints ?? {};
@@ -775,23 +774,6 @@ export function createLeaderGrant(name, { reference, deckId, deckIds, expiresAt,
 
 // -- node: capacity, enrol, heartbeat, lease fence, claim --------------------
 
-export function validateCapacity(capacity) {
-  if (!isObject(capacity)) return result(["capacity must be an object"]);
-  const errors = [];
-  if (!isFiniteNumber(capacity.totalWeight) || capacity.totalWeight <= 0) {
-    errors.push("capacity.totalWeight must be a positive finite number");
-  }
-  if (!isFiniteNumber(capacity.availableWeight) || capacity.availableWeight < 0) {
-    errors.push("capacity.availableWeight must be a non-negative finite number");
-  } else if (
-    isFiniteNumber(capacity.totalWeight) &&
-    capacity.availableWeight > capacity.totalWeight
-  ) {
-    errors.push("capacity.availableWeight must not exceed capacity.totalWeight");
-  }
-  return result(errors);
-}
-
 /**
  * Node kinds supported by this build: local VPS pull nodes (the default)
  * and tailnet Mac pull nodes, which enrol and claim only through the
@@ -857,7 +839,6 @@ export function validateNodeEnrol(enrol) {
   collectSecretKeys(enrol, "enrol", errors);
   checkString(enrol, "nodeId", errors);
   checkStringArray(enrol.capabilities, "capabilities", errors);
-  errors.push(...validateCapacity(enrol.capacity).errors);
   if (!isObject(enrol.labels)) errors.push("labels must be an object");
   if (!isFiniteNumber(enrol.enrolledAt)) errors.push("enrolledAt must be a finite number");
   if (enrol.kind !== undefined && !NODE_KINDS.includes(enrol.kind)) {
@@ -870,6 +851,7 @@ export function validateNodeEnrol(enrol) {
 /** Build a validated, frozen v1 enrol payload. */
 export function createNodeEnrol(fields, { now = Date.now } = {}) {
   const enrol = structuredClone(fields ?? {});
+  delete enrol.capacity;
   enrol.contractVersion = CONTRACT_VERSION;
   enrol.enrolledAt = enrol.enrolledAt ?? now();
   enrol.labels = enrol.labels ?? {};
@@ -892,7 +874,6 @@ export function validateNodeHeartbeat(heartbeat) {
   collectSecretKeys(heartbeat, "heartbeat", errors);
   checkString(heartbeat, "nodeId", errors);
   if (!isFiniteNumber(heartbeat.ts)) errors.push("ts must be a finite number");
-  errors.push(...validateCapacity(heartbeat.capacity).errors);
   checkStringArray(heartbeat.runningJobIds, "runningJobIds", errors);
   checkNodeSnapshotFields(heartbeat, errors);
   return result(errors);
@@ -901,6 +882,7 @@ export function validateNodeHeartbeat(heartbeat) {
 /** Build a validated, frozen v1 heartbeat payload. */
 export function createNodeHeartbeat(fields, { now = Date.now } = {}) {
   const heartbeat = structuredClone(fields ?? {});
+  delete heartbeat.capacity;
   heartbeat.contractVersion = CONTRACT_VERSION;
   heartbeat.ts = heartbeat.ts ?? now();
   heartbeat.runningJobIds = heartbeat.runningJobIds ?? [];
@@ -987,9 +969,6 @@ export function validateClaim(claim, { job, node, now = Date.now } = {}) {
   checkString(claim, "claimId", errors);
   checkString(claim, "nodeId", errors);
   checkString(claim, "jobId", errors);
-  if (!isFiniteNumber(claim.weight) || claim.weight <= 0) {
-    errors.push("weight must be a positive finite number");
-  }
   errors.push(...validateLeaseFence(claim.lease, { now }).errors);
   if (isObject(claim.lease)) {
     if (claim.lease.jobId !== claim.jobId) errors.push("lease.jobId must match claim jobId");
@@ -997,23 +976,9 @@ export function validateClaim(claim, { job, node, now = Date.now } = {}) {
   }
   if (job !== undefined) {
     if (job?.id !== claim.jobId) errors.push("claim jobId must match job id");
-    if (isFiniteNumber(job?.weight) && job.weight !== claim.weight) {
-      errors.push("claim weight must match job weight");
-    }
   }
   if (node !== undefined) {
     if (node?.nodeId !== claim.nodeId) errors.push("claim nodeId must match node nodeId");
-    const capacity = validateCapacity(node?.capacity);
-    errors.push(...capacity.errors);
-    if (
-      capacity.ok &&
-      isFiniteNumber(claim.weight) &&
-      claim.weight > node.capacity.availableWeight
-    ) {
-      errors.push(
-        `node capacity availableWeight ${node.capacity.availableWeight} is below claim weight ${claim.weight}`,
-      );
-    }
   }
   return result(errors);
 }
@@ -1021,6 +986,7 @@ export function validateClaim(claim, { job, node, now = Date.now } = {}) {
 /** Build a validated, frozen claim; cross-checks job/node when supplied. */
 export function createClaim(fields, { job, node, now = Date.now } = {}) {
   const claim = structuredClone(fields ?? {});
+  delete claim.weight;
   claim.contractVersion = CONTRACT_VERSION;
   if (claim.lease && typeof claim.lease === "object") {
     claim.lease.contractVersion = CONTRACT_VERSION;
@@ -1496,8 +1462,7 @@ const goldenDeckReadonlyJob = {
   deckId: "deck-7eb62206-f3a3-44d1-99e5-8f40b39be084",
   profileId: "profile-readonly",
   workspace: { path: "/workspaces/deck-readonly", ref: "main" },
-  weight: 1,
-  constraints: { capabilities: ["read"], maxDurationMs: 60_000 },
+  constraints: { capabilities: ["read"] },
   resumeAffinity: null,
   outbox: ["job-events:job-deck-readonly-1"],
   callback: { ref: "callback-ref-deck-readonly-1" },
@@ -1518,8 +1483,7 @@ const goldenDeckEditJob = {
   deckId: "deck-7eb62206-f3a3-44d1-99e5-8f40b39be084",
   profileId: "profile-edit",
   workspace: { path: "/workspaces/deck-edit", ref: "main" },
-  weight: 3,
-  constraints: { capabilities: ["read", "write"], maxDurationMs: 120_000 },
+  constraints: { capabilities: ["read", "write"] },
   resumeAffinity: "session-deck-1",
   outbox: ["job-events:job-deck-edit-1"],
   callback: { ref: "callback-ref-deck-edit-1" },
@@ -1532,7 +1496,6 @@ const goldenNodeEnrol = {
   contractVersion: CONTRACT_VERSION,
   nodeId: "node-dealer-1",
   capabilities: ["agent", "shell"],
-  capacity: { totalWeight: 10, availableWeight: 7 },
   labels: { pool: "dealer" },
   enrolledAt: GOLDEN_TS,
 };
@@ -1541,7 +1504,6 @@ const goldenNodeHeartbeat = {
   contractVersion: CONTRACT_VERSION,
   nodeId: "node-dealer-1",
   ts: GOLDEN_TS + 1_000,
-  capacity: { totalWeight: 10, availableWeight: 7 },
   runningJobIds: ["job-deck-edit-1"],
 };
 
@@ -1560,7 +1522,6 @@ const goldenClaim = {
   claimId: "claim-1",
   nodeId: "node-dealer-1",
   jobId: "job-deck-edit-1",
-  weight: 3,
   lease: goldenLeaseFence,
 };
 

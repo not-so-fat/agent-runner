@@ -1,75 +1,25 @@
-// Darwin (macOS) worker node: no local throttle, plus a refcounted
-// keep-awake (caffeinate) lease.
-//
-// Model (2026-12-22, same as Linux): model runs are cloud-side, so the
-// node never refuses or pauses a claim for a local unit budget, a memory
-// budget or memory pressure, and never kills a running job for its RSS.
-// Memory pressure is still sampled and reported (capacity snapshot,
-// `pressure()`), but it only informs; it never gates. Named weights
-// (light=1, standard=2, heavy=4 units; omitted means standard) are
-// recorded per job for reporting only. The default unit total is the
-// dispatcher's "no limit" weight, so placement never queues work for
-// local room.
-//
-// `DarwinWatchdog` (a process-tree RSS sampler that terminates a tree
-// over a soft cap) remains as an explicit opt-in building block, but the
-// launcher tracks a job only when its reservation carries a finite soft
-// cap, and the budget issues none: by default no job is ever killed for
-// memory.
-//
-// While any job is live the host is kept awake through one shared
-// `caffeinate` process, reference-counted by per-job leases: the fake or
-// real handle exists only while leases are live and is released when the
-// last lease ends — by normal completion, by a crash (the child exit
-// settles `done`), or by cancel/stop. Lease release is idempotent, so
-// the done-settle and stop paths cannot double-release.
-//
-// Everything external is injected: the pressure sampler, the process
-// sampler (`ps` in production), the tree killer, the child spawner and
-// the caffeinate spawner are all doubles in tests, which run on virtual
-// time with no live service calls. The budget/launcher shapes mirror
-// the Linux backend (`reserve`/`release`/`has`, `capacitySnapshot()`,
-// `runningJobIds()`, a launch handle with `done`/`wait()`/`stop()`), so
-// `Node` heartbeats and `LocalWorker` containment cleanup work unchanged.
-
+// Darwin worker lifecycle, memory pressure telemetry and keep-awake leases.
 import { spawn as defaultSpawn } from "node:child_process";
 
 import {
-  UNBOUNDED_WEIGHT,
-  UNIT_MEMORY_BYTES,
-  WEIGHT_UNITS,
   createSpawnRunner,
-  unitsForWeight,
 } from "./linux-budget.js";
 
-export { WEIGHT_UNITS, unitsForWeight };
-
-/** Default Darwin unit total: the dispatcher's "no limit" weight (no local budget). */
-export const DARWIN_DEFAULT_TOTAL_UNITS = UNBOUNDED_WEIGHT;
-export const DARWIN_UNIT_MEMORY_BYTES = UNIT_MEMORY_BYTES;
-export const DEFAULT_WATCHDOG_INTERVAL_MS = 2_000;
+export const DEFAULT_PRESSURE_INTERVAL_MS = 2_000;
 /** Grace after SIGTERM (and again after SIGKILL) before `stop()` escalates/gives up. */
 export const DEFAULT_TERMINATE_GRACE_MS = 5_000;
 export const PRESSURE_LEVELS = Object.freeze(["normal", "warn", "critical"]);
 export const DEFAULT_WARN_BELOW_FREE_PERCENT = 25;
 export const DEFAULT_CRITICAL_BELOW_FREE_PERCENT = 10;
 export const CAFFEINATE_ARGV = Object.freeze(["caffeinate", "-dimsu"]);
-export const PS_ARGV = Object.freeze(["ps", "-axo", "pid=,ppid=,rss="]);
 export const MEMORY_PRESSURE_ARGV = Object.freeze(["memory_pressure"]);
 
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const isNonEmptyString = (v) => typeof v === "string" && v.length > 0;
 const isFiniteNumber = (v) => typeof v === "number" && Number.isFinite(v);
-const isPositiveInt = (v) => Number.isInteger(v) && v >= 1;
 const isThenable = (v) => v !== null && (typeof v === "object" || typeof v === "function") && typeof v.then === "function";
 const result = (errors) => (errors.length > 0 ? { ok: false, errors } : { ok: true, errors: [] });
 const fail = (errors) => new TypeError(errors.join("; "));
-
-function normalizeWeight(weight) {
-  const units = unitsForWeight(weight);
-  const name = Object.keys(WEIGHT_UNITS).find((key) => WEIGHT_UNITS[key] === units);
-  return { weight: name, units };
-}
 
 // -- memory pressure ---------------------------------------------------------
 
@@ -162,18 +112,10 @@ export function createMemoryPressureSampler({ runner = createSpawnRunner(), thre
 
 // -- config ------------------------------------------------------------------
 
-/**
- * Resolve a Darwin host budget config into a frozen, fully-defaulted
- * config. `pressureSampler` (sync for `check()`, or async for the
- * launcher refresh loop) feeds the reported pressure level; pressure
- * never pauses admission.
- */
 export function resolveDarwinBudgetConfig(config = {}) {
   if (!isObject(config)) throw new TypeError("darwin budget config must be an object");
   const resolved = {
-    totalUnits: config.totalUnits ?? DARWIN_DEFAULT_TOTAL_UNITS,
-    unitMemoryBytes: config.unitMemoryBytes ?? UNIT_MEMORY_BYTES,
-    watchdogIntervalMs: config.watchdogIntervalMs ?? DEFAULT_WATCHDOG_INTERVAL_MS,
+    pressureIntervalMs: config.pressureIntervalMs ?? DEFAULT_PRESSURE_INTERVAL_MS,
     warnBelowFreePercent: config.warnBelowFreePercent ?? DEFAULT_WARN_BELOW_FREE_PERCENT,
     criticalBelowFreePercent: config.criticalBelowFreePercent ?? DEFAULT_CRITICAL_BELOW_FREE_PERCENT,
     pressureSampler: config.pressureSampler ?? null,
@@ -185,10 +127,8 @@ export function resolveDarwinBudgetConfig(config = {}) {
 
 function validateResolvedDarwinBudgetConfig(c) {
   const errors = [];
-  if (!isPositiveInt(c.totalUnits)) errors.push("totalUnits must be a positive integer");
-  if (!isPositiveInt(c.unitMemoryBytes)) errors.push("unitMemoryBytes must be a positive integer");
-  if (!isFiniteNumber(c.watchdogIntervalMs) || c.watchdogIntervalMs <= 0) {
-    errors.push("watchdogIntervalMs must be a positive finite number");
+  if (!isFiniteNumber(c.pressureIntervalMs) || c.pressureIntervalMs <= 0) {
+    errors.push("pressureIntervalMs must be a positive finite number");
   }
   if (!isFiniteNumber(c.warnBelowFreePercent) || c.warnBelowFreePercent <= 0 || c.warnBelowFreePercent > 100) {
     errors.push("warnBelowFreePercent must be a finite number in (0, 100]");
@@ -227,16 +167,6 @@ function thresholdsOf(config) {
 }
 
 // -- budget ledger -----------------------------------------------------------
-
-/**
- * Reservation ledger for one Darwin host, mirroring the Linux ledger's
- * shape. Admission is by weight (light/standard/heavy = 1/2/4 units)
- * and is additionally paused while memory pressure is not `normal`:
- * `check()` refuses and `reserve()` throws, with no state mutation, so
- * pressure stops claims until it returns to normal. Running jobs are
- * never disturbed by pressure — enforcement on live trees is the
- * watchdog's soft job, not the ledger's.
- */
 export class DarwinBudget {
   #reservations = new Map();
   #seq = 0;
@@ -258,16 +188,7 @@ export class DarwinBudget {
     return parseMemoryPressureSample(sample, thresholdsOf(this.config));
   }
 
-  /**
-   * Current cached pressure sample, consulting a sync sampler if set.
-   * An async sampler (the production `memory_pressure` sampler) cannot
-   * drive the sync admission checks: the launcher/watchdog refresh
-   * loop feeds those via `refreshPressure()`. The first sync read
-   * probes it once and observes the promise — a dropped rejection
-   * would surface as an unhandled rejection, and re-invoking it on
-   * every sync read would spawn a sampler process per heartbeat
-   * snapshot. Once known-async, sync reads use the cache only.
-   */
+  /** Poll synchronous samplers directly and cache asynchronous telemetry. */
   pressureSample() {
     if (this.#sampler && !this.#samplerAsync) {
       try {
@@ -283,8 +204,6 @@ export class DarwinBudget {
               }
             },
             () => {
-              // Unreadable pressure fails closed for admission (claims
-              // pause) while leaving running jobs untouched.
               this.#pressure = Object.freeze({ level: "warn", freePercent: null });
             },
           );
@@ -292,8 +211,6 @@ export class DarwinBudget {
           this.#pressure = this.#parse(sampled);
         }
       } catch {
-        // Unreadable pressure fails closed for admission (claims pause)
-        // while leaving running jobs untouched.
         this.#pressure = Object.freeze({ level: "warn", freePercent: null });
       }
     }
@@ -305,12 +222,7 @@ export class DarwinBudget {
     return this.pressureSample().level;
   }
 
-  /** Memory pressure never pauses admission (reported only). */
-  claimsPaused() {
-    return false;
-  }
-
-  /** Record a pressure sample (launcher/watchdog feeds). Throws on junk. */
+  /** Record a pressure sample (launcher feeds). Throws on junk. */
   setPressure(sample) {
     this.#pressure = this.#parse(sample);
     return this.#pressure;
@@ -327,98 +239,14 @@ export class DarwinBudget {
     return this.#pressure;
   }
 
-  /** Check a weight (and today's pressure) without reserving. */
-  check(weight) {
-    const sample = this.pressureSample();
-    // Pressure is reported, never a gate (2026-12-22: no memory floor).
-    const paused = false;
-    const residual = this.residual();
-    const empty = {
-      units: null,
-      memoryBytes: null,
-      softCapBytes: null,
-      availableUnits: paused ? 0 : residual.availableUnits,
-      availableMemoryBytes: paused ? 0 : residual.availableMemoryBytes,
-      pressure: sample.level,
-      freePercent: sample.freePercent,
-      claimsPaused: paused,
-    };
-    let normalized;
-    try {
-      normalized = normalizeWeight(weight);
-    } catch (error) {
-      return Object.freeze({ ok: false, errors: [error.message], weight: null, ...empty });
-    }
-    const { weight: name, units } = normalized;
-    const memoryBytes = units * this.config.unitMemoryBytes;
-    const errors = [];
-    if (paused) {
-      errors.push(
-        `memory pressure is ${sample.level}: claims paused until pressure returns to normal`,
-      );
-    }
-    if (units > residual.availableUnits) {
-      errors.push(
-        `insufficient units: ${name} claim needs ${units} unit(s), only ${residual.availableUnits} remain (reserved ${residual.reservedUnits} of ${residual.totalUnits})`,
-      );
-    }
-    if (memoryBytes > residual.availableMemoryBytes) {
-      errors.push(
-        `insufficient memory: ${name} claim needs ${memoryBytes} bytes, only ${residual.availableMemoryBytes} remain under the ${residual.totalMemoryBytes}-byte aggregate soft budget`,
-      );
-    }
-    return Object.freeze({
-      ok: errors.length === 0,
-      errors: Object.freeze(errors),
-      weight: name,
-      units,
-      memoryBytes,
-      // No per-job memory cap: the launcher tracks no soft cap.
-      softCapBytes: null,
-      availableUnits: paused ? 0 : residual.availableUnits,
-      availableMemoryBytes: paused ? 0 : residual.availableMemoryBytes,
-      pressure: sample.level,
-      freePercent: sample.freePercent,
-      claimsPaused: paused,
-    });
-  }
-
-  /** Whether `weight` could be claimed right now (fit and pressure). */
-  canFit(weight) {
-    return this.check(weight).ok;
-  }
-
-  /**
-   * Reserve `weight` for `jobId`. Throws TypeError — refusing the claim,
-   * without mutating state — when the job already holds a reservation,
-   * the claim does not fit, or memory pressure pauses claims.
-   */
-  reserve({ jobId, weight } = {}) {
+  reserve({ jobId } = {}) {
     if (!isNonEmptyString(jobId)) throw new TypeError("jobId must be a non-empty string");
     if (this.#reservations.has(jobId)) {
       throw new TypeError(`refused claim: job ${jobId} already holds a reservation`);
     }
-    const fitting = this.check(weight);
-    if (!fitting.ok) {
-      const error = new TypeError(
-        `refused claim for job ${jobId} (${fitting.weight ?? JSON.stringify(weight)}): ${fitting.errors.join("; ")}`,
-      );
-      // Memory-pressure / soft-memory refusals are waits, not failures:
-      // tag a memory-only refusal so callers can requeue the job.
-      const isMemoryError = (e) => e.startsWith("insufficient memory:") || e.startsWith("memory pressure is");
-      if (fitting.errors.length > 0 && fitting.errors.every(isMemoryError)) {
-        error.code = "insufficient_memory";
-      }
-      throw error;
-    }
     this.#seq += 1;
     const reservation = Object.freeze({
       jobId,
-      weight: fitting.weight,
-      units: fitting.units,
-      memoryBytes: fitting.memoryBytes,
-      softCapBytes: fitting.softCapBytes,
-      enforcement: "soft",
       seq: this.#seq,
     });
     this.#reservations.set(jobId, reservation);
@@ -427,23 +255,10 @@ export class DarwinBudget {
 
   /** Free a reservation (normal completion/stop). Returns it, or null. */
   release(jobId) {
-    return this.#remove(jobId, "released");
-  }
-
-  /**
-   * Free only the over-budget job's reservation. Sibling reservations
-   * are untouched. Returns the freed reservation (reason
-   * `"over_budget"`), or null for an unknown job.
-   */
-  freeForOverBudget(jobId) {
-    return this.#remove(jobId, "over_budget");
-  }
-
-  #remove(jobId, reason) {
     const reservation = this.#reservations.get(jobId);
     if (!reservation) return null;
     this.#reservations.delete(jobId);
-    return Object.freeze({ ...reservation, reason });
+    return Object.freeze({ ...reservation, reason: "released" });
   }
 
   has(jobId) {
@@ -458,136 +273,10 @@ export class DarwinBudget {
     return [...this.#reservations.keys()];
   }
 
-  /** Residual fit snapshot: totals, reserved and available, plus pressure. */
-  residual() {
-    let reservedUnits = 0;
-    for (const r of this.#reservations.values()) reservedUnits += r.units;
-    const reservedMemoryBytes = reservedUnits * this.config.unitMemoryBytes;
-    const sample = this.pressureSample();
-    return Object.freeze({
-      totalUnits: this.config.totalUnits,
-      reservedUnits,
-      availableUnits: this.config.totalUnits - reservedUnits,
-      totalMemoryBytes: this.config.totalUnits * this.config.unitMemoryBytes,
-      reservedMemoryBytes,
-      availableMemoryBytes: this.config.totalUnits * this.config.unitMemoryBytes - reservedMemoryBytes,
-      pressure: sample.level,
-      freePercent: sample.freePercent,
-      claimsPaused: false,
-      reservations: Object.freeze([...this.#reservations.values()]),
-    });
-  }
-
-  /**
-   * Protocol capacity plus residual fit. Under memory pressure the
-   * advertised fit is zero across the board, so a consumer validating
-   * claims against `availableWeight` alone never sends a claim this
-   * host would refuse while paused.
-   */
-  capacitySnapshot() {
-    const residual = this.residual();
-    return Object.freeze({
-      totalWeight: residual.totalUnits,
-      availableWeight: residual.claimsPaused ? 0 : residual.availableUnits,
-      totalMemoryBytes: residual.totalMemoryBytes,
-      availableMemoryBytes: residual.claimsPaused ? 0 : residual.availableMemoryBytes,
-      fits: Object.freeze({
-        light: this.canFit("light"),
-        standard: this.canFit("standard"),
-        heavy: this.canFit("heavy"),
-      }),
-      pressure: residual.pressure,
-      freePercent: residual.freePercent,
-      claimsPaused: residual.claimsPaused,
-    });
-  }
 }
 
 export function createDarwinBudget(config, options) {
   return new DarwinBudget(config, options);
-}
-
-// -- process-tree sampling ---------------------------------------------------
-
-function normalizeProcessEntry(entry) {
-  if (!isObject(entry)) throw new TypeError("process sample entries must be objects with pid/ppid/rssBytes");
-  const pid = entry.pid;
-  const ppid = entry.ppid ?? 0;
-  const rssBytes = entry.rssBytes ?? entry.rss ?? 0;
-  if (!Number.isInteger(pid) || pid < 1) throw new TypeError(`process pid must be a positive integer, got ${JSON.stringify(pid)}`);
-  if (!Number.isInteger(ppid) || ppid < 0) throw new TypeError(`process ppid must be a non-negative integer, got ${JSON.stringify(ppid)}`);
-  if (!isFiniteNumber(rssBytes) || rssBytes < 0) throw new TypeError(`process rssBytes must be a non-negative finite number, got ${JSON.stringify(rssBytes)}`);
-  return Object.freeze({ pid, ppid, rssBytes });
-}
-
-/**
- * Parse `ps -axo pid=,ppid=,rss=` output (rss in KiB) into process
- * entries with byte RSS. Malformed lines throw — a silently dropped
- * process could hide the very child that blows a job's soft cap.
- */
-export function parsePsOutput(stdout) {
-  const entries = [];
-  for (const line of String(stdout ?? "").split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const parts = trimmed.split(/\s+/);
-    if (parts.length !== 3) throw new TypeError(`unrecognized ps line: ${JSON.stringify(line)}`);
-    const [pid, ppid, rssKiB] = parts.map(Number);
-    if (!Number.isInteger(pid) || !Number.isInteger(ppid) || !Number.isFinite(rssKiB)) {
-      throw new TypeError(`unrecognized ps line: ${JSON.stringify(line)}`);
-    }
-    entries.push(normalizeProcessEntry({ pid, ppid, rssBytes: rssKiB * 1024 }));
-  }
-  return Object.freeze(entries);
-}
-
-/**
- * Aggregate the process tree rooted at `rootPid` from one injected
- * sample list: breadth-first over the ppid map with a visited set, so
- * cyclic or duplicated entries cannot loop or double-count. Returns
- * the tree's processes in BFS order, its size, its child (descendant)
- * count — `processCount - 1` when the root is present — and the summed
- * RSS the watchdog compares against the job's soft cap.
- */
-export function aggregateProcessTree(processes, rootPid) {
-  if (!Array.isArray(processes)) throw new TypeError("process samples must be an array");
-  if (!Number.isInteger(rootPid) || rootPid < 1) {
-    throw new TypeError(`rootPid must be a positive integer, got ${JSON.stringify(rootPid)}`);
-  }
-  const byPid = new Map();
-  const childrenByPpid = new Map();
-  for (const raw of processes) {
-    const entry = normalizeProcessEntry(raw);
-    if (byPid.has(entry.pid)) continue;
-    byPid.set(entry.pid, entry);
-    const siblings = childrenByPpid.get(entry.ppid) ?? [];
-    siblings.push(entry);
-    childrenByPpid.set(entry.ppid, siblings);
-  }
-  const found = byPid.has(rootPid);
-  const visited = new Set();
-  const tree = [];
-  let totalRssBytes = 0;
-  if (found) {
-    const queue = [byPid.get(rootPid)];
-    while (queue.length > 0) {
-      const current = queue.shift();
-      if (visited.has(current.pid)) continue;
-      visited.add(current.pid);
-      tree.push(current);
-      totalRssBytes += current.rssBytes;
-      for (const child of childrenByPpid.get(current.pid) ?? []) queue.push(child);
-    }
-  }
-  return Object.freeze({
-    rootPid,
-    found,
-    processes: Object.freeze(tree),
-    pids: Object.freeze(tree.map((entry) => entry.pid)),
-    processCount: tree.length,
-    childCount: found ? tree.length - 1 : 0,
-    totalRssBytes,
-  });
 }
 
 /**
@@ -608,295 +297,6 @@ export function defaultKillTree(rootPid, signal = "SIGTERM") {
       return false;
     }
   }
-}
-
-/** Production process sampler: `ps` through an injected runner. */
-export function createPsProcessSampler({ runner = createSpawnRunner() } = {}) {
-  if (typeof runner !== "function") throw new TypeError("createPsProcessSampler requires a runner function");
-  return async function sampleProcesses() {
-    const outcome = await runner([...PS_ARGV]);
-    if (!isObject(outcome) || outcome.code !== 0) {
-      throw new TypeError(`ps exited ${outcome?.code ?? "with no result"}`);
-    }
-    return parsePsOutput(outcome.stdout);
-  };
-}
-
-// -- process-tree watchdog ---------------------------------------------------
-
-/**
- * Soft watchdog over tracked job trees. Every `intervalMs` (2s by
- * default, on an injectable scheduler so tests use virtual time) it
- * takes one process sample, aggregates each tracked job's tree, and
- * terminates — through the injected `killTree` — only a tree whose
- * aggregate RSS strictly exceeds its soft cap. A sampling failure
- * kills nobody (soft enforcement fails open for live trees; admission
- * pressure is the budget's separate fail-closed gate). A job whose
- * tree could not be signalled (`killTree` returned false or threw)
- * stays tracked with the failure recorded on the sample, so the next
- * tick retries it. A delivered SIGTERM likewise does NOT untrack the
- * job: acceptance by `process.kill` proves nothing about exit, so the
- * tree stays tracked until its exit/disappearance is observed in a
- * sample (or the launcher untracks it when the child's `done`
- * settles). A tree still present on the next tick escalates to
- * SIGKILL, and keeps receiving SIGKILL while it persists.
- */
-export class DarwinWatchdog {
-  #tracked = new Map();
-  #termination = new Map();
-  #timer = null;
-  #intervalMs;
-  #sampleProcesses;
-  #killTree;
-  #setIntervalFn;
-  #clearIntervalFn;
-  #now;
-  #onOverBudget;
-  #overBudgetListeners = [];
-  #onSample;
-  #killSignal;
-  #budget;
-  lastSample = null;
-  lastError = null;
-
-  constructor({
-    intervalMs = DEFAULT_WATCHDOG_INTERVAL_MS,
-    sampleProcesses = null,
-    killTree = defaultKillTree,
-    setIntervalFn = setInterval,
-    clearIntervalFn = clearInterval,
-    now = Date.now,
-    onOverBudget = null,
-    onSample = null,
-    killSignal = "SIGTERM",
-    budget = null,
-  } = {}) {
-    if (!isFiniteNumber(intervalMs) || intervalMs <= 0) {
-      throw new TypeError("watchdog intervalMs must be a positive finite number");
-    }
-    if (sampleProcesses !== null && typeof sampleProcesses !== "function") {
-      throw new TypeError("sampleProcesses must be a function when present");
-    }
-    if (typeof killTree !== "function") throw new TypeError("killTree must be a function");
-    if (typeof setIntervalFn !== "function" || typeof clearIntervalFn !== "function") {
-      throw new TypeError("watchdog requires setIntervalFn/clearIntervalFn functions");
-    }
-    if (typeof now !== "function") throw new TypeError("watchdog now must be a function");
-    this.#intervalMs = intervalMs;
-    this.#sampleProcesses = sampleProcesses ?? createPsProcessSampler();
-    this.#killTree = killTree;
-    this.#setIntervalFn = setIntervalFn;
-    this.#clearIntervalFn = clearIntervalFn;
-    this.#now = now;
-    this.#onOverBudget = typeof onOverBudget === "function" ? onOverBudget : null;
-    if (this.#onOverBudget) this.#overBudgetListeners.push(this.#onOverBudget);
-    this.#onSample = typeof onSample === "function" ? onSample : null;
-    this.#killSignal = killSignal;
-    this.#budget = budget;
-  }
-
-  get intervalMs() {
-    return this.#intervalMs;
-  }
-
-  get running() {
-    return this.#timer !== null;
-  }
-
-  /** Track one job tree against its soft cap. Returns the entry. */
-  track({ jobId, rootPid, softCapBytes } = {}) {
-    if (!isNonEmptyString(jobId)) throw new TypeError("jobId must be a non-empty string");
-    if (!Number.isInteger(rootPid) || rootPid < 1) {
-      throw new TypeError(`rootPid must be a positive integer, got ${JSON.stringify(rootPid)}`);
-    }
-    if (!isFiniteNumber(softCapBytes) || softCapBytes < 0) {
-      throw new TypeError("softCapBytes must be a non-negative finite number");
-    }
-    const entry = Object.freeze({ jobId, rootPid, softCapBytes });
-    this.#tracked.set(jobId, entry);
-    this.#termination.set(jobId, { stage: 0, notified: false });
-    return entry;
-  }
-
-  #forget(jobId) {
-    this.#termination.delete(jobId);
-    return this.#tracked.delete(jobId);
-  }
-
-  /** Stop tracking a job. Returns true when it was tracked. */
-  untrack(jobId) {
-    return this.#forget(jobId);
-  }
-
-  has(jobId) {
-    return this.#tracked.has(jobId);
-  }
-
-  get(jobId) {
-    return this.#tracked.get(jobId) ?? null;
-  }
-
-  trackedJobIds() {
-    return [...this.#tracked.keys()];
-  }
-
-  /**
-   * Register an additional over-budget listener (the launcher uses
-   * this when handed a pre-built watchdog). Returns an unsubscribe
-   * function.
-   */
-  addOverBudgetListener(listener) {
-    if (typeof listener !== "function") throw new TypeError("over-budget listener must be a function");
-    this.#overBudgetListeners.push(listener);
-    return () => {
-      const index = this.#overBudgetListeners.indexOf(listener);
-      if (index >= 0) this.#overBudgetListeners.splice(index, 1);
-    };
-  }
-
-  /**
-   * Take one sample tick now: refresh budget pressure when attached,
-   * aggregate every tracked tree from a single process sample, and
-   * kill only the trees strictly over their soft caps.
-   */
-  async sampleOnce() {
-    const ts = this.#now();
-    let processes;
-    try {
-      if (this.#budget && typeof this.#budget.refreshPressure === "function") {
-        await this.#budget.refreshPressure();
-      }
-      processes = await this.#sampleProcesses();
-    } catch (error) {
-      this.lastError = error;
-      const record = Object.freeze({
-        ts,
-        pressure: this.#budget?.pressureSample?.() ?? null,
-        samples: Object.freeze([]),
-        killedJobIds: Object.freeze([]),
-        error: String(error?.message ?? error),
-      });
-      this.lastSample = record;
-      try { this.#onSample?.(record); } catch { /* observer errors never fail the tick */ }
-      return record;
-    }
-    this.lastError = null;
-    const samples = [];
-    const killedJobIds = [];
-    for (const entry of [...this.#tracked.values()]) {
-      const aggregate = aggregateProcessTree(processes, entry.rootPid);
-      const overBudget = aggregate.found && aggregate.totalRssBytes > entry.softCapBytes;
-      const terms = this.#termination.get(entry.jobId) ?? { stage: 0, notified: false };
-      this.#termination.set(entry.jobId, terms);
-      let killed = false;
-      let killError = null;
-      if (!aggregate.found) {
-        // Exit/disappearance observed: only now is the tree confirmed
-        // gone, so only now does tracking end (the launcher also
-        // untracks when the child's `done` settles, whichever first).
-        this.#forget(entry.jobId);
-      } else if (terms.stage > 0) {
-        // Termination was already initiated but the tree is still
-        // here — the earlier signal was delivered yet ignored.
-        // Escalate to (and stay on) SIGKILL while it persists.
-        try {
-          const delivered = await this.#killTree(entry.rootPid, "SIGKILL", aggregate);
-          if (delivered === false) {
-            killError = "killTree could not signal the process tree";
-          } else {
-            killed = true;
-            terms.stage = 2;
-          }
-        } catch (error) {
-          killError = String(error?.message ?? error);
-        }
-      } else if (overBudget) {
-        try {
-          const delivered = await this.#killTree(entry.rootPid, this.#killSignal, aggregate);
-          // `defaultKillTree` returns false when neither the process
-          // group nor the root could be signalled. That is a failed
-          // kill, not a successful one: keep the job tracked so the
-          // next sample retries instead of letting the tree run on.
-          // A delivered signal is not proof of exit either: stay
-          // tracked (stage 1) until disappearance/done is observed.
-          if (delivered === false) {
-            killError = "killTree could not signal the process tree";
-          } else {
-            killed = true;
-            terms.stage = 1;
-          }
-        } catch (error) {
-          killError = String(error?.message ?? error);
-        }
-        if (killed) {
-          killedJobIds.push(entry.jobId);
-          if (!terms.notified) {
-            terms.notified = true;
-            try {
-              const info = Object.freeze({
-                jobId: entry.jobId,
-                rootPid: entry.rootPid,
-                softCapBytes: entry.softCapBytes,
-                totalRssBytes: aggregate.totalRssBytes,
-                processCount: aggregate.processCount,
-                childCount: aggregate.childCount,
-                pids: aggregate.pids,
-                sample: aggregate,
-              });
-              for (const listener of this.#overBudgetListeners) {
-                try { listener(info); } catch { /* observer errors never fail the tick */ }
-              }
-            } catch { /* observer errors never fail the tick */ }
-          }
-        }
-      }
-      samples.push(Object.freeze({
-        jobId: entry.jobId,
-        rootPid: entry.rootPid,
-        found: aggregate.found,
-        processCount: aggregate.processCount,
-        childCount: aggregate.childCount,
-        pids: aggregate.pids,
-        totalRssBytes: aggregate.totalRssBytes,
-        softCapBytes: entry.softCapBytes,
-        overBudget,
-        killed,
-        terminating: terms.stage > 0,
-        ...(killError ? { killError } : {}),
-      }));
-    }
-    const record = Object.freeze({
-      ts,
-      pressure: this.#budget?.pressureSample?.() ?? null,
-      samples: Object.freeze(samples),
-      killedJobIds: Object.freeze(killedJobIds),
-    });
-    this.lastSample = record;
-    try { this.#onSample?.(record); } catch { /* observer errors never fail the tick */ }
-    return record;
-  }
-
-  /** Start the sampling loop (unref'd by default scheduler). */
-  start() {
-    if (this.running) return this;
-    this.#timer = this.#setIntervalFn(() => {
-      this.sampleOnce().catch((error) => { this.lastError = error; });
-    }, this.#intervalMs);
-    this.#timer?.unref?.();
-    return this;
-  }
-
-  stop() {
-    if (this.#timer !== null) {
-      this.#clearIntervalFn(this.#timer);
-      this.#timer = null;
-    }
-    return this;
-  }
-}
-
-export function createDarwinWatchdog(options) {
-  return new DarwinWatchdog(options);
 }
 
 // -- keep-awake (caffeinate) leases ------------------------------------------
@@ -1122,48 +522,16 @@ export function createDarwinSpawnChild({ spawn = defaultSpawn } = {}) {
 
 // -- Darwin launcher ---------------------------------------------------------
 
-/**
- * Launches worker jobs directly (no unit exists on macOS) under the
- * Darwin budget, watchdog and keep-awake lease. Launch order:
- *
- *   1. refresh memory pressure, then reserve against the budget — a
- *      paused or over-weight claim starts nothing and takes no lease,
- *   2. acquire a keep-awake lease (the shared caffeinate handle),
- *   3. spawn the command through the injected `spawnChild` (or an
- *      async `runner(argv, callbacks)` fallback, whose children have
- *      no pid to watch), track its tree with the watchdog, and return
- *      a handle whose `done` settles with the child's exit.
- *
- * The handle mirrors the Linux launcher's wait-mode handle
- * (`done`/`wait()`/`stop()`/`reservation`), so `LocalWorker`'s
- * contained-execution path drives it unchanged: abort calls `stop()`,
- * and cleanup calls `stop()` again. `done` settling — completion or
- * crash — releases the lease and untracks the tree immediately; the
- * budget reservation is freed by `stop()` after SIGTERM, escalating
- * to SIGKILL within bounded grace waits (`terminateGraceMs` each,
- * on injectable timers) so a process that ignores SIGTERM can never
- * leave cancellation pending forever. If the tree still has not
- * settled after SIGKILL's grace, `stop()` rejects and retains the
- * handle, reservation, watchdog tracking and lease for
- * reconciliation rather than reporting successful cleanup over a
- * live tree.
- * There is no
- * bare-process fallback path distinct from this spawn: the command
- * only ever runs as a tracked, leased child.
- */
 export class DarwinLauncher {
   #budget;
   #spawnChild;
-  #watchdog;
   #keepAwake;
   #killTree;
   #handles = new Map();
   #children = new Map();
   #leases = new Map();
   #finished = new Set();
-  #overBudget = new Set();
   #stops = new Map();
-  #ownsWatchdogStart;
   #terminateGraceMs;
   #setTimeoutFn;
   #clearTimeoutFn;
@@ -1172,11 +540,8 @@ export class DarwinLauncher {
     budget,
     spawnChild = null,
     runner = null,
-    sampleProcesses = null,
     killTree = defaultKillTree,
-    watchdog = null,
     keepAwake = null,
-    autoStartWatchdog = true,
     terminateGraceMs = DEFAULT_TERMINATE_GRACE_MS,
     setTimeoutFn = setTimeout,
     clearTimeoutFn = clearTimeout,
@@ -1191,9 +556,6 @@ export class DarwinLauncher {
       throw new TypeError("runner must be a function when present");
     }
     if (typeof killTree !== "function") throw new TypeError("killTree must be a function");
-    if (watchdog !== null && (typeof watchdog.track !== "function" || typeof watchdog.sampleOnce !== "function")) {
-      throw new TypeError("watchdog must provide track() and sampleOnce()");
-    }
     if (keepAwake !== null && typeof keepAwake.acquire !== "function") {
       throw new TypeError("keepAwake must provide acquire(jobId)");
     }
@@ -1228,20 +590,7 @@ export class DarwinLauncher {
     } else {
       this.#spawnChild = createDarwinSpawnChild();
     }
-    this.#watchdog = watchdog ?? new DarwinWatchdog({
-      intervalMs: budget.config.watchdogIntervalMs,
-      sampleProcesses,
-      killTree,
-      budget,
-      onOverBudget: (info) => { this.#overBudget.add(info.jobId); },
-    });
-    if (watchdog) {
-      // A caller-supplied watchdog keeps its own listeners; subscribe
-      // the launcher's so isOverBudget() reflects kills either way.
-      watchdog.addOverBudgetListener?.((info) => { this.#overBudget.add(info.jobId); });
-    }
     this.#keepAwake = keepAwake ?? new KeepAwakeLeaseManager();
-    this.#ownsWatchdogStart = Boolean(autoStartWatchdog);
     this.#terminateGraceMs = terminateGraceMs;
     this.#setTimeoutFn = setTimeoutFn;
     this.#clearTimeoutFn = clearTimeoutFn;
@@ -1249,10 +598,6 @@ export class DarwinLauncher {
 
   get budget() {
     return this.#budget;
-  }
-
-  get watchdog() {
-    return this.#watchdog;
   }
 
   get keepAwake() {
@@ -1272,52 +617,14 @@ export class DarwinLauncher {
     return this.#handles.get(jobId) ?? null;
   }
 
-  /** Whether the watchdog terminated this job's tree as over-budget. */
-  isOverBudget(jobId) {
-    return this.#overBudget.has(jobId);
-  }
-
-  startWatchdog() {
-    this.#watchdog.start();
-    return this;
-  }
-
-  stopWatchdog() {
-    this.#watchdog.stop();
-    return this;
-  }
-
-  /** Take one watchdog sample tick now (delegates to the watchdog). */
-  sampleOnce() {
-    return this.#watchdog.sampleOnce();
-  }
-
-  /**
-   * Free only the over-budget job's reservation and drop its handle,
-   * for a reconciler that has confirmed the tree is down. Returns the
-   * freed reservation, or null when the job holds none.
-   */
-  handleOverBudget(jobId) {
-    const freed = this.#budget.freeForOverBudget(jobId);
-    if (freed) {
-      this.#handles.delete(jobId);
-      this.#finished.delete(jobId);
-      this.#children.delete(jobId);
-      this.#leases.get(jobId)?.release();
-      this.#leases.delete(jobId);
-      this.#watchdog.untrack(jobId);
-    }
-    return freed;
-  }
-
   async launch({
-    jobId, weight, command, wait = true, env = null, workingDirectory = null, cwd = null,
+    jobId, command, wait = true, env = null, workingDirectory = null, cwd = null,
     onStdout = null, onStderr = null, signal = null,
   } = {}) {
     validateArgv(command, "command");
     if (!isNonEmptyString(jobId)) throw new TypeError("jobId must be a non-empty string");
     await this.#budget.refreshPressure();
-    const reservation = this.#budget.reserve({ jobId, weight });
+    const reservation = this.#budget.reserve({ jobId });
     let lease = null;
     try {
       lease = this.#keepAwake.acquire(jobId);
@@ -1338,9 +645,7 @@ export class DarwinLauncher {
         : Number.isInteger(child.rootPid) ? child.rootPid : null;
       const settleCleanup = () => {
         this.#finished.add(jobId);
-        try { this.#watchdog.untrack(jobId); } catch { /* already untracked by a kill */ }
         lease.release();
-        this.#maybeStopWatchdog();
       };
       const done = Promise.resolve(doneSource).then(
         (res) => {
@@ -1365,10 +670,6 @@ export class DarwinLauncher {
       done.catch(() => {});
       const handle = Object.freeze({
         jobId,
-        weight: reservation.weight,
-        units: reservation.units,
-        memoryBytes: reservation.memoryBytes,
-        softCapBytes: reservation.softCapBytes,
         reservation,
         pid,
         rootPid: pid,
@@ -1380,12 +681,6 @@ export class DarwinLauncher {
       this.#handles.set(jobId, handle);
       this.#children.set(jobId, child);
       this.#leases.set(jobId, lease);
-      if (pid !== null && isFiniteNumber(reservation.softCapBytes) && typeof this.#watchdog.track === "function") {
-        this.#watchdog.track({ jobId, rootPid: pid, softCapBytes: reservation.softCapBytes });
-      }
-      if (this.#ownsWatchdogStart && typeof this.#watchdog.start === "function") {
-        this.#watchdog.start();
-      }
       if (signal) {
         const onAbort = () => { Promise.resolve(this.#stop(jobId)).catch(() => {}); };
         if (signal.aborted) queueMicrotask(onAbort);
@@ -1397,16 +692,7 @@ export class DarwinLauncher {
     } catch (error) {
       lease?.release();
       this.#budget.release(jobId);
-      this.#maybeStopWatchdog();
       throw error;
-    }
-  }
-
-  #maybeStopWatchdog() {
-    if (this.#ownsWatchdogStart && this.#handles.size === 0 && typeof this.#watchdog.stop === "function") {
-      // Handles stay registered until stop() frees the reservation, so
-      // this only fires once the last handle is fully stopped/dropped.
-      this.#watchdog.stop();
     }
   }
 
@@ -1468,7 +754,7 @@ export class DarwinLauncher {
       }
       if (!terminated) {
         // Still alive after SIGKILL's grace: fail the stop and retain
-        // the handle, reservation, watchdog tracking and keep-awake
+        // the handle, reservation, and keep-awake
         // lease so LocalWorker withholds completion and a reconciler
         // (or a retried stop) can finish the job. Clearing only the
         // inflight-stop slot keeps a later stop() retryable.
@@ -1482,10 +768,8 @@ export class DarwinLauncher {
       this.#children.delete(jobId);
       this.#leases.get(jobId)?.release();
       this.#leases.delete(jobId);
-      try { this.#watchdog.untrack(jobId); } catch { /* already untracked */ }
       this.#budget.release(jobId);
       this.#stops.delete(jobId);
-      this.#maybeStopWatchdog();
       return true;
     })();
     this.#stops.set(jobId, stopping);

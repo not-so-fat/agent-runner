@@ -325,7 +325,6 @@ test("production services: portable job returns exact result bytes to the VPS ou
       endpoint,
       stateDir: nodeState,
       workspaces: [workspacesRoot],
-      maxJobs: 1,
       pollMs: 50,
       budget,
       launcher: fakeLauncher(budget, cli, (jobId) => {

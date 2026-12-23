@@ -146,7 +146,7 @@ class CliError extends Error {
 function parseArgs(argv) {
   const positionals = [];
   const flags = {};
-  const valueFlags = new Set(["--cursor", "--job", "--wake-target", "--owner", "--node", "--to", "--expected-owner", "--db", "--runtime", "--workspace", "--credential", "--systemd-runner", "--bind", "--name", "--dispatcher", "--out", "--max-jobs"]);
+  const valueFlags = new Set(["--cursor", "--job", "--wake-target", "--owner", "--node", "--to", "--expected-owner", "--db", "--runtime", "--workspace", "--credential", "--systemd-runner", "--bind", "--name", "--dispatcher", "--out"]);
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--deck") {
@@ -328,22 +328,8 @@ async function runDispatcherDaemon(flags) {
   return 0;
 }
 
-/**
- * Node concurrency: unlimited unless the operator opts in to a positive
- * integer through --max-jobs / RUNNER_NODE_MAX_JOBS (an empty value means
- * unset). There is no default cap: model runs are cloud-side, and the
- * only memory protection is OOM ordering (worker units die first).
- */
-function resolveMaxJobs(raw) {
-  if (raw === undefined || raw === null || String(raw).trim() === "") return Infinity;
-  const maxJobs = Number(raw);
-  if (!Number.isInteger(maxJobs) || maxJobs < 1) throw new CliError("--max-jobs must be a positive integer");
-  return maxJobs;
-}
-
 async function runNodeDaemon(flags) {
   const signal = untilSignal();
-  const maxJobs = resolveMaxJobs(flags["max-jobs"] ?? process.env.RUNNER_NODE_MAX_JOBS);
   try {
     await runNodeService({
       name: flags.name,
@@ -354,7 +340,6 @@ async function runNodeDaemon(flags) {
         ?? DEFAULT_DISPATCHER_ENDPOINT,
       stateDir: stateDir(),
       workspaces: flags.workspace ? [resolve(flags.workspace)] : undefined,
-      maxJobs,
       defaultRuntime: flags.runtime ?? "claude",
       signal,
     });
@@ -488,14 +473,6 @@ async function runNodeCommand(rest, flags) {
     }
     const dispatcher = createJobDispatcher({ path: flags.db });
     try {
-      // Darwin hosts use the soft watchdog budget/launcher (weighted
-      // admission, memory-pressure claim pause, 2s process-tree samples,
-      // caffeinate keep-awake lease); Linux hosts keep the transient
-      // systemd-unit launcher. The Darwin budget must carry the
-      // production `memory_pressure` sampler: without one,
-      // refreshPressure() is a no-op, cached pressure stays `normal`,
-      // heartbeats keep advertising capacity, and real claims are
-      // never paused under memory pressure.
       const isDarwin = process.platform === "darwin";
       const budget = isDarwin
         ? createDarwinBudget({ pressureSampler: createMemoryPressureSampler() })
@@ -508,7 +485,6 @@ async function runNodeCommand(rest, flags) {
         nodeId,
         credential,
         snapshot: () => ({
-          capacity: budget.capacitySnapshot(),
           runningJobIds: budget.runningJobIds(),
         }),
       });
@@ -539,40 +515,14 @@ async function runNodeCommand(rest, flags) {
           ? (job) => job.grantRef ?? undefined
           : (job) => job.grantRef ?? process.env.AGENT_RUNNER_GRANT_REFERENCE ?? undefined,
       });
-      // Keep the cached pressure sample fresh even while idle (no job
-      // running, watchdog stopped) so heartbeat snapshots — which read
-      // the cache synchronously — advertise zero capacity under
-      // pressure instead of a stale `normal`. Launch and watchdog
-      // ticks refresh on their own cadence as well.
       let pressureTimer = null;
       if (isDarwin) {
-        // Await the first sample and publish it (zero capacity under
-        // pressure) BEFORE claiming: the dispatcher admits against the
-        // last heartbeated capacity, so a fire-and-forget refresh
-        // would let a startup claim transition a queued job to running
-        // and only then hit the launcher's pressure refusal —
-        // completing it as a setup failure instead of leaving it
-        // queued. The local gate below stops the pull before the
-        // dispatcher transitions anything even if publishing fails.
         await budget.refreshPressure();
-        pressureTimer = setInterval(() => { void budget.refreshPressure(); }, budget.config.watchdogIntervalMs);
+        pressureTimer = setInterval(() => { void budget.refreshPressure(); }, budget.config.pressureIntervalMs);
         pressureTimer.unref?.();
       }
       worker.start();
       try {
-        if (isDarwin) {
-          try {
-            await worker.heartbeatNow();
-          } catch {
-            // Publishing failed; the local gate below still stops the
-            // pull before the dispatcher can transition a job, and a
-            // later heartbeat resumes advertising capacity.
-          }
-          if (budget.claimsPaused()) {
-            print({ status: null, reason: "memory pressure: claims paused until pressure returns to normal" });
-            return 1;
-          }
-        }
         const outcome = await worker.runNext();
         print(outcome ?? { status: null, reason: "no claimable work" });
         return outcome?.status === "completed" ? 0 : 1;
@@ -597,7 +547,6 @@ async function runNodeCommand(rest, flags) {
       enrolmentToken: token.enrolmentToken,
       enrol: {
         capabilities: ["read", "write"],
-        capacity: { totalWeight: 10, availableWeight: 10 },
         labels: { host: "vps" },
         os: "linux/x64",
       },
@@ -648,7 +597,6 @@ async function runDispatcherCommand(rest, flags) {
           enrolmentToken: token.enrolmentToken,
           nodeId,
           capabilities: ["read", "write"],
-          capacity: { totalWeight: 10, availableWeight: 10 },
           labels: { host: "vps" },
         });
         print({ nodeId, credential: enrolled.credential, state: enrolled.state });

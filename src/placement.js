@@ -1,31 +1,8 @@
-// Weighted placement: capacity, account quota and Deck-grant admission.
+// Placement uses node health, CLI identity, capability, affinity and resource
+// snapshots. Only a capped account status blocks work on quota grounds.
 //
-// `capacity(client, account, weight, labels)` (also accepted as one query
-// object, or derived from a job) answers, for one weighted piece of work,
-// which enrolled nodes could take it right now. A node only fits when every
-// known dimension fits: health (active, not draining/offline, heartbeat not
-// stale), a signed-in CLI whose account matches the job account,
-// capabilities, label affinity (explicit job labels always win; see the
-// pool modes below), resume affinity, CPU,
-// memory, a free slot, free weight, and the account's remaining quota.
-// Leaders are preferred, and when Dealer work is waiting one eligible slot
-// is held back from non-Dealer work — per node: only a waiting Dealer
-// job that actually fits that node holds its last slot there. Account
-// caps are manual inputs (a
-// static map or a provider function) or live readings from the
-// centralized quota registry (src/quota.js, whose synchronous
-// `accountProvider` deduplicates probes per account with a 60s
-// freshness window); a missing or
-// unknown account/probe is reported as `unknown` — distinctly from a known
-// zero (a capped account yields 0 across every node) and from `no_fit`.
-//
-// `reserve()` is the synchronous check-and-record step: evaluation and the
-// reservation ledger update happen with no `await` between them, so two
-// contending claims in one process cannot both take the same capacity.
-// The durable dispatcher (`src/jobs.js`) reuses the same evaluation inside
-// its serialized claim transaction and records the reservation only after
-// the claim commits; capacity it decrements in-node is restored on every
-// terminal commit, which also releases the placement reservation.
+// The dispatcher checks placement inside its serialized claim transaction.
+// Reservations track job identities until the terminal commit.
 //
 // Deck is reached only through grants. `DeckGrantManager` wraps an injected
 // grant client (`check`/`renew`/`revoke`, async or sync) and:
@@ -55,11 +32,7 @@
 // `constraints.allowRemote`) with matching labels in either pool, and
 // a Mac-labelled job without that flag fits no Mac
 // (`remote_not_opted_in`); unlabelled fleet work to an unrehearsed Mac
-// is `remote_rehearsal_required`. In fleet mode the last slots/weight
-// of a VPS node are held for waiting explicitly `host:vps` work that
-// actually fits that node (`vpsReserveSlots`, default 1, and
-// `vpsReserveWeight`), so unlabelled work spills to other healthy
-// nodes while pinned capacity stays available. The migration override
+// is `remote_rehearsal_required`. The migration override
 // `legacyOptIn: true` (or `pool: "legacy"`) restores the pre-fleet
 // default: unlabelled work defaults to `host:vps` and Macs fit only
 // explicitly opted-in work. Same-node resume affinity is honoured in
@@ -72,26 +45,21 @@ export const DEFAULT_PLACEMENT_LABELS = Object.freeze({ host: "vps" });
 export const PLACEMENT_POOL_FLEET = "fleet";
 /** Legacy pool: unlabelled work defaults to `host:vps` (opt-in setting). */
 export const PLACEMENT_POOL_LEGACY = "legacy";
-/** VPS slots held for waiting pinned `host:vps` work in fleet mode. */
-export const DEFAULT_VPS_RESERVE_SLOTS = 1;
-/** VPS weight held for waiting pinned `host:vps` work in fleet mode. */
-export const DEFAULT_VPS_RESERVE_WEIGHT = 0;
 export const GRANT_RENEW_FRACTION = 0.5;
 /** Heartbeat silence after which a node snapshot is stale for placement. */
 export const PLACEMENT_STALE_AFTER_MS = 60_000;
-export const DEFAULT_DEALER_RESERVE_WEIGHT = 1;
 
 const HARD_REASONS = new Set([
   "node_offline", "node_draining", "node_removed", "node_unavailable",
   "node_stale", "kind_unsupported", "label_mismatch", "capability_missing",
   "affinity_mismatch", "cli_not_signed_in", "cli_account_mismatch",
-  "insufficient_cpu", "insufficient_memory", "insufficient_slots",
-  "insufficient_weight", "load_too_high", "dealer_reserve", "leader_preferred",
-  "remote_not_opted_in", "remote_rehearsal_required", "vps_reserve",
+  "insufficient_cpu", "insufficient_memory",
+  "load_too_high", "leader_preferred",
+  "remote_not_opted_in", "remote_rehearsal_required",
 ]);
 const UNKNOWN_REASONS = new Set([
   "health_unknown", "cli_login_unknown", "cli_account_unknown",
-  "cpu_unknown", "memory_unknown", "slot_unknown", "weight_unknown",
+  "cpu_unknown", "memory_unknown",
 ]);
 
 export class PlacementError extends Error {
@@ -214,12 +182,11 @@ export function effectiveLabelsFor(query, config, pool = resolvePlacementPool(qu
   return { ...defaults, ...explicit };
 }
 
-function poolContextFor(query, config, pinnedEligibleNodeIds) {
+function poolContextFor(query, config) {
   return {
     pool: resolvePlacementPool(query, config),
     remoteRehearsal: remoteRehearsalPassed(query, config),
     explicitHost: hasExplicitHostLabel(query),
-    pinnedEligibleNodeIds: pinnedEligibleNodeIds ?? null,
   };
 }
 
@@ -241,25 +208,25 @@ function validateLabels(labels, field) {
 
 /**
  * Normalize the flexible placement inputs into one query object. Accepts
- * positional `(client, account, weight, labels)` or a single object that
- * may carry a `job` to derive client/account/weight/labels/capabilities
- * from. Throws TypeError on malformed weight/labels/nodes.
+ * positional `(client, account, labels)` or a single object that
+ * may carry a `job` to derive client/account/labels/capabilities
+ * from. Throws TypeError on malformed labels/nodes.
  */
 export function normalizePlacementQuery(...args) {
   let raw;
-  if (typeof args[0] === "string" || (args[0] && typeof args[0] === "object" && !Array.isArray(args[0]) && args[0].id !== undefined && args[1] !== undefined && !isObject(args[0].job) && args[0].weight === undefined && args[0].clientId === undefined && args[0].nodeId === undefined && args[0].nodes === undefined)) {
-    // capacity(client, account, weight, labels) — client/account may be
-    // id strings or { id } objects; a 5th object arg carries extra options.
+  if (typeof args[0] === "string" || (args[0] && typeof args[0] === "object" && !Array.isArray(args[0]) && args[0].id !== undefined && args[1] !== undefined && !isObject(args[0].job) && args[0].clientId === undefined && args[0].nodeId === undefined && args[0].nodes === undefined)) {
+    // capacity(client, account, labels) — client/account may be
+    // id strings or { id } objects. Skip the obsolete numeric argument.
+    if (typeof args[2] === "number") args.splice(2, 1);
     raw = {
       clientId: idOf(args[0]),
       accountId: idOf(args[1]),
-      weight: args[2],
-      labels: args[3],
-      ...(isObject(args[4]) ? args[4] : {}),
+      labels: args[2],
+      ...(isObject(args[3]) ? args[3] : {}),
     };
     if (raw.labels && isObject(raw.labels) && Array.isArray(raw.labels.nodes)) {
       const opts = raw.labels;
-      raw = { ...opts, clientId: raw.clientId, accountId: raw.accountId, weight: raw.weight, labels: opts.labels };
+      raw = { ...opts, clientId: raw.clientId, accountId: raw.accountId, labels: opts.labels };
     }
   } else if (isObject(args[0])) {
     raw = { ...args[0], ...(isObject(args[1]) && !Array.isArray(args[1]) ? args[1] : {}) };
@@ -267,7 +234,7 @@ export function normalizePlacementQuery(...args) {
   } else if (args.length === 0) {
     raw = {};
   } else {
-    throw new TypeError("placement query must be a query object or (client, account, weight, labels)");
+    throw new TypeError("placement query must be a query object or (client, account, labels)");
   }
   const job = isObject(raw.job) ? raw.job
     : (isNonEmptyString(raw.id) && (raw.clientId !== undefined || raw.accountId !== undefined || raw.prompt !== undefined) ? raw : null);
@@ -277,10 +244,7 @@ export function normalizePlacementQuery(...args) {
   query.jobId = raw.jobId ?? job?.id ?? null;
   query.clientId = raw.clientId ?? idOf(raw.client) ?? job?.clientId ?? null;
   query.accountId = raw.accountId ?? idOf(raw.account) ?? job?.accountId ?? null;
-  query.weight = raw.weight ?? job?.weight ?? 1;
-  if (!isFiniteNumber(query.weight) || query.weight <= 0) {
-    throw new TypeError("weight must be a positive finite number");
-  }
+  delete query.weight;
   query.capabilities = raw.capabilities ?? constraints.capabilities ?? [];
   if (!Array.isArray(query.capabilities) || query.capabilities.some((c) => !isNonEmptyString(c))) {
     throw new TypeError("capabilities must be an array of non-empty strings");
@@ -299,22 +263,6 @@ export function normalizePlacementQuery(...args) {
   if (raw.nodes !== undefined && !Array.isArray(raw.nodes)) {
     throw new TypeError("nodes must be an array when present");
   }
-  if (raw.waitingDealerJobs !== undefined && !Array.isArray(raw.waitingDealerJobs)) {
-    throw new TypeError("waitingDealerJobs must be an array when present");
-  }
-  query.waitingDealerJobs = raw.waitingDealerJobs;
-  query.waitingDealer = raw.waitingDealer === true || raw.hasWaitingDealer === true
-    || (isFiniteNumber(raw.waitingDealerCount) && raw.waitingDealerCount > 0)
-    || (isFiniteNumber(raw.waitingDealerWeight) && raw.waitingDealerWeight > 0)
-    || (Array.isArray(raw.waitingDealerJobs) && raw.waitingDealerJobs.length > 0);
-  if (raw.waitingPinnedJobs !== undefined && !Array.isArray(raw.waitingPinnedJobs)) {
-    throw new TypeError("waitingPinnedJobs must be an array when present");
-  }
-  query.waitingPinnedJobs = raw.waitingPinnedJobs;
-  query.waitingPinned = raw.waitingPinned === true || raw.hasWaitingPinned === true
-    || (isFiniteNumber(raw.waitingPinnedCount) && raw.waitingPinnedCount > 0)
-    || (isFiniteNumber(raw.waitingPinnedWeight) && raw.waitingPinnedWeight > 0)
-    || (Array.isArray(raw.waitingPinnedJobs) && raw.waitingPinnedJobs.length > 0);
   query.dealer = raw.dealer === true || isDealerWork(job ?? raw);
   query.remote = raw.remote === true || raw.allowRemote === true
     || constraints.remote === true || constraints.allowRemote === true
@@ -325,42 +273,11 @@ export function normalizePlacementQuery(...args) {
 // -- account quota -----------------------------------------------------------
 
 function normalizeAccountEntry(entry) {
-  if (entry === undefined || entry === null) return null;
-  if (entry === true) return { status: "active", capWeight: null, usedWeight: null, observedAt: null, rawStatus: "active" };
-  if (entry === false) return { status: "capped", capWeight: 0, usedWeight: null, observedAt: null, rawStatus: "disabled" };
-  if (isFiniteNumber(entry)) {
-    if (entry < 0) return { status: "unknown", capWeight: null, usedWeight: null, observedAt: null, rawStatus: "unknown" };
-    // A zero manual cap is a capped account (known zero), not an active
-    // account that happens to have no headroom left.
-    return entry === 0
-      ? { status: "capped", capWeight: 0, usedWeight: null, observedAt: null, rawStatus: "capped" }
-      : { status: "active", capWeight: entry, usedWeight: null, observedAt: null, rawStatus: "active" };
-  }
-  if (!isObject(entry)) return { status: "unknown", capWeight: null, usedWeight: null, observedAt: null, rawStatus: "unknown" };
-  const rawStatus = typeof entry.status === "string" ? entry.status.toLowerCase() : "active";
-  const capWeight = entry.capWeight ?? entry.maxWeight ?? entry.weightCap
-    ?? entry.maxRunningWeight ?? entry.limitWeight ?? entry.capacityWeight ?? null;
-  // Observed consumption reported alongside the cap (e.g. by the quota
-  // registry), with the instant it was observed: effective usage adds
-  // only grants made at/after that instant on top of it (see
-  // effectiveAccountUsage), so the observed remainder is spent once.
-  const rawUsed = entry.usedWeight ?? entry.runningWeight ?? entry.currentWeight ?? entry.used ?? null;
-  const usedWeight = isFiniteNumber(rawUsed) && rawUsed >= 0 ? rawUsed : null;
-  const rawObservedAt = entry.probedAt ?? entry.observedAt ?? entry.ts ?? null;
-  const observedAt = isFiniteNumber(rawObservedAt) && rawObservedAt >= 0 ? rawObservedAt : null;
-  if (["capped", "disabled", "suspended", "blocked", "denied", "revoked"].includes(rawStatus)) {
-    return { status: "capped", capWeight: 0, usedWeight, observedAt, rawStatus };
-  }
-  if (["unknown", "unavailable", "outage"].includes(rawStatus)) {
-    return { status: "unknown", capWeight: null, usedWeight: null, observedAt, rawStatus };
-  }
-  if (rawStatus === "active" || rawStatus === "ok" || rawStatus === "enabled" || rawStatus === "allowed") {
-    const cap = isFiniteNumber(capWeight) && capWeight >= 0 ? capWeight : null;
-    return cap === 0
-      ? { status: "capped", capWeight: 0, usedWeight, observedAt, rawStatus: "capped" }
-      : { status: "active", capWeight: cap, usedWeight, observedAt, rawStatus };
-  }
-  return { status: "unknown", capWeight: null, usedWeight: null, observedAt, rawStatus };
+  if (typeof entry?.status !== "string") return null;
+  const rawStatus = entry.status.toLowerCase();
+  const status = rawStatus === "capped" ? "capped"
+    : ["active", "ok", "enabled", "allowed"].includes(rawStatus) ? "active" : "unknown";
+  return { status, rawStatus };
 }
 
 function lookupInMap(mapLike, keys) {
@@ -402,78 +319,11 @@ function resolveAccount(config, clientId, accountId) {
       const normalized = normalizeAccountEntry(provided);
       if (normalized) return { ...normalized, source: "provider" };
     } catch {
-      return { status: "unknown", capWeight: null, usedWeight: null, observedAt: null, rawStatus: "unknown", source: "provider" };
+      return { status: "unknown", rawStatus: "unknown", source: "provider" };
     }
   }
-  if (!clientId && !accountId) return { status: "unknown", capWeight: null, rawStatus: "unknown", source: "none" };
-  return { status: "unknown", capWeight: null, rawStatus: "unknown", source: "none" };
-}
-
-function usageWeightOf(value) {
-  if (isFiniteNumber(value)) return Math.max(0, value);
-  if (isObject(value)) {
-    const weight = value.weight ?? value.usedWeight ?? value.runningWeight ?? 0;
-    return isFiniteNumber(weight) ? Math.max(0, weight) : 0;
-  }
-  return 0;
-}
-
-function lookupUsage(usage, clientId, accountId) {
-  return usageWeightOf(lookupInMap(usage, accountKeys(clientId, accountId)));
-}
-
-function usageEntryWeight(entry) {
-  const weight = entry.weight ?? entry.usedWeight ?? entry.runningWeight ?? entry.currentWeight ?? 0;
-  return isFiniteNumber(weight) && weight >= 0 ? weight : null;
-}
-
-function usageEntryAt(entry) {
-  const at = entry.startedAt ?? entry.claimedAt ?? entry.reservedAt ?? entry.acquiredAt ?? entry.at ?? entry.ts ?? null;
-  return isFiniteNumber(at) && at >= 0 ? at : null;
-}
-
-/**
- * Local weight granted at/after `observedAt` for one account, from the
- * caller's `accountUsageEntries` (`{ clientId, accountId, weight,
- * startedAt }`, e.g. the dispatcher's running jobs) or, failing that,
- * the reservation overlay's entries. Returns null when no timed split
- * is available (no observation instant, no entries, or an untimed
- * matching entry), so the caller can fall back conservatively.
- */
-function accountUsageAfterObserved(query, overlay, clientId, accountId, observedAt) {
-  if (!isFiniteNumber(observedAt)) return null;
-  const entries = Array.isArray(query?.accountUsageEntries) ? query.accountUsageEntries
-    : Array.isArray(overlay?.accountUsageEntries) ? overlay.accountUsageEntries : null;
-  if (!entries) return null;
-  let total = 0;
-  for (const entry of entries) {
-    if (!isObject(entry)) continue;
-    const entryClientId = isNonEmptyString(entry.clientId) ? entry.clientId : null;
-    const entryAccountId = isNonEmptyString(entry.accountId) ? entry.accountId : null;
-    if (entryClientId !== (clientId ?? null) || entryAccountId !== (accountId ?? null)) continue;
-    const at = usageEntryAt(entry);
-    const weight = usageEntryWeight(entry);
-    if (at === null || weight === null) return null;
-    if (at >= observedAt) total += weight;
-  }
-  return total;
-}
-
-/**
- * Effective account usage against one shared allowance. The observed
- * reading already counts local work granted before it was taken, so
- * only grants made at/after the observation add on top of it — a
- * plain max would re-spend the same observed remainder on every new
- * grant. Without a timed split, every local grant is assumed to post
- * date the reading (observed + local): conservative, never over the
- * allowance. The result never drops below local usage.
- */
-function effectiveAccountUsage(localUsageWeight, grantedAfterObservedWeight, observedUsageWeight) {
-  if (!isFiniteNumber(observedUsageWeight)) return localUsageWeight;
-  if (isFiniteNumber(grantedAfterObservedWeight)) {
-    return Math.max(localUsageWeight, observedUsageWeight + Math.max(0, grantedAfterObservedWeight));
-  }
-  return observedUsageWeight + localUsageWeight;
+  if (!clientId && !accountId) return { status: "unknown", rawStatus: "unknown", source: "none" };
+  return { status: "unknown", rawStatus: "unknown", source: "none" };
 }
 
 // -- per-node evaluation -----------------------------------------------------
@@ -508,7 +358,7 @@ function requiredRamMb(query) {
   return isFiniteNumber(value) && value > 0 ? value : null;
 }
 
-function evaluateNode(node, query, config, nowValue, reservedByNode, reservedSlotsByNode, dealerEligibleNodeIds, poolCtx) {
+function evaluateNode(node, query, config, nowValue, poolCtx) {
   const pool = poolCtx?.pool ?? PLACEMENT_POOL_FLEET;
   const rehearsal = poolCtx?.remoteRehearsal === true;
   const explicitHost = poolCtx?.explicitHost === true;
@@ -589,60 +439,9 @@ function evaluateNode(node, query, config, nowValue, reservedByNode, reservedSlo
     if (!isFiniteNumber(nodeRamMb)) unknown("memory_unknown");
     else if (nodeRamMb < needRam) hard("insufficient_memory");
   }
-  const snapshotFreeSlots = node?.freeSlots ?? node?.slotsFree ?? null;
-  // Recorded reservations hold a slot each (standalone Placement ledger;
-  // the durable dispatcher instead decrements the stored column in its
-  // claim transaction and passes no slot overlay).
-  const reservedSlots = reservedSlotsByNode?.get(nodeId) ?? 0;
-  const freeSlots = isFiniteNumber(snapshotFreeSlots)
-    ? Math.max(0, snapshotFreeSlots - reservedSlots)
-    : null;
-  if (!isFiniteNumber(freeSlots)) unknown("slot_unknown");
-  else if (freeSlots < 1) hard("insufficient_slots");
+  const freeSlots = node?.freeSlots ?? node?.slotsFree ?? null;
   const maxLoad = query.maxLoad ?? null;
   if (isFiniteNumber(maxLoad) && isFiniteNumber(node?.load) && node.load > maxLoad) hard("load_too_high");
-
-  // Free weight, minus any reservations already recorded for this node.
-  const snapshotAvailable = node?.capacity?.availableWeight ?? node?.availableWeight ?? node?.available_weight ?? null;
-  const reserved = reservedByNode.get(nodeId) ?? 0;
-  const availableWeight = isFiniteNumber(snapshotAvailable) ? Math.max(0, snapshotAvailable - reserved) : null;
-  if (availableWeight === null) unknown("weight_unknown");
-  else if (availableWeight < query.weight) hard("insufficient_weight");
-
-  // Hold one eligible slot back for waiting Dealer work. When the caller
-  // supplied the waiting Dealer jobs themselves, the hold is per node:
-  // only a Dealer job that actually fits this node (account, affinity,
-  // capabilities, health, slots/weight, ...) reserves its last slot. An
-  // ineligible Dealer job blocks nothing. Without a job list, a bare
-  // waitingDealer flag keeps the legacy global hold.
-  const dealerWaitsForNode = dealerEligibleNodeIds
-    ? dealerEligibleNodeIds.has(nodeId)
-    : query.waitingDealer;
-  if (config.reserveForDealer !== false && dealerWaitsForNode && !query.dealer) {
-    const reserveWeight = config.dealerReserveWeight ?? DEFAULT_DEALER_RESERVE_WEIGHT;
-    if (isFiniteNumber(freeSlots) && freeSlots < 2) hard("dealer_reserve");
-    else if (availableWeight !== null && availableWeight - query.weight < reserveWeight) hard("dealer_reserve");
-  }
-
-  // Fleet pool: hold the configured pinned VPS capacity for waiting
-  // explicitly `host:vps` work that actually fits this node (the same
-  // per-node shape as the Dealer hold above). Explicitly pinned work
-  // and a same-node resume are exempt: they are the beneficiaries, not
-  // the spillover. Dealer work is NOT exempt: Dealer priority holds
-  // its own reserve above, but an unlabelled Dealer job never consumes
-  // capacity reserved for pinned `host:vps` work.
-  if (pool === PLACEMENT_POOL_FLEET && kind === "local-vps"
-    && !explicitHost && !affinityHere) {
-    const pinnedHolds = poolCtx?.pinnedEligibleNodeIds
-      ? poolCtx.pinnedEligibleNodeIds.has(nodeId)
-      : query.waitingPinned === true;
-    if (pinnedHolds) {
-      const reserveSlots = config.vpsReserveSlots ?? DEFAULT_VPS_RESERVE_SLOTS;
-      const reserveWeight = config.vpsReserveWeight ?? DEFAULT_VPS_RESERVE_WEIGHT;
-      if (isFiniteNumber(freeSlots) && freeSlots <= reserveSlots) hard("vps_reserve");
-      else if (availableWeight !== null && availableWeight - query.weight < reserveWeight) hard("vps_reserve");
-    }
-  }
 
   const eligible = reasons.length === 0;
   return {
@@ -655,8 +454,6 @@ function evaluateNode(node, query, config, nowValue, reservedByNode, reservedSlo
     labels: { ...labels },
     capabilities: [...capabilities],
     kind,
-    availableWeight,
-    totalWeight: node?.capacity?.totalWeight ?? node?.totalWeight ?? null,
     freeCpu: node?.freeCpu ?? null,
     freeRamMb: isFiniteNumber(nodeRamMb) ? nodeRamMb : null,
     freeSlots: isFiniteNumber(freeSlots) ? freeSlots : null,
@@ -681,127 +478,7 @@ function normalizeGrantStatus(value) {
 
 // -- whole-query evaluation --------------------------------------------------
 
-/**
- * Node ids for which at least one waiting Dealer job actually fits.
- * Returns null when no job list was supplied (legacy global flag), else a
- * Set — possibly empty, meaning no Dealer job may use any node right now
- * (unknown/capped account, or affinity/capability/health/slot/weight
- * mismatch everywhere), so no node holds its last slot for Dealer work.
- * Dealer eligibility is the same fit check a claim on that node runs,
- * minus the Dealer hold itself and the async grant check.
- */
-function dealerEligibleNodeIdsFor(query, config, nowValue, overlay, rawNodes, reservedByNode, reservedSlotsByNode) {
-  if (!Array.isArray(query.waitingDealerJobs)) return null;
-  // A Dealer job that the pinned-VPS reserve keeps off a VPS node's
-  // reserved slots does not actually fit that node, so it holds no
-  // Dealer reserve there either — the pinned beneficiary is never
-  // blocked by a Dealer hold on capacity reserved for it. Null (no
-  // pinned job list supplied) keeps the legacy bare-flag fallback. The
-  // pinned set is computed with no self-exclusion: relative to a
-  // Dealer job every waiting pinned job counts, including the pinned
-  // candidate whose own evaluation triggered this Dealer check.
-  const pinnedEligibleNodeIds = resolvePlacementPool(query, config) === PLACEMENT_POOL_FLEET
-    ? pinnedEligibleNodeIdsFor({ ...query, jobId: null }, config, nowValue, overlay, rawNodes, reservedByNode, reservedSlotsByNode)
-    : null;
-  const eligibleNodeIds = new Set();
-  for (const entry of query.waitingDealerJobs) {
-    let dealerQuery;
-    try {
-      dealerQuery = normalizePlacementQuery(
-        isObject(entry) && isObject(entry.job) ? entry : { job: entry },
-      );
-    } catch {
-      continue; // a malformed waiting job fits nowhere
-    }
-    if (!dealerQuery.dealer) continue;
-    if (dealerQuery.jobId && query.jobId && dealerQuery.jobId === query.jobId) continue;
-    // The Dealer job's own account must be known and have quota left;
-    // an unknown/capped Dealer account reserves nothing on any node.
-    const accountInfo = resolveAccount(config, dealerQuery.clientId, dealerQuery.accountId);
-    if (accountInfo.status !== "active") continue;
-    let usedWeight = lookupUsage(query.accountUsage, dealerQuery.clientId, dealerQuery.accountId);
-    if (overlay?.accountUsageByKey) {
-      usedWeight += lookupUsage(overlay.accountUsageByKey, dealerQuery.clientId, dealerQuery.accountId);
-    } else if (overlay?.ledgerUsageWeight !== undefined
-      && dealerQuery.clientId === query.clientId && dealerQuery.accountId === query.accountId) {
-      usedWeight += overlay.ledgerUsageWeight;
-    }
-    usedWeight = effectiveAccountUsage(
-      usedWeight,
-      accountUsageAfterObserved(query, overlay, dealerQuery.clientId, dealerQuery.accountId, accountInfo.observedAt),
-      accountInfo.usedWeight,
-    );
-    if (accountInfo.capWeight !== null && accountInfo.capWeight - usedWeight < dealerQuery.weight) continue;
-    dealerQuery.waitingDealer = false;
-    dealerQuery.waitingDealerJobs = undefined;
-    dealerQuery.waitingPinned = false;
-    dealerQuery.waitingPinnedJobs = undefined;
-    dealerQuery.dealer = true;
-    if (dealerQuery.now === undefined) dealerQuery.now = query.now ?? config.now;
-    dealerQuery.effectiveLabels = effectiveLabelsFor(dealerQuery, config);
-    for (const node of rawNodes) {
-      if (evaluateNode(node, dealerQuery, config, nowValue, reservedByNode, reservedSlotsByNode, null, poolContextFor(dealerQuery, config, pinnedEligibleNodeIds)).eligible) {
-        eligibleNodeIds.add(nodeIdOf(node));
-      }
-    }
-  }
-  return eligibleNodeIds;
-}
-
-/**
- * Node ids for which at least one waiting explicitly `host:vps` (pinned)
- * job actually fits — the fleet-pool analogue of the Dealer hold.
- * Returns null when no job list was supplied (the caller then falls
- * back to a bare `waitingPinned` flag), else a Set, possibly empty.
- * A pinned job whose account is unknown/capped fits nowhere and
- * therefore holds no VPS capacity, exactly like an ineligible Dealer
- * job holds no slot.
- */
-function pinnedEligibleNodeIdsFor(query, config, nowValue, overlay, rawNodes, reservedByNode, reservedSlotsByNode) {
-  if (!Array.isArray(query.waitingPinnedJobs)) return null;
-  const eligibleNodeIds = new Set();
-  for (const entry of query.waitingPinnedJobs) {
-    let pinnedQuery;
-    try {
-      pinnedQuery = normalizePlacementQuery(
-        isObject(entry) && isObject(entry.job) ? entry : { job: entry },
-      );
-    } catch {
-      continue; // a malformed waiting job fits nowhere
-    }
-    if (pinnedQuery.labels?.host !== "vps") continue;
-    if (pinnedQuery.jobId && query.jobId && pinnedQuery.jobId === query.jobId) continue;
-    const accountInfo = resolveAccount(config, pinnedQuery.clientId, pinnedQuery.accountId);
-    if (accountInfo.status !== "active") continue;
-    let usedWeight = lookupUsage(query.accountUsage, pinnedQuery.clientId, pinnedQuery.accountId);
-    if (overlay?.accountUsageByKey) {
-      usedWeight += lookupUsage(overlay.accountUsageByKey, pinnedQuery.clientId, pinnedQuery.accountId);
-    } else if (overlay?.ledgerUsageWeight !== undefined
-      && pinnedQuery.clientId === query.clientId && pinnedQuery.accountId === query.accountId) {
-      usedWeight += overlay.ledgerUsageWeight;
-    }
-    usedWeight = effectiveAccountUsage(
-      usedWeight,
-      accountUsageAfterObserved(query, overlay, pinnedQuery.clientId, pinnedQuery.accountId, accountInfo.observedAt),
-      accountInfo.usedWeight,
-    );
-    if (accountInfo.capWeight !== null && accountInfo.capWeight - usedWeight < pinnedQuery.weight) continue;
-    pinnedQuery.waitingDealer = false;
-    pinnedQuery.waitingDealerJobs = undefined;
-    pinnedQuery.waitingPinned = false;
-    pinnedQuery.waitingPinnedJobs = undefined;
-    if (pinnedQuery.now === undefined) pinnedQuery.now = query.now ?? config.now;
-    pinnedQuery.effectiveLabels = effectiveLabelsFor(pinnedQuery, config);
-    for (const node of rawNodes) {
-      if (evaluateNode(node, pinnedQuery, config, nowValue, reservedByNode, reservedSlotsByNode, null, poolContextFor(pinnedQuery, config, null)).eligible) {
-        eligibleNodeIds.add(nodeIdOf(node));
-      }
-    }
-  }
-  return eligibleNodeIds;
-}
-
-function buildEvaluation(query, config, overlay) {
+function buildEvaluation(query, config) {
   const nowValue = resolveNowValue(query.now) ?? resolveNowValue(config.now);
   const pool = resolvePlacementPool(query, config);
   if (config.defaultLabels !== undefined) validateLabels(config.defaultLabels, "defaultLabels");
@@ -809,18 +486,10 @@ function buildEvaluation(query, config, overlay) {
   validateLabels(effectiveLabels, "labels");
   query.effectiveLabels = effectiveLabels;
 
-  const reservedByNode = overlay?.reservedByNode ?? new Map();
-  const reservedSlotsByNode = overlay?.reservedSlotsByNode ?? new Map();
   const rawNodes = query.nodes ?? [];
-  const dealerEligibleNodeIds = dealerEligibleNodeIdsFor(
-    query, config, nowValue, overlay, rawNodes, reservedByNode, reservedSlotsByNode,
-  );
-  const pinnedEligibleNodeIds = pool === PLACEMENT_POOL_FLEET
-    ? pinnedEligibleNodeIdsFor(query, config, nowValue, overlay, rawNodes, reservedByNode, reservedSlotsByNode)
-    : null;
-  const poolCtx = poolContextFor(query, config, pinnedEligibleNodeIds);
+  const poolCtx = poolContextFor(query, config);
   const nodes = rawNodes.map((node) => evaluateNode(
-    node, query, config, nowValue, reservedByNode, reservedSlotsByNode, dealerEligibleNodeIds, poolCtx,
+    node, query, config, nowValue, poolCtx,
   ));
 
   // Leader preference: a specific non-leader claim node yields to a fitting
@@ -840,46 +509,20 @@ function buildEvaluation(query, config, overlay) {
   const candidates = query.nodeId ? fitting.filter((n) => n.nodeId === query.nodeId) : fitting;
   const ranked = [...candidates].sort((a, b) => {
     if (a.leader !== b.leader) return a.leader ? -1 : 1;
-    const byWeight = (b.availableWeight ?? -1) - (a.availableWeight ?? -1);
-    if (byWeight !== 0) return byWeight;
     return String(a.nodeId).localeCompare(String(b.nodeId));
   });
 
   const accountInfo = resolveAccount(config, query.clientId, query.accountId);
-  let usedWeight = lookupUsage(query.accountUsage, query.clientId, query.accountId);
-  if (overlay?.ledgerUsageWeight !== undefined) usedWeight += overlay.ledgerUsageWeight;
-  // Observed account consumption (quota registry) counts against the
-  // one shared allowance exactly once: grants made at/after the reading
-  // add on top of it, earlier local grants are already inside it (and
-  // with no timed split, observed + local is the conservative sum).
-  usedWeight = effectiveAccountUsage(
-    usedWeight,
-    accountUsageAfterObserved(query, overlay, query.clientId, query.accountId, accountInfo.observedAt),
-    accountInfo.usedWeight,
-  );
-  let remainingWeight = null;
-  if (accountInfo.status === "active") {
-    remainingWeight = accountInfo.capWeight === null ? null : Math.max(0, accountInfo.capWeight - usedWeight);
-  } else if (accountInfo.status === "capped") {
-    remainingWeight = 0;
-  }
   const account = {
     clientId: query.clientId,
     accountId: query.accountId,
     status: accountInfo.status,
     rawStatus: accountInfo.rawStatus,
     source: accountInfo.source,
-    capWeight: accountInfo.capWeight,
-    usedWeight,
-    remainingWeight,
   };
 
   const grantStatus = normalizeGrantStatus(query.grantStatus ?? query.grantDecision ?? null);
-  const accountFits = accountInfo.status === "active"
-    && (remainingWeight === null || remainingWeight >= query.weight);
-  // A capped/unknown account or a denied/unknown grant admits nothing on
-  // any node: fittingNodeIds is the admissible set, so it stays empty
-  // even though individual nodes may look free (the per-node reasons show
+  const accountFits = accountInfo.status !== "capped";
   // why, and the overall status carries capped/denied/unknown distinctly).
   const admissibleRanked = accountFits && grantStatus !== "denied" && grantStatus !== "unknown" ? ranked : [];
   const chosen = admissibleRanked[0] ?? null;
@@ -887,19 +530,11 @@ function buildEvaluation(query, config, overlay) {
 
   let status;
   if (grantStatus === "denied") status = "denied";
-  else if (accountInfo.status === "capped" || (accountInfo.status === "active" && remainingWeight !== null && remainingWeight < query.weight)) status = "capped";
-  else if (accountInfo.status === "unknown" || grantStatus === "unknown") status = "unknown";
+  else if (accountInfo.status === "capped") status = "capped";
+  else if (grantStatus === "unknown") status = "unknown";
   else if (admissible) status = "ok";
   else if (nodes.some((n) => n.status === "unknown")) status = "unknown";
   else status = "no_fit";
-
-  let availableWeight;
-  if (status === "capped" || status === "denied") availableWeight = 0;
-  else if (status === "unknown") availableWeight = null;
-  else {
-    const sum = admissibleRanked.reduce((sum, n) => sum + (n.availableWeight ?? 0), 0);
-    availableWeight = remainingWeight === null ? sum : Math.min(sum, remainingWeight);
-  }
 
   return {
     status,
@@ -907,21 +542,14 @@ function buildEvaluation(query, config, overlay) {
     clientId: query.clientId,
     accountId: query.accountId,
     jobId: query.jobId,
-    weight: query.weight,
     labels: effectiveLabels,
     capabilities: [...query.capabilities],
     dealer: query.dealer,
     remote: query.remote === true,
     pool,
-    waitingDealer: query.waitingDealer,
-    waitingPinned: query.waitingPinned === true,
     affinityNodeId: query.affinityNodeId,
     account,
     grantStatus: grantStatus ?? "allowed",
-    availableWeight,
-    eligibleWeight: status === "capped" || status === "denied" || status === "unknown"
-      ? (status === "unknown" ? null : 0)
-      : admissibleRanked.reduce((sum, n) => sum + (n.availableWeight ?? 0), 0),
     chosenNodeId: admissible ? chosen.nodeId : null,
     fittingNodeIds: admissibleRanked.map((n) => n.nodeId),
     nodes,
@@ -933,21 +561,18 @@ function buildEvaluation(query, config, overlay) {
  * Pure capacity evaluation over a supplied node snapshot. Accepts the same
  * inputs as `Placement#capacity`, plus an optional config object
  * (`{ accounts|manualCaps, accountProvider, defaultLabels, now,
- * staleAfterMs, reserveForDealer, dealerReserveWeight, preferLeaders,
- * pool|legacyOptIn, remoteRehearsal, vpsReserveSlots, vpsReserveWeight }`).
- * Returns unknown distinctly: `status: "unknown"` with
- * `availableWeight: null`, never a silent zero.
+ * staleAfterMs, preferLeaders, pool|legacyOptIn, remoteRehearsal }`).
  */
 export function evaluatePlacement(...args) {
   let config = {};
   let queryArgs = args;
   const last = args[args.length - 1];
-  if (args.length > 1 && isObject(last) && !Array.isArray(last) && (last.manualCaps || last.accounts || last.accountProvider || last.defaultLabels || last.now || last.staleAfterMs || last.pool || last.placementPool || last.legacyOptIn !== undefined || last.remoteRehearsal !== undefined || last.remoteRehearsalPassed !== undefined || last.vpsReserveSlots !== undefined || last.vpsReserveWeight !== undefined)) {
+  if (args.length > 1 && isObject(last) && !Array.isArray(last) && (last.manualCaps || last.accounts || last.accountProvider || last.defaultLabels || last.now || last.staleAfterMs || last.pool || last.placementPool || last.legacyOptIn !== undefined || last.remoteRehearsal !== undefined || last.remoteRehearsalPassed !== undefined)) {
     config = last;
     queryArgs = args.slice(0, -1);
   }
   const query = normalizePlacementQuery(...queryArgs);
-  return buildEvaluation(query, normalizeConfig(config), null);
+  return buildEvaluation(query, normalizeConfig(config));
 }
 
 /** Alias for evaluatePlacement, named for the capacity(client,...) call. */
@@ -974,10 +599,6 @@ function normalizeConfig(config = {}) {
   if (config.manualCapsMap instanceof Map) for (const [k, v] of config.manualCapsMap) manual.set(k, v);
   if (config.defaultLabels !== undefined) validateLabels(config.defaultLabels, "defaultLabels");
   resolvePlacementPool({}, config); // validate the pool spelling eagerly
-  for (const [field, fallback] of [["vpsReserveSlots", DEFAULT_VPS_RESERVE_SLOTS], ["vpsReserveWeight", DEFAULT_VPS_RESERVE_WEIGHT]]) {
-    const value = config[field] ?? fallback;
-    if (!isFiniteNumber(value) || value < 0) throw new TypeError(`${field} must be a non-negative finite number`);
-  }
   return {
     ...config,
     manualCapsMap: manual,
@@ -986,8 +607,6 @@ function normalizeConfig(config = {}) {
     now: config.now,
     defaultLabels: config.defaultLabels,
     staleAfterMs: config.staleAfterMs,
-    reserveForDealer: config.reserveForDealer,
-    dealerReserveWeight: config.dealerReserveWeight,
     preferLeaders: config.preferLeaders,
     pool: config.pool,
     placementPool: config.placementPool,
@@ -995,12 +614,10 @@ function normalizeConfig(config = {}) {
     fleetByDefault: config.fleetByDefault,
     remoteRehearsal: config.remoteRehearsal,
     remoteRehearsalPassed: config.remoteRehearsalPassed,
-    vpsReserveSlots: config.vpsReserveSlots ?? DEFAULT_VPS_RESERVE_SLOTS,
-    vpsReserveWeight: config.vpsReserveWeight ?? DEFAULT_VPS_RESERVE_WEIGHT,
   };
 }
 
-// -- stateful placement: node registry, quota ledger, atomic reservation -----
+// -- stateful placement: node registry, job ledger, atomic reservation -----
 
 export class Placement {
   #config;
@@ -1031,7 +648,7 @@ export class Placement {
     return Object.freeze({ ...this.#config, manualCapsMap: new Map(this.#config.manualCapsMap) });
   }
 
-  /** Replace the node snapshot `capacity(client, account, weight, labels)` reads. */
+  /** Replace the node snapshot `capacity(client, account, labels)` reads. */
   setNodes(nodes) {
     if (!Array.isArray(nodes)) throw new TypeError("nodes must be an array");
     this.#nodes = nodes.map((node) => clonePlain(node));
@@ -1082,47 +699,14 @@ export class Placement {
     return query;
   }
 
-  #overlayFor(query, useReservations) {
-    if (!useReservations) return null;
-    const reservedByNode = new Map();
-    const reservedSlotsByNode = new Map();
-    const accountUsageByKey = {};
-    const accountUsageEntries = [];
-    let ledgerUsageWeight = 0;
-    for (const reservation of this.#reservations.values()) {
-      if (query.jobId && reservation.jobId === query.jobId) continue;
-      reservedByNode.set(reservation.nodeId, (reservedByNode.get(reservation.nodeId) ?? 0) + reservation.weight);
-      // Each recorded reservation also holds one of the node's slots, so
-      // a snapshot with one free slot admits exactly one reservation.
-      reservedSlotsByNode.set(reservation.nodeId, (reservedSlotsByNode.get(reservation.nodeId) ?? 0) + 1);
-      const usageKey = reservation.clientId && reservation.accountId
-        ? `${reservation.clientId}:${reservation.accountId}` : (reservation.accountId ?? reservation.clientId);
-      if (usageKey) accountUsageByKey[usageKey] = (accountUsageByKey[usageKey] ?? 0) + reservation.weight;
-      accountUsageEntries.push({
-        clientId: reservation.clientId ?? null,
-        accountId: reservation.accountId ?? null,
-        weight: reservation.weight,
-        startedAt: reservation.reservedAt ?? null,
-      });
-      if (reservation.clientId === query.clientId && reservation.accountId === query.accountId) {
-        ledgerUsageWeight += reservation.weight;
-      }
-    }
-    return { reservedByNode, reservedSlotsByNode, accountUsageByKey, accountUsageEntries, ledgerUsageWeight };
-  }
-
   /**
-   * Evaluate capacity for `capacity(client, account, weight, labels)` or a
+   * Evaluate capacity for `capacity(client, account, labels)` or a
    * single query/job object. Uses the registered node snapshot unless the
-   * query carries `nodes`. Recorded reservations count against both node
-   * weight and account quota unless `useReservations: false` is passed
-   * (the durable dispatcher passes false: its DB rows already reflect
-   * claimed work, and it supplies `accountUsage` from running jobs).
+   * query carries nodes.
    */
   evaluate(...args) {
     const query = this.#normalize(args);
-    const useReservations = query.useReservations !== false;
-    return buildEvaluation(query, this.#config, this.#overlayFor(query, useReservations));
+    return buildEvaluation(query, this.#config);
   }
 
   capacity(...args) {
@@ -1152,12 +736,12 @@ export class Placement {
     }
     const existing = this.#reservations.get(query.jobId);
     if (existing) {
-      return { reservation: existing, evaluation: buildEvaluation(query, this.#config, this.#overlayFor(query, query.useReservations !== false)) };
+      return { reservation: existing, evaluation: buildEvaluation(query, this.#config) };
     }
-    const evaluation = buildEvaluation(query, this.#config, this.#overlayFor(query, query.useReservations !== false));
+    const evaluation = buildEvaluation(query, this.#config);
     if (!evaluation.admissible) {
       throw new PlacementError(
-        `placement refused job ${query.jobId} (weight ${query.weight}): ${evaluation.status}`,
+        `placement refused job ${query.jobId}: ${evaluation.status}`,
         evaluation,
       );
     }
@@ -1166,7 +750,6 @@ export class Placement {
       nodeId: evaluation.chosenNodeId,
       clientId: query.clientId,
       accountId: query.accountId,
-      weight: query.weight,
       labels: { ...evaluation.labels },
       reservedAt: resolveNowValue(query.now) ?? resolveNowValue(this.#config.now) ?? null,
     });
@@ -1192,9 +775,6 @@ export class Placement {
     if (!isObject(reservation)) throw new TypeError("reservation must be an object");
     if (!isNonEmptyString(reservation.jobId)) throw new TypeError("reservation.jobId must be a non-empty string");
     if (!isNonEmptyString(reservation.nodeId)) throw new TypeError("reservation.nodeId must be a non-empty string");
-    if (!isFiniteNumber(reservation.weight) || reservation.weight <= 0) {
-      throw new TypeError("reservation.weight must be a positive finite number");
-    }
     const existing = this.#reservations.get(reservation.jobId);
     if (existing) return existing;
     this.#seq += 1;
@@ -1205,7 +785,6 @@ export class Placement {
       nodeId: reservation.nodeId,
       clientId: reservation.clientId ?? null,
       accountId: reservation.accountId ?? null,
-      weight: reservation.weight,
       labels: reservation.labels ? { ...reservation.labels } : {},
       reservedAt: isFiniteNumber(rawReservedAt) && rawReservedAt >= 0 ? rawReservedAt : null,
       seq: this.#seq,
@@ -1229,22 +808,10 @@ export class Placement {
     return [...this.#reservations.values()];
   }
 
-  /** Account usage derived from the reservation ledger, keyed `client:account`. */
-  accountUsage() {
-    const usage = {};
-    for (const reservation of this.#reservations.values()) {
-      const key = reservation.clientId && reservation.accountId
-        ? `${reservation.clientId}:${reservation.accountId}` : (reservation.accountId ?? reservation.clientId);
-      if (key) usage[key] = (usage[key] ?? 0) + reservation.weight;
-    }
-    return usage;
-  }
-
   snapshot() {
     return {
       nodes: this.#nodes.map((n) => clonePlain(n)),
       reservations: this.reservations(),
-      accountUsage: this.accountUsage(),
       grantManager: this.grantManager ? this.grantManager.status() : null,
     };
   }

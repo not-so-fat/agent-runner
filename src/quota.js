@@ -1,29 +1,8 @@
 // Centralized runtime quota probes by provider account.
 //
-// One allowance per (clientId, accountId), however many machines share
-// the account: live probes and per-node account observations are
-// deduplicated into a single registry entry per account, so two nodes
-// running the same provider login never each spend a full quota. The
-// newest reading wins (ties merge conservatively: capped status, the
-// smaller cap, the larger usage), usage is counted once (max, never the
-// per-node sum), and a cap reported by any machine blocks new grants
-// account-wide. A cap is sticky across machines: a later active reading
-// from another node (or a probe) does not clear it — only the cap's own
-// `resetAt` being reached, or the reporting source itself superseding it
-// after that reset, renews capacity (unknown/failure readings bypass the
-// stickiness and propagate as unknown — exhaustion-derived capping
-// applies only to active readings, so an unknown reading with exhausted
-// counters stays unknown). A cap only gates new grants — it
-// never terminates work already running; recorded usage stands until a
-// reset or a fresher reading replaces it.
-//
-// Freshness is 60s (`QUOTA_FRESH_AFTER_MS`, the same convention as the
-// fleet/placement staleness windows): a reading is fresh while its age
-// is < 60s and stale at exactly 60s. Stale readings and failed probes
-// propagate as `unknown` (null remainder, fail-closed) — distinctly
-// from a known capped zero. A reading may carry the provider's
-// `resetAt`: at that instant a capped allowance becomes fresh capacity
-// again (usage resets to 0) without needing a new probe.
+// Share provider status across machines. A fresh cap blocks new grants
+// until reset or supersession. Failed or stale probes report unknown.
+// Existing work is never terminated by a quota observation.
 //
 // Credentials stay local. The injected `probe` runs wherever the login
 // lives and receives only `{ clientId, accountId }`; the registry reads
@@ -69,20 +48,11 @@ function pickNumber(raw, fields) {
  * prompt-shaped extras — is dropped here and never stored.
  */
 function projectReading(raw, nowValue) {
-  const capWeight = pickNumber(raw, [
-    "capWeight", "maxWeight", "weightCap", "maxRunningWeight", "limitWeight", "capacityWeight",
-  ]);
-  const usedWeight = pickNumber(raw, ["usedWeight", "runningWeight", "currentWeight", "used"]);
   const resetAt = pickNumber(raw, ["resetAt", "resetsAt", "quotaResetAt", "windowResetAt", "resetTime"]);
   const probedAt = pickNumber(raw, ["probedAt", "observedAt", "ts"]);
-  let status = normalizeStatus(raw?.status);
-  if (status === null) {
-    status = capWeight !== null || usedWeight !== null ? "active" : "unknown";
-  }
+  const status = normalizeStatus(raw?.status) ?? "unknown";
   return {
     status,
-    capWeight: capWeight !== null && capWeight >= 0 ? capWeight : null,
-    usedWeight: usedWeight !== null && usedWeight >= 0 ? usedWeight : 0,
     resetAt: resetAt !== null && resetAt >= 0 ? resetAt : null,
     probedAt: probedAt !== null ? probedAt : nowValue,
   };
@@ -98,7 +68,7 @@ const PROBE_SOURCE = "__probe__";
 function emptyEntry(clientId, accountId) {
   return {
     clientId, accountId,
-    status: "unknown", capWeight: null, usedWeight: 0,
+    status: "unknown",
     resetAt: null, probedAt: null,
     cappedSource: null,
     nodeIds: new Set(),
@@ -113,9 +83,6 @@ function mergeReading(entry, reading, nodeId) {
     if (reading.probedAt === entry.probedAt) {
       // Tie: one account read twice — merge conservatively, never sum.
       const wasCapped = entry.status === "capped";
-      if (entry.capWeight === null) entry.capWeight = reading.capWeight;
-      else if (reading.capWeight !== null) entry.capWeight = Math.min(entry.capWeight, reading.capWeight);
-      entry.usedWeight = Math.max(entry.usedWeight, reading.usedWeight);
       if ((STATUS_RANK[reading.status] ?? 0) > (STATUS_RANK[entry.status] ?? 0)) entry.status = reading.status;
       if (entry.status === "capped" && !wasCapped) entry.cappedSource = source;
       if (entry.status !== "capped") entry.cappedSource = null;
@@ -141,63 +108,37 @@ function mergeReading(entry, reading, nodeId) {
         if (reading.resetAt !== null) entry.resetAt = reading.resetAt;
         entry.cappedSource = source;
       }
-      if (entry.capWeight === null) entry.capWeight = reading.capWeight;
-      else if (reading.capWeight !== null) entry.capWeight = Math.min(entry.capWeight, reading.capWeight);
-      entry.usedWeight = Math.max(entry.usedWeight, reading.usedWeight);
       entry.probedAt = reading.probedAt;
       return entry;
     }
   }
   entry.status = reading.status;
-  entry.capWeight = reading.capWeight;
-  entry.usedWeight = reading.usedWeight;
   entry.resetAt = reading.resetAt;
   entry.probedAt = reading.probedAt;
   entry.cappedSource = reading.status === "capped" ? source : null;
   return entry;
 }
 
-/**
- * The effective view of one entry at `at`: stale readings read
- * `unknown` with a null remainder (last-known numbers retained for
- * diagnostics); a capped allowance whose `resetAt` has been reached
- * reads active with usage reset to 0; a known cap fully consumed by
- * an active reading reads capped even when the supplier still says
- * active — an unknown reading is never reclassified by exhaustion.
- */
+/** Stale observations become unknown. Fresh caps expire at the provider reset. */
 function effectiveView(entry, at, freshAfterMs) {
   if (!entry) {
     return {
       clientId: null, accountId: null, status: "unknown",
-      capWeight: null, usedWeight: null, remainingWeight: null,
       resetAt: null, probedAt: null, fresh: false, nodeIds: [],
     };
   }
   const fresh = entry.probedAt !== null
     && (freshAfterMs === null || at - entry.probedAt < freshAfterMs);
   let { status } = entry;
-  let usedWeight = entry.usedWeight;
-  const { capWeight, resetAt, probedAt } = entry;
-  if (fresh && status === "active" && capWeight !== null && usedWeight >= capWeight) status = "capped";
+  const { resetAt, probedAt } = entry;
   if (fresh && status === "capped" && resetAt !== null && at >= resetAt) {
     status = "active";
-    usedWeight = 0;
   }
-  let remainingWeight = null;
-  if (!fresh || status === "unknown") {
-    status = "unknown";
-  } else if (status === "capped") {
-    remainingWeight = 0;
-  } else if (capWeight !== null) {
-    remainingWeight = Math.max(0, capWeight - usedWeight);
-  }
+  if (!fresh) status = "unknown";
   return {
     clientId: entry.clientId,
     accountId: entry.accountId,
     status,
-    capWeight,
-    usedWeight,
-    remainingWeight,
     resetAt,
     probedAt,
     fresh,
@@ -214,7 +155,7 @@ function assertAccount(clientId, accountId) {
 /**
  * Centralized per-account quota registry. `probe({ clientId, accountId })`
  * (async or sync) is the local live probe — it holds credentials in its
- * closure and returns a reading (`{ status, capWeight, usedWeight,
+ * closure and returns a reading (`{ status,
  * resetAt }`, aliases accepted). With no probe, `refresh` reports the
  * last observed reading (or unknown) and `observeNode` still works.
  */
@@ -309,7 +250,7 @@ export class AccountQuotaRegistry {
       } catch {
         const entry = this.#entries.get(key) ?? emptyEntry(clientId, accountId);
         mergeReading(entry, {
-          status: "unknown", capWeight: null, usedWeight: 0, resetAt: null, probedAt: this.#now(),
+          status: "unknown", resetAt: null, probedAt: this.#now(),
         }, null);
         this.#entries.set(key, entry);
       }
@@ -323,32 +264,13 @@ export class AccountQuotaRegistry {
     }
   }
 
-  /** Whether a new grant of `weight` fits the account right now. */
-  canGrant(clientId, accountId, weight) {
-    if (!isFiniteNumber(weight) || weight <= 0) {
-      throw new TypeError("grant weight must be a positive finite number");
-    }
-    const view = this.observation(clientId, accountId);
-    return view.fresh && view.status === "active"
-      && (view.remainingWeight === null || view.remainingWeight >= weight);
+  canGrant(clientId, accountId) {
+    return this.observation(clientId, accountId).status !== "capped";
   }
 
-  /**
-   * Placement-shaped synchronous account entry for the dispatcher:
-   * fresh active → its cap and observed usage, capped → known zero,
-   * stale/unknown/none → unknown (fail closed, distinctly from capped).
-   * `usedWeight` and `probedAt` travel with the cap so placement spends
-   * the observed remainder (cap − observed usage) exactly once: local
-   * grants made at/after `probedAt` add on top of the observed usage,
-   * while local work the reading already counted does not, so capacity
-   * consumed outside the dispatcher's ledger counts against the one
-   * shared allowance without being re-spent by every new grant.
-   */
   accountProvider(clientId, accountId) {
     const view = this.observation(clientId, accountId);
-    if (view.status === "active") return { status: "active", capWeight: view.capWeight, usedWeight: view.usedWeight, probedAt: view.probedAt };
-    if (view.status === "capped") return { status: "capped", capWeight: 0, usedWeight: view.usedWeight, probedAt: view.probedAt };
-    return { status: "unknown", capWeight: null };
+    return { status: view.status };
   }
 
   /**

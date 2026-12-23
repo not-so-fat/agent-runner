@@ -5,7 +5,7 @@
 // `intervalMs` it beats every 15s (HEARTBEAT_INTERVAL_MS); an explicit
 // `intervalMs: 0` disables the timer, and `stop()` clears it. The
 // heartbeat payload carries the pull-node snapshot (OS, labels, free
-// CPU/RAM/slots, load, CLI login/account, capacity, running jobs) for
+// CPU/RAM/slots, load, CLI login/account, running jobs) for
 // whichever fields were configured; unset fields are omitted.
 
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -20,7 +20,7 @@ import {
   PROTOCOL_ID,
   TERMINAL_JOB_STATUSES,
 } from "./protocol.js";
-import { WEIGHT_UNITS, unitNameForJobId, unitsForWeight } from "./linux-budget.js";
+import { unitNameForJobId } from "./linux-budget.js";
 import { RESULT_KIND, TRANSCRIPT_KIND } from "./outbox.js";
 import { buildFailure } from "./failure.js";
 import { WorkspaceError } from "./workspace.js";
@@ -36,7 +36,7 @@ export class Node {
 
   constructor({
     id = "node-1", capabilities = [], now = Date.now, idGenerator,
-    os, labels, capacity, freeCpu, freeRamMb, freeSlots, load,
+    os, labels, freeCpu, freeRamMb, freeSlots, load,
     cliLogin, cliAccount, runningJobIds = [], budget,
   } = {}) {
     if (typeof id !== "string" || id.length === 0) {
@@ -45,17 +45,15 @@ export class Node {
     if (
       budget !== undefined &&
       (budget === null ||
-        typeof budget.capacitySnapshot !== "function" ||
         typeof budget.runningJobIds !== "function")
     ) {
-      throw new TypeError("budget must provide capacitySnapshot()/runningJobIds() (see LinuxBudget/DarwinBudget)");
+      throw new TypeError("budget must provide runningJobIds() (see LinuxBudget/DarwinBudget)");
     }
     this.id = id;
     this.capabilities = [...capabilities];
     this.running = false;
     this.os = os;
     this.labels = labels === undefined ? undefined : { ...labels };
-    this.capacity = capacity === undefined ? undefined : { ...capacity };
     this.freeCpu = freeCpu;
     this.freeRamMb = freeRamMb;
     this.freeSlots = freeSlots;
@@ -90,7 +88,6 @@ export class Node {
   /** Heartbeat payload: nodeId/ts plus every configured snapshot field. */
   heartbeatPayload() {
     const payload = { nodeId: this.id, ts: this.#now() };
-    if (this.capacity !== undefined) payload.capacity = { ...this.capacity };
     payload.runningJobIds = [...this.runningJobIds];
     if (this.os !== undefined) payload.os = this.os;
     if (this.labels !== undefined) payload.labels = { ...this.labels };
@@ -109,18 +106,12 @@ export class Node {
   }
 
   heartbeat() {
-    // With a Linux budget attached, advertise the residual fit (protocol
-    // capacity plus which weights still fit) and the reserved jobs. The
-    // payload is built through the frozen v1 heartbeat contract, so it
-    // carries `contractVersion` and every required field a v1 consumer
-    // validates — a bare generic payload would be rejected there.
     if (this.#budget) {
       const ts = this.#now();
       const payload = createNodeHeartbeat(
         {
           nodeId: this.id,
           ts,
-          capacity: this.#budget.capacitySnapshot(),
           runningJobIds: this.#budget.runningJobIds(),
         },
         { now: () => ts },
@@ -224,31 +215,13 @@ export function actorForJob(job, claim = {}) {
 
 const isNonEmptyStringValue = (v) => typeof v === "string" && v.length > 0;
 
-/** Map a job weight (named, unit count, or arbitrary number) to a budget weight. */
-export function budgetWeightFor(weight) {
-  try {
-    const units = unitsForWeight(weight);
-    return Object.keys(WEIGHT_UNITS).find((name) => WEIGHT_UNITS[name] === units);
-  } catch {
-    if (typeof weight === "number" && Number.isFinite(weight) && weight > 0) {
-      return weight <= 1 ? "light" : weight <= 2 ? "standard" : "heavy";
-    }
-    return "standard";
-  }
-}
-
 const TERMINAL_STATUSES = new Set(TERMINAL_JOB_STATUSES);
 const STALE_CODES = new Set(["already_terminal", "stale_fence"]);
 
-// A claim refused ONLY for insufficient measured memory (the Linux
-// slice-headroom floor, Darwin memory pressure / soft memory budget) is
-// a wait, never a failure: the job goes back to the queue until
-// headroom recovers. The budgets tag such refusals with
-// `code: "insufficient_memory"` and their messages say "insufficient
-// memory:" / "memory pressure is …"; either signal counts, but any
-// accompanying CPU/unit refusal makes it a real refusal again.
+// A memory-only refusal from an injected launcher requeues the job.
+// Duplicate launches must still fail.
 const MEMORY_REFUSAL_RE = /insufficient memory:|memory pressure is |no measured memory/;
-const NON_MEMORY_REFUSAL_RE = /insufficient units|insufficient CPU budget|already holds a reservation|unknown worker weight/;
+const NON_MEMORY_REFUSAL_RE = /already holds a reservation/;
 
 function refusalChain(error) {
   const chain = [];
@@ -288,14 +261,14 @@ export function awaitingMemoryReason(error) {
 }
 
 /**
- * Whether `budget` currently refuses `weight` for memory only (fresh
+ * Whether `budget` currently refuses claims for memory only (fresh
  * `check()`), so a memory-waited claim should stay queued. Budgets
  * without check() cannot prove a shortfall, so they never gate.
  */
-export function budgetMemoryShortfall(budget, weight) {
+export function budgetMemoryShortfall(budget) {
   if (typeof budget?.check !== "function") return false;
   try {
-    const fitting = budget.check(weight);
+    const fitting = budget.check();
     const errors = Array.isArray(fitting?.errors) ? fitting.errors : [];
     return errors.length > 0
       && errors.every((e) => MEMORY_REFUSAL_RE.test(String(e)) && !NON_MEMORY_REFUSAL_RE.test(String(e)));
@@ -394,13 +367,12 @@ export class LocalWorker {
   #resultFileName;
   #outbox = null;
   #active = new Map();
-  // Weight of the last job released back to the queue for memory: while
-  // a fresh budget check still refuses that weight for memory only,
+  // Recheck an injected memory refusal before pulling again.
   // claimNext claims nothing (the queued job keeps its awaiting-memory
   // reason instead of claim/release churn). The check re-runs on every
   // claim attempt — the node loop's poll interval and its wake on job
   // completion — so the claim retries as soon as headroom recovers.
-  #memoryWaitWeight = null;
+  #waitingForMemory = null;
   lastHeartbeatError = null;
 
   constructor({
@@ -423,7 +395,7 @@ export class LocalWorker {
       throw new TypeError("budget must provide reserve()/release() (see LinuxBudget/DarwinBudget)");
     }
     if (launcher !== null && typeof launcher.launch !== "function") {
-      throw new TypeError("launcher must provide launch({ jobId, weight, command })");
+      throw new TypeError("launcher must provide launch({ jobId, command })");
     }
     if (
       outbox !== null &&
@@ -518,19 +490,19 @@ export class LocalWorker {
     if (this.draining) {
       throw new WorkerError("node_unavailable", `node ${this.nodeId} is draining; it accepts no new claims`);
     }
-    if (this.#memoryWaitWeight !== null) {
+    if (this.#waitingForMemory !== null) {
       if (this.#budgetMemoryWait()) return null;
-      this.#memoryWaitWeight = null;
+      this.#waitingForMemory = null;
     }
     return this.#pull.claimNext();
   }
 
-  // Whether the budget still refuses the memory-waited weight for
+  // Whether the budget still refuses a claim for
   // memory only. Budgets without check() cannot prove recovery, so
   // they never gate: the next claim attempt re-decides at reserve time
   // (and requeues again if memory is still short).
   #budgetMemoryWait() {
-    return budgetMemoryShortfall(this.#budget, this.#memoryWaitWeight);
+    return budgetMemoryShortfall(this.#budget);
   }
 
   /** Claim and run one job; null when no work is claimable right now. */
@@ -599,7 +571,6 @@ export class LocalWorker {
 
     const actor = this.#actorForJob(job, claim);
     const grantRef = this.#grantRefFor(job, claim);
-    const weight = budgetWeightFor(job.weight);
     const outcome = {
       jobId,
       status: "failed",
@@ -621,7 +592,6 @@ export class LocalWorker {
       grantFile: null,
       grantFileRemoved: false,
       unitName: unitNameForJobId(jobId),
-      weight,
       sessionId: null,
       resumeId: null,
       eventsAppended: 0,
@@ -832,7 +802,7 @@ export class LocalWorker {
         // process IS the adapter process, launched exactly once.
         if (typeof this.#adapter.buildLaunch === "function") this.#adapter.buildLaunch(spec);
         if (!this.#launcher && this.#budget) {
-          reservation = this.#budget.reserve({ jobId, weight });
+          reservation = this.#budget.reserve({ jobId });
         }
       } catch (error) {
         // A memory-only refusal at reservation time is a wait, not a
@@ -922,7 +892,7 @@ export class LocalWorker {
         let streamedStdout = false;
         let streamedStderr = false;
         handle = await this.#launcher.launch({
-          jobId, weight,
+          jobId,
           command: plan.argv, plan, cwd: plan.cwd, workingDirectory: plan.cwd, env: plan.env,
           wait: true, signal: controller.signal, helpers,
           onStdout: (chunk) => { streamedStdout = true; helpers.push?.(chunk); },
@@ -1392,7 +1362,7 @@ export class LocalWorker {
 
     // Memory wait: no terminal completion. Release the claim back to
     // the dispatcher queue with the awaiting-memory reason (no failed
-    // event, no wake), remember the weight so claimNext re-checks
+    // event, no wake), remember the refusal so claimNext re-checks
     // headroom on its bounded poll / completion wake instead of
     // claiming into the same refusal, and report the queued outcome.
     if (memoryWait !== null) {
@@ -1403,10 +1373,10 @@ export class LocalWorker {
           unavailable.code = "release_claim_unavailable";
           throw unavailable;
         }
-        const record = await this.#pull.releaseClaim({ ...fence, reason: memoryWait, weight });
+        const record = await this.#pull.releaseClaim({ ...fence, reason: memoryWait });
         outcome.status = record?.status ?? "queued";
         outcome.seq = record?.seq ?? record?.lastSeq ?? null;
-        this.#memoryWaitWeight = weight;
+        this.#waitingForMemory = true;
       } catch (error) {
         outcome.completionError = { code: error?.code ?? "error", message: error?.message ?? String(error) };
         if (STALE_CODES.has(error?.code)) {

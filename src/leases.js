@@ -30,7 +30,7 @@ import {
 export { ENROLMENT_TOKEN_TTL_MS, HEARTBEAT_INTERVAL_MS, LEASE_MS, STALE_AFTER_MS };
 
 const SNAPSHOT_FIELDS = [
-  "capacity", "os", "labels", "freeCpu", "freeRamMb", "freeSlots",
+  "os", "labels", "freeCpu", "freeRamMb", "freeSlots",
   "load", "cliLogin", "cliAccount",
 ];
 
@@ -60,13 +60,13 @@ export class PullNode {
   // Memory-wait gate (production node loop claims through PullNode
   // directly, bypassing LocalWorker.claimNext): after a claim is
   // released back to queued for insufficient memory, claimNext claims
-  // nothing while the injected `memoryShortfall(weight)` checker still
-  // reports a memory-only shortfall for that weight. The checker
+  // nothing while the injected `memoryShortfall()` checker still
+  // reports a memory-only shortfall. The checker
   // re-runs on every claim attempt (poll interval / completion wake),
   // so claiming resumes as soon as headroom recovers. Without a
   // checker the gate never blocks.
   #memoryShortfall = null;
-  #memoryWaitWeight = null;
+  #waitingForMemory = null;
 
   constructor({
     dispatcher, nodeId, credential, enrolmentToken, enrol, snapshot, peerId, mcpEndpoint,
@@ -85,7 +85,7 @@ export class PullNode {
       throw new TypeError("heartbeatIntervalMs must be a positive finite number");
     }
     if (memoryShortfall !== null && memoryShortfall !== undefined && typeof memoryShortfall !== "function") {
-      throw new TypeError("memoryShortfall must be a function (weight) => boolean when present");
+      throw new TypeError("memoryShortfall must be a function () => boolean when present");
     }
     this.#memoryShortfall = typeof memoryShortfall === "function" ? memoryShortfall : null;
     this.#dispatcher = dispatcher;
@@ -131,7 +131,6 @@ export class PullNode {
       enrolmentToken: this.#enrolmentToken,
       nodeId: this.#nodeId,
       capabilities: this.#enrolFields.capabilities ?? snap.capabilities ?? [],
-      capacity: this.#enrolFields.capacity ?? snap.capacity,
       labels: this.#enrolFields.labels ?? snap.labels ?? {},
       kind: this.#enrolFields.kind,
       os: this.#enrolFields.os ?? snap.os,
@@ -168,13 +167,13 @@ export class PullNode {
 
   /** Outbound pull claim. Tracks the claimed job for heartbeat renewal. */
   async claimNext() {
-    if (this.#memoryWaitWeight !== null) {
+    if (this.#waitingForMemory !== null) {
       let waiting = false;
       if (this.#memoryShortfall) {
-        try { waiting = Boolean(this.#memoryShortfall(this.#memoryWaitWeight)); } catch { waiting = false; }
+        try { waiting = Boolean(this.#memoryShortfall()); } catch { waiting = false; }
       }
       if (waiting) return null;
-      this.#memoryWaitWeight = null;
+      this.#waitingForMemory = null;
     }
     const claim = await this.#dispatcher.claimNext({
       nodeId: this.#nodeId,
@@ -222,7 +221,7 @@ export class PullNode {
    * refusal): the job returns to `queued` with the wait reason, no
    * terminal record and no wake. Stops heartbeat-renewing it locally.
    */
-  async releaseClaim({ jobId, attemptId, fencingToken, reason, weight } = {}) {
+  async releaseClaim({ jobId, attemptId, fencingToken, reason } = {}) {
     if (typeof this.#dispatcher.releaseClaim !== "function") {
       throw new TypeError("dispatcher does not support releaseClaim");
     }
@@ -233,7 +232,7 @@ export class PullNode {
     if (jobId) this.#running.delete(jobId);
     // Arm the memory gate: claimNext stays idle (re-checking on each
     // poll/completion wake) until the checker reports headroom back.
-    if (weight !== undefined && weight !== null) this.#memoryWaitWeight = weight;
+    this.#waitingForMemory = true;
     return record;
   }
 
