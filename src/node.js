@@ -779,7 +779,7 @@ export class LocalWorker {
           deck: this.#deck
             ? {
               ...this.#deck,
-              deckId: this.#deck.deckId ?? job.deckId,
+              deckId: skillCtx.deckId,
               ...(isNonEmptyStringValue(resolvedRunToken) ? { runToken: resolvedRunToken } : {}),
             }
             : undefined,

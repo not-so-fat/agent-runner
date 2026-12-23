@@ -421,7 +421,7 @@ export function buildChildEnv(runtime, spec, parentEnv = process.env) {
   if (isNonEmptyString(spec?.workspaceRoot)) env.AGENT_DECK_WORKSPACE_ROOT = spec.workspaceRoot;
   const deck = spec?.deck ?? {};
   if (isNonEmptyString(deck.url)) env.AGENT_DECK_URL = deck.url;
-  const deckId = deck.deckId ?? spec?.deckId;
+  const deckId = spec?.deckId ?? deck.deckId;
   if (isNonEmptyString(deckId)) env.AGENT_DECK_ID = deckId;
   if (isNonEmptyString(deck.runToken)) env.AGENT_DECK_RUN_TOKEN = deck.runToken;
   if (isNonEmptyString(spec?.grantRef)) env.AGENT_RUN_GRANT_REF = spec.grantRef;
@@ -649,7 +649,7 @@ function normalizeSpec(spec, parentEnv) {
       fail([`deck.mcpServerName must match ${MCP_NAME_RE}`]);
     }
   }
-  const resolvedDeckId = deck?.deckId ?? spec.deckId ?? null;
+  const resolvedDeckId = spec.deckId ?? deck?.deckId ?? null;
 
   const deniedValues = deniedParentValues(runtime, parentEnv);
   if (spec.env !== undefined) {
