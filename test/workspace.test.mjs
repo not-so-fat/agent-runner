@@ -32,6 +32,7 @@ const NOW = 1_700_000_000_000;
 const REPO = "not-so-fat/agent-runner";
 const SHA_A = "a".repeat(40);
 const SHA_B = "b".repeat(40);
+const SHA_C = "c".repeat(40);
 const TOKEN = "ghs_jobtoken_secret_1";
 const OWNER_TOKEN = "ghs_owner_token_do_not_use";
 
@@ -470,7 +471,7 @@ test("committed edits publish HEAD on timeout, failure and cancel without changi
   const scratchRoot = tempRoot("salvage");
   const workerScratch = join(scratchRoot, "worker-scratch");
   try {
-    async function runCase({ id, commit = false, uncommitted = false, mode = "edit", result, throwMessage = null, abortCaller = false }) {
+    async function runCase({ id, commit = false, divergentHead = false, uncommitted = false, mode = "edit", result, throwMessage = null, abortCaller = false }) {
       const fake = fakeWith();
       const preparer = createWorkspacePreparer({
         scratchRoot,
@@ -484,6 +485,7 @@ test("committed edits publish HEAD on timeout, failure and cancel without changi
         buildLaunch() {},
         async run(spec) {
           if (commit) fake.advanceHead(spec.workspaceRoot, SHA_B);
+          if (divergentHead) fake.replaceHead(spec.workspaceRoot, SHA_C);
           if (uncommitted) writeFileSync(join(spec.workspaceRoot, "wip.txt"), "work in progress, never committed\n");
           if (abortCaller) caller.abort();
           if (throwMessage) throw new Error(throwMessage);
@@ -613,6 +615,29 @@ test("committed edits publish HEAD on timeout, failure and cancel without changi
     assert.equal(readonlyFailed.outcome.pushedSha, null);
     assert.equal(readonlyFailed.pushCalls, 0);
     assert.equal(readonlyFailed.remoteMain, SHA_A);
+
+    // Divergent HEAD: the agent replaced HEAD with an unrelated
+    // commit (reset/rebase onto a foreign history), so HEAD differs
+    // from the pin but the pin is NOT its ancestor. Different is not
+    // ahead: nothing publishes, the original failure stands, and the
+    // refusal is recorded as a publicationError.
+    const divergent = await runCase({
+      id: "job-ws-salvage-divergent",
+      divergentHead: true,
+      result: { exitCode: 1, stderrTail: "boom failure\n" },
+    });
+    assert.equal(divergent.outcome.status, "failed");
+    assert.match(divergent.outcome.reason, /^adapter exited 1: boom failure$/);
+    assert.equal(divergent.outcome.published, false);
+    assert.equal(divergent.outcome.pushedSha, null);
+    assert.equal(divergent.outcome.head, null);
+    assert.equal(divergent.pushCalls, 0);
+    assert.equal(divergent.remoteMain, SHA_A);
+    assert.equal(divergent.outcome.publicationError.code, "workspace_push_failed");
+    assert.match(divergent.outcome.publicationError.message, /not ahead of its checkout pin/);
+    assert.equal(divergent.completions.length, 1);
+    assert.equal(divergent.completions[0].status, "failed");
+    assert.equal(divergent.completions[0].reason, divergent.outcome.reason);
 
     // Unknown HEAD (injected preparer without currentHead()): HEAD
     // movement ahead of the pin cannot be proven, so an unchanged

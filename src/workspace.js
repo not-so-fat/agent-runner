@@ -393,7 +393,7 @@ export class WorkspacePreparer {
    * a `{ kind: "local", path: null }` handle without touching the
    * credential provider or git. Code jobs resolve a prepared handle
    * a `{ kind: "github", path, repository, ref, branch, sha, canPush,
-   * currentHead(), push(), dispose() }` (the token stays in the closure — never a
+   * currentHead(), isAncestor(), push(), dispose() }` (the token stays in the closure — never a
    * property). Any failure cleans the scratch tree and throws a
    * named `WorkspaceError`; there is no fallback retry.
    */
@@ -415,6 +415,9 @@ export class WorkspacePreparer {
         get disposed() { return disposed; },
         async currentHead() {
           throw new WorkspaceError("workspace_push_denied", "a non-code workspace has no repository HEAD to read");
+        },
+        async isAncestor() {
+          throw new WorkspaceError("workspace_push_denied", "a non-code workspace has no repository history to inspect");
         },
         async push() {
           throw new WorkspaceError("workspace_push_denied", "a non-code workspace has no repository to push to");
@@ -531,6 +534,28 @@ export class WorkspacePreparer {
             throw new WorkspaceError("workspace_push_failed", `HEAD verification returned no commit sha: ${redact(current.stdout, tokenRef.value)}`);
           }
           return sha;
+        },
+        isAncestor: async (ancestorSha, descendantSha, { signal: ancestorSignal } = {}) => {
+          if (disposed || !tokenRef.value) {
+            throw new WorkspaceError("workspace_disposed", "workspace was already disposed; its checkout is gone");
+          }
+          const ancestor = String(ancestorSha ?? "").trim().toLowerCase();
+          const descendant = String(descendantSha ?? "").trim().toLowerCase();
+          if (!isSha(ancestor) || !isSha(descendant)) {
+            throw new WorkspaceError("workspace_push_failed", "ancestor verification requires two commit shas");
+          }
+          const ancestorEnv = this.#gitEnv(tokenRef.value, paths);
+          // git merge-base --is-ancestor exits 0 when the ancestor is
+          // reachable from the descendant, 1 when it is not, and
+          // anything else (e.g. an unknown object) is a failure the
+          // caller must fail closed on — never read as "not ahead".
+          const result = await this.#run(
+            ["merge-base", "--is-ancestor", ancestor, descendant],
+            { cwd: checkoutDir, env: ancestorEnv, signal: ancestorSignal, token: tokenRef.value, fallbackCode: "workspace_push_failed" },
+          );
+          if (result.exitCode === 0) return true;
+          if (result.exitCode === 1) return false;
+          throw gitFailure(result, { fallbackCode: "workspace_push_failed", token: tokenRef.value, action: "ancestor verification" });
         },
         push: async ({ branch, signal: pushSignal } = {}) => {
           if (disposed || !tokenRef.value) {

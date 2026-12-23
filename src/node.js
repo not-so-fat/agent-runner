@@ -1255,10 +1255,13 @@ export class LocalWorker {
       // push happens when HEAD equals the pin (unchanged or
       // uncommitted-only work — a push would publish nothing new), for
       // readonly runs, or when the run never launched. Movement must be
-      // *proven*: a prepared handle without currentHead(), or a
-      // missing/unproven pin or HEAD, fails closed (recorded as
-      // `publicationError`, no push call) rather than treating an
-      // unknown HEAD as committed progress. A salvage push
+      // *proven ahead*: HEAD merely differing from the pin is not
+      // enough — the pin must be an ancestor of HEAD, so a HEAD the
+      // agent reset or replaced with an older/unrelated commit never
+      // publishes. A prepared handle without currentHead()/
+      // isAncestor(), or a missing/unproven pin or HEAD, fails closed
+      // (recorded as `publicationError`, no push call) rather than
+      // treating an unknown or divergent HEAD as committed progress. A salvage push
       // failure is recorded as `publicationError` and likewise never
       // masks the original terminal outcome.
       if (
@@ -1299,6 +1302,11 @@ export class LocalWorker {
             // unknown HEAD (that would publish unchanged work and
             // falsely report published:true). The real
             // WorkspacePreparer always provides currentHead().
+            // Differing from the pin still does not prove ahead: an
+            // agent can reset or replace HEAD with an older or
+            // unrelated commit, so the pin must also be proven an
+            // ancestor of HEAD (isAncestor) before anything pushes —
+            // a preparer without isAncestor() likewise fails closed.
             if (typeof prepared.currentHead !== "function") {
               outcome.publicationError = {
                 code: "workspace_push_failed",
@@ -1312,11 +1320,23 @@ export class LocalWorker {
                   message: "cannot prove HEAD moved ahead of its checkout pin (missing HEAD or checkout pin); committed HEAD not published",
                 };
               } else if (head !== pin) {
-                outcome.head = head;
-                const pushed = await prepared.push({});
-                outcome.pushedSha = pushed?.sha ?? head;
-                outcome.head = outcome.pushedSha;
-                outcome.published = true;
+                if (typeof prepared.isAncestor !== "function") {
+                  outcome.publicationError = {
+                    code: "workspace_push_failed",
+                    message: "prepared workspace provides no isAncestor(); cannot prove HEAD moved ahead of its checkout pin; committed HEAD not published",
+                  };
+                } else if (!(await prepared.isAncestor(pin, head))) {
+                  outcome.publicationError = {
+                    code: "workspace_push_failed",
+                    message: `HEAD ${head} is not ahead of its checkout pin ${pin}: pin is not an ancestor of HEAD; committed HEAD not published`,
+                  };
+                } else {
+                  outcome.head = head;
+                  const pushed = await prepared.push({});
+                  outcome.pushedSha = pushed?.sha ?? head;
+                  outcome.head = outcome.pushedSha;
+                  outcome.published = true;
+                }
               }
             }
           } catch (error) {

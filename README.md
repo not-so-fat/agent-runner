@@ -983,9 +983,11 @@ the requested (or credential) SHA or preparation fails
 `workspace_ref_drift`. `prepared.push()` publishes `HEAD` only to the
 credential's authorized branch and only when the credential permits
 pushing (`workspace_push_denied` otherwise); `prepared.currentHead()`
-reads the checkout's current HEAD commit (used during node
-finalization to tell committed progress ahead of the checkout pin
-from unchanged or uncommitted-only work — see the salvage publication
+reads the checkout's current HEAD commit and `prepared.isAncestor()`
+reports whether one commit is an ancestor of another (via
+`git merge-base --is-ancestor`) — together they let node
+finalization tell committed progress ahead of the checkout pin
+from unchanged, uncommitted-only, or divergent/behind work — see the salvage publication
 rule below). Failure, cancel (via
 `AbortSignal`), and `dispose()` all remove the scratch tree; every
 error is a `WorkspaceError` with a stable `code` and a
@@ -1019,10 +1021,13 @@ readonly runs, nor when the credential cannot push (an edit that
 cannot push still fails closed before launch); a salvage push failure
 is recorded as `publicationError` on the outcome and never masks the
 original terminal status or reason. Salvage also fails closed when
-HEAD movement cannot be proven — a prepared workspace without
-`currentHead()`, or a missing pin/HEAD — recording a
-`publicationError` and making no push call, rather than treating an
-unknown HEAD as committed progress.
+HEAD movement ahead of the pin cannot be proven — a prepared
+workspace without `currentHead()`/`isAncestor()`, a missing
+pin/HEAD, or a HEAD that merely differs from the pin without being
+ahead of it (the pin is not an ancestor of HEAD, e.g. the agent
+reset or replaced HEAD with an older or unrelated commit) —
+recording a `publicationError` and making no push call, rather than
+treating an unknown or divergent HEAD as committed progress.
 
 Focused evidence: `node --test test/workspace.test.mjs` (deterministic
 cases on doubles and virtual time) — fake git checks
@@ -1034,7 +1039,8 @@ credential and an auth failure through `LocalWorker` cleans scratch,
 launches nothing, and never presents the owner credential; and a
 committed edit publishes its exact HEAD on timeout, failure, and
 cancel with the original terminal status/reason intact (and a
-successful return preserved), while uncommitted-only, unchanged, and
+successful return preserved), while uncommitted-only, unchanged,
+divergent-HEAD, and
 readonly unsuccessful runs publish nothing.
 
 ## Fleet snapshots and health events
