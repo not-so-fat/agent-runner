@@ -75,6 +75,8 @@ function baseSpec(overrides = {}) {
 const builtins = "Read,Write,Edit,Glob,Grep,Bash,Skill";
 const developerTools = [builtins, "mcp__agent-deck__bind_workspace", "mcp__agent-deck__get_playbook",
   "mcp__agent-deck__get_bound_deck", "mcp__agent-deck__list_service_tools", "mcp__agent-deck__get_session_context"].join(",");
+const readonlyBuiltins = "Read,Glob,Grep,Skill";
+const reviewerTools = [readonlyBuiltins, ...developerTools.split(",").slice(builtins.split(",").length)].join(",");
 
 for (const model of ["muse-ember-1.1", "claude-sonnet-fixture"]) {
   test(model + " has explicit developer grants only in edit mode and Deck in both modes", () => {
@@ -89,9 +91,12 @@ for (const model of ["muse-ember-1.1", "claude-sonnet-fixture"]) {
         assert.equal(args[args.indexOf("--allowedTools") + 1], developerTools);
         assert.equal(args[args.indexOf("--tools") + 1], builtins);
       } else {
+        // Readonly must still reach the Agent Deck read tools: plan mode
+        // refuses every MCP call, so readonly uses dontAsk + read built-ins.
         assert.deepEqual(args.slice(args.indexOf("--permission-mode"), args.indexOf("--add-dir=/tmp/scratch-fixture")),
-          ["--permission-mode", "plan", "--disallowedTools", "Edit,Write,NotebookEdit"]);
-        assert.ok(!args.includes("--allowedTools"));
+          ["--permission-mode", "dontAsk", "--tools", readonlyBuiltins, "--allowedTools", reviewerTools,
+            "--disallowedTools", "Edit,Write,NotebookEdit,mcp__agent-deck__call_service_tool"]);
+        assert.ok(!args.includes("plan"), "plan mode blocks MCP calls");
       }
     }
   });
@@ -232,8 +237,10 @@ test("snapshots argv, MCP and parsed events for claude, codex, cursor and muse",
     baseSpec({ runtime: "claude", mode: "readonly", resumeId: undefined }),
     { parentEnv: PARENT_ENV },
   );
-  assert.ok(claudeReadonly.argv.includes("plan"));
-  assert.ok(claudeReadonly.argv.includes("Edit,Write,NotebookEdit"));
+  assert.ok(claudeReadonly.argv.includes("dontAsk"));
+  assert.ok(!claudeReadonly.argv.includes("plan"));
+  assert.equal(claudeReadonly.argv[claudeReadonly.argv.indexOf("--tools") + 1], "Read,Glob,Grep,Skill");
+  assert.ok(claudeReadonly.argv.includes("Edit,Write,NotebookEdit,mcp__agent-deck__call_service_tool"));
   assert.ok(!claudeReadonly.argv.some((a) => a.includes("acceptEdits") || a.includes("bypass")));
   const cursorReadonly = buildLaunchPlan(
     baseSpec({ runtime: "cursor", mode: "readonly", resumeId: undefined }),

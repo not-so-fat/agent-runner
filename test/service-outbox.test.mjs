@@ -388,8 +388,11 @@ exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=htt
         // Job-local remote settings must not redirect the credentialed push.
         git(plan.cwd, "remote", "set-url", "--push", "origin", "file:///missing");
       } else if (basename(plan.cwd).startsWith("agent-runner-run-")) {
-        assert.ok(plan.argv.includes("plan"));
-        assert.ok(!plan.argv.includes("--allowedTools"));
+        // Readonly: dontAsk with read built-ins and Deck read tools only
+        // (plan mode would refuse the Agent Deck bootstrap).
+        assert.ok(plan.argv.includes("dontAsk") && !plan.argv.includes("plan"));
+        const allowed = plan.argv[plan.argv.indexOf("--allowedTools") + 1].split(",");
+        assert.ok(allowed.includes("mcp__agent-deck__get_session_context") && !allowed.includes("Bash"));
       }
       return ordinaryCli(plan);
     };
