@@ -1,3 +1,9 @@
+## v0.5.13
+
+Use the job’s Agent Deck when it differs from the node default. Codex now sends the selected deck in the MCP request header.
+
+- Honor the job deck through Runner launch and Codex HTTP binding (#58)
+
 ## v0.5.12
 
 Send worker prompts through stdin on every launch path, regardless of prompt size. Muse reads the input from a private temporary file.
