@@ -1,3 +1,9 @@
+## v0.5.8
+
+Allow readonly jobs on provisioned leader decks and collect failed Linux worker units while retaining failure details.
+
+- Allow readonly leader jobs and collect failed Linux worker units (#47)
+
 ## v0.5.7
 
 Remove job weights, node job caps, placement reserves and Darwin RSS termination. Keep provider-reported account caps.
