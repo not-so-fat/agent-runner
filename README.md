@@ -502,7 +502,17 @@ first, then checks the job's required runtime capabilities
 (`runtime:<client>`, `model:muse-ember-*`, `provider:<name>`, derived
 from the job's client/runtime and model) against the node's current
 reported view; a node lacking the client or model reports
-`runtime_capability_missing` and cannot claim. The claim transaction
+`runtime_capability_missing` and cannot claim. Every non-Ember Claude
+launch requires `provider:anthropic` — including a launch with no
+explicit model (the client's default model) — so a Meta-only node
+(`META_API_KEY` but no Anthropic credential) can run Ember work but
+not default-model Claude work: the Meta key is never routed into a
+non-Ember launch. The same rule applies at launch setup, admission
+and claim. A node that has never reported a capability view (for
+example a migrated node whose stored view is still empty until its
+next registration or heartbeat) fails closed for runtime/model work
+on the legacy claim path: it cannot claim such jobs until it reports
+a current view. The claim transaction
 re-checks the current view, and the worker re-checks at run setup
 before spawning. With placement enabled, submitting a runtime/model job
 that no eligible live node can run fails immediately with
