@@ -1,0 +1,113 @@
+{
+  "source": "agent-runner dispatcher.db jobs.job_json, captured read-only 2026-12-23; prompt, accountId and grantId redacted",
+  "jobs": {
+    "dealerNullEffort": {
+      "contractVersion": "1.0.0",
+      "id": "dealer:bd7f1399-8597-44e1-9fbc-cbf30c659ed3",
+      "idempotencyKey": "dealer:bd7f1399-8597-44e1-9fbc-cbf30c659ed3",
+      "owner": {
+        "kind": "leader",
+        "id": "leader:dealer"
+      },
+      "clientId": "claude",
+      "accountId": "<redacted account>",
+      "prompt": "<redacted prompt>",
+      "mode": "readonly",
+      "deckId": "7eb62206-f3a3-44d1-99e5-8f40b39be084",
+      "profileId": "dealer-reviewer-readonly",
+      "workspace": {
+        "ref": "c602c5dbda26bcb93559d27b8f5e19c5effa7a7e",
+        "repository": "not-so-fat/agent-dealer",
+        "sha": "c602c5dbda26bcb93559d27b8f5e19c5effa7a7e"
+      },
+      "constraints": {
+        "capabilities": [],
+        "labels": {
+          "host": "vps"
+        }
+      },
+      "resumeAffinity": null,
+      "outbox": [
+        "job-events:dealer:bd7f1399-8597-44e1-9fbc-cbf30c659ed3"
+      ],
+      "callback": {
+        "ref": "dealer:dealer:bd7f1399-8597-44e1-9fbc-cbf30c659ed3"
+      },
+      "requiredScopes": [
+        "job.readonly"
+      ],
+      "grantId": "<redacted grant>",
+      "createdAt": 1798050928596,
+      "model": "claude-opus-5-5",
+      "dealerJob": {
+        "role": "reviewer",
+        "runtime": "claude_code",
+        "model": "claude-opus-5-5",
+        "effort": null,
+        "permissionPolicy": {
+          "worktreeWrite": false,
+          "publishReview": false,
+          "outboundMutation": false,
+          "resolveHumanAction": false
+        },
+        "issueId": "b1495873-10f1-42f2-a67a-291f7ab72a05",
+        "attemptId": "bd7f1399-8597-44e1-9fbc-cbf30c659ed3",
+        "deckCorrelationId": null
+      }
+    },
+    "dealerEffortPinned": {
+      "contractVersion": "1.0.0",
+      "id": "dealer:2d8495ab-458f-4241-875f-e2518c74010d",
+      "idempotencyKey": "dealer:2d8495ab-458f-4241-875f-e2518c74010d",
+      "owner": {
+        "kind": "leader",
+        "id": "leader:dealer"
+      },
+      "clientId": "codex",
+      "accountId": "<redacted account>",
+      "prompt": "<redacted prompt>",
+      "mode": "readonly",
+      "deckId": "7eb62206-f3a3-44d1-99e5-8f40b39be084",
+      "profileId": "dealer-reviewer-readonly",
+      "workspace": {
+        "ref": "52f90ef3738735e1d09cf5023d0e599461714de0",
+        "repository": "not-so-fat/agent-dealer",
+        "sha": "52f90ef3738735e1d09cf5023d0e599461714de0"
+      },
+      "constraints": {
+        "capabilities": [],
+        "labels": {
+          "host": "vps"
+        }
+      },
+      "resumeAffinity": null,
+      "outbox": [
+        "job-events:dealer:2d8495ab-458f-4241-875f-e2518c74010d"
+      ],
+      "callback": {
+        "ref": "dealer:dealer:2d8495ab-458f-4241-875f-e2518c74010d"
+      },
+      "requiredScopes": [
+        "job.readonly"
+      ],
+      "grantId": "<redacted grant>",
+      "createdAt": 1798051626255,
+      "model": "gpt-5.6-sol",
+      "dealerJob": {
+        "role": "reviewer",
+        "runtime": "codex_local",
+        "model": "gpt-5.6-sol",
+        "effort": "medium",
+        "permissionPolicy": {
+          "worktreeWrite": false,
+          "publishReview": false,
+          "outboundMutation": false,
+          "resolveHumanAction": false
+        },
+        "issueId": "ebdd997b-852a-41b0-9279-de52300b656c",
+        "attemptId": "2d8495ab-458f-4241-875f-e2518c74010d",
+        "deckCorrelationId": null
+      }
+    }
+  }
+}

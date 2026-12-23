@@ -64,8 +64,21 @@ accepted, any other major fails validation):
   (together: `SCHEMAS.job.fields`). The schema is closed:
   `validateJob` rejects an unknown top-level field by name, so a typo
   cannot queue a job whose setting would be silently ignored; the
-  declared `dealerJob` exception is likewise shape-checked (its
-  `effort` pin and `permissionPolicy` narrowing). `model` is passed
+  declared `dealerJob` exception is likewise closed and typed
+  (`SCHEMAS.dealerJob`). Its accepted fields, every one optional:
+  `role` (non-empty string), `runtime` (non-empty string, Dealer's
+  runtime name, read by the placement capability check), `model`
+  (non-empty string or null, also read by placement), `effort` (an
+  effort pin, see below; omitted when unset — `null` is refused),
+  `permissionPolicy` (object), `issueId` and `attemptId` (non-empty
+  strings) and `deckCorrelationId` (non-empty string or null).
+  `permissionPolicy` accepts exactly the booleans `worktreeWrite`,
+  `outboundMutation`, `publishReview` and `resolveHumanAction`; the
+  node narrows on the first two (Claude nodes) and keeps the other two
+  as Dealer's role-ceiling record. Any other `dealerJob` or
+  `permissionPolicy` field, or a wrong type, is refused by name.
+  `test/dealer-contract.test.mjs` checks this against real Dealer jobs
+  (`test/fixtures/dealer-jobs-2026-12-23.json`). `model` is passed
   verbatim to the runtime CLI, and `effort` becomes that CLI's effort
   pin at launch — Claude `--effort`, Codex
   `-c model_reasoning_effort="…"`, Muse `--reasoning-effort`. Effort

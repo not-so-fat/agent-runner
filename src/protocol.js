@@ -220,6 +220,29 @@ const JOB_FIELDS = Object.freeze([
 ]);
 const KNOWN_JOB_FIELDS = new Set(JOB_FIELDS);
 
+/**
+ * The declared `dealerJob` shape: the fields agent-dealer sends on every
+ * attempt job (see agent-dealer `toRunnerWireJob`). The node acts on
+ * `effort` and `permissionPolicy.worktreeWrite|outboundMutation`; the
+ * placement capability check reads `runtime` and `model`; the rest is
+ * the Dealer attempt record (role, ids, its full role ceiling) kept on
+ * the stored job for audit. Each field has a type; any other field is
+ * refused by name. `effort` is omitted when unset — never null.
+ */
+const DEALER_JOB_FIELDS = Object.freeze({
+  role: "string",
+  runtime: "string",
+  model: "string|null",
+  effort: "effort",
+  permissionPolicy: "object",
+  issueId: "string",
+  attemptId: "string",
+  deckCorrelationId: "string|null",
+});
+const DEALER_PERMISSION_POLICY_FIELDS = Object.freeze([
+  "worktreeWrite", "outboundMutation", "publishReview", "resolveHumanAction",
+]);
+
 /** Published schema descriptors: required fields per v1 contract object. */
 export const SCHEMAS = Object.freeze({
   job: Object.freeze({
@@ -227,6 +250,15 @@ export const SCHEMAS = Object.freeze({
     required: JOB_REQUIRED_FIELDS,
     optional: JOB_OPTIONAL_FIELDS,
     fields: JOB_FIELDS,
+  }),
+  dealerJob: Object.freeze({
+    contractVersion: CONTRACT_VERSION,
+    fields: Object.freeze(Object.keys(DEALER_JOB_FIELDS)),
+    types: DEALER_JOB_FIELDS,
+    permissionPolicy: Object.freeze({
+      fields: DEALER_PERMISSION_POLICY_FIELDS,
+      types: Object.freeze(Object.fromEntries(DEALER_PERMISSION_POLICY_FIELDS.map((f) => [f, "boolean"]))),
+    }),
   }),
   grant: Object.freeze({
     contractVersion: CONTRACT_VERSION,
@@ -363,6 +395,43 @@ function checkEffort(value, label, clientId, errors) {
   }
 }
 
+/** Validate a declared `dealerJob` against SCHEMAS.dealerJob (closed, typed). */
+function checkDealerJob(dealerJob, clientId, errors) {
+  if (!isObject(dealerJob)) {
+    errors.push("dealerJob must be an object when present");
+    return;
+  }
+  for (const [field, value] of Object.entries(dealerJob)) {
+    const type = Object.hasOwn(DEALER_JOB_FIELDS, field) ? DEALER_JOB_FIELDS[field] : undefined;
+    if (type === undefined) {
+      errors.push(`dealerJob.${field} is not a supported dealerJob field`);
+    } else if (type === "effort") {
+      // Omitted when unset: null is refused like any other non-string.
+      checkEffort(value, "dealerJob.effort", clientId, errors);
+    } else if (type === "string" && !isNonEmptyString(value)) {
+      errors.push(`dealerJob.${field} must be a non-empty string when present`);
+    } else if (type === "string|null" && !(value === null || isNonEmptyString(value))) {
+      errors.push(`dealerJob.${field} must be a non-empty string or null when present`);
+    } else if (type === "object") {
+      checkDealerPermissionPolicy(value, errors);
+    }
+  }
+}
+
+function checkDealerPermissionPolicy(policy, errors) {
+  if (!isObject(policy)) {
+    errors.push("dealerJob.permissionPolicy must be an object when present");
+    return;
+  }
+  for (const [field, value] of Object.entries(policy)) {
+    if (!DEALER_PERMISSION_POLICY_FIELDS.includes(field)) {
+      errors.push(`dealerJob.permissionPolicy.${field} is not a supported permissionPolicy field`);
+    } else if (typeof value !== "boolean") {
+      errors.push(`dealerJob.permissionPolicy.${field} must be a boolean when present`);
+    }
+  }
+}
+
 /**
  * The decks a grant is provisioned for, normalized to a list: the
  * provisioned `deckIds` when it is a valid non-empty list, else the
@@ -456,34 +525,12 @@ export function validateJob(job) {
     errors.push("model must be a non-empty string when present");
   }
   if (job.effort !== undefined) checkEffort(job.effort, "effort", job.clientId, errors);
-  // Declared dealerJob is retained on the stored job: the node reads
-  // its `effort` pin and `permissionPolicy` narrowing. Its shape is
-  // closed the same way, so a typo inside it is rejected by name too.
-  if (job.dealerJob !== undefined) {
-    if (!isObject(job.dealerJob)) {
-      errors.push("dealerJob must be an object when present");
-    } else {
-      for (const field of Object.keys(job.dealerJob)) {
-        if (field !== "effort" && field !== "permissionPolicy") {
-          errors.push(`dealerJob.${field} is not a supported dealerJob field`);
-        }
-      }
-      if (job.dealerJob.effort !== undefined) {
-        checkEffort(job.dealerJob.effort, "dealerJob.effort", job.clientId, errors);
-      }
-      if (job.dealerJob.permissionPolicy !== undefined) {
-        if (!isObject(job.dealerJob.permissionPolicy)) {
-          errors.push("dealerJob.permissionPolicy must be an object when present");
-        } else {
-          for (const field of Object.keys(job.dealerJob.permissionPolicy)) {
-            if (field !== "worktreeWrite" && field !== "outboundMutation") {
-              errors.push(`dealerJob.permissionPolicy.${field} is not a supported permissionPolicy field`);
-            }
-          }
-        }
-      }
-    }
-  }
+  // Declared dealerJob is retained on the stored job (SCHEMAS.dealerJob):
+  // the node reads its `effort` pin and `permissionPolicy` narrowing,
+  // placement reads `runtime`/`model`, and the rest is Dealer's attempt
+  // record. Its shape is closed and typed the same way, so a typo or a
+  // wrong type inside it is rejected by name too.
+  if (job.dealerJob !== undefined) checkDealerJob(job.dealerJob, job.clientId, errors);
   checkStringArray(job.outbox, "outbox", errors);
   // Optional portable outbox return (src/outbox.js, wired through the
   // production node path in src/service.js). Absent = ordinary job: the
