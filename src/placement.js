@@ -25,6 +25,11 @@
 // remote rehearsal. Explicit labels and resume affinity pin in both pools.
 
 import { TAILNET_NODE_KIND } from "./protocol.js";
+import {
+  capabilityStringsForView,
+  missingCapabilities,
+  requiredCapabilitiesForJob,
+} from "./adapters.js";
 
 export const DEFAULT_PLACEMENT_LABELS = Object.freeze({ host: "vps" });
 /** Opt-in fleet pool: unlabelled work fits every healthy eligible node. */
@@ -40,7 +45,7 @@ const HARD_REASONS = new Set([
   "node_stale", "kind_unsupported", "label_mismatch", "capability_missing",
   "affinity_mismatch", "cli_not_signed_in", "cli_account_mismatch",
   "insufficient_cpu", "insufficient_memory",
-  "load_too_high", "leader_preferred",
+  "load_too_high", "leader_preferred", "runtime_capability_missing",
   "remote_not_opted_in", "remote_rehearsal_required",
 ]);
 const UNKNOWN_REASONS = new Set([
@@ -234,6 +239,17 @@ export function normalizePlacementQuery(...args) {
   if (!Array.isArray(query.capabilities) || query.capabilities.some((c) => !isNonEmptyString(c))) {
     throw new TypeError("capabilities must be an array of non-empty strings");
   }
+  // Runtime/model capabilities the job needs (shared with launch setup in
+  // adapters.js): an explicit override wins, otherwise derive from the
+  // job's runtime/client and model. Placement constraints (labels,
+  // affinity, health) are evaluated first; this requirement is then
+  // checked against the node's reported capability view at claim time.
+  query.requiredRuntimeCapabilities = Array.isArray(raw.requiredRuntimeCapabilities)
+    ? raw.requiredRuntimeCapabilities
+    : [...new Set([
+      ...requiredCapabilitiesForJob(job ?? raw),
+      ...query.capabilities.filter((cap) => /^(runtime|model|provider):/.test(cap)),
+    ])];
   query.labels = raw.labels ?? raw.requiredLabels ?? constraints.labels ?? job?.labels ?? {};
   validateLabels(query.labels, "labels");
   query.affinityNodeId = raw.affinityNodeId ?? raw.originalNodeId ?? raw.resumeNodeId
@@ -396,7 +412,25 @@ function evaluateNode(node, query, config, nowValue, poolCtx) {
     if (labels[key] !== value) { hard("label_mismatch"); break; }
   }
   const capabilities = new Set(Array.isArray(node?.capabilities) ? node.capabilities : []);
-  if (!query.capabilities.every((cap) => capabilities.has(cap))) hard("capability_missing");
+  const offeredCapabilities = new Set([
+    ...capabilities,
+    ...capabilityStringsForView(node?.runtimeCapabilities),
+  ]);
+  if (!query.capabilities.every((cap) => offeredCapabilities.has(cap))) hard("capability_missing");
+
+  // Runtime/model capability (the node's reported capability view,
+  // refreshed on registration/heartbeat): the job's client binary + auth
+  // and model provider must be offered. A node reporting no view and no
+  // runtime capability strings offers none of these. Checked after
+  // labels/affinity above, and again inside the claim transaction
+  // against the node's current reported view.
+  const requiredRuntime = Array.isArray(query.requiredRuntimeCapabilities)
+    ? query.requiredRuntimeCapabilities : [];
+  let missingRuntimeCapabilities = [];
+  if (requiredRuntime.length > 0) {
+    missingRuntimeCapabilities = missingCapabilities(offeredCapabilities, requiredRuntime);
+    if (missingRuntimeCapabilities.length > 0) hard("runtime_capability_missing");
+  }
 
   // Signed-in CLI (node snapshot field; quota readings live in src/quota.js).
   const cliLogin = node?.cliLogin ?? null;
@@ -445,6 +479,8 @@ function evaluateNode(node, query, config, nowValue, poolCtx) {
     load: node?.load ?? null,
     cliLogin: cliLogin ?? null,
     cliAccount: cliAccount ?? null,
+    runtimeCapabilities: isObject(node?.runtimeCapabilities) ? node.runtimeCapabilities : null,
+    missingRuntimeCapabilities,
   };
 }
 
@@ -529,6 +565,7 @@ function buildEvaluation(query, config) {
     jobId: query.jobId,
     labels: effectiveLabels,
     capabilities: [...query.capabilities],
+    requiredRuntimeCapabilities: [...(query.requiredRuntimeCapabilities ?? [])],
     dealer: query.dealer,
     remote: query.remote === true,
     pool,
