@@ -772,9 +772,15 @@ export class LocalWorker {
         const resolvedRunToken = typeof this.#deckRunToken === "function"
           ? this.#deckRunToken(job, skillCtx)
           : this.#deckRunToken;
+        // Effort pin: a retained dealerJob.effort (Claude nodes) still
+        // wins, then the job's own declared `effort`, which reaches
+        // every runtime's launch spec as pins.effort (Claude --effort,
+        // Codex -c model_reasoning_effort, Muse --reasoning-effort;
+        // Cursor has no effort flag and was refused at submit).
+        const effort = dealer?.effort ?? job.effort ?? undefined;
         spec = {
           runtime: this.#adapter.runtime,
-          ...(dealer?.effort != null ? { pins: { effort: dealer.effort } } : {}),
+          ...(effort != null ? { pins: { effort } } : {}),
           ...(policy && policy.outboundMutation !== true ? { denyDeckMutation: true } : {}),
           prompt: job.prompt,
           mode: job.mode ?? "readonly",

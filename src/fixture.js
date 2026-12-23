@@ -392,7 +392,10 @@ export class FixtureTransport {
 
     switch (request.type) {
       case SUBMIT_TYPES.SUBMIT: {
-        const { job, auth, wakeTarget } = payload;
+        const { auth, wakeTarget } = payload;
+        // Strip legacy fields before validation, as createJob, the
+        // typed client and the dispatcher do at admission.
+        const job = isObject(payload.job) ? cleanJob(payload.job) : payload.job;
         const check = validateJob(job);
         if (!check.ok) return this.#fail(request, "invalid_job", check.errors.join("; "));
         const authError = this.#authError(auth, job);
