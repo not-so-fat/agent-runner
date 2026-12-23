@@ -28,6 +28,9 @@ import {
 import { homedir, hostname } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { randomBytes } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { createWorkspacePreparer, WorkspaceError } from "./workspace.js";
 
 import { createJobDispatcher } from "./jobs.js";
 import { createGrantStore } from "./grants.js";
@@ -921,6 +924,34 @@ export function createRemoteOutboxClient(options) {
   return new RemoteOutboxClient(options);
 }
 
+const execFileAsync = promisify(execFile);
+
+// runner-signin stores the node's fine-grained login in gh. Read it per
+// checkout so rotations apply immediately. Never inherit GH_TOKEN,
+// GITHUB_TOKEN, debug flags or the run's skill credential.
+function nodeWorkspacePreparer(env) {
+  const ghEnv = { GH_PROMPT_DISABLED: "1" };
+  for (const key of ["PATH", "HOME", "GH_CONFIG_DIR", "XDG_CONFIG_HOME"]) {
+    if (env[key]) ghEnv[key] = env[key];
+  }
+  return createWorkspacePreparer({
+    async credentialProvider({ repository, ref, sha, mode, signal }) {
+      const canPush = mode === "edit";
+      if (canPush && !/^runner\/[^/]+\/[^/]+$/.test(ref)) {
+        throw new WorkspaceError("workspace_push_denied", "edit jobs require a runner/<issue>/<session> branch");
+      }
+      const { stdout } = await execFileAsync("gh", ["auth", "token", "--hostname", "github.com"], {
+        env: ghEnv, signal,
+      }).catch(() => ({ stdout: "" }));
+      const token = stdout.trim();
+      if (!/^github_pat_[a-zA-Z0-9_]+$/.test(token)) {
+        throw new WorkspaceError("workspace_auth_failed", "configure a fine-grained GitHub token in the Runner node's gh login");
+      }
+      return { repository, ref, sha, canPush, token };
+    },
+  });
+}
+
 /**
  * Run the pull-node daemon until `signal` aborts. Claims queued work
  * outbound and runs jobs concurrently (each through the real
@@ -1069,6 +1100,7 @@ export async function runNodeService({
     budget,
     launcher,
     workspaces: roots,
+    workspacePreparer: nodeWorkspacePreparer(env),
     // HTTP mode (opt-in): streamable HTTP skill server at the configured
     // Deck worker endpoint, per-run bearer resolved per job, preflight
     // verified before spawn — and no local agent-deck invocation at all.
