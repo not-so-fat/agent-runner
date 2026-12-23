@@ -148,7 +148,7 @@ function fakeLauncher(budget, order, spawnFn) {
   return launcher;
 }
 
-async function setupWorker({ dispatcher, intervals, adapter, budget, launcher, workspaces, scratchRoot, runToken }) {
+async function setupWorker({ dispatcher, intervals, adapter, budget, launcher, workspaces, scratchRoot, runToken, skillServers = [{ name: "agent-deck", command: "deck-mcp" }] }) {
   const token = await dispatcher.createEnrolmentToken({ nodeId: "node-vps-1" });
   const pull = createPullNode({
     dispatcher,
@@ -174,7 +174,7 @@ async function setupWorker({ dispatcher, intervals, adapter, budget, launcher, w
     workspaces,
     scratchRoot,
     deck: { url: "https://deck.example.test", deckId: "node-default", ...(runToken ? { runToken } : {}) },
-    skillServers: [{ name: "agent-deck", command: "deck-mcp" }],
+    skillServers,
     grantReferences: { "grant-deck-edit-1": "grant-ref-deck-edit-1" },
     setIntervalFn: intervals.setIntervalFn,
     clearIntervalFn: intervals.clearIntervalFn,
@@ -1343,6 +1343,74 @@ test("a Linux claim never waits or fails for local room: it runs on the first cl
     assert.equal(budget.runningJobIds().length, 6);
   } finally {
     for (let i = 0; i < 6; i += 1) budget.release(`job-busy-${i}`);
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("job effort reaches every CLI argv and cursor is refused at submit", async () => {
+  const cases = [
+    ["claude", (argv) => {
+      const i = argv.indexOf("--effort");
+      assert.ok(i >= 0 && argv[i + 1] === "high", `claude argv: ${argv.join(" ")}`);
+    }],
+    ["codex", (argv) => {
+      assert.ok(argv.includes('model_reasoning_effort="high"'), `codex argv: ${argv.join(" ")}`);
+      const i = argv.indexOf("-c");
+      assert.ok(i >= 0 && argv[i + 1] === 'model_reasoning_effort="high"');
+    }],
+    ["muse", (argv) => {
+      const i = argv.indexOf("--reasoning-effort");
+      assert.ok(i >= 0 && argv[i + 1] === "high", `muse argv: ${argv.join(" ")}`);
+    }],
+  ];
+  for (const [runtime, assertArgv] of cases) {
+    const root = tempRoot(`effort-${runtime}`);
+    const workspace = join(root, "ws");
+    const scratchRoot = join(root, "scratch");
+    const { dispatcher: d } = harness();
+    const intervals = intervalCapture();
+    const budget = createLinuxBudget();
+    const plans = [];
+    const cli = fakeCli({ onPlan: (plan) => plans.push(plan) });
+    const launcher = fakeLauncher(budget, [], cli);
+    const adapter = createLaunchAdapter(runtime, { parentEnv: PARENT_ENV, spawnFn: cli });
+    try {
+      const { worker } = await setupWorker({
+        dispatcher: d, intervals, adapter, budget, launcher,
+        workspaces: [root], scratchRoot, skillServers: [],
+      });
+      const job = makeJob(`job-effort-${runtime}`, `idem-effort-${runtime}`, workspace);
+      job.clientId = runtime;
+      job.effort = "high";
+      job.resumeAffinity = null;
+      await d.submit({ principal: OWNER, job });
+      const outcome = await worker.runNext();
+      assert.equal(outcome.status, "completed", `${runtime} outcome: ${outcome.reason ?? ""}`);
+      assert.equal(plans.length, 1, `${runtime} launched exactly once`);
+      assertArgv(plans[0].argv);
+    } finally {
+      d.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+  // Cursor has no effort flag: refused at submit with a named validation
+  // error, never queued and then silently dropped at launch.
+  const root = tempRoot("effort-cursor");
+  const { dispatcher: d } = harness();
+  try {
+    const job = makeJob("job-effort-cursor", "idem-effort-cursor", join(root, "ws"));
+    job.clientId = "cursor";
+    job.effort = "high";
+    job.resumeAffinity = null;
+    await assert.rejects(
+      d.submit({ principal: OWNER, job }),
+      (error) => error?.code === "validation"
+        && /effort/.test(error.message)
+        && /cursor/.test(error.message)
+        && /no effort flag|unsupported/.test(error.message),
+    );
+  } finally {
     d.close();
     rmSync(root, { recursive: true, force: true });
   }

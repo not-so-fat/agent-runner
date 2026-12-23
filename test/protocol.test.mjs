@@ -215,6 +215,34 @@ test("boundaries reject unknown major, absent scope, stale event shape and secre
     "edit job must require the edit scope",
   );
   assert.equal(validateGrantForScope(roundTrip(v.deckReadonlyGrant), "job.edit", { now }).ok, false);
+
+  // Published job schema lists model/effort/resumeAffinity; unknown
+  // top-level fields are rejected by name, declared dealerJob retained.
+  assert.ok(api.SCHEMAS.job.required.includes("resumeAffinity"));
+  assert.ok(api.SCHEMAS.job.optional.includes("model"));
+  assert.ok(api.SCHEMAS.job.optional.includes("effort"));
+  assert.ok(api.SCHEMAS.job.fields.includes("model"));
+  assert.ok(api.SCHEMAS.job.fields.includes("effort"));
+  assert.ok(api.SCHEMAS.job.fields.includes("resumeAffinity"));
+  const typo = validateJob({ ...roundTrip(v.deckEditJob), effrot: "high" });
+  assert.equal(typo.ok, false);
+  assert.match(typo.errors.join("; "), /unknown top-level job field: effrot/);
+  const withDealer = { ...roundTrip(v.deckEditJob), dealerJob: { effort: "high", permissionPolicy: { worktreeWrite: true, outboundMutation: false } } };
+  assert.deepEqual(validateJob(withDealer), { ok: true, errors: [] });
+  assert.match(validateJob({ ...withDealer, dealerJob: { effrot: "high" } }).errors.join("; "), /dealerJob\.effrot/);
+  assert.deepEqual(validateJob({ ...roundTrip(v.deckEditJob), clientId: "codex", model: "gpt-fixture", effort: "high" }), { ok: true, errors: [] });
+  assert.match(validateJob({ ...roundTrip(v.deckEditJob), effort: "" }).errors.join("; "), /effort must be a non-empty string/);
+  assert.match(validateJob({ ...roundTrip(v.deckEditJob), model: 42 }).errors.join("; "), /model must be a non-empty string/);
+  const cursorEffort = validateJob({ ...roundTrip(v.deckEditJob), clientId: "cursor", effort: "high" });
+  assert.equal(cursorEffort.ok, false);
+  assert.match(cursorEffort.errors.join("; "), /effort/);
+  assert.match(cursorEffort.errors.join("; "), /cursor/);
+  assert.match(cursorEffort.errors.join("; "), /no effort flag|unsupported/);
+  assert.match(
+    validateJob({ ...roundTrip(v.deckEditJob), clientId: "claude", effort: "ultra" }).errors.join("; "),
+    /effort ultra is not valid for claude/,
+  );
+
   // Expired and revoked grants fail on virtual time.
   assert.equal(validateGrant(roundTrip(v.deckEditGrant), { now: () => NOW + 99_000_000 }).ok, false);
 
