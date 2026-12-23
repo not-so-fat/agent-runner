@@ -424,6 +424,96 @@ export function binaryOnPath(binary, env = process.env) {
   return false;
 }
 
+const usableCredentialString = (value) => typeof value === "string" && value.trim().length > 0;
+
+/** Credential-file contents as text, or null when missing/unreadable. Never throws. */
+function readCredentialText(path, readFile) {
+  try {
+    const value = readFile(path, "utf8");
+    if (typeof value === "string") return value;
+    if (Buffer.isBuffer(value)) return value.toString("utf8");
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether a Codex `auth.json` contains usable authentication: a parseable
+ * JSON object carrying a non-empty API key (`OPENAI_API_KEY` /
+ * `openai_api_key`) or OAuth tokens (`tokens.access_token` /
+ * `refresh_token` / `id_token`, also under a `providers.openai` entry).
+ * An empty, whitespace-only, malformed, credential-less (e.g. `{}` or
+ * null-valued keys), missing or unreadable file is not auth — merely
+ * existing on disk must never advertise a runnable Codex client. The
+ * file contents themselves are never returned, logged or published.
+ */
+function codexAuthFileHasUsableAuth(path, readFile) {
+  const text = readCredentialText(path, readFile);
+  if (!usableCredentialString(text)) return false;
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  if (!isObject(parsed)) return false;
+  const direct = [
+    parsed.OPENAI_API_KEY,
+    parsed.openai_api_key,
+    parsed.api_key,
+    parsed.access_token,
+    parsed.token,
+    parsed.providers?.openai?.api_key,
+    parsed.providers?.openai?.access_token,
+    parsed.openai?.api_key,
+  ];
+  if (direct.some(usableCredentialString)) return true;
+  const tokens = parsed.tokens;
+  if (usableCredentialString(tokens)) return true;
+  if (isObject(tokens)) {
+    return [tokens.access_token, tokens.refresh_token, tokens.id_token].some(usableCredentialString);
+  }
+  return false;
+}
+
+/**
+ * Whether a `CURSOR_API_KEY_FILE` contains a usable Cursor credential:
+ * either one non-empty credential token (the plain key-file form,
+ * optionally newline-terminated) or a JSON object carrying a non-empty
+ * key field. Empty, whitespace-only, multi-token/garbage, malformed,
+ * missing or unreadable files are not auth. Contents are never returned.
+ */
+function cursorKeyFileHasUsableAuth(path, readFile) {
+  if (!usableCredentialString(path)) return false;
+  const text = readCredentialText(path.trim(), readFile);
+  if (!usableCredentialString(text)) return false;
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{")) {
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return false;
+    }
+    if (!isObject(parsed)) return false;
+    return [
+      parsed.CURSOR_API_KEY,
+      parsed.cursor_api_key,
+      parsed.api_key,
+      parsed.key,
+      parsed.access_token,
+      parsed.token,
+    ].some(usableCredentialString);
+  }
+  // Plain key-file form: a single credential token. Internal whitespace
+  // or JSON punctuation means the file holds something else (a malformed
+  // document or prose), not a key.
+  if (/\s/.test(trimmed) || /["'{}[\],;`]/.test(trimmed)) return false;
+  if (trimmed === "null" || trimmed === "undefined") return false;
+  return true;
+}
+
 function museAuthProviderList(env, readFile) {
   try {
     const parsed = JSON.parse(readFile(metaAuthFilePath(env), "utf8"));
@@ -447,23 +537,27 @@ function museAuthProviderList(env, readFile) {
  * installed and usable auth is present, plus Meta availability for Ember
  * (`muse-ember-*` on the Claude runtime) via either supported source
  * (`META_API_KEY`, else the Muse login). Injectable seams
- * (`binaryAvailable`, `readFile`, `fileExists`) keep tests on fixtures.
- * The result is the safe published view only — booleans, provider names
- * and the Meta source name (`"env"` | `"muse-auth"` | null), never a
- * credential value.
+ * (`binaryAvailable`, `readFile`) keep tests on fixtures; `readFile` is
+ * authoritative for file-backed credentials (Codex `auth.json`, the
+ * Cursor key file, the Muse login) — a file merely existing never
+ * counts as usable auth, its contents must validate. (`fileExists` is
+ * still accepted for caller compatibility but no longer decides
+ * anything.) The result is the safe published view only — booleans,
+ * provider names and the Meta source name (`"env"` | `"muse-auth"` |
+ * null), never a credential value.
  */
 export function discoverLocalCapabilities({
   env = process.env,
   binaryAvailable = (name) => binaryOnPath(name, env),
   readFile = readFileSync,
-  fileExists = existsSync,
+  fileExists: _fileExists,
 } = {}) {
   const meta = readMetaCredential(env, { readFile });
   const metaAvailable = meta.key !== null;
   const museProviders = museAuthProviderList(env, readFile);
   const home = env?.HOME || homedir();
-  const codexHome = env?.CODEX_HOME || join(home, ".codex");
-  const cursorFile = env?.CURSOR_API_KEY_FILE;
+  const codexHome = usableCredentialString(env?.CODEX_HOME) ? env.CODEX_HOME.trim() : join(home, ".codex");
+  const cursorFile = usableCredentialString(env?.CURSOR_API_KEY_FILE) ? env.CURSOR_API_KEY_FILE : null;
   const authOf = {
     claude: {
       // Usable Claude auth is Anthropic auth and/or Meta (Ember models
@@ -476,12 +570,12 @@ export function discoverLocalCapabilities({
     },
     codex: {
       auth: isNonEmptyString(env?.OPENAI_API_KEY?.trim())
-        || fileExists(join(codexHome, "auth.json")),
+        || codexAuthFileHasUsableAuth(join(codexHome, "auth.json"), readFile),
       providers: ["openai"],
     },
     cursor: {
       auth: isNonEmptyString(env?.CURSOR_API_KEY?.trim())
-        || (isNonEmptyString(cursorFile) && fileExists(cursorFile)),
+        || cursorKeyFileHasUsableAuth(cursorFile, readFile),
       providers: ["cursor"],
     },
     muse: {

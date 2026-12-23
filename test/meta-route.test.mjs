@@ -207,6 +207,77 @@ test("capability discovery agrees with launch setup: missing binary/auth removes
     assert.equal(noAuth.clients.muse.available, false);
     assert.ok(checkLaunchCapability("claude", "claude-opus-5-5", { env: noAuthEnv, binaryAvailable, fileExists: () => false }).missing.includes("provider:anthropic"));
 
+    // File-backed Codex/Cursor credentials must contain usable auth, not
+    // merely exist: empty, whitespace-only, malformed, credential-less or
+    // missing files leave the client unavailable in discovery and in the
+    // shared setup check alike, and file contents never enter the view.
+    // (No `fileExists` override here: the real filesystem is the fixture.)
+    const SENTINEL_CODEX_FILE = "sentinel-codex-file-do-not-publish";
+    const SENTINEL_CURSOR_FILE = "sentinel-cursor-file-do-not-publish";
+    const codexHome = join(tmp, "codex-home");
+    mkdirSync(codexHome, { recursive: true });
+    const codexFile = join(codexHome, "auth.json");
+    const codexEnv = { ...baseEnv, CODEX_HOME: codexHome };
+    const discoverReal = (env) => discoverLocalCapabilities({ env, binaryAvailable });
+    for (const bad of ["", "  \n", `{not json ${SENTINEL_CODEX_FILE}`, "{}", JSON.stringify({ OPENAI_API_KEY: null, tokens: null }), JSON.stringify({ OPENAI_API_KEY: "  " })]) {
+      writeFileSync(codexFile, bad);
+      const view = discoverReal(codexEnv);
+      assert.equal(view.clients.codex.binary, true, "codex binary present in fixture");
+      assert.equal(view.clients.codex.auth, false, `unusable Codex auth.json (${JSON.stringify(bad.slice(0, 20))}) must not count as auth`);
+      assert.equal(view.clients.codex.available, false);
+      assert.equal(view.clients.codex.provider, null);
+      assert.ok(!JSON.stringify(view).includes(SENTINEL_CODEX_FILE), "Codex file contents leaked into capability view");
+      const check = checkLaunchCapability("codex", null, { env: codexEnv, binaryAvailable });
+      assert.equal(check.ok, false);
+      assert.ok(check.missing.includes("provider:openai"), "setup check names the missing Codex capability");
+    }
+    // Missing file is unavailable too.
+    rmSync(codexFile);
+    assert.equal(discoverReal(codexEnv).clients.codex.available, false);
+
+    // A parseable Codex login — API-key entry or OAuth tokens — enables it.
+    for (const good of [
+      JSON.stringify({ OPENAI_API_KEY: SENTINEL_CODEX_FILE }),
+      JSON.stringify({ tokens: { access_token: SENTINEL_CODEX_FILE, refresh_token: "refresh-fixture" } }),
+    ]) {
+      writeFileSync(codexFile, good);
+      const view = discoverReal(codexEnv);
+      assert.equal(view.clients.codex.auth, true);
+      assert.equal(view.clients.codex.available, true);
+      assert.equal(view.clients.codex.provider, "openai");
+      assert.ok(!JSON.stringify(view).includes(SENTINEL_CODEX_FILE), "valid Codex credential leaked into capability view");
+      assert.equal(checkLaunchCapability("codex", null, { env: codexEnv, binaryAvailable }).ok, true);
+    }
+
+    const cursorFile = join(tmp, "cursor.key");
+    const cursorEnv = { ...baseEnv, CURSOR_API_KEY_FILE: cursorFile };
+    for (const bad of ["", "  \n", `{not json ${SENTINEL_CURSOR_FILE}`, "two words of garbage", "{}"]) {
+      writeFileSync(cursorFile, bad);
+      const view = discoverReal(cursorEnv);
+      assert.equal(view.clients.cursor.binary, true, "cursor binary present in fixture");
+      assert.equal(view.clients.cursor.auth, false, `unusable Cursor key file (${JSON.stringify(bad.slice(0, 20))}) must not count as auth`);
+      assert.equal(view.clients.cursor.available, false);
+      assert.equal(view.clients.cursor.provider, null);
+      assert.ok(!JSON.stringify(view).includes(SENTINEL_CURSOR_FILE), "Cursor file contents leaked into capability view");
+      const check = checkLaunchCapability("cursor", null, { env: cursorEnv, binaryAvailable });
+      assert.equal(check.ok, false);
+      assert.ok(check.missing.includes("provider:cursor"), "setup check names the missing Cursor capability");
+    }
+    rmSync(cursorFile);
+    assert.equal(discoverReal(cursorEnv).clients.cursor.available, false);
+
+    // A key file holding one credential token (plain, newline-terminated,
+    // or JSON-wrapped) enables Cursor.
+    for (const good of [`${SENTINEL_CURSOR_FILE}\n`, JSON.stringify({ CURSOR_API_KEY: SENTINEL_CURSOR_FILE })]) {
+      writeFileSync(cursorFile, good);
+      const view = discoverReal(cursorEnv);
+      assert.equal(view.clients.cursor.auth, true);
+      assert.equal(view.clients.cursor.available, true);
+      assert.equal(view.clients.cursor.provider, "cursor");
+      assert.ok(!JSON.stringify(view).includes(SENTINEL_CURSOR_FILE), "valid Cursor credential leaked into capability view");
+      assert.equal(checkLaunchCapability("cursor", null, { env: cursorEnv, binaryAvailable }).ok, true);
+    }
+
     // Sentinel credential values never appear in any published view.
     for (const view of [anthropicOnly, viaEnv, viaLogin, noBinary, noAuth]) {
       const published = JSON.stringify(view);

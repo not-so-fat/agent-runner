@@ -514,6 +514,17 @@ the operator's Muse login (`providers.meta.api_key` in
 (`discoverLocalCapabilities` / `checkLaunchCapability` in
 `src/adapters.js`), so discovery and setup agree: a missing binary or
 missing auth removes that client, and either Meta source enables Ember.
+File-backed credentials must contain usable auth, not merely exist: the
+Codex login (`$CODEX_HOME/auth.json`, or `~/.codex/auth.json`) counts only
+when it parses as JSON carrying a non-empty API key or OAuth tokens, and
+the Cursor key file (`CURSOR_API_KEY_FILE`) counts only when it holds one
+non-empty credential token (or a JSON object with a key field). An empty,
+whitespace-only, malformed, credential-less, missing or unreadable file
+leaves that client unavailable — at registration, heartbeat, node
+listing, admission, claim and launch setup alike — instead of letting a
+job through to fail at the CLI for missing authentication. File contents
+are only ever inspected locally to answer that boolean; they are never
+published.
 The view carries booleans and provider names only (`binary`, `auth`,
 `available`, `provider(s)`, Meta `source` name) — credential values are
 never stored, listed, logged or echoed in errors, and reports are
