@@ -37,6 +37,7 @@ import {
   defaultStateDir,
   dispatcherDbPath,
   nodeSkillServers,
+  resolveLocalDeckMcpUrl,
   resolveWorkerSkillBinding,
   runNodeService,
   startDispatcherService,
@@ -490,10 +491,10 @@ async function runNodeCommand(rest, flags) {
         }),
       });
       const adapter = createLaunchAdapter(runtime, { parentEnv: process.env });
-      const deckUrl = process.env.AGENT_DECK_URL;
+      const deckUrl = resolveLocalDeckMcpUrl(process.env);
       // Opt-in Deck worker HTTP skills, same binding as the node daemon
       // (src/service.js): per-run bearer over streamable HTTP, no local
-      // agent-deck CLI; unset keeps the default local stdio command.
+      // agent-deck CLI; unset uses the single local Deck MCP endpoint.
       const skillBinding = resolveWorkerSkillBinding(process.env);
       const worker = createLocalWorker({
         pullNode: pull,

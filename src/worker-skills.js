@@ -2,8 +2,8 @@
 // (agent-deck docs/WORKER_MCP_HTTP_CONTRACT.md, PR #332): streamable HTTP
 // MCP on the VPS tailnet address at port 2211, path `/mcp`, scoped per-run
 // bearer in the Authorization header only. Remote nodes without a local
-// Deck CLI opt in with AGENT_DECK_WORKER_MCP_URL; the default local
-// (stdio `agent-deck` command) configuration is unchanged.
+// Deck opt in with AGENT_DECK_WORKER_MCP_URL; without it, launches use
+// the single normal local Deck MCP endpoint (see src/service.js).
 //
 // Contract, unchanged from the producer:
 //   POST   http://<vps-tailnet-ip>:2211/mcp   initialize / tools/list / tools/call
@@ -159,7 +159,7 @@ export function resolveWorkerSkillToken({ job } = {}) {
 
 /**
  * Resolve the opt-in HTTP binding from node environment. Unset
- * AGENT_DECK_WORKER_MCP_URL => null (default local stdio configuration).
+ * AGENT_DECK_WORKER_MCP_URL => null (local Deck MCP endpoint applies).
  * An invalid endpoint throws here, at node startup, with no fallback.
  */
 export function resolveWorkerSkillBinding(env = process.env) {

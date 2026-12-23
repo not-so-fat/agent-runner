@@ -872,6 +872,26 @@ function checkHttpUrl(value, label) {
   return value;
 }
 
+/**
+ * The child-env variable a Codex HTTP header value maps to via
+ * `env_http_headers`, or null when it cannot be sent without a literal:
+ * a whole-value `${VAR}` template maps to VAR, and the two Deck scope
+ * headers map to AGENT_DECK_ID / AGENT_DECK_WORKSPACE_ROOT when their
+ * literal is exactly this job's binding value. (An Authorization Bearer
+ * template is handled separately via `bearer_token_env_var`.)
+ */
+function codexEnvHeaderVar(key, value, bindingEnv) {
+  const wholeTemplate = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(value);
+  if (wholeTemplate) return wholeTemplate[1];
+  if (key.toLowerCase() === "x-agent-deck-deck-id" && isNonEmptyString(bindingEnv?.AGENT_DECK_ID) && value === bindingEnv.AGENT_DECK_ID) {
+    return "AGENT_DECK_ID";
+  }
+  if (key.toLowerCase() === "x-agent-deck-workspace" && isNonEmptyString(bindingEnv?.AGENT_DECK_WORKSPACE_ROOT) && value === bindingEnv.AGENT_DECK_WORKSPACE_ROOT) {
+    return "AGENT_DECK_WORKSPACE_ROOT";
+  }
+  return null;
+}
+
 function normalizeMcpServers(spec, runtime, parentEnv, bindingEnv, deniedValues) {
   const raw = spec.extraMcpServers ?? [];
   if (!Array.isArray(raw)) fail(["extraMcpServers must be an array"]);
@@ -963,14 +983,18 @@ function normalizeMcpServers(spec, runtime, parentEnv, bindingEnv, deniedValues)
       }
       if (runtime === "codex" && Object.keys(normalized.headers).length > 0) {
         // Codex has no per-invocation header flag, but streamable HTTP
-        // servers take `bearer_token_env_var`: an Authorization template
-        // maps to it (the token stays in the child env, out of argv);
-        // anything else cannot be sent without embedding a literal.
-        const authKey = Object.keys(normalized.headers).find((key) => key.toLowerCase() === "authorization");
-        const auth = authKey ? normalized.headers[authKey] : null;
-        const template = auth ? /^Bearer \$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(auth) : null;
-        if (!authKey || !template) {
-          fail([`${label}.headers is unsupported for codex (only an Authorization Bearer env template maps to bearer_token_env_var; literal header values would enter argv)`]);
+        // servers take `bearer_token_env_var` (an Authorization Bearer env
+        // template — the token stays in the child env, out of argv) and
+        // `env_http_headers` (header name -> child-env variable name: a
+        // whole-value `${VAR}` template, and the Deck scope headers whose
+        // literal is exactly this job's deck/workspace binding). Anything
+        // else cannot be sent without embedding a literal in argv.
+        for (const [key, value] of Object.entries(normalized.headers)) {
+          const isBearerTemplate = key.toLowerCase() === "authorization"
+            && /^Bearer \$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.test(value);
+          if (!isBearerTemplate && codexEnvHeaderVar(key, value, bindingEnv) === null) {
+            fail([`${label}.headers.${key} is unsupported for codex (only an Authorization Bearer env template maps to bearer_token_env_var and whole-value env templates or the job's Deck scope values map to env_http_headers; other literal header values would enter argv)`]);
+          }
         }
       }
     }
@@ -1155,24 +1179,41 @@ function mcpConfigOf(servers) {
 
 const tomlString = (value) => JSON.stringify(value);
 
-// Like Codex, pass a local launch header only for real Deck IDs.
-// Grant aliases such as "leader" are not accepted by the listener.
-export function localClaudeDeckServer(url, deckId) {
+/**
+ * The single normal local Deck MCP server for every runtime. The
+ * listener accepts the job's assigned deck by name (e.g. "planner") or
+ * by UUID, so the scope headers are sent whenever the job names a deck
+ * or a workspace — omitting them would silently bind the client to the
+ * node's inherited default deck. Values are child-env templates
+ * (`${AGENT_DECK_ID}` / `${AGENT_DECK_WORKSPACE_ROOT}`, expanded from
+ * the job binding env), never literals, and the local endpoint carries
+ * no Authorization/admin header and no per-run token. Accepts either
+ * `(url, deckId, workspaceRoot)` or `(url, { deckId, workspaceRoot })`
+ * (also tolerating a node skill context `{ deckId, workspaceRoot, job }`).
+ */
+export function localDeckMcpServer(url, deckIdOrCtx, workspaceRootArg) {
+  const ctx = isObject(deckIdOrCtx) ? deckIdOrCtx : null;
+  const deckId = ctx ? (ctx.deckId ?? ctx.job?.deckId) : deckIdOrCtx;
+  const workspaceRoot = ctx ? ctx.workspaceRoot : workspaceRootArg;
+  const headers = {};
+  if (isNonEmptyString(deckId)) headers["x-agent-deck-deck-id"] = "${AGENT_DECK_ID}";
+  if (isNonEmptyString(workspaceRoot)) headers["x-agent-deck-workspace"] = "${AGENT_DECK_WORKSPACE_ROOT}";
   return {
     name: "agent-deck", url,
-    ...(UUID_RE.test(deckId) ? { headers: { "x-agent-deck-deck-id": "${AGENT_DECK_ID}" } } : {}),
+    ...(Object.keys(headers).length > 0 ? { headers } : {}),
   };
 }
 
-function codexMcpArgs({ extraMcpServers: servers, deck, jobDeckId }) {
+/** Back-compatible alias: the local binding is no longer Claude-only. */
+export function localClaudeDeckServer(url, deckId, workspaceRoot) {
+  return localDeckMcpServer(url, deckId, workspaceRoot);
+}
+
+function codexMcpArgs(n) {
+  const { extraMcpServers: servers, deck, bindingEnv } = n;
   const args = [];
-  // Codex does not forward child env to HTTP MCP servers automatically.
-  // The inherited local Deck endpoint expects a UUID, not a grant alias
-  // such as "leader". Stdio servers already receive the binding env.
-  const server = servers.find((entry) => entry.name === deck.mcpServerName);
-  if (UUID_RE.test(jobDeckId) && !server?.command) {
-    args.push("-c", `mcp_servers.${deck.mcpServerName}.env_http_headers.x-agent-deck-deck-id="AGENT_DECK_ID"`);
-  }
+  const deckServer = servers.find((entry) => entry.name === deck.mcpServerName);
+  const emittedDeckHeaders = new Set();
   for (const server of servers) {
     const base = `mcp_servers.${server.name}`;
     if (server.command !== undefined) {
@@ -1183,14 +1224,41 @@ function codexMcpArgs({ extraMcpServers: servers, deck, jobDeckId }) {
       }
     } else {
       args.push("-c", `${base}.url=${tomlString(server.url)}`);
-      // Streamable HTTP bearer: Codex reads the token from the named
-      // child-env variable, so the template's variable name — never the
-      // token — is the only credential material in argv.
-      const authKey = Object.keys(server.headers ?? {}).find((key) => key.toLowerCase() === "authorization");
-      const template = authKey ? /^Bearer \$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(server.headers[authKey]) : null;
-      if (template) {
-        args.push("-c", `${base}.bearer_token_env_var=${tomlString(template[1])}`);
+      for (const [key, value] of Object.entries(server.headers ?? {})) {
+        // Streamable HTTP bearer: Codex reads the token from the named
+        // child-env variable, so the template's variable name — never the
+        // token — is the only credential material in argv.
+        const bearerTemplate = key.toLowerCase() === "authorization"
+          ? /^Bearer \$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(value)
+          : null;
+        if (bearerTemplate) {
+          args.push("-c", `${base}.bearer_token_env_var=${tomlString(bearerTemplate[1])}`);
+          continue;
+        }
+        // Every other header travels as an env_var header: Codex does not
+        // forward the child env to HTTP MCP servers automatically, and
+        // `env_http_headers` names the variable to take the value from.
+        const envVar = codexEnvHeaderVar(key, value, bindingEnv);
+        if (envVar === null) {
+          fail([`mcp_servers.${server.name}.headers.${key} cannot be sent to codex without embedding a literal header value in argv`]);
+        }
+        args.push("-c", `${base}.env_http_headers.${key}=${tomlString(envVar)}`);
+        if (server.name === deck.mcpServerName) emittedDeckHeaders.add(key.toLowerCase());
       }
+    }
+  }
+  // Inherited-config case: no Deck server entry in the launch config (or
+  // one without scope headers) but Codex still resolves `agent-deck` from
+  // its own config. Bind it to this job exactly as an explicit entry
+  // would — for a deck named or UUID alike, workspace header included —
+  // instead of inheriting the node's default deck. Stdio Deck servers
+  // already receive the binding env, so they need no headers.
+  if (isNonEmptyString(deck.deckId) && !deckServer?.command) {
+    if (!emittedDeckHeaders.has("x-agent-deck-deck-id")) {
+      args.push("-c", `mcp_servers.${deck.mcpServerName}.env_http_headers.x-agent-deck-deck-id="AGENT_DECK_ID"`);
+    }
+    if (!emittedDeckHeaders.has("x-agent-deck-workspace")) {
+      args.push("-c", `mcp_servers.${deck.mcpServerName}.env_http_headers.x-agent-deck-workspace="AGENT_DECK_WORKSPACE_ROOT"`);
     }
   }
   return args;

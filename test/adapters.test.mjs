@@ -612,7 +612,7 @@ test("boundaries: secrets stay out and unsupported combinations fail before spaw
     ["mcp env literal sentinel", baseSpec({ runtime: "claude", extraMcpServers: [{ name: "x", command: "/bin/x", env: { SAFE: SENTINEL_DAEMON } }] }), /must not embed a parent-environment secret/],
     ["mcp duplicate name", baseSpec({ runtime: "claude", extraMcpServers: [{ name: "x", command: "/bin/x" }, { name: "x", url: "https://mcp.example.test/" }] }), /duplicates MCP server/],
     ["mcp command and url", baseSpec({ runtime: "claude", extraMcpServers: [{ name: "x", command: "/bin/x", url: "https://mcp.example.test/" }] }), /exactly one of command or url/],
-    ["codex mcp headers", baseSpec({ runtime: "codex", extraMcpServers: [{ name: "x", url: "https://mcp.example.test/", headers: { A: "b" } }] }), /headers is unsupported for codex/],
+    ["codex mcp headers", baseSpec({ runtime: "codex", extraMcpServers: [{ name: "x", url: "https://mcp.example.test/", headers: { A: "b" } }] }), /unsupported for codex/],
     ["spec env linear key", baseSpec({ runtime: "claude", env: { LINEAR_API_KEY: "x" } }), /secret-shaped/],
     ["spec env literal sentinel", baseSpec({ runtime: "claude", env: { SAFE_KEY: SENTINEL_DAEMON } }), /must not embed a parent-environment secret/],
     ["spec env reserved binding", baseSpec({ runtime: "claude", env: { AGENT_DECK_RUN_TOKEN: "x" } }), /reserved/],
@@ -871,14 +871,70 @@ test("boundaries: secrets stay out and unsupported combinations fail before spaw
   }
 });
 
-test("Codex forwards the job deck over the inherited HTTP connection despite a different node default", () => {
-  const deckId = "7eb62206-f3a3-44d1-99e5-8f40b39be084";
-  const spec = baseSpec({ runtime: "codex", deckId, scratchDir: undefined, extraMcpServers: [] });
-  assert.equal(buildChildEnv("codex", spec, PARENT_ENV).AGENT_DECK_ID, deckId);
-  for (const resumeId of [undefined, "session-1"]) {
-    const plan = buildLaunchPlan({ ...spec, resumeId }, { parentEnv: PARENT_ENV });
-    assert.equal(plan.env.AGENT_DECK_ID, deckId);
-    assert.ok(plan.argv.includes('mcp_servers.agent-deck.env_http_headers.x-agent-deck-deck-id="AGENT_DECK_ID"'));
+test("Codex forwards the job deck and workspace over the inherited HTTP connection for names and UUIDs alike", () => {
+  for (const deckId of ["planner", "7eb62206-f3a3-44d1-99e5-8f40b39be084"]) {
+    const spec = baseSpec({ runtime: "codex", deckId, scratchDir: undefined, extraMcpServers: [] });
+    assert.equal(buildChildEnv("codex", spec, PARENT_ENV).AGENT_DECK_ID, deckId);
+    for (const resumeId of [undefined, "session-1"]) {
+      const plan = buildLaunchPlan({ ...spec, resumeId }, { parentEnv: PARENT_ENV });
+      assert.equal(plan.env.AGENT_DECK_ID, deckId);
+      assert.ok(plan.argv.includes('mcp_servers.agent-deck.env_http_headers.x-agent-deck-deck-id="AGENT_DECK_ID"'), `${deckId} deck header via env`);
+      assert.ok(plan.argv.includes('mcp_servers.agent-deck.env_http_headers.x-agent-deck-workspace="AGENT_DECK_WORKSPACE_ROOT"'), `${deckId} workspace header via env`);
+    }
+  }
+});
+
+test("local Deck MCP binds the job deck name or UUID on every runtime with no inherited default or admin credential", () => {
+  const { localDeckMcpServer, localClaudeDeckServer } = adaptersModule;
+  assert.equal(typeof localDeckMcpServer, "function");
+  const url = "http://127.0.0.1:1110/mcp";
+  const headers = {
+    "x-agent-deck-deck-id": "${AGENT_DECK_ID}",
+    "x-agent-deck-workspace": "${AGENT_DECK_WORKSPACE_ROOT}",
+  };
+  // The Claude-named helper is the same single local binding now.
+  assert.deepEqual(localClaudeDeckServer(url, "planner", "/workspaces/fixture"),
+    localDeckMcpServer(url, { deckId: "planner", workspaceRoot: "/workspaces/fixture" }));
+  const ADMIN_SENTINEL = "admin-sentinel-do-not-leak";
+  const parentEnv = {
+    ...PARENT_ENV,
+    AGENT_RUNNER_ADMIN_TOKEN: ADMIN_SENTINEL,
+    AGENT_DECK_ADMIN_TOKEN: ADMIN_SENTINEL,
+    AGENT_DECK_ID: "node-default-deck",
+    AGENT_DECK_WORKSPACE_ROOT: "/node/default-workspace",
+  };
+  for (const deckId of ["planner", "7eb62206-f3a3-44d1-99e5-8f40b39be084"]) {
+    const server = localDeckMcpServer(url, { deckId, workspaceRoot: "/workspaces/fixture" });
+    assert.deepEqual(server, { name: "agent-deck", url, headers }, deckId);
+    for (const runtime of LAUNCH_RUNTIMES) {
+      const plan = buildLaunchPlan(baseSpec({
+        runtime, deckId, deck: { url, deckId }, grantRef: undefined,
+        extraMcpServers: [server],
+      }), { parentEnv });
+      // The job's deck wins over any inherited node default, on every runtime.
+      assert.equal(plan.env.AGENT_DECK_ID, deckId, runtime);
+      assert.equal(plan.env.AGENT_DECK_WORKSPACE_ROOT, "/workspaces/fixture", runtime);
+      assert.deepEqual(plan.mcpConfig.mcpServers["agent-deck"], { url, headers }, runtime);
+      assert.equal("command" in plan.mcpConfig.mcpServers["agent-deck"], false, runtime);
+      if (runtime === "codex") {
+        assert.ok(plan.argv.includes('mcp_servers.agent-deck.env_http_headers.x-agent-deck-deck-id="AGENT_DECK_ID"'), deckId);
+        assert.ok(plan.argv.includes('mcp_servers.agent-deck.env_http_headers.x-agent-deck-workspace="AGENT_DECK_WORKSPACE_ROOT"'), deckId);
+      }
+      if (runtime === "claude") {
+        assert.ok(plan.argv.includes(`--mcp-config=${JSON.stringify({ mcpServers: { "agent-deck": { type: "http", url, headers } } })}`), deckId);
+      }
+      if (runtime === "muse") {
+        assert.deepEqual(JSON.parse(plan.mcpCommands[0][4]), { url, headers }, deckId);
+      }
+      // No admin/per-run credential and no worker-endpoint port anywhere on
+      // the local binding: templates point at the job binding env only.
+      const surface = JSON.stringify({ argv: plan.argv, mcpConfig: plan.mcpConfig, mcpCommands: plan.mcpCommands ?? null, env: plan.env });
+      assert.ok(!surface.includes(ADMIN_SENTINEL), `${runtime} leaks an inherited admin credential`);
+      assert.ok(!surface.includes("node-default-deck"), `${runtime} inherits the node default deck`);
+      assert.ok(!surface.includes("Authorization"), `${runtime} carries an authorization header`);
+      assert.ok(!surface.includes(":2211"), `${runtime} uses the worker port`);
+      assert.ok(!("AGENT_DECK_RUN_TOKEN" in plan.env), `${runtime} carries a run token`);
+    }
   }
 });
 
@@ -910,7 +966,11 @@ test("Deck worker HTTP skill server: bearer template never embeds the token in a
   // Codex maps the template to bearer_token_env_var (token stays in env).
   const codex = buildLaunchPlan(spec("codex"), { parentEnv: PARENT_ENV });
   assert.ok(codex.argv.includes('mcp_servers.agent-deck.bearer_token_env_var="AGENT_DECK_RUN_TOKEN"'));
-  assert.ok(!codex.argv.some((arg) => arg.includes("Authorization") || arg.includes("x-agent-deck")), "codex scope/bearer headers are not emitted as literals");
+  // Scope headers are retained for Codex as env_var headers (values come
+  // from the child env), never as literals embedding deck/workspace/token.
+  assert.ok(codex.argv.includes('mcp_servers.agent-deck.env_http_headers.x-agent-deck-deck-id="AGENT_DECK_ID"'));
+  assert.ok(codex.argv.includes('mcp_servers.agent-deck.env_http_headers.x-agent-deck-workspace="AGENT_DECK_WORKSPACE_ROOT"'));
+  assert.ok(!codex.argv.some((arg) => arg.includes("Authorization") || arg.includes(DECK.deckId)), "codex scope/bearer headers are not emitted as literals");
 
   // Claude carries the template in --mcp-config; Muse in add-json.
   const claude = buildLaunchPlan(spec("claude"), { parentEnv: PARENT_ENV });
