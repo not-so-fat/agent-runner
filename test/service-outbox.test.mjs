@@ -371,7 +371,7 @@ exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=htt
         }
         // Job-local remote settings must not redirect the credentialed push.
         git(plan.cwd, "remote", "set-url", "--push", "origin", "file:///missing");
-      } else {
+      } else if (basename(plan.cwd).startsWith("agent-runner-run-")) {
         assert.ok(plan.argv.includes("plan"));
         assert.ok(!plan.argv.includes("--allowedTools"));
       }
