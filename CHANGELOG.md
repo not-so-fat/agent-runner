@@ -1,3 +1,9 @@
+## v0.5.11
+
+Dispatcher legacy claims now enforce explicit job placement labels for every node kind, so a host:vps node never takes host:mac work and vice versa. Unlabelled jobs remain claimable by any otherwise eligible node.
+
+- Enforce job placement labels for every node kind on legacy claims
+
 ## v0.5.10
 
 Allow Claude to run git add and git commit in writable GitHub checkouts. Runner still pushes the attempt branch.
