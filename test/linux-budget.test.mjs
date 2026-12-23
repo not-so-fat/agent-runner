@@ -17,6 +17,7 @@
 // them back on `show`, which is what the launcher captures.
 
 import { test } from "node:test";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 
 import * as api from "../src/index.js";
@@ -542,4 +543,26 @@ test("collected worker preserves exit status, streamed tail and killing signal w
     }
     await handle.stop();
   }
+});
+
+test("large Codex review prompts reach stdin intact through the Linux launcher", async () => {
+  const prompt = "review →\n".repeat(20000);
+  const systemd = fakeSystemd();
+  const spawn = budgetModule.createSpawnRunner();
+  const runner = (argv, callbacks) => {
+    if (argv[0] !== "systemd-run") return systemd.runner(argv);
+    assert.ok(argv.includes("--pipe"));
+    // Substitute a checksum CLI for systemd-run and Codex.
+    return spawn([process.execPath, "-e",
+      "console.log(process.argv[1], require('node:crypto').createHash('sha256').update(require('node:fs').readFileSync(0)).digest('hex'))",
+      argv.at(-1)], callbacks);
+  };
+  const launcher = createLinuxUnitLauncher({ budget: createLinuxBudget(), runner });
+  const handle = await launcher.launch({
+    jobId: "long-review", wait: true, plan: { runtime: "codex" },
+    command: ["codex", "exec", "--json", prompt],
+  });
+  const result = await handle.done;
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "- " + createHash("sha256").update(prompt).digest("hex"));
 });
