@@ -19,6 +19,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync,
@@ -166,6 +167,7 @@ test("production services: portable job returns exact result bytes to the VPS ou
   const d = service.dispatcher;
   const controller = new AbortController();
   let nodePromise = null;
+  const originalPath = process.env.PATH;
 
   const destDir = (jobId) => join(briefsRoot, OWNER, jobId);
   const statusOf = async (jobId) => (await d.status({ principal: PRINCIPAL, jobId })).status;
@@ -318,7 +320,45 @@ test("production services: portable job returns exact result bytes to the VPS ou
 
     // -- Phase B: the production node daemon end to end -------------
     const stopObserved = {};
-    const cli = fakeCli({ nodeRoot });
+    // Exercise the daemon's real provider and Git transport offline. Redirect
+    // only this fixture URL to a bare remote and refuse network transports.
+    const remote = join(nodeRoot, "origin.git");
+    const branch = "runner/issue/session";
+    const git = (cwd, ...args) => execFileSync("git", [
+      "-c", "user.name=Runner", "-c", "user.email=runner@example.org", ...args,
+    ], { cwd, encoding: "utf8" }).trim();
+    const seed = ws("seed");
+    git(seed, "init", "-b", "main");
+    git(seed, "commit", "--allow-empty", "-m", "base");
+    const base = git(seed, "rev-parse", "HEAD");
+    git(seed, "branch", branch);
+    git(seed, "clone", "--bare", ".", remote);
+    const fixtureToken = "github_pat_fixture";
+    writeFileSync(join(nodeRoot, "gh"), `#!/bin/sh
+[ "$*" = "auth token --hostname github.com" ] || exit 1
+[ -z "$GH_TOKEN$GITHUB_TOKEN" ] || exit 1
+cat "$GH_CONFIG_DIR/fixture"
+`, { mode: 0o700 });
+    writeFileSync(join(nodeRoot, "git"), `#!/bin/sh
+export GIT_ALLOW_PROTOCOL=file
+exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=https://github.com/test/project.git" "$@"
+`, { mode: 0o700 });
+    symlinkSync(execFileSync("which", ["git"], { encoding: "utf8" }).trim(), join(nodeRoot, "real-git"));
+    process.env.PATH = nodeRoot + ":" + originalPath;
+    const launches = [];
+    const ordinaryCli = fakeCli({ nodeRoot });
+    const cli = async (plan) => {
+      launches.push(plan.cwd);
+      if (basename(plan.cwd) === "checkout") {
+        assert.equal(git(plan.cwd, "rev-parse", "HEAD"), base);
+        assert.ok(!JSON.stringify(plan.env).includes(fixtureToken));
+        assert.ok(!readFileSync(join(plan.cwd, ".git/config"), "utf8").includes(fixtureToken));
+        writeFileSync(join(plan.cwd, "change"), "edited");
+        git(plan.cwd, "add", "change");
+        git(plan.cwd, "commit", "-m", "edit");
+      }
+      return ordinaryCli(plan);
+    };
     const budget = createLinuxBudget();
     nodePromise = runNodeService({
       name: "portable-node",
@@ -338,10 +378,27 @@ test("production services: portable job returns exact result bytes to the VPS ou
         }
       }),
       spawnFn: cli,
-      env: { ...process.env, NODE_NO_WARNINGS: "1" },
+      env: { ...process.env, NODE_NO_WARNINGS: "1", GH_CONFIG_DIR: nodeRoot, GH_TOKEN: "github_pat_ambient" },
       signal: controller.signal,
       log: () => {},
     });
+
+    const repository = { repository: "test/project", ref: branch, sha: base };
+    const submit = async (id, workspace) => {
+      await d.submit({ principal: PRINCIPAL, job: { ...makeJob(id), workspace } });
+      return waitTerminal(id);
+    };
+    assert.equal(await submit("job-no-login", repository), "failed");
+    assert.match((await d.status({ principal: PRINCIPAL, jobId: "job-no-login" })).reason, /workspace_auth_failed/);
+    assert.deepEqual(launches, []);
+    assert.equal(await submit("job-scratch", { ref: "scratch" }), "completed");
+    assert.match(basename(launches[0]), /^agent-runner-run-/);
+    writeFileSync(join(nodeRoot, "fixture"), fixtureToken);
+    assert.equal(await submit("job-repo", repository), "completed");
+    assert.equal(git(remote, "show", branch + ":change"), "edited");
+    assert.equal(git(remote, "rev-parse", branch + "^"), base);
+    assert.equal(git(remote, "rev-parse", "main"), base);
+    assert.equal(existsSync(launches[1]), false);
 
     // Happy portable job through the daemon.
     await d.submit({
@@ -400,6 +457,7 @@ test("production services: portable job returns exact result bytes to the VPS ou
     assert.equal(existsSync(join(nodeRoot, "escape.json")), false);
     assert.equal(existsSync(join(workspacesRoot, "escape.json")), false);
   } finally {
+    process.env.PATH = originalPath;
     controller.abort();
     if (nodePromise) await nodePromise.catch(() => {});
     await service.close();
