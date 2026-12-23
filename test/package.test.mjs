@@ -124,6 +124,20 @@ test("release version is consistent across manifest, lockfile, protocol, README 
 
   const readme = readFileSync(join(root, "README.md"), "utf8");
   assert.ok(readme.includes(`(currently \`${VERSION}\`)`), "README must name the current version");
+  // Every versioned example the release replaces wholesale (tarball names in
+  // the install instructions, the `agent-runner/<version>` protocol banner)
+  // must carry the current version too, so a postponed or half-applied bump
+  // fails here instead of shipping stale release instructions.
+  const tarballVersions = [...readme.matchAll(/not-so-fat-agent-runner-(\d+\.\d+\.\d+)\.tgz/g)].map((m) => m[1]);
+  assert.ok(tarballVersions.length > 0, "README must show the current tarball name");
+  for (const tarballVersion of tarballVersions) {
+    assert.equal(tarballVersion, VERSION, "README tarball examples must name the current version");
+  }
+  const bannerVersions = [...readme.matchAll(/agent-runner\/(\d+\.\d+\.\d+)/g)].map((m) => m[1]);
+  assert.ok(bannerVersions.length > 0, "README must show the current protocol banner");
+  for (const bannerVersion of bannerVersions) {
+    assert.equal(bannerVersion, VERSION, "README protocol banner must name the current version");
+  }
 
   const changelog = readFileSync(join(root, "CHANGELOG.md"), "utf8");
   assert.ok(changelog.startsWith(`## v${VERSION}\n`), "CHANGELOG must lead with the current release");
