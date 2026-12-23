@@ -1,3 +1,9 @@
+## v0.5.9
+
+Use the Runner node’s GitHub CLI sign-in to check out Dealer jobs and push attempt branches. The VPS node must be signed in with fine-grained repository access before running these jobs.
+
+- Prepare Dealer checkouts using the Runner node’s GitHub sign-in (#49)
+
 ## v0.5.8
 
 Allow readonly jobs on provisioned leader decks and collect failed Linux worker units while retaining failure details.
