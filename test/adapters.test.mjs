@@ -797,7 +797,7 @@ test("boundaries: secrets stay out and unsupported combinations fail before spaw
 
 test("Codex forwards the job deck over the inherited HTTP connection despite a different node default", () => {
   const deckId = "7eb62206-f3a3-44d1-99e5-8f40b39be084";
-  const spec = baseSpec({ runtime: "codex", deckId, extraMcpServers: [] });
+  const spec = baseSpec({ runtime: "codex", deckId, scratchDir: undefined, extraMcpServers: [] });
   assert.equal(buildChildEnv("codex", spec, PARENT_ENV).AGENT_DECK_ID, deckId);
   for (const resumeId of [undefined, "session-1"]) {
     const plan = buildLaunchPlan({ ...spec, resumeId }, { parentEnv: PARENT_ENV });
