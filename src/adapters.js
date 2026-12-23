@@ -11,7 +11,8 @@
 // side-effect free and throws LaunchAdapterError before any spawn on an
 // unsupported combination, so a bad spec can never reach a child process.
 
-import { spawn, execFile } from "node:child_process";
+import { spawn, execFile, execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { JOB_MODES } from "./protocol.js";
@@ -297,23 +298,71 @@ export function readMetaApiKey(env = process.env, { readFile = readFileSync } = 
  * `parentEnv` unchanged, so no file is read for it.
  */
 // Cursor's Linux sandbox needs unprivileged user namespaces. Ubuntu 23.10+
-// blocks them through AppArmor (kernel.apparmor_restrict_unprivileged_userns
-// = 1), and cursor-agent then exits at startup with "Sandbox mode is enabled
-// but not available on this system".
+// restricts them per binary through AppArmor
+// (kernel.apparmor_restrict_unprivileged_userns = 1). With no profile for
+// cursor-agent's `cursorsandbox` helper, cursor-agent exits at startup with
+// "Sandbox mode is enabled but not available on this system". Hosts grant
+// the helper userns with a per-binary AppArmor profile (agent-box installs
+// `cursor-userns`), so the sysctl alone does not decide: when it is set,
+// cursor-agent's own sandbox probe does.
 export const APPARMOR_USERNS_SYSCTL = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
+export const CURSOR_SANDBOX_PROBE_ARGS = Object.freeze(["sandbox", "run", "/bin/true"]);
+const CURSOR_SANDBOX_PROBE_TIMEOUT_MS = 30_000;
+const CURSOR_SANDBOX_CACHE_MS = 10 * 60_000;
+const cursorSandboxCache = new Map();
 
-/** Whether cursor-agent's sandbox can start on this host. Reads one sysctl, on Linux only. */
-export function cursorSandboxAvailable({ platform = process.platform, readFile = readFileSync } = {}) {
-  if (platform !== "linux") return true;
+/** Run `cursor-agent sandbox run /bin/true`; true when it exits 0. */
+export function probeCursorSandbox({ binary = RUNTIME_INFO.cursor.binary, env = process.env, execFileSyncFn = execFileSync } = {}) {
   try {
-    return String(readFile(APPARMOR_USERNS_SYSCTL, "utf8")).trim() !== "1";
-  } catch {
+    execFileSyncFn(binary, CURSOR_SANDBOX_PROBE_ARGS, {
+      cwd: tmpdir(),
+      env,
+      stdio: "ignore",
+      timeout: CURSOR_SANDBOX_PROBE_TIMEOUT_MS,
+    });
     return true;
+  } catch {
+    return false;
   }
 }
 
-const hostLaunchOptions = (runtime) =>
-  runtime === "cursor" ? { cursorSandboxAvailable: cursorSandboxAvailable() } : {};
+/**
+ * Whether cursor-agent's sandbox can start on this host. Non-Linux hosts and
+ * Linux hosts without the AppArmor userns restriction: yes, with no probe.
+ * Restricted Linux hosts: cursor-agent's own sandbox probe decides (a
+ * per-binary profile may grant the helper userns). Probe results are cached
+ * per binary for ten minutes, so a newly loaded profile is picked up.
+ */
+export function cursorSandboxAvailable({
+  platform = process.platform,
+  readFile = readFileSync,
+  probe = probeCursorSandbox,
+  env = process.env,
+  binary = RUNTIME_INFO.cursor.binary,
+  now = Date.now,
+  cache = cursorSandboxCache,
+} = {}) {
+  if (platform !== "linux") return true;
+  try {
+    if (String(readFile(APPARMOR_USERNS_SYSCTL, "utf8")).trim() !== "1") return true;
+  } catch {
+    return true;
+  }
+  const key = `${binary}\0${env?.PATH ?? ""}`;
+  const hit = cache.get(key);
+  if (hit && now() - hit.at < CURSOR_SANDBOX_CACHE_MS) return hit.available;
+  const available = probe({ binary, env }) === true;
+  cache.set(key, { available, at: now() });
+  return available;
+}
+
+export const CURSOR_SANDBOX_UNAVAILABLE_WARNING =
+  "warning: cursor sandbox unavailable on this host (`cursor-agent sandbox run /bin/true` failed under " +
+  "kernel.apparmor_restrict_unprivileged_userns=1); launched with --sandbox disabled. " +
+  "Load an AppArmor profile granting userns to cursor-agent's cursorsandbox helper (agent-box: cursor-userns).";
+
+const hostLaunchOptions = (runtime, parentEnv) =>
+  runtime === "cursor" ? { cursorSandboxAvailable: cursorSandboxAvailable({ env: parentEnv }) } : {};
 
 export function resolveLaunchParentEnv(runtime, spec, parentEnv = process.env, options = {}) {
   if (!isMetaClaudeModel(runtime, spec?.model)) return parentEnv;
@@ -764,9 +813,10 @@ function argsForCursor(n) {
   if (n.model) args.push("--model", n.model);
   if (n.resumeId) args.push("--resume", n.resumeId);
   if (n.mode === "readonly") args.push("--mode", "plan");
-  // Cursor's sandbox cannot start on hosts that block unprivileged user
-  // namespaces (see cursorSandboxAvailable); there the Runner node's own
-  // service unit is the isolation. A readonly run stays in plan mode.
+  // The sandbox stays on wherever it can start (see cursorSandboxAvailable).
+  // Only where cursor-agent's own probe fails does the run fall back to
+  // --sandbox disabled, with a warning event (the Runner node's service unit
+  // is then the isolation). A readonly run stays in plan mode either way.
   const sandboxOn = n.sandbox !== "danger-full-access" && n.cursorSandboxAvailable !== false;
   args.push("--sandbox", sandboxOn ? "enabled" : "disabled");
   if (n.mode === "edit") args.push("--force");
@@ -842,6 +892,9 @@ export function buildLaunchPlan(spec, { parentEnv = process.env, cursorSandboxAv
     env: buildChildEnv(n.runtime, n, parentEnv),
     mcpConfig: mcpConfigOf(n.extraMcpServers),
   };
+  if (n.runtime === "cursor" && n.sandbox !== "danger-full-access" && n.cursorSandboxAvailable === false) {
+    plan.warnings = [CURSOR_SANDBOX_UNAVAILABLE_WARNING];
+  }
   if (n.extraMcpServers.length && n.runtime === "cursor") {
     // Cursor launches --workspace workspaceRoot, so its MCP config must live
     // there too; the spawn cwd override must not relocate it.
@@ -1625,7 +1678,7 @@ async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv, signal, abo
   // Building the plan first is the fail-before-spawn gate: an unsupported
   // combination throws here and the spawner is never invoked.
   parentEnv = resolveLaunchParentEnv(runtime, spec, parentEnv);
-  const plan = buildLaunchPlan({ ...spec, runtime }, { parentEnv, ...hostLaunchOptions(runtime) });
+  const plan = buildLaunchPlan({ ...spec, runtime }, { parentEnv, ...hostLaunchOptions(runtime, parentEnv) });
   // Credential values the child was given (provider auth env, the grant
   // reference and any Deck run token): they must never survive into
   // parsed events or into the stored failure tail.
@@ -1648,6 +1701,9 @@ async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv, signal, abo
     events.push(event);
     onEvent?.(event);
   };
+  // Limits warn, never fail work that can still run: a launch-time fallback
+  // (e.g. cursor without its sandbox) is a visible event before any output.
+  for (const text of plan.warnings ?? []) emit({ runtime, kind: "log", subtype: "warning", text });
   const stdoutCapture = new TailCapture(tailSecretValues);
   const stderrCapture = new TailCapture(tailSecretValues);
   const feed = (chunk, options) => {
@@ -1861,9 +1917,10 @@ export function createLaunchAdapter(runtime, { spawnFn, parentEnv = process.env,
     binary: RUNTIME_INFO[runtime].binary,
     buildLaunch(spec, options = {}) {
       const checked = checkedSpec(spec);
+      const env = options.parentEnv ?? parentEnv;
       return buildLaunchPlan(checked, {
-        parentEnv: resolveLaunchParentEnv(runtime, checked, options.parentEnv ?? parentEnv),
-        ...hostLaunchOptions(runtime),
+        parentEnv: resolveLaunchParentEnv(runtime, checked, env),
+        ...hostLaunchOptions(runtime, env),
       });
     },
     parseLine(line, options) {

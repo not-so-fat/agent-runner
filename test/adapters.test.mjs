@@ -305,22 +305,70 @@ test("codex launches outside a git repo and cursor drops its sandbox where the h
     { parentEnv: PARENT_ENV, cursorSandboxAvailable: false },
   );
   assert.ok(readonlyBlocked.argv.includes("plan") && !readonlyBlocked.argv.includes("--force"), "readonly stays in plan mode");
+  const { CURSOR_SANDBOX_UNAVAILABLE_WARNING } = adaptersModule;
+  assert.deepEqual(blocked.warnings, [CURSOR_SANDBOX_UNAVAILABLE_WARNING], "the fallback carries a warning");
+  assert.equal(buildLaunchPlan(cursorSpec, { parentEnv: PARENT_ENV }).warnings, undefined, "no warning with the sandbox on");
+  const danger = buildLaunchPlan(
+    baseSpec({ runtime: "cursor", resumeId: undefined, sandbox: "danger-full-access" }),
+    { parentEnv: PARENT_ENV, cursorSandboxAvailable: false },
+  );
+  assert.equal(sandboxFlag(danger), "disabled");
+  assert.equal(danger.warnings, undefined, "danger-full-access asked for no sandbox, so no warning");
+});
 
-  const { cursorSandboxAvailable, APPARMOR_USERNS_SYSCTL } = adaptersModule;
+test("cursor sandbox availability: restricted Linux hosts ask cursor-agent's own probe, cached", () => {
+  const { cursorSandboxAvailable, probeCursorSandbox, APPARMOR_USERNS_SYSCTL, CURSOR_SANDBOX_PROBE_ARGS } = adaptersModule;
   const reads = [];
   const sysctl = (value) => (path) => {
     reads.push(path);
     return value;
   };
-  assert.equal(cursorSandboxAvailable({ platform: "linux", readFile: sysctl("1\n") }), false);
-  assert.equal(cursorSandboxAvailable({ platform: "linux", readFile: sysctl("0\n") }), true);
-  assert.deepEqual(reads, [APPARMOR_USERNS_SYSCTL, APPARMOR_USERNS_SYSCTL]);
+  const probes = [];
+  const probe = (result) => (args) => {
+    probes.push(args);
+    return result;
+  };
+  let clock = 1_000;
+  const now = () => clock;
+  const env = { PATH: "/fixture/bin" };
+
+  // Restricted host, profile loaded: the probe passes and the sandbox stays on.
+  const cache = new Map();
+  assert.equal(cursorSandboxAvailable({ platform: "linux", readFile: sysctl("1\n"), probe: probe(true), env, now, cache }), true);
+  assert.deepEqual(probes, [{ binary: "cursor-agent", env }]);
+  // Cached for ten minutes: no second probe.
+  clock += 9 * 60_000;
+  assert.equal(cursorSandboxAvailable({ platform: "linux", readFile: sysctl("1\n"), probe: probe(false), env, now, cache }), true);
+  assert.equal(probes.length, 1);
+  // After the cache window the probe runs again (e.g. profile unloaded).
+  clock += 2 * 60_000;
+  assert.equal(cursorSandboxAvailable({ platform: "linux", readFile: sysctl("1\n"), probe: probe(false), env, now, cache }), false);
+  assert.equal(probes.length, 2);
+
+  // Unrestricted Linux, missing sysctl and non-Linux: sandbox on, never probed.
+  assert.equal(cursorSandboxAvailable({ platform: "linux", readFile: sysctl("0\n"), probe: probe(false), cache: new Map() }), true);
   const missing = () => {
     throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
   };
-  assert.equal(cursorSandboxAvailable({ platform: "linux", readFile: missing }), true);
-  assert.equal(cursorSandboxAvailable({ platform: "darwin", readFile: sysctl("1") }), true);
-  assert.equal(reads.length, 2, "no sysctl read off Linux");
+  assert.equal(cursorSandboxAvailable({ platform: "linux", readFile: missing, probe: probe(false), cache: new Map() }), true);
+  const readsBefore = reads.length;
+  assert.equal(cursorSandboxAvailable({ platform: "darwin", readFile: sysctl("1"), probe: probe(false), cache: new Map() }), true);
+  assert.equal(reads.length, readsBefore, "no sysctl read off Linux");
+  assert.ok(reads.every((path) => path === APPARMOR_USERNS_SYSCTL));
+  assert.equal(probes.length, 2, "no probe unless the restriction is on");
+
+  // The probe runs `cursor-agent sandbox run /bin/true` and maps exit status to a boolean.
+  const calls = [];
+  assert.equal(probeCursorSandbox({ binary: "cursor-agent", env, execFileSyncFn: (...args) => calls.push(args) }), true);
+  assert.deepEqual(calls[0][0], "cursor-agent");
+  assert.deepEqual(calls[0][1], [...CURSOR_SANDBOX_PROBE_ARGS]);
+  assert.deepEqual(CURSOR_SANDBOX_PROBE_ARGS, ["sandbox", "run", "/bin/true"]);
+  assert.equal(calls[0][2].env, env);
+  assert.ok(calls[0][2].timeout > 0);
+  const failing = () => {
+    throw Object.assign(new Error("Command failed"), { status: 1 });
+  };
+  assert.equal(probeCursorSandbox({ env, execFileSyncFn: failing }), false);
 });
 
 test("run and send execute through spawn doubles behind the registry interface", async () => {
