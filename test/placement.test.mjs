@@ -974,15 +974,26 @@ test("runtime capabilities: incapable node cannot claim, capable node outside th
 });
 
 test("runtime capabilities: legacy claim fails closed when the node has reported no capability view", async () => {
-  assert.equal(typeof discoverLocalCapabilities, "function", "node discovery shares the launch-setup resolver and feeds registration/heartbeat reports");
-  const anthropicView = discoverLocalCapabilities({
-    env: { HOME: "/home/fixture", ANTHROPIC_API_KEY: "sentinel-anthropic-key-do-not-publish" },
-    binaryAvailable: () => true, fileExists: () => false,
+  const client = (available, provider) => ({
+    binary: available, auth: available, available,
+    provider: available ? provider : null, providers: available ? [provider] : [],
   });
+  const metaView = {
+    clients: { claude: client(true, "meta"), codex: client(false), cursor: client(false), muse: client(false) },
+    meta: { available: true, source: "env", provider: "meta" },
+    ember: true,
+    token: "sentinel-meta-key-do-not-publish",
+  };
+  const anthropicView = {
+    clients: { claude: client(true, "anthropic"), codex: client(false), cursor: client(false), muse: client(false) },
+    meta: { available: false, source: null, provider: null },
+    ember: false,
+  };
   // Legacy claim path (no placement configured): a migrated node
   // whose stored view is still null (never re-registered/heartbeated
   // since the capability column landed) cannot claim runtime/model
-  // work until a heartbeat reports current capability.
+  // work until a heartbeat reports current capability. Registration
+  // reports are sanitized (a smuggled credential field never lands).
   const legacy = createJobDispatcher({
     path: ":memory:",
     now: makeClock().now,
@@ -990,10 +1001,14 @@ test("runtime capabilities: legacy claim fails closed when the node has reported
   });
   try {
     await legacy.enrollNode({ nodeId: "legacy-node", capabilities: ["read", "write"] });
+    await legacy.enrollNode({ nodeId: "reporting-node", capabilities: ["read", "write"], runtimeCapabilities: metaView });
+    const listed = await legacy.listNodes();
+    assert.equal(listed.find((n) => n.nodeId === "reporting-node").runtimeCapabilities.ember, true);
+    assert.ok(!JSON.stringify(listed).includes("sentinel-meta-key-do-not-publish"));
     const legacyJob = makeJob("job-legacy-claude", { clientId: "claude" });
     delete legacyJob.model;
     await legacy.submit({ principal: OWNER, job: legacyJob });
-    assert.equal((await legacy.listNodes()).find((n) => n.nodeId === "legacy-node").runtimeCapabilities, null);
+    assert.equal(listed.find((n) => n.nodeId === "legacy-node").runtimeCapabilities, null);
     assert.equal(await legacy.claimNext({ nodeId: "legacy-node" }), null);
     await legacy.heartbeatNode({ nodeId: "legacy-node", runtimeCapabilities: anthropicView });
     assert.equal((await legacy.claimNext({ nodeId: "legacy-node" }))?.jobId, "job-legacy-claude");
