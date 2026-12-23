@@ -1009,10 +1009,6 @@ export async function runNodeService({
   const dispatcher = createHttpNodeDispatcher({ endpoint, adminToken });
   const pull = createPullNode({
     dispatcher, nodeId: name, credential, snapshot,
-    // Memory-wait gate for this loop's direct pull claims: after a
-    // memory-only refusal releases a job back to queued, claimNext
-    // stays idle while the budget still reports a memory-only
-    // shortfall, re-checking on each poll/completion wake below.
   });
   // Portable outbox return: jobs declaring `outboxReturn` stage their
   // result + transcript through this remote client over the
@@ -1122,12 +1118,11 @@ export async function runNodeService({
     }
   }
   pull.start();
-  log(`agent-runner node ${name}: pulling from ${endpoint} (host ${hostname()}, ${Number.isFinite(maxJobs) ? `max ${maxJobs} jobs` : "no job cap"})`);
-
   log(`agent-runner node ${name}: pulling from ${endpoint} (host ${hostname()})`);
+  try {
     while (!signal?.aborted) {
-      if (running.size >= maxJobs) {
-        await idle();
+      let claim = null;
+      try {
         claim = await pull.claimNext();
       } catch (error) {
         if (error?.code !== "node_unavailable") log(`agent-runner node ${name}: claim failed: ${error?.message ?? error}`);

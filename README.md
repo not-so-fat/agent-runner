@@ -24,8 +24,8 @@ requires SQLite).
 | `@not-so-fat/agent-runner/callback` | Terminal-callback hook invocation: opaque wake target + run id argv, exit-0 acknowledgement, exponential backoff. |
 | `@not-so-fat/agent-runner/leases` | Pull-node client: single-use enrol, identity-bound credential, outbound claim, 15s heartbeat snapshot, 60s fenced lease. |
 | `@not-so-fat/agent-runner/linux-budget` | Linux worker units with no local throttle: running-job ledger advertising unbounded capacity, worker units as first OOM victims, systemd slice/unit properties, fail-closed transient-unit launcher over an injected runner. |
-| `@not-so-fat/agent-runner/darwin` | Darwin (Mac) worker budgets: weighted admission ledger paused by memory pressure, a soft 2s process-tree watchdog over injected samples, and a refcounted caffeinate keep-awake lease. |
-| `@not-so-fat/agent-runner/placement` | Weighted placement: `capacity(client, account, weight, labels)`, account quota (manual caps or live quota-registry readings), atomic reservation, leader/Dealer-slot preference, and Deck grant admission/renewal/revoke over an injected grant client. |
+| `@not-so-fat/agent-runner/darwin` | Mac process groups, pressure telemetry and shared caffeinate leases. |
+| `@not-so-fat/agent-runner/placement` | Fleet placement, account status and Deck grants. |
 | `@not-so-fat/agent-runner/quota` | Centralized runtime quota probes by provider account: one deduplicated allowance per (client, account) across every machine sharing it, 60s freshness, reset propagation, `unknown` on stale/failed probes, credentials kept local and out of diagnostics. |
 | `@not-so-fat/agent-runner/fleet` | Fleet snapshot projection (healthy/drained nodes, running jobs, queue reasons, per-account quota counted once) and the deduplicated health-event log (`node_lost` / `login_expired` / `account_capped`) with cursor replay. |
 | `@not-so-fat/agent-runner/outbox` | Fenced node outbox: stage a run's result + transcript under the claim lease with recorded length/SHA-256, then atomically publish to the authorized VPS briefs destination through the dispatcher's pre-terminal hook before any success callback. |
@@ -57,7 +57,7 @@ schemas and validators (`CONTRACT_VERSION` is `"1.0.0"`; only major 1 is
 accepted, any other major fails validation):
 
 - **Job** — idempotency key, owner, client/account, prompt, mode
-  (`readonly`/`edit`), deck/profile, workspace ref, weight, constraints,
+  (`readonly`/`edit`), deck/profile, workspace ref, constraints,
   resume affinity, outbox topics and an opaque callback reference.
   `validateJob`, `validateJobForGrant`, `createJobMessage`.
 - **Grant** — subject, scopes (`job.readonly`, `job.edit`, `node.enrol`,
@@ -65,7 +65,7 @@ accepted, any other major fails validation):
   `grant.issue`, `grant.renew`, `grant.revoke`), issue/renew/revoke on
   virtual time. Grants carry an opaque `reference`, never a reusable secret;
   validators reject secret-bearing keys anywhere in a payload.
-- **Node** — enrol, heartbeat (with capacity snapshot) and claim, plus the
+- **Node** — enrol, heartbeat and claim, plus the
   lease fence (`fencingToken`) a claim is bound to; stale fences fail.
   Enrol/heartbeat also carry optional pull-node snapshot fields — `os`,
   `labels`, `freeCpu`, `freeRamMb`, `freeSlots`, `load`, `cliLogin`,
@@ -421,59 +421,38 @@ workers use idle CPU freely and only yield to control services under
 contention. The slice's own memory limit is reported by the preflight
 but never required.
 
-`createLinuxBudget` is a running-job ledger: it records each job's weight
-(`light`/`standard`/`heavy`, numeric 1/2/4, omitted = `standard`) for
-reporting, refuses only a duplicate job or an unknown weight, and
-advertises unbounded protocol capacity (`capacitySnapshot()`:
-`totalWeight` = `UNBOUNDED_WEIGHT`, every weight fits), also carried by a
-budget-attached node's heartbeat. Legacy budget config keys
-(`totalUnits`, `cpuBudgetMilliCores`, `minAvailableMemoryBytes`, …) are
-accepted and ignored. `createLinuxUnitLauncher` records the job,
+Linux and Darwin track running job IDs for heartbeats and duplicate
+prevention. Older submitters may include `weight` or
+`constraints.maxDurationMs`. Both are discarded before storage.
+`createLinuxUnitLauncher` records the job,
 preflights the slice via `systemctl --user show` (loaded, `CPUWeight`),
 and only then starts the unit — a failed preflight or launch releases the
 reservation and never falls back to a bare process. `handleOom(jobId)`
 frees only the affected job's reservation. See
 `test/linux-budget.test.mjs` for the fixture matrix.
 
-The worker's memory-wait requeue (a claim refused only for memory goes
-back to `queued`, never `failed`) remains for Darwin memory-pressure
-pauses; Linux never produces such a refusal.
+## Darwin workers
 
-## Darwin (Mac) worker budgets
-
-macOS has no cgroup/systemd equivalent, so Darwin containment is soft.
-`createDarwinBudget` keeps the same weighted ledger shape (`light`/
-`standard`/`heavy` = 1/2/4 units, 8 units by default, one unit = 1 GiB of
-soft cap) and the same `capacitySnapshot()`/`runningJobIds()` heartbeat
-surface, but admission additionally pauses while memory pressure (sync
-sampler for checks, async `memory_pressure` sampler for the refresh loop)
-is not `normal`: `check()` refuses, `reserve()` throws, and the snapshot
-advertises zero fit until pressure returns to normal. Running jobs are
-left alone by pressure.
+`createDarwinBudget` reports memory pressure for diagnostics. Pressure
+does not pause claims or terminate jobs.
 
 `createDarwinLauncher` reserves, acquires a keep-awake lease, and spawns
 the command as a tracked child in its own process group. One shared
 `caffeinate -dimsu` handle (refcounted by `KeepAwakeLeaseManager`) exists
 only while leases are live and is released on completion, crash (the
-child's `done` settlement) or cancel/stop. `createDarwinWatchdog` samples
-process trees every 2s (`ps -axo pid=,ppid=,rss=` in production, injected
-samples in tests), aggregates each job tree's RSS with its child count,
-and terminates only a tree strictly over its per-weight soft cap — there
-is no per-process RSS hard limit. The handle mirrors the Linux wait-mode
+child's `done` settlement) or cancel/stop. The handle mirrors the Linux
 handle (`done`/`wait()`/`stop()`), so `LocalWorker` drives it unchanged;
 `node run-one` selects the Darwin backend automatically on macOS. See
 `test/darwin.test.mjs`.
 
-## Weighted placement, account quota and Deck grants
+## Placement, account quota and Deck grants
 
 `createPlacement` (`@not-so-fat/agent-runner/placement`) answers
-`capacity(client, account, weight, labels)` — also as one query object or
+`capacity(client, account, labels)` — also as one query object or
 derived from a job — over a registered node snapshot (`setNodes`), and
 `reserve(job, nodes)` records the fitting reservation synchronously: the
 check and the ledger update have no `await` between them, so contending
-claims in one process cannot both take the same capacity. Account usage
-and node weight already reserved count against later evaluations until
-`release(jobId)` frees them.
+claims cannot start the same job. `release(jobId)` clears its record.
 
 A node fits only when every known dimension fits: health (active, not
 draining/offline, heartbeat within 60s), a signed-in CLI
@@ -484,71 +463,27 @@ eligible node, while the migration override `legacyOptIn: true` — or
 `pool: "legacy"` — restores the old `host:vps` default for unlabelled
 work), resume/affinity node, CPU (`freeCpu` cores against
 `constraints.minFreeCpu`/`cpuMilliCores`), memory (`freeRamMb` against
-`minRamMb`), a free slot, and free weight (`capacity.availableWeight`).
+`minRamMb`). Reported free slots are diagnostic only.
 Leaders (`leader: true`, `role: "leader"`, or a `role=leader` label) rank
-first — a specific non-leader pull claim yields to a fitting leader — and
-when Dealer work is queued (`constraints.dealer`/`source: "dealer"`), a
-non-Dealer job cannot take a node's last eligible slot
-(`dealerReserveWeight`, default 1). That hold is per node: only a waiting
-Dealer job that actually fits the node (known account with quota left,
-affinity, capabilities, health, CPU/memory, slots and weight — and, once
-checked, a grant Deck has not denied) holds its last slot there, so an
-ineligible Dealer job blocks no admissible work anywhere.
+first. Waiting Dealer and pinned jobs do not hold slots.
 
 In the fleet pool, tailnet Mac nodes join the default pool for
 unlabelled work only once a successful remote rehearsal has been
 attested (`remoteRehearsal: true` in the placement config; without it
-they report `remote_rehearsal_required`), and the configured pinned
-VPS capacity (`vpsReserveSlots`, default 1, plus `vpsReserveWeight`)
-is held on each VPS node for waiting explicitly `host:vps` work that
-actually fits that node — unlabelled work spills to other healthy
-nodes while the reserved slot stays available for pinned work.
+they report `remote_rehearsal_required`).
 Explicit `host:vps`/`host:mac` labels pin in both pools, a Mac-labelled
 job without the remote flag still fits no Mac, account quota gates
 every pool identically (a capped account admits nothing anywhere), and
 same-node resume affinity is honoured without re-opt-in.
 
-Account quota is a manual cap input or a live reading: a static
-`manualCaps`/`accounts` map (keyed `client:account`, account, or client;
-value a cap weight or `{ capWeight|maxWeight, status }`), a synchronous
-`accountProvider(clientId, accountId)`, or `setAccountCap(...)` at runtime.
-Manual entries win over the provider.
-
-Live probes are centralized per provider account by
-`createAccountQuotaRegistry` (`@not-so-fat/agent-runner/quota`). The
-injected local `probe({ clientId, accountId })` holds credentials in its
-closure wherever the login lives; the registry deduplicates it —
-concurrent calls share one in-flight probe and calls inside the 60s
-freshness window (`QUOTA_FRESH_AFTER_MS`) reuse the cached reading — and
-merges per-node account observations (`observeNode`) into the same
-single allowance per `(clientId, accountId)`: two machines sharing an
-account read one cap with usage counted once, and a cap reported by
-either machine blocks new grants on both (`canGrant`) without
-terminating work already running. A reading's `resetAt` propagates the
-provider window reset (at that instant a capped allowance is fresh
-capacity again, usage 0, no new probe needed); a stale (≥60s) or failed
-probe propagates `unknown`, cached for the window so an outage fails
-closed without probe hammering. Readings are allowlist-projected at
-ingestion, so `observation(...)` and `diagnostics()` never carry login
-names, tokens or other credential data. The registry's synchronous
-`accountProvider(clientId, accountId)` is the placement/dispatcher
-entry point (fresh active → cap plus observed usage and probe time,
-capped → 0, otherwise unknown); placement spends the observed remainder
-exactly once — local grants made at/after the reading add on top of the
-observed usage, earlier local work is already inside it (with no timed
-split, observed plus local) — so consumption outside the dispatcher's
-ledger counts against the one shared allowance without being re-spent
-by every new grant. A cap is sticky across
-machines: another node's later active reading does not clear it — only
-the cap's `resetAt` (or the reporting source superseding a reset-less
-cap) renews capacity.
-Focused evidence: `node --test test/quota.test.mjs`. The overall status is reported
-distinctly: `capped` is a known zero (`availableWeight: 0` on every node,
-`fittingNodeIds: []`), `unknown` means the account is unconfigured or a
-needed probe field (CLI, CPU, memory, slots, weight, heartbeat) is absent
-— `availableWeight: null`, never a silent zero — and `no_fit` means the
-account could admit the weight but no node currently fits it. Admission
-fails closed on unknown; the per-node `reasons`/`unknownReasons` say why.
+Account status comes from a configured account map (entries such as
+`{ status: "capped" }`) or the synchronous provider backed by
+`createAccountQuotaRegistry`. The registry deduplicates probes by
+client and account. A fresh provider cap blocks new claims across
+nodes until reset or supersession. Running jobs continue. Stale
+readings (60 seconds) and failed probes report `unknown`. Only
+`capped` blocks on quota grounds. Deck authorization still fails
+closed on a denial or outage.
 
 Deck is reached only through grants. `DeckGrantManager` wraps an injected
 grant client — `check({ jobId, grantId, job, grant })`,
@@ -573,30 +508,17 @@ Deck client as `deckGrants` — and the legacy claim path is unchanged
 without it. When enabled, `claimNext` checks Deck grants only for jobs
 that already fit the claiming node, then re-evaluates inside the
 serialized claim transaction: placement fit, the running transition and
-the node's weight and free-slot decrements commit atomically (the job
-row durably marks its reserved slot), so with two contending claims only
-fitting work starts — a node with one free slot admits exactly one claim
-however much weight it has. The reservation and the tracked grant
+the job ID reservation prevent duplicate claims. The reservation and tracked grant
 (`grantId`, lease bounds) are recorded after the commit. Every terminal
-commit (complete, cancel, lost sweeps, node removal) frees node weight,
-the reserved slot and the placement reservation in its transaction — a
-heartbeat snapshot cannot resurrect a slot a running job still holds,
-and reconciles fully once none does — then revokes the job's Deck
-grant after the commit — an outage leaves a pending revoke in the
+commit (complete, cancel, lost sweeps, node removal) releases
+the placement reservation and revokes the Deck grant
+after the commit. An outage leaves a pending revoke in the
 SQLite `pending_grant_revokes` table (reloaded on reopen, so the retry is
 durable) while capacity is already free. `dispatcher.capacity(...)` runs
-the same evaluation over the enrolled nodes and running account usage
+the same evaluation over the enrolled nodes
 (also `GET /capacity` in the loopback handler), folding in a live Deck
 check when a job is named.
 
-Focused evidence: `node --test test/placement.test.mjs` (three
-deterministic cases on doubles and virtual time) — contending claims with
-every filter, leader preference, the Dealer slot (including slot-limited
-contention and ineligible/denied/other-node Dealer jobs holding nothing);
-capped-zero versus
-distinct unknown; and grant outage/denial, the half-TTL boundary, and
-durable revoke retry across a dispatcher restart freeing capacity on
-completed and lost alike.
 
 ## Local pull worker
 
@@ -661,7 +583,7 @@ agent-runner grant issue --owner leader:personal --deck leader --deck planner \
   --out ~/.config/agent-box/runner/personal.json   # {"deckId","reference"}, 0600
 
 # pull node: enrols once through the local admin token, then claims, runs
-# and completes jobs (no cap by default; --max-jobs / RUNNER_NODE_MAX_JOBS opts in to one)
+# and completes jobs concurrently
 agent-runner node --name vps
 
 # leader client
@@ -1000,8 +922,7 @@ refused there before dispatch). Placement completes the boundary: a `tailnet-mac
 node fits work with `constraints.remote`/`allowRemote` whose
 labels match (e.g. `host:mac`), and — in the default fleet pool, after
 a remote rehearsal is attested in the placement config — unlabelled
-work as well, while `host:vps` work stays pinned to the VPS (whose
-reserved slot the fleet pool holds for it); the legacy claim path
+work as well. `host:vps` work stays pinned to the VPS. The legacy claim path
 keeps the explicit opt-in boundary, and lease renewal after a
 reconnect (same peer, same credential) extends the running job's
 lease without a second claim.
@@ -1071,11 +992,8 @@ launches nothing, and never presents the owner credential.
 drained, offline or removed, with stale heartbeats flagged), running
 jobs, queued jobs with their reasons, and per-account quota into one
 snapshot (also `GET /fleet`). Accounts are resolved once per
-`(client, account)` against running usage and counted once however many
-nodes or jobs name them; a fully consumed known cap is `capped` with
-remainder 0, an unconfigured account stays `unknown` with a null
-remainder. The projection carries only ids, statuses, reasons, weights
-and quota numbers — job prompts, wake targets, grant references and
+`(client, account)` and include running and queued job counts.
+The projection omits sensitive data. Job prompts, wake targets, grant references and
 node credentials are narrowed out before it is built, and the typed
 client rejects any fleet payload carrying such keys. The same snapshot
 is available as `client.fleet()`, the MCP tool `fleet_snapshot`, and
@@ -1117,9 +1035,9 @@ node --test test/jobs.test.mjs      # durable fenced job queue checks
 node --test test/leases.test.mjs    # pull-node enrol/drain/lease-expiry checks
 node --test test/adapters.test.mjs  # launch-adapter snapshot / boundary checks
 node --test test/linux-budget.test.mjs  # Linux budget / transient-unit checks
-node --test test/darwin.test.mjs        # Darwin budget / watchdog / keep-awake checks
+node --test test/darwin.test.mjs        # Darwin telemetry / keep-awake checks
 node --test test/callback.test.mjs      # durable callbacks / owner transfer checks
-node --test test/placement.test.mjs     # weighted placement / quota / Deck-grant checks
+node --test test/placement.test.mjs     # placement / quota / Deck-grant checks
 node --test test/node.test.mjs          # local pull worker claim→cleanup checks
 node --test test/fleet.test.mjs         # fleet snapshot / health-event checks
 node --test test/outbox.test.mjs        # fenced outbox result/transcript return checks

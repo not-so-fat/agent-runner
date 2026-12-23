@@ -39,7 +39,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const BIN = join(root, "bin", "agent-runner.js");
 const clone = (value) => structuredClone(value);
 
-function harness({ caps = { [`${CLIENT}:${ACCOUNT}`]: 10 } } = {}) {
+function harness({ caps = { [`${CLIENT}:${ACCOUNT}`]: { status: "active" } } } = {}) {
   let t = NOW;
   let n = 0;
   const dispatcher = createJobDispatcher({
@@ -142,7 +142,7 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
           os: "linux/x64",
           freeCpu: 4,
           freeRamMb: 4096,
-          freeSlots: 2,
+          freeSlots: 3,
           load: 0.2,
           cliLogin: "runner",
           cliAccount: ACCOUNT,
@@ -286,7 +286,7 @@ test("repeated failed heartbeat emits one event per incident; recovery rearms; c
 
     // Newly capped account: one event while capped, rearm on uncapping.
     await d.heartbeatNode({ nodeId: "node-vps-1", cliLogin: "runner", cliAccount: ACCOUNT });
-    d.placement.setAccountCap(CLIENT, ACCOUNT, 0);
+    d.placement.setAccountCap(CLIENT, ACCOUNT, { status: "capped" });
     await d.fleetSnapshot();
     await d.fleetSnapshot();
     all = await readAll();
@@ -300,9 +300,9 @@ test("repeated failed heartbeat emits one event per incident; recovery rearms; c
         [5, "account_capped", CLIENT, ACCOUNT],
       ],
     );
-    d.placement.setAccountCap(CLIENT, ACCOUNT, 10);
+    d.placement.setAccountCap(CLIENT, ACCOUNT, { status: "active" });
     await d.fleetSnapshot();
-    d.placement.setAccountCap(CLIENT, ACCOUNT, 0);
+    d.placement.setAccountCap(CLIENT, ACCOUNT, { status: "capped" });
     await d.fleetSnapshot();
     all = await readAll();
     assert.deepEqual(all.events.map((e) => e.seq), [1, 2, 3, 4, 5, 6]);
@@ -345,7 +345,7 @@ test("client, MCP and fleet --json over the fixture return the same snapshot and
     (s) => { s.runningJobs[0].ownerPrompt = "PROMPT-SECRET"; },
     (s) => { s.nodes[0].wake_target = "WAKE-SECRET"; },
     (s) => { s.queuedJobs[0].Prompt = "PROMPT-SECRET"; },
-    (s) => { s.nodes[0].capacity.secret = "SECRET"; },
+    (s) => { s.nodes[0].capacity = { secret: "SECRET" }; },
     (s) => { s.accounts[0].apiSecretValue = "SECRET"; },
     (s) => { s.summary.extra = 1; },
     (s) => { s.extraTopLevel = true; },

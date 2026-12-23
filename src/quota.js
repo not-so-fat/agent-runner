@@ -119,14 +119,7 @@ function mergeReading(entry, reading, nodeId) {
   return entry;
 }
 
-/**
- * The effective view of one entry at `at`: stale readings read
- * `unknown` with a null remainder (last-known numbers retained for
- * diagnostics); a capped allowance whose `resetAt` has been reached
- * reads active with usage reset to 0; a known cap fully consumed by
- * an active reading reads capped even when the supplier still says
- * active — an unknown reading is never reclassified by exhaustion.
- */
+/** Stale observations become unknown. Fresh caps expire at the provider reset. */
 function effectiveView(entry, at, freshAfterMs) {
   if (!entry) {
     return {

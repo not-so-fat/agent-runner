@@ -39,7 +39,6 @@ export const WORKER_OOM_SCORE_ADJUST = 1000;
 
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const isNonEmptyString = (v) => typeof v === "string" && v.length > 0;
-const isFiniteNumber = (v) => typeof v === "number" && Number.isFinite(v);
 const result = (errors) => (errors.length > 0 ? { ok: false, errors } : { ok: true, errors: [] });
 const fail = (errors) => new TypeError(errors.join("; "));
 
@@ -573,8 +572,7 @@ export class LinuxUnitLauncher {
     const reservation = this.#budget.reserve({ jobId });
     // True only once `systemd-run` has succeeded and the unit is running.
     // From that point the reservation must not be released while the unit
-    // is still up: a replacement claim could then spend the same units and
-    // CPU a second time.
+    // is still up, to prevent duplicate launches of the same job.
     let started = false;
     let sliceProperties = null;
     try {

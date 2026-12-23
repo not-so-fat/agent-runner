@@ -1,13 +1,8 @@
 // Placement uses node health, CLI identity, capability, affinity and resource
 // snapshots. Only a capped account status blocks work on quota grounds.
 //
-// `reserve()` is the synchronous check-and-record step: evaluation and the
-// reservation ledger update happen with no `await` between them, so two
-// contending claims in one process cannot both take the same capacity.
-// The durable dispatcher (`src/jobs.js`) reuses the same evaluation inside
-// its serialized claim transaction and records the reservation only after
-// the claim commits; capacity it decrements in-node is restored on every
-// terminal commit, which also releases the placement reservation.
+// The dispatcher checks placement inside its serialized claim transaction.
+// Reservations track job identities until the terminal commit.
 //
 // Deck is reached only through grants. `DeckGrantManager` wraps an injected
 // grant client (`check`/`renew`/`revoke`, async or sync) and:
@@ -58,13 +53,13 @@ const HARD_REASONS = new Set([
   "node_offline", "node_draining", "node_removed", "node_unavailable",
   "node_stale", "kind_unsupported", "label_mismatch", "capability_missing",
   "affinity_mismatch", "cli_not_signed_in", "cli_account_mismatch",
-  "insufficient_cpu", "insufficient_memory", "insufficient_slots",
+  "insufficient_cpu", "insufficient_memory",
   "load_too_high", "leader_preferred",
   "remote_not_opted_in", "remote_rehearsal_required",
 ]);
 const UNKNOWN_REASONS = new Set([
   "health_unknown", "cli_login_unknown", "cli_account_unknown",
-  "cpu_unknown", "memory_unknown", "slot_unknown",
+  "cpu_unknown", "memory_unknown",
 ]);
 
 export class PlacementError extends Error {
@@ -278,8 +273,8 @@ export function normalizePlacementQuery(...args) {
 // -- account quota -----------------------------------------------------------
 
 function normalizeAccountEntry(entry) {
-  if (entry === undefined || entry === null) return null;
-  const rawStatus = typeof entry?.status === "string" ? entry.status.toLowerCase() : "unknown";
+  if (typeof entry?.status !== "string") return null;
+  const rawStatus = entry.status.toLowerCase();
   const status = rawStatus === "capped" ? "capped"
     : ["active", "ok", "enabled", "allowed"].includes(rawStatus) ? "active" : "unknown";
   return { status, rawStatus };
@@ -363,7 +358,7 @@ function requiredRamMb(query) {
   return isFiniteNumber(value) && value > 0 ? value : null;
 }
 
-function evaluateNode(node, query, config, nowValue, reservedSlotsByNode, poolCtx) {
+function evaluateNode(node, query, config, nowValue, poolCtx) {
   const pool = poolCtx?.pool ?? PLACEMENT_POOL_FLEET;
   const rehearsal = poolCtx?.remoteRehearsal === true;
   const explicitHost = poolCtx?.explicitHost === true;
@@ -444,16 +439,7 @@ function evaluateNode(node, query, config, nowValue, reservedSlotsByNode, poolCt
     if (!isFiniteNumber(nodeRamMb)) unknown("memory_unknown");
     else if (nodeRamMb < needRam) hard("insufficient_memory");
   }
-  const snapshotFreeSlots = node?.freeSlots ?? node?.slotsFree ?? null;
-  // Recorded reservations hold a slot each (standalone Placement ledger;
-  // the durable dispatcher instead decrements the stored column in its
-  // claim transaction and passes no slot overlay).
-  const reservedSlots = reservedSlotsByNode?.get(nodeId) ?? 0;
-  const freeSlots = isFiniteNumber(snapshotFreeSlots)
-    ? Math.max(0, snapshotFreeSlots - reservedSlots)
-    : null;
-  if (!isFiniteNumber(freeSlots)) unknown("slot_unknown");
-  else if (freeSlots < 1) hard("insufficient_slots");
+  const freeSlots = node?.freeSlots ?? node?.slotsFree ?? null;
   const maxLoad = query.maxLoad ?? null;
   if (isFiniteNumber(maxLoad) && isFiniteNumber(node?.load) && node.load > maxLoad) hard("load_too_high");
 
@@ -492,7 +478,7 @@ function normalizeGrantStatus(value) {
 
 // -- whole-query evaluation --------------------------------------------------
 
-function buildEvaluation(query, config, overlay) {
+function buildEvaluation(query, config) {
   const nowValue = resolveNowValue(query.now) ?? resolveNowValue(config.now);
   const pool = resolvePlacementPool(query, config);
   if (config.defaultLabels !== undefined) validateLabels(config.defaultLabels, "defaultLabels");
@@ -500,11 +486,10 @@ function buildEvaluation(query, config, overlay) {
   validateLabels(effectiveLabels, "labels");
   query.effectiveLabels = effectiveLabels;
 
-  const reservedSlotsByNode = overlay?.reservedSlotsByNode ?? new Map();
   const rawNodes = query.nodes ?? [];
   const poolCtx = poolContextFor(query, config);
   const nodes = rawNodes.map((node) => evaluateNode(
-    node, query, config, nowValue, reservedSlotsByNode, poolCtx,
+    node, query, config, nowValue, poolCtx,
   ));
 
   // Leader preference: a specific non-leader claim node yields to a fitting
@@ -587,7 +572,7 @@ export function evaluatePlacement(...args) {
     queryArgs = args.slice(0, -1);
   }
   const query = normalizePlacementQuery(...queryArgs);
-  return buildEvaluation(query, normalizeConfig(config), null);
+  return buildEvaluation(query, normalizeConfig(config));
 }
 
 /** Alias for evaluatePlacement, named for the capacity(client,...) call. */
@@ -632,7 +617,7 @@ function normalizeConfig(config = {}) {
   };
 }
 
-// -- stateful placement: node registry, quota ledger, atomic reservation -----
+// -- stateful placement: node registry, job ledger, atomic reservation -----
 
 export class Placement {
   #config;
@@ -714,27 +699,14 @@ export class Placement {
     return query;
   }
 
-  #overlayFor(query, useReservations) {
-    if (!useReservations) return null;
-    const reservedSlotsByNode = new Map();
-    for (const reservation of this.#reservations.values()) {
-      if (query.jobId && reservation.jobId === query.jobId) continue;
-      // Each recorded reservation also holds one of the node's slots, so
-      // a snapshot with one free slot admits exactly one reservation.
-      reservedSlotsByNode.set(reservation.nodeId, (reservedSlotsByNode.get(reservation.nodeId) ?? 0) + 1);
-    }
-    return { reservedSlotsByNode };
-  }
-
   /**
    * Evaluate capacity for `capacity(client, account, labels)` or a
    * single query/job object. Uses the registered node snapshot unless the
-   * query carries nodes. Durable slot counts already reflect claims.
+   * query carries nodes.
    */
   evaluate(...args) {
     const query = this.#normalize(args);
-    const useReservations = query.useReservations !== false;
-    return buildEvaluation(query, this.#config, this.#overlayFor(query, useReservations));
+    return buildEvaluation(query, this.#config);
   }
 
   capacity(...args) {
@@ -764,9 +736,9 @@ export class Placement {
     }
     const existing = this.#reservations.get(query.jobId);
     if (existing) {
-      return { reservation: existing, evaluation: buildEvaluation(query, this.#config, this.#overlayFor(query, query.useReservations !== false)) };
+      return { reservation: existing, evaluation: buildEvaluation(query, this.#config) };
     }
-    const evaluation = buildEvaluation(query, this.#config, this.#overlayFor(query, query.useReservations !== false));
+    const evaluation = buildEvaluation(query, this.#config);
     if (!evaluation.admissible) {
       throw new PlacementError(
         `placement refused job ${query.jobId}: ${evaluation.status}`,

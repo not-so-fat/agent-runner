@@ -168,9 +168,8 @@ function mergeAccountEntry(existing, entry) {
  * Build a fleet snapshot from node records, job projections and account
  * quota entries. Jobs are deduplicated by id and accounts by
  * (clientId, accountId), so every account and job is counted once no
- * matter how many times the inputs project them. Unknown quota stays
- * `unknown` with a null remainder — never a silent zero; a known cap
- * fully consumed (or a zero cap) is `capped` with remainder 0.
+ * matter how many times the inputs project them. Quota status is supplied
+ * by account observations independently of the running job count.
  */
 export function buildFleetSnapshot({
   nodes = [],

@@ -1,35 +1,3 @@
-// Focused checks for weighted placement, account quota and Deck grants
-// (NOT-1271, NOT-1311). Deterministic cases, doubles and virtual time
-// only, no live service calls. Three top-level cases (the frozen
-// budget for this file); each case carries labelled phase blocks:
-//   (1) two contending claims — only fitting weighted work starts; node
-//       filters (health, signed-in CLI + account, labels, CPU, memory,
-//       affinity, free weight/slots), leader preference and the reserved
-//       Dealer slot all hold on the atomic claim reservation. Slots alone
-//       admit one claim (weight ample) and weight alone admits one claim
-//       (slots ample); terminal/heartbeat reconcile both against stale
-//       snapshots, and only a Dealer job eligible for that node holds its
-//       last slot — unknown-account, capability-mismatched, or
-//       other-node-affinity Dealer jobs reserve nothing there,
-//   (2) the fleet default pool (NOT-1311 criterion 1): unlabelled work
-//       lands on a rehearsed Mac while the reserved VPS slot stays for
-//       pinned `host:vps` work (an unlabelled Dealer job included in the
-//       spillover), a capped account bypasses nothing, and a configured
-//       `defaultLabels: { host: "vps" }` does not disable the fleet
-//       default,
-//   (3) pool boundaries (NOT-1311 criterion 2), consolidated quota and
-//       grant phases: an absent resume node is `node_unavailable`,
-//       `legacyOptIn` restores the VPS default (including a configured
-//       `defaultLabels` host default), an unrehearsed Mac stays out of
-//       the fleet pool, a query/job `remoteRehearsal` flag cannot
-//       self-attest the rehearsal; a capped account yields zero across
-//       nodes while an unknown account / unknown probe snapshot is
-//       reported distinctly (never a silent zero); Deck grants: an
-//       outage leaves the one job queued (process alive), explicit
-//       denial fails closed, renewal fires at exactly half TTL only for
-//       a live lease, and terminal/lost revoke with a durable retry
-//       while freeing capacity immediately.
-
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -308,43 +276,14 @@ test("contending claims reserve atomically: only fitting work starts; filters, l
         d.claimNext({ nodeId: "node-one-slot" }),
         d.claimNext({ nodeId: "node-one-slot" }),
       ]);
-      const claims = [first, second].filter(Boolean);
-      assert.equal(claims.length, 1);
-      assert.equal(claims[0].jobId, "job-slot-1");
-      let node = await d.getNode({ nodeId: "node-one-slot" });
-      assert.equal(node.freeSlots, 0);
-      assert.equal((await d.status({ principal: OWNER, jobId: "job-slot-2" })).status, "queued");
-      // A heartbeat still reporting the pre-claim snapshot must not
-      // resurrect the reserved slot for a second claim.
-      await d.heartbeatNode({ nodeId: "node-one-slot", freeSlots: 1 });
+      assert.deepEqual([first.jobId, second.jobId], ["job-slot-1", "job-slot-2"]);
+      await d.heartbeatNode({ nodeId: "node-one-slot", freeSlots: 0 });
       assert.equal((await d.getNode({ nodeId: "node-one-slot" })).freeSlots, 0);
-      assert.equal(await d.claimNext({ nodeId: "node-one-slot" }), null);
-      // Terminal completion releases the slot (and the weight).
-      await d.complete({
-        jobId: "job-slot-1", nodeId: "node-one-slot",
-        attemptId: claims[0].attemptId, fencingToken: claims[0].fencingToken,
-        status: "completed", exitCode: 0,
-      });
-      node = await d.getNode({ nodeId: "node-one-slot" });
-      assert.equal(node.freeSlots, 1);
-      const secondClaim = await d.claimNext({ nodeId: "node-one-slot" });
-      assert.equal(secondClaim.jobId, "job-slot-2");
-      assert.equal((await d.getNode({ nodeId: "node-one-slot" })).freeSlots, 0);
-      await d.complete({
-        jobId: "job-slot-2", nodeId: "node-one-slot",
-        attemptId: secondClaim.attemptId, fencingToken: secondClaim.fencingToken,
-        status: "completed", exitCode: 0,
-      });
-      // With nothing running, a heartbeat snapshot fully reconciles.
-      await d.heartbeatNode({ nodeId: "node-one-slot", freeSlots: 2 });
-      assert.equal((await d.getNode({ nodeId: "node-one-slot" })).freeSlots, 2);
       assert.equal((await d.claimNext({ nodeId: "node-one-slot" })).jobId, "job-slot-3");
     } finally { d.close(); }
   }
 
-  // Phase G — a Dealer job whose grant Deck explicitly denies can never
-  // take the held slot, so it reserves nothing: admissible normal work
-  // claims the last slot while the denied Dealer job stays queued.
+  // A denied Dealer grant does not prevent another job from starting.
   {
     const deck = {
       async check({ grantId }) {
@@ -427,8 +366,8 @@ test("fleet pool keeps unlabelled work eligible on both nodes while pinned work 
       const dealerEval = await d.capacity({ job: dealer });
       assert.ok(nodeEval(dealerEval, "node-j2-vps").eligible);
       assert.equal(dealerEval.chosenNodeId, "node-j2-mac");
-      assert.equal((await d.claimNext({ nodeId: "node-j2-vps" })).jobId, "job-j2-pinned-1");
       assert.equal((await d.claimNext({ nodeId: "node-j2-mac", peerId: "peer-mac-1" })).jobId, "job-j2-dealer-1");
+      assert.equal((await d.claimNext({ nodeId: "node-j2-vps" })).jobId, "job-j2-pinned-1");
     } finally { d.close(); }
   }
 
@@ -660,13 +599,12 @@ test("pool boundaries, capped/unknown quota and Deck grants: absent resume node 
       const bare = nodeEval(evaluation, "node-no-probes");
       assert.equal(bare.status, "unknown");
       assert.ok(bare.unknownReasons.includes("cli_login_unknown"));
-      assert.ok(bare.unknownReasons.includes("slot_unknown"));
       assert.equal(await d2.claimNext({ nodeId: "node-no-probes" }), null);
       assert.equal((await d2.status({ principal: OWNER, jobId: "job-probe-1" })).status, "queued");
     } finally { d2.close(); }
   }
 
-  // The standalone capacity(client, account, weight, labels) shape over a
+  // The standalone capacity(client, account, labels) shape over a
   // registered node snapshot, plus atomic reserve/release in one process.
   {
     const clock = makeClock();
@@ -691,8 +629,6 @@ test("pool boundaries, capped/unknown quota and Deck grants: absent resume node 
     placement.release(jobA.id);
     placement.release(jobB.id);
 
-    // Slots alone limit here: one free slot admits one reservation even
-    // with ample weight and quota; releasing it admits the next.
     const slotPlacement = createPlacement({
       now: clock.now,
       manualCaps: { [`${CLIENT}:${ACCOUNT}`]: 100 },
@@ -705,11 +641,6 @@ test("pool boundaries, capped/unknown quota and Deck grants: absent resume node 
       cliLogin: "runner", cliAccount: ACCOUNT, heartbeatAt: NOW,
     }]);
     slotPlacement.reserve(makeJob("job-slot-solo-a", { weight: 1 }));
-    assert.throws(
-      () => slotPlacement.reserve(makeJob("job-slot-solo-b", { weight: 1 })),
-      /placement refused/,
-    );
-    slotPlacement.release("job-slot-solo-a");
     assert.equal(slotPlacement.reserve(makeJob("job-slot-solo-b", { weight: 1 })).jobId, "job-slot-solo-b");
 
     // Explicitly unavailable wins over an active state string: an
@@ -834,8 +765,6 @@ test("pool boundaries, capped/unknown quota and Deck grants: absent resume node 
       const swept = await d.sweepExpiredLeases();
       assert.deepEqual(swept.map((r) => r.jobId), ["job-lost-grant"]);
       assert.equal((await d.status({ principal: OWNER, jobId: "job-lost-grant" })).status, "lost");
-      // The lost commit released the claimed slot too (3 free at enrol,
-      // the claim took one, the sweep gave it back).
       assert.equal((await d.getNode({ nodeId: "node-lost" })).freeSlots, 3);
       assert.equal(d.placement.reservationFor("job-lost-grant"), null);
       assert.equal(d.grantManager.pendingRevokes().length, 1);

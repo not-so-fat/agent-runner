@@ -434,3 +434,35 @@ test("releaseClaim returns a claimed job to queued with the wait reason, no term
     d.close();
   }
 });
+
+test("upgrade removes legacy node columns and job limits without losing queued work", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const dir = mkdtempSync(join(tmpdir(), "runner-upgrade-"));
+  const path = join(dir, "jobs.sqlite");
+  const principal = { ownerId: "owner-a", sessionId: "s1" };
+  const job = makeJob("job-old", "idem-old", principal.ownerId);
+  job.weight = "ignored";
+  job.constraints.maxDurationMs = -1;
+  try {
+    const first = harness(path).dispatcher;
+    await first.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"] });
+    await first.submit({ principal, job });
+    first.close();
+    const db = new DatabaseSync(path);
+    const stored = JSON.parse(db.prepare("SELECT job_json FROM jobs").get().job_json);
+    assert.equal("weight" in stored, false);
+    assert.equal("maxDurationMs" in stored.constraints, false);
+    db.exec("ALTER TABLE nodes ADD COLUMN total_weight REAL; ALTER TABLE nodes ADD COLUMN available_weight REAL");
+    db.prepare("UPDATE jobs SET job_json = ?").run(JSON.stringify(job));
+    db.close();
+    const next = harness(path).dispatcher;
+    try {
+      const claim = await next.claimNext({ nodeId: "node-1" });
+      assert.equal(claim.jobId, job.id);
+      assert.deepEqual(claim.job, stored);
+    } finally { next.close(); }
+    const reopened = new DatabaseSync(path);
+    assert.ok(reopened.prepare("PRAGMA table_info(nodes)").all().every(({ name }) => !name.endsWith("_weight")));
+    reopened.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

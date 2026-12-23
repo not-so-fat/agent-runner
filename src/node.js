@@ -218,13 +218,8 @@ const isNonEmptyStringValue = (v) => typeof v === "string" && v.length > 0;
 const TERMINAL_STATUSES = new Set(TERMINAL_JOB_STATUSES);
 const STALE_CODES = new Set(["already_terminal", "stale_fence"]);
 
-// A claim refused ONLY for insufficient measured memory (the Linux
-// slice-headroom floor, Darwin memory pressure / soft memory budget) is
-// a wait, never a failure: the job goes back to the queue until
-// headroom recovers. The budgets tag such refusals with
-// `code: "insufficient_memory"` and their messages say "insufficient
-// memory:" / "memory pressure is …"; either signal counts, but any
-// accompanying CPU/unit refusal makes it a real refusal again.
+// A memory-only refusal from an injected launcher requeues the job.
+// Duplicate launches must still fail.
 const MEMORY_REFUSAL_RE = /insufficient memory:|memory pressure is |no measured memory/;
 const NON_MEMORY_REFUSAL_RE = /already holds a reservation/;
 

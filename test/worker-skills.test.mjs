@@ -467,7 +467,7 @@ test("production node service without agent-deck on PATH reads a permitted skill
     assert.equal(status, "completed");
     controller.abort();
     await nodePromise;
-    assert.ok(logs.some((line) => /pulling from .* no job cap\)/.test(line)), `node has no default job cap: ${logs.join(" | ")}`);
+    assert.ok(logs.some((line) => line.includes("pulling from")));
 
     assert.equal(plans.length, 1);
     const plan = plans[0];
