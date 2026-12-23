@@ -37,9 +37,20 @@ import { createGrantStore } from "./grants.js";
 import { DEFAULT_DISPATCHER_ENDPOINT, createHttpNodeDispatcher, createRunnerHttpServer } from "./http.js";
 import { createPullNode } from "./leases.js";
 import { createLocalWorker } from "./node.js";
-import { LAUNCH_RUNTIMES, createLaunchAdapter } from "./adapters.js";
+import { LAUNCH_RUNTIMES, createLaunchAdapter, localClaudeDeckServer } from "./adapters.js";
 import { resolveWorkerSkillBinding } from "./worker-skills.js";
 import { createFencedOutbox, sha256Hex, stagedArtifactRef } from "./outbox.js";
+
+// The VPS Deck daemon serves MCP directly, including for isolated Claude
+// configs. A per-run worker binding always supersedes local configuration.
+export function nodeSkillServers(runtime, env, skillBinding) {
+  if (skillBinding) return [skillBinding.serverFor];
+  const url = env.AGENT_RUNNER_CLAUDE_MCP_URL;
+  if (runtime === "claude" && url) {
+    return [({ deckId }) => localClaudeDeckServer(url, deckId)];
+  }
+  return env.AGENT_DECK_URL ? [{ name: "agent-deck", command: env.AGENT_DECK_MCP_COMMAND ?? "agent-deck" }] : [];
+}
 
 export { resolveWorkerSkillBinding } from "./worker-skills.js";
 
@@ -1104,15 +1115,12 @@ export async function runNodeService({
     // HTTP mode (opt-in): streamable HTTP skill server at the configured
     // Deck worker endpoint, per-run bearer resolved per job, preflight
     // verified before spawn — and no local agent-deck invocation at all.
-    // Default local mode stays the stdio command named by
-    // AGENT_DECK_MCP_COMMAND, exactly as before.
+    // Local Claude HTTP is opt-in. Other local clients keep stdio.
     deck: skillBinding ? { url: skillBinding.origin } : deckUrl ? { url: deckUrl } : undefined,
     deckRunToken: skillBinding
       ? (job, ctx) => ctx?.grantRef ?? undefined
       : undefined,
-    skillServers: skillBinding
-      ? [skillBinding.serverFor]
-      : deckUrl ? [{ name: "agent-deck", command: env.AGENT_DECK_MCP_COMMAND ?? "agent-deck" }] : [],
+    skillServers: nodeSkillServers(runtime, env, skillBinding),
     skillPreflightFor: skillBinding ? (ctx) => skillBinding.clientFor(ctx) : undefined,
     outbox: remoteOutbox,
     // Default local mode: per-grant map, then the legacy node-wide

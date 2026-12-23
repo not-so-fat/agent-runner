@@ -645,10 +645,12 @@ AGENT_DECK_WORKER_MCP_URL=http://100.64.1.2:2211/mcp agent-runner node --name vp
   for fixtures; userinfo, query strings and fragments are refused (the
   token never travels in a URL). An invalid endpoint fails node startup
   sanitized — there is no fallback.
-- Unset keeps the default local configuration exactly: when
-  `AGENT_DECK_URL` is set, skills come from the local stdio command
-  (`AGENT_DECK_MCP_COMMAND`, default `agent-deck`). When the HTTP
-  endpoint is set it wins, and no local Deck CLI is ever invoked.
+- The worker endpoint takes precedence over all local settings. Without it,
+  nodes hosting Deck can set `AGENT_RUNNER_CLAUDE_MCP_URL=http://127.0.0.1:1110/mcp`
+  for strict Claude MCP config in both modes. UUID deck IDs select a deck.
+  Aliases use the listener default. This local connection has no per-run grant.
+  Other local clients and Claude without that setting retain the stdio path
+  when `AGENT_DECK_URL` is set (`AGENT_DECK_MCP_COMMAND`, default `agent-deck`).
 - Authentication is per run, and HTTP mode accepts ONLY a credential
   scoped to the run itself: one carried on the authenticated
   claim/job for that run, or supplied by the node's per-claim
@@ -957,9 +959,12 @@ repository job using the node account's `GH_CONFIG_DIR` or default gh
 configuration. Sign in with a fine-grained GitHub token scoped to the
 intended repositories. Edit jobs need Contents write permission and an
 attempt branch named `runner/<issue>/<session>` already pointing at the
-submitted SHA. The agent commits its edits before exit. On these writable
-checkouts Runner preapproves `git add` and `git commit` for noninteractive
-Claude sessions, including those with isolated settings. Runner pushes
+submitted SHA. The agent commits its edits before exit. Claude edit sessions
+(including isolated Ember and local workspaces) preapprove Bash, file tools,
+Skill and Deck reads. Bash can run arbitrary shell commands. Dealer's
+`worktreeWrite: false` narrows the launch to plan mode, and
+`outboundMutation: false` blocks the Deck service call tool on edits.
+Runner passes Dealer effort to Claude when supplied. For repository edits Runner pushes
 the resulting HEAD to that branch at the original clone URL. The ref
 restriction is enforced by Runner. The GitHub token itself retains its
 configured permissions across jobs. Ambient `GH_TOKEN` and `GITHUB_TOKEN`

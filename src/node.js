@@ -558,7 +558,12 @@ export class LocalWorker {
    */
   async runClaimed(claim, { signal, onEvent } = {}) {
     const jobId = claim.jobId;
-    const job = claim.job ?? {};
+    const submitted = claim.job ?? {};
+    const dealer = this.#adapter.runtime === "claude" ? submitted.dealerJob : undefined;
+    const policy = dealer?.permissionPolicy;
+    // Dealer may narrow the authorized mode, never elevate it. Apply this
+    // before workspace preparation so a narrowed job cannot publish edits.
+    const job = policy && policy.worktreeWrite !== true ? { ...submitted, mode: "readonly" } : submitted;
     const fence = {
       jobId,
       attemptId: claim.attemptId ?? null,
@@ -766,8 +771,8 @@ export class LocalWorker {
           : this.#deckRunToken;
         spec = {
           runtime: this.#adapter.runtime,
-          ...(prepared?.kind === "github" && prepared.canPush && job.mode === "edit"
-            ? { commitEdits: true } : {}),
+          ...(dealer?.effort != null ? { pins: { effort: dealer.effort } } : {}),
+          ...(policy && policy.outboundMutation !== true ? { denyDeckMutation: true } : {}),
           prompt: job.prompt,
           mode: job.mode ?? "readonly",
           model: job.model,

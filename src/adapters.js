@@ -433,7 +433,7 @@ export function buildChildEnv(runtime, spec, parentEnv = process.env) {
 const SPEC_KEYS = new Set([
   "runtime", "prompt", "mode", "model", "resumeId", "resumeAffinity", "sandbox",
   "scratchDir", "pins", "extraMcpServers", "deck", "deckId", "grantRef",
-  "workspaceRoot", "cwd", "binary", "env", "commitEdits",
+  "workspaceRoot", "cwd", "binary", "env", "commitEdits", "denyDeckMutation",
 ]);
 const PIN_KEYS = new Set(["effort", "profile"]);
 const MCP_SERVER_KEYS = new Set(["name", "command", "args", "url", "headers", "env"]);
@@ -690,7 +690,7 @@ function normalizeSpec(spec, parentEnv) {
     },
     grantRef: spec.grantRef ?? null,
     workspaceRoot: spec.workspaceRoot,
-    commitEdits: spec.commitEdits === true,
+    denyDeckMutation: spec.denyDeckMutation === true,
     cwd: spec.cwd ?? spec.workspaceRoot,
     binary: spec.binary ?? info.binary,
     env: spec.env ?? {},
@@ -736,6 +736,15 @@ function mcpConfigOf(servers) {
 
 const tomlString = (value) => JSON.stringify(value);
 
+// Like Codex, pass a local launch header only for real Deck IDs.
+// Grant aliases such as "leader" are not accepted by the listener.
+export function localClaudeDeckServer(url, deckId) {
+  return {
+    name: "agent-deck", url,
+    ...(UUID_RE.test(deckId) ? { headers: { "x-agent-deck-deck-id": "${AGENT_DECK_ID}" } } : {}),
+  };
+}
+
 function codexMcpArgs({ extraMcpServers: servers, deck, jobDeckId }) {
   const args = [];
   // Codex does not forward child env to HTTP MCP servers automatically.
@@ -779,6 +788,10 @@ function claudeMcpConfig(servers) {
   return { mcpServers: native };
 }
 
+const CLAUDE_EDIT_TOOLS = "Read,Write,Edit,Glob,Grep,Bash,Skill";
+const CLAUDE_DECK_READ = ["bind_workspace", "get_playbook", "get_bound_deck", "list_service_tools", "get_session_context"]
+  .map(tool => "mcp__agent-deck__" + tool).join(",");
+
 function argsForClaude(n) {
   const args = ["--print", "--output-format", "stream-json", "--verbose"];
   if (n.model) args.push("--model", n.model);
@@ -788,9 +801,9 @@ function argsForClaude(n) {
     args.push("--permission-mode", "plan", "--disallowedTools", "Edit,Write,NotebookEdit");
   } else {
     args.push("--permission-mode", "acceptEdits");
-    // Isolated Claude config has no operator approvals. acceptEdits
-    // permits file edits but still prompts for staging and committing.
-    if (n.commitEdits) args.push("--allowedTools", "Bash(git add:*),Bash(git commit:*)");
+    // Ember has an isolated config. Grant the same tools even without user settings.
+    args.push("--tools", CLAUDE_EDIT_TOOLS, "--allowedTools", CLAUDE_EDIT_TOOLS + "," + CLAUDE_DECK_READ);
+    if (n.denyDeckMutation) args.push("--disallowedTools", "mcp__agent-deck__call_service_tool");
   }
   if (n.scratchDir) args.push(`--add-dir=${n.scratchDir}`);
   if (n.extraMcpServers.length) {
