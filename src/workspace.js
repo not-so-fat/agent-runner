@@ -716,6 +716,25 @@ export function createFakeGit({ refs = {}, credentials = {} } = {}) {
   return {
     runGit,
     calls,
+    /**
+     * Simulate the agent committing in a clone: advance that clone's
+     * HEAD to `sha` (a known remote commit, e.g. the next fixture SHA)
+     * without pushing. A later push publishes exactly this HEAD;
+     * writing files without advancing HEAD stays uncommitted-only.
+     */
+    advanceHead(dir, sha) {
+      const clone = findClone(dir);
+      if (!clone) throw new Error(`advanceHead: no fake clone for ${dir}`);
+      if (!isSha(sha)) throw new Error(`advanceHead: sha must be 40-hex, got ${sha}`);
+      const normalized = sha.toLowerCase();
+      clone.sha = normalized;
+      if (!knownShas.has(clone.repository)) knownShas.set(clone.repository, new Set());
+      knownShas.get(clone.repository).add(normalized);
+      const cloneDir = cloneDirOf(clone);
+      writeFileSync(join(cloneDir, ".git", "HEAD"), `${normalized}\n`);
+      writeFileSync(join(cloneDir, "README.md"), `checked out ${normalized}\n`);
+      return normalized;
+    },
     /** Current remote branch SHAs as a plain nested object (a copy). */
     remoteRefs() {
       const out = {};

@@ -466,3 +466,155 @@ test("non-code work requests no Git credential; auth failure cleans scratch with
   }
 });
 
+test("committed edits publish HEAD on timeout, failure and cancel without changing terminal status; uncommitted, unchanged and readonly runs publish nothing", async () => {
+  const scratchRoot = tempRoot("salvage");
+  const workerScratch = join(scratchRoot, "worker-scratch");
+  try {
+    async function runCase({ id, commit = false, uncommitted = false, mode = "edit", result, throwMessage = null, abortCaller = false }) {
+      const fake = fakeWith();
+      const preparer = createWorkspacePreparer({
+        scratchRoot,
+        now: () => NOW,
+        runGit: fake.runGit,
+        credentialProvider: async (request) => credentialFor(request),
+      });
+      const caller = new AbortController();
+      const adapter = {
+        runtime: "claude",
+        buildLaunch() {},
+        async run(spec) {
+          if (commit) fake.advanceHead(spec.workspaceRoot, SHA_B);
+          if (uncommitted) writeFileSync(join(spec.workspaceRoot, "wip.txt"), "work in progress, never committed\n");
+          if (abortCaller) caller.abort();
+          if (throwMessage) throw new Error(throwMessage);
+          return result;
+        },
+      };
+      const completions = [];
+      const worker = createLocalWorker({
+        pullNode: stubPull(completions),
+        adapter,
+        workspacePreparer: preparer,
+        scratchRoot: workerScratch,
+      });
+      const job = githubJob({ id, mode });
+      const outcome = await worker.runClaimed(
+        { jobId: id, attemptId: `attempt-${id}`, fencingToken: 7, job },
+        { signal: caller.signal },
+      );
+      return {
+        outcome,
+        completions,
+        remoteMain: fake.remoteRefs()[REPO].main,
+        pushCalls: fake.calls.filter((c) => c.argv.includes("push")).length,
+      };
+    }
+
+    // Timed-out edit with a commit ahead of the pin: the exact HEAD is
+    // published during finalization and the original timeout reason and
+    // failed status reach the single completion unchanged.
+    const timedOut = await runCase({
+      id: "job-ws-salvage-timeout",
+      commit: true,
+      throwMessage: "adapter timed out after 1000ms",
+    });
+    assert.equal(timedOut.outcome.status, "failed");
+    assert.equal(timedOut.outcome.reason, "adapter timed out after 1000ms");
+    assert.equal(timedOut.outcome.published, true);
+    assert.equal(timedOut.outcome.head, SHA_B);
+    assert.equal(timedOut.outcome.pushedSha, SHA_B);
+    assert.equal(timedOut.remoteMain, SHA_B);
+    assert.equal(timedOut.pushCalls, 1);
+    assert.equal(timedOut.completions.length, 1);
+    assert.equal(timedOut.completions[0].status, "failed");
+    assert.equal(timedOut.completions[0].reason, "adapter timed out after 1000ms");
+
+    // Failed edit with a commit: same salvage publication, same rule.
+    const failed = await runCase({
+      id: "job-ws-salvage-failed",
+      commit: true,
+      result: { exitCode: 1, stderrTail: "boom failure\n" },
+    });
+    assert.equal(failed.outcome.status, "failed");
+    assert.match(failed.outcome.reason, /^adapter exited 1: boom failure$/);
+    assert.equal(failed.outcome.published, true);
+    assert.equal(failed.outcome.head, SHA_B);
+    assert.equal(failed.outcome.pushedSha, SHA_B);
+    assert.equal(failed.remoteMain, SHA_B);
+    assert.equal(failed.completions[0].status, "failed");
+    assert.equal(failed.completions[0].reason, failed.outcome.reason);
+
+    // Canceled edit (caller abort) with a commit: publication still
+    // lands during finalization even though the run signal is aborted,
+    // and the terminal status/reason stay canceled.
+    const canceled = await runCase({
+      id: "job-ws-salvage-canceled",
+      commit: true,
+      abortCaller: true,
+      result: { exitCode: 130 },
+    });
+    assert.equal(canceled.outcome.status, "canceled");
+    assert.equal(canceled.outcome.reason, "canceled");
+    assert.equal(canceled.outcome.published, true);
+    assert.equal(canceled.outcome.head, SHA_B);
+    assert.equal(canceled.remoteMain, SHA_B);
+    assert.equal(canceled.completions[0].status, "canceled");
+    assert.equal(canceled.completions[0].reason, "canceled");
+
+    // Successful return preserved: a completed committed edit still
+    // completes, publishes the same HEAD, and reports it.
+    const completed = await runCase({
+      id: "job-ws-salvage-completed",
+      commit: true,
+      result: { exitCode: 0 },
+    });
+    assert.equal(completed.outcome.status, "completed");
+    assert.equal(completed.outcome.reason, null);
+    assert.equal(completed.outcome.published, true);
+    assert.equal(completed.outcome.head, SHA_B);
+    assert.equal(completed.outcome.pushedSha, SHA_B);
+    assert.equal(completed.remoteMain, SHA_B);
+    assert.equal(completed.completions[0].status, "completed");
+
+    // Uncommitted-only failure: working-tree edits without a commit
+    // ahead of the pin publish nothing (no push call at all).
+    const uncommittedOnly = await runCase({
+      id: "job-ws-salvage-uncommitted",
+      uncommitted: true,
+      result: { exitCode: 1, stderrTail: "boom failure\n" },
+    });
+    assert.equal(uncommittedOnly.outcome.status, "failed");
+    assert.equal(uncommittedOnly.outcome.published, false);
+    assert.equal(uncommittedOnly.outcome.pushedSha, null);
+    assert.equal(uncommittedOnly.pushCalls, 0);
+    assert.equal(uncommittedOnly.remoteMain, SHA_A);
+
+    // Unchanged failure: HEAD still equals the pin, so nothing publishes.
+    const unchanged = await runCase({
+      id: "job-ws-salvage-unchanged",
+      result: { exitCode: 1, stderrTail: "boom failure\n" },
+    });
+    assert.equal(unchanged.outcome.status, "failed");
+    assert.equal(unchanged.outcome.published, false);
+    assert.equal(unchanged.outcome.pushedSha, null);
+    assert.equal(unchanged.pushCalls, 0);
+    assert.equal(unchanged.remoteMain, SHA_A);
+
+    // Readonly unsuccessful run: even a HEAD ahead of the pin is never
+    // published — salvage is for edit jobs only.
+    const readonlyFailed = await runCase({
+      id: "job-ws-salvage-readonly",
+      mode: "readonly",
+      commit: true,
+      result: { exitCode: 1, stderrTail: "boom failure\n" },
+    });
+    assert.equal(readonlyFailed.outcome.status, "failed");
+    assert.equal(readonlyFailed.outcome.published, false);
+    assert.equal(readonlyFailed.outcome.pushedSha, null);
+    assert.equal(readonlyFailed.pushCalls, 0);
+    assert.equal(readonlyFailed.remoteMain, SHA_A);
+  } finally {
+    rmSync(scratchRoot, { recursive: true, force: true });
+  }
+});
+
