@@ -267,7 +267,7 @@ test("snapshots argv, MCP and parsed events for claude, codex, cursor and muse",
     muse: [
       `{"type":"session","session_id":"${MUSE_SESSION}"}`,
       `{"type":"message","role":"assistant","content":"Working.","session_id":"${MUSE_SESSION}"}`,
-      `{"type":"result","result":"Done.","session_id":"${MUSE_SESSION}"}`,
+      `{"type":"result","result":"Done.","session_id":"${MUSE_SESSION}","is_error":false,"total_cost_usd":0.25,"usage":{"input_tokens":5,"output_tokens":0}}`,
     ],
   };
   const expected = {
@@ -291,7 +291,7 @@ test("snapshots argv, MCP and parsed events for claude, codex, cursor and muse",
     muse: [
       { runtime: "muse", kind: "session", sessionId: MUSE_SESSION },
       { runtime: "muse", kind: "message", text: "Working.", sessionId: MUSE_SESSION },
-      { runtime: "muse", kind: "result", text: "Done.", sessionId: MUSE_SESSION },
+      { runtime: "muse", kind: "result", text: "Done.", sessionId: MUSE_SESSION, usage: { input_tokens: 5, output_tokens: 0 }, total_cost_usd: 0.25, is_error: false },
     ],
   };
   for (const runtime of LAUNCH_RUNTIMES) {
@@ -329,6 +329,7 @@ test("snapshots argv, MCP and parsed events for claude, codex, cursor and muse",
   );
   assert.deepEqual(extractSpawnUsage(byRuntime.claude), { inputTokens: 11, outputTokens: 7, totalCostUsd: 0, isError: false });
   assert.deepEqual(extractSpawnUsage(byRuntime.codex), { inputTokens: 0, outputTokens: 9, totalCostUsd: 0, isError: false });
+  assert.deepEqual(extractSpawnUsage(byRuntime.muse), { inputTokens: 5, outputTokens: 0, totalCostUsd: 0.25, isError: false });
   // Zero/false are present, not merely defaulted by the extractor.
   const claudeResult = byRuntime.claude.at(-1);
   assert.ok("total_cost_usd" in claudeResult && claudeResult.total_cost_usd === 0, "zero cost preserved");
