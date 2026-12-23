@@ -1,7 +1,7 @@
 # agent-runner
 
 Standalone Node scheduler and worker runtime, published as the private,
-versioned npm package `@not-so-fat/agent-runner` (currently `0.5.12`).
+versioned npm package `@not-so-fat/agent-runner` (currently `0.5.13`).
 The package has zero dependencies and requires Node >= 22.5.0 (the
 `jobs` subpath uses `node:sqlite`, added in Node 22.5.0; it is loaded
 lazily at dispatcher construction, so importing the package root never
@@ -38,8 +38,8 @@ requires SQLite).
 The package also installs an `agent-runner` binary:
 
 ```sh
-agent-runner --version   # prints 0.5.12
-agent-runner protocol    # prints agent-runner/0.5.12
+agent-runner --version   # prints 0.5.13
+agent-runner protocol    # prints agent-runner/0.5.13
 agent-runner --help
 ```
 
@@ -47,7 +47,7 @@ Consumers negotiate on the protocol version:
 
 ```js
 import { PROTOCOL_VERSION } from "@not-so-fat/agent-runner/protocol";
-// PROTOCOL_VERSION === "0.5.12"
+// PROTOCOL_VERSION === "0.5.13"
 ```
 
 ## v1 contracts
@@ -1068,14 +1068,14 @@ Distribution is by private, versioned tarball — the package is marked
 # Inspect exactly what would ship (five entry points + binary):
 npm pack --dry-run --json
 
-# Build the tarball (not-so-fat-agent-runner-0.5.12.tgz):
+# Build the tarball (not-so-fat-agent-runner-0.5.13.tgz):
 npm pack
 
 # Install the tarball offline into a consumer project:
 mkdir -p /tmp/consumer && cd /tmp/consumer
 npm init -y
-npm install --offline --ignore-scripts /path/to/not-so-fat-agent-runner-0.5.12.tgz
-./node_modules/.bin/agent-runner --version   # 0.5.12
+npm install --offline --ignore-scripts /path/to/not-so-fat-agent-runner-0.5.13.tgz
+./node_modules/.bin/agent-runner --version   # 0.5.13
 ```
 
 Consumers on a machine without registry access keep working because the
