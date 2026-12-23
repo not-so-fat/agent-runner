@@ -341,6 +341,9 @@ cat "$GH_CONFIG_DIR/fixture"
 `, { mode: 0o700 });
     writeFileSync(join(nodeRoot, "git"), `#!/bin/sh
 export GIT_ALLOW_PROTOCOL=file
+case " $* " in
+  *" clone "*|*" push "*) [ "$AGENT_RUNNER_JOB_GIT_TOKEN" = "${fixtureToken}" ] || exit 1 ;;
+esac
 exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=https://github.com/test/project.git" "$@"
 `, { mode: 0o700 });
     symlinkSync(execFileSync("which", ["git"], { encoding: "utf8" }).trim(), join(nodeRoot, "real-git"));
@@ -356,6 +359,8 @@ exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=htt
         writeFileSync(join(plan.cwd, "change"), "edited");
         git(plan.cwd, "add", "change");
         git(plan.cwd, "commit", "-m", "edit");
+        // Job-local remote settings must not redirect the credentialed push.
+        git(plan.cwd, "remote", "set-url", "--push", "origin", "file:///missing");
       }
       return ordinaryCli(plan);
     };
@@ -394,6 +399,9 @@ exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=htt
     assert.equal(await submit("job-scratch", { ref: "scratch" }), "completed");
     assert.match(basename(launches[0]), /^agent-runner-run-/);
     writeFileSync(join(nodeRoot, "fixture"), fixtureToken);
+    assert.equal(await submit("job-main", { ...repository, ref: "main" }), "failed");
+    assert.match((await d.status({ principal: PRINCIPAL, jobId: "job-main" })).reason, /workspace_push_denied/);
+    assert.equal(launches.length, 1);
     assert.equal(await submit("job-repo", repository), "completed");
     assert.equal(git(remote, "show", branch + ":change"), "edited");
     assert.equal(git(remote, "rev-parse", branch + "^"), base);
