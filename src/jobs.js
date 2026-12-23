@@ -2549,11 +2549,15 @@ export class JobDispatcher {
         // Runtime/model capability, re-checked from the node's current
         // reported view (placement constraints/labels below still apply;
         // the placed path evaluates the same requirement inside
-        // placement). A node that never reported a view keeps the legacy
-        // behaviour; a reported view that lacks the client/model blocks.
+        // placement). A missing view fails closed for runtime/model
+        // work: a migrated node whose runtime_capabilities_json is
+        // still null (not yet re-registered/heartbeated) has no current
+        // capability evidence, so it cannot claim such work.
+        // Jobs with no runtime requirement are unaffected.
         const requiredRuntime = requiredCapabilitiesForJob(job);
         const reportedView = this.#runtimeCapabilitiesOf(node);
-        if (requiredRuntime.length > 0 && reportedView !== null) {
+        if (requiredRuntime.length > 0) {
+          if (reportedView === null) continue;
           const offered = new Set([
             ...capabilities,
             ...capabilityStringsForView(reportedView),

@@ -561,7 +561,12 @@ export function requiredCapabilitiesForLaunch(runtime, model) {
   const required = [`runtime:${runtime}`];
   if (isMetaClaudeModel(runtime, model)) {
     required.push("model:muse-ember-*", "provider:meta");
-  } else if (runtime === "claude" && typeof model === "string" && model.length > 0) {
+  } else if (runtime === "claude") {
+    // Every non-Ember Claude launch — including one with no explicit
+    // model (the client's default model) — runs on Anthropic auth. A
+    // Meta-only node (META_API_KEY but no Anthropic credential) must
+    // not satisfy it: the Meta key is never routed into a non-Ember
+    // launch, so such a launch would fail at setup for lack of auth.
     required.push("provider:anthropic");
   } else if (runtime === "codex") {
     required.push("provider:openai");
