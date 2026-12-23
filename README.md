@@ -991,7 +991,13 @@ the per-run grant fails. After cloning, `rev-parse HEAD` must equal
 the requested (or credential) SHA or preparation fails
 `workspace_ref_drift`. `prepared.push()` publishes `HEAD` only to the
 credential's authorized branch and only when the credential permits
-pushing (`workspace_push_denied` otherwise). Failure, cancel (via
+pushing (`workspace_push_denied` otherwise); `prepared.currentHead()`
+reads the checkout's current HEAD commit and `prepared.isAncestor()`
+reports whether one commit is an ancestor of another (via
+`git merge-base --is-ancestor`) — together they let node
+finalization tell committed progress ahead of the checkout pin
+from unchanged, uncommitted-only, or divergent/behind work — see the salvage publication
+rule below). Failure, cancel (via
 `AbortSignal`), and `dispose()` all remove the scratch tree; every
 error is a `WorkspaceError` with a stable `code` and a
 token-redacted message. Non-code work (no `workspace.repository`)
@@ -1006,14 +1012,45 @@ preparation failure completes the job with the named workspace error
 credential. `createFakeGit` is the deterministic git double behind
 the focused evidence.
 
-Focused evidence: `node --test test/workspace.test.mjs` (three
-deterministic cases on doubles and virtual time) — fake git checks
+Committed progress is not lost when an edit run fails, times out, or
+is canceled. During node finalization — after the run's terminal
+status and reason are settled, before the checkout is disposed — an
+edit run whose HEAD has commits ahead of its checkout pin publishes
+that exact HEAD to the authorized (fenced temporary) branch through
+the same job-scoped transport, with no run `AbortSignal` (a timed-out
+or canceled run's signal is already aborted). The terminal status,
+reason, and exit code are unchanged: the single fenced completion
+still carries the original outcome, and the worker outcome reports
+`published: true` together with `head` (and `pushedSha`) at the exact
+published commit. A successful edit run's return is preserved — it
+still completes and reports the same published head. Nothing is
+published when HEAD still equals the pin — an unchanged run or
+uncommitted-only working-tree edits (no push call is made) — nor for
+readonly runs, nor when the credential cannot push (an edit that
+cannot push still fails closed before launch); a salvage push failure
+is recorded as `publicationError` on the outcome and never masks the
+original terminal status or reason. Salvage also fails closed when
+HEAD movement ahead of the pin cannot be proven — a prepared
+workspace without `currentHead()`/`isAncestor()`, a missing
+pin/HEAD, or a HEAD that merely differs from the pin without being
+ahead of it (the pin is not an ancestor of HEAD, e.g. the agent
+reset or replaced HEAD with an older or unrelated commit) —
+recording a `publicationError` and making no push call, rather than
+treating an unknown or divergent HEAD as committed progress.
+
+Focused evidence: `node --test test/workspace.test.mjs` (deterministic
+cases on doubles and virtual time) — fake git checks
 out the requested SHA and permits an authorized branch push with no
 token in argv, remote URL/config, events, or retained files; ref
 drift and cross-repository/mismatched/expired credentials are
 rejected by name with scratch cleaned; non-code work requests no
 credential and an auth failure through `LocalWorker` cleans scratch,
-launches nothing, and never presents the owner credential.
+launches nothing, and never presents the owner credential; and a
+committed edit publishes its exact HEAD on timeout, failure, and
+cancel with the original terminal status/reason intact (and a
+successful return preserved), while uncommitted-only, unchanged,
+divergent-HEAD, and
+readonly unsuccessful runs publish nothing.
 
 ## Fleet snapshots and health events
 
