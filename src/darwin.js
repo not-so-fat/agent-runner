@@ -1,16 +1,21 @@
-// Darwin (macOS) worker-node budget: weighted admission, memory-pressure
-// claim pause, a soft process-tree watchdog, and a refcounted keep-awake
-// (caffeinate) lease.
+// Darwin (macOS) worker node: no local throttle, plus a refcounted
+// keep-awake (caffeinate) lease.
 //
-// macOS has no cgroup/systemd equivalent, so enforcement here is soft by
-// design: admission is a hard ledger gate (a claim that does not fit the
-// remaining weight, or that arrives under memory pressure, starts
-// nothing), but a running job is never bounded by a per-process RSS
-// limit the OS would enforce. Instead a watchdog samples the process
-// tree every `watchdogIntervalMs` (2s by default) and, when a tree's
-// aggregate RSS exceeds its per-weight soft cap, terminates only that
-// job's tree. Sibling jobs are untouched, and a tree exactly at its cap
-// is left running.
+// Model (2026-12-22, same as Linux): model runs are cloud-side, so the
+// node never refuses or pauses a claim for a local unit budget, a memory
+// budget or memory pressure, and never kills a running job for its RSS.
+// Memory pressure is still sampled and reported (capacity snapshot,
+// `pressure()`), but it only informs; it never gates. Named weights
+// (light=1, standard=2, heavy=4 units; omitted means standard) are
+// recorded per job for reporting only. The default unit total is the
+// dispatcher's "no limit" weight, so placement never queues work for
+// local room.
+//
+// `DarwinWatchdog` (a process-tree RSS sampler that terminates a tree
+// over a soft cap) remains as an explicit opt-in building block, but the
+// launcher tracks a job only when its reservation carries a finite soft
+// cap, and the budget issues none: by default no job is ever killed for
+// memory.
 //
 // While any job is live the host is kept awake through one shared
 // `caffeinate` process, reference-counted by per-job leases: the fake or
@@ -30,6 +35,7 @@
 import { spawn as defaultSpawn } from "node:child_process";
 
 import {
+  UNBOUNDED_WEIGHT,
   UNIT_MEMORY_BYTES,
   WEIGHT_UNITS,
   createSpawnRunner,
@@ -38,8 +44,8 @@ import {
 
 export { WEIGHT_UNITS, unitsForWeight };
 
-/** Default aggregate Darwin budget: 8 one-GiB weight units. */
-export const DARWIN_DEFAULT_TOTAL_UNITS = 8;
+/** Default Darwin unit total: the dispatcher's "no limit" weight (no local budget). */
+export const DARWIN_DEFAULT_TOTAL_UNITS = UNBOUNDED_WEIGHT;
 export const DARWIN_UNIT_MEMORY_BYTES = UNIT_MEMORY_BYTES;
 export const DEFAULT_WATCHDOG_INTERVAL_MS = 2_000;
 /** Grace after SIGTERM (and again after SIGKILL) before `stop()` escalates/gives up. */
@@ -159,8 +165,8 @@ export function createMemoryPressureSampler({ runner = createSpawnRunner(), thre
 /**
  * Resolve a Darwin host budget config into a frozen, fully-defaulted
  * config. `pressureSampler` (sync for `check()`, or async for the
- * launcher/watchdog refresh loop) gates claims: any level other than
- * `normal` pauses admission until pressure returns to normal.
+ * launcher refresh loop) feeds the reported pressure level; pressure
+ * never pauses admission.
  */
 export function resolveDarwinBudgetConfig(config = {}) {
   if (!isObject(config)) throw new TypeError("darwin budget config must be an object");
@@ -299,9 +305,9 @@ export class DarwinBudget {
     return this.pressureSample().level;
   }
 
-  /** Whether admission is paused by non-normal memory pressure. */
+  /** Memory pressure never pauses admission (reported only). */
   claimsPaused() {
-    return this.pressure() !== "normal";
+    return false;
   }
 
   /** Record a pressure sample (launcher/watchdog feeds). Throws on junk. */
@@ -324,7 +330,8 @@ export class DarwinBudget {
   /** Check a weight (and today's pressure) without reserving. */
   check(weight) {
     const sample = this.pressureSample();
-    const paused = sample.level !== "normal";
+    // Pressure is reported, never a gate (2026-12-22: no memory floor).
+    const paused = false;
     const residual = this.residual();
     const empty = {
       units: null,
@@ -366,7 +373,8 @@ export class DarwinBudget {
       weight: name,
       units,
       memoryBytes,
-      softCapBytes: memoryBytes,
+      // No per-job memory cap: the launcher tracks no soft cap.
+      softCapBytes: null,
       availableUnits: paused ? 0 : residual.availableUnits,
       availableMemoryBytes: paused ? 0 : residual.availableMemoryBytes,
       pressure: sample.level,
@@ -465,7 +473,7 @@ export class DarwinBudget {
       availableMemoryBytes: this.config.totalUnits * this.config.unitMemoryBytes - reservedMemoryBytes,
       pressure: sample.level,
       freePercent: sample.freePercent,
-      claimsPaused: sample.level !== "normal",
+      claimsPaused: false,
       reservations: Object.freeze([...this.#reservations.values()]),
     });
   }
@@ -1372,7 +1380,7 @@ export class DarwinLauncher {
       this.#handles.set(jobId, handle);
       this.#children.set(jobId, child);
       this.#leases.set(jobId, lease);
-      if (pid !== null && typeof this.#watchdog.track === "function") {
+      if (pid !== null && isFiniteNumber(reservation.softCapBytes) && typeof this.#watchdog.track === "function") {
         this.#watchdog.track({ jobId, rootPid: pid, softCapBytes: reservation.softCapBytes });
       }
       if (this.#ownsWatchdogStart && typeof this.#watchdog.start === "function") {
