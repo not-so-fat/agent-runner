@@ -1,3 +1,9 @@
+## v0.5.12
+
+Send worker prompts through stdin on every launch path, regardless of prompt size. Muse reads the input from a private temporary file.
+
+- Send worker prompts through stdin across runtimes and launch paths (#56)
+
 ## v0.5.11
 
 Send large Codex prompts through stdin on Linux so the reviewer can start when a prompt exceeds the argument size limit.
