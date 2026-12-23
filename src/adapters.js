@@ -1208,6 +1208,7 @@ function claudeMcpConfig(servers) {
 }
 
 const CLAUDE_EDIT_TOOLS = "Read,Write,Edit,Glob,Grep,Bash,Skill";
+const CLAUDE_READONLY_TOOLS = "Read,Glob,Grep,Skill";
 const CLAUDE_DECK_READ = ["bind_workspace", "get_playbook", "get_bound_deck", "list_service_tools", "get_session_context"]
   .map(tool => "mcp__agent-deck__" + tool).join(",");
 
@@ -1217,7 +1218,16 @@ function argsForClaude(n) {
   if (n.resumeId) args.push("--resume", n.resumeId);
   if (n.pins.effort) args.push("--effort", n.pins.effort);
   if (n.mode === "readonly") {
-    args.push("--permission-mode", "plan", "--disallowedTools", "Edit,Write,NotebookEdit");
+    // Not plan mode: plan mode refuses every MCP call ("Cannot call
+    // mcp__agent-deck__get_bound_deck while in plan mode"), so a readonly
+    // reviewer could never do its mandatory Agent Deck bootstrap. Instead the
+    // write built-ins are absent from --tools (hard availability), dontAsk
+    // denies anything not pre-approved, and only the Deck read tools are
+    // pre-approved over MCP. Same policy as Dealer's local read-only Claude
+    // session (agent-dealer coordinator/args.ts).
+    args.push("--permission-mode", "dontAsk");
+    args.push("--tools", CLAUDE_READONLY_TOOLS, "--allowedTools", CLAUDE_READONLY_TOOLS + "," + CLAUDE_DECK_READ);
+    args.push("--disallowedTools", "Edit,Write,NotebookEdit,mcp__agent-deck__call_service_tool");
   } else {
     args.push("--permission-mode", "acceptEdits");
     // Ember has an isolated config. Grant the same tools even without user settings.
