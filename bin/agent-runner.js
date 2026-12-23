@@ -328,10 +328,22 @@ async function runDispatcherDaemon(flags) {
   return 0;
 }
 
+/**
+ * Node concurrency: unlimited unless the operator opts in to a positive
+ * integer through --max-jobs / RUNNER_NODE_MAX_JOBS (an empty value means
+ * unset). There is no default cap: model runs are cloud-side, and the
+ * only memory protection is OOM ordering (worker units die first).
+ */
+function resolveMaxJobs(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") return Infinity;
+  const maxJobs = Number(raw);
+  if (!Number.isInteger(maxJobs) || maxJobs < 1) throw new CliError("--max-jobs must be a positive integer");
+  return maxJobs;
+}
+
 async function runNodeDaemon(flags) {
   const signal = untilSignal();
-  const maxJobs = Number(flags["max-jobs"] ?? process.env.RUNNER_NODE_MAX_JOBS ?? 2);
-  if (!Number.isInteger(maxJobs) || maxJobs < 1) throw new CliError("--max-jobs must be a positive integer");
+  const maxJobs = resolveMaxJobs(flags["max-jobs"] ?? process.env.RUNNER_NODE_MAX_JOBS);
   try {
     await runNodeService({
       name: flags.name,

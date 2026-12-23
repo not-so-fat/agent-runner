@@ -661,7 +661,7 @@ agent-runner grant issue --owner leader:personal --deck leader --deck planner \
   --out ~/.config/agent-box/runner/personal.json   # {"deckId","reference"}, 0600
 
 # pull node: enrols once through the local admin token, then claims, runs
-# and completes jobs (up to --max-jobs / RUNNER_NODE_MAX_JOBS, default 2)
+# and completes jobs (no cap by default; --max-jobs / RUNNER_NODE_MAX_JOBS opts in to one)
 agent-runner node --name vps
 
 # leader client

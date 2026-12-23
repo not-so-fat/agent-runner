@@ -1,14 +1,15 @@
 // Focused Darwin worker-budget checks for @not-so-fat/agent-runner/darwin.
 //
 // Deterministic cases, doubles and virtual time only, no live
-// service calls: (1) injected process samples count a job tree's
-// children and the 2s watchdog kills only the over-budget tree —
-// a kill that cannot be delivered is retried, a delivered SIGTERM a
-// tree ignores escalates to SIGKILL, and tracking ends only once
-// exit/disappearance is observed; (2) weighted admission pauses
-// under memory pressure until normal, including through the
-// production `memory_pressure` sampler and the bin wiring that
-// awaits/publishes the first sample before claiming; (3) the shared
+// service calls: (1) the launcher tracks no per-job soft cap by
+// default (no job is ever killed for memory); an explicitly tracked
+// tree in the opt-in watchdog still counts children and the 2s
+// watchdog kills only that tree — a kill that cannot be delivered is
+// retried, a delivered SIGTERM a tree ignores escalates to SIGKILL,
+// and tracking ends only once exit/disappearance is observed; (2)
+// there is no local budget: memory pressure and unit counts never
+// refuse or pause a claim (pressure is reported only), including
+// through the production `memory_pressure` sampler; (3) the shared
 // fake caffeinate handle exists only while leases are live and is
 // released after completion, crash, and cancel, respawns when the
 // caffeinate process exits unexpectedly while a lease is live (but
@@ -149,10 +150,10 @@ function fakeCaffeinate() {
   return { spawnCaffeinate, spawned };
 }
 
-test("injected samples count children, kill only the over-budget job, and retain ignoring trees until gone", async () => {
+test("no per-job memory cap by default; the opt-in watchdog kills only an explicitly tracked over-cap tree", async () => {
   assert.equal(api.createDarwinBudget, darwinModule.createDarwinBudget);
   assert.equal(api.createDarwinLauncher, darwinModule.createDarwinLauncher);
-  assert.equal(api.DARWIN_DEFAULT_TOTAL_UNITS, 8);
+  assert.equal(api.DARWIN_DEFAULT_TOTAL_UNITS, 1_000_000, "no local unit budget: the dispatcher's no-limit weight");
   assert.equal(api.DEFAULT_WATCHDOG_INTERVAL_MS, 2_000);
 
   // Pure sampling surface: ps output (KiB) and tree aggregation edges.
@@ -196,9 +197,14 @@ test("injected samples count children, kill only the over-budget job, and retain
   const jobB = await launcher.launch({ jobId: "job-b", weight: "standard", command: ["worker", "b"] });
   assert.equal(jobA.pid, heavyJobRoot);
   assert.equal(jobB.pid, lightJobRoot);
-  assert.equal(jobA.softCapBytes, GiB, "light soft cap is one unit");
+  assert.equal(jobA.softCapBytes, null, "no per-job soft cap by default");
+  assert.equal(jobB.softCapBytes, null);
   assert.equal(jobA.reservation.enforcement, "soft", "no per-process RSS hard limit is claimed");
-  assert.equal(watchdog.has("job-a"), true);
+  assert.equal(watchdog.has("job-a"), false, "the launcher tracks no job: nothing is killed for memory by default");
+  assert.equal(watchdog.has("job-b"), false);
+  // Opt-in: a caller may still track a tree against an explicit cap.
+  watchdog.track({ jobId: "job-a", rootPid: jobA.pid, softCapBytes: GiB });
+  watchdog.track({ jobId: "job-b", rootPid: jobB.pid, softCapBytes: 2 * GiB });
   assert.equal(scheduler.timers.length, 1, "watchdog started once");
   assert.equal(scheduler.timers[0].ms, 2_000, "watchdog samples every 2s");
 
@@ -297,6 +303,7 @@ test("injected samples count children, kill only the over-budget job, and retain
       keepAwake: createKeepAwakeLeaseManager({ spawnCaffeinate: spawnCaffeinateB }),
     });
     const stubborn = await launcherB.launch({ jobId: "job-stubborn", weight: "light", command: ["worker", "stubborn"] });
+    watchdogB.track({ jobId: "job-stubborn", rootPid: stubborn.pid, softCapBytes: GiB });
     samplesB = [
       { pid: 100, ppid: 1, rssBytes: 600 * MiB },
       { pid: 101, ppid: 100, rssBytes: 500 * MiB },
@@ -365,6 +372,7 @@ test("injected samples count children, kill only the over-budget job, and retain
       keepAwake: createKeepAwakeLeaseManager({ spawnCaffeinate: spawnCaffeinateC }),
     });
     const jobC = await launcherC.launch({ jobId: "job-c", weight: "light", command: ["worker", "c"] });
+    watchdogC.track({ jobId: "job-c", rootPid: jobC.pid, softCapBytes: GiB });
     samplesC = [
       { pid: 100, ppid: 1, rssBytes: 600 * MiB },
       { pid: 101, ppid: 100, rssBytes: 500 * MiB },
@@ -400,8 +408,8 @@ test("injected samples count children, kill only the over-budget job, and retain
   }
 });
 
-test("memory pressure stops claims until normal; admission is by weight; production sampler gates the pull", async () => {
-  // Pressure parsing: percentages map through the warn/critical thresholds.
+test("no local budget: memory pressure and unit counts never refuse or pause a claim", async () => {
+  // Pressure parsing: percentages map through the warn/critical thresholds (reported only).
   assert.deepEqual(parseMemoryPressureOutput("System-wide memory free percentage: 42%"), { level: "normal", freePercent: 42 });
   assert.deepEqual(parseMemoryPressureOutput("System-wide memory free percentage: 20%"), { level: "warn", freePercent: 20 });
   assert.deepEqual(parseMemoryPressureOutput("System-wide memory free percentage: 5%"), { level: "critical", freePercent: 5 });
@@ -412,10 +420,7 @@ test("memory pressure stops claims until normal; admission is by weight; product
   const children = fakeChildren(300);
   const { killTree } = fakeKillTree(children);
   const { spawnCaffeinate, spawned } = fakeCaffeinate();
-  const budget = createDarwinBudget({
-    totalUnits: 2,
-    pressureSampler: () => ({ freePercent }),
-  });
+  const budget = createDarwinBudget({ pressureSampler: () => ({ freePercent }) });
   const launcher = createDarwinLauncher({
     budget,
     spawnChild: children.spawnChild,
@@ -424,60 +429,46 @@ test("memory pressure stops claims until normal; admission is by weight; product
     autoStartWatchdog: false,
   });
 
-  // Weighted admission at the boundary: standard (2) fits, heavy (4) never does.
-  assert.equal(budget.check("heavy").ok, false);
-  assert.match(budget.check("heavy").errors.join("; "), /insufficient units/);
-  budget.reserve({ jobId: "job-a", weight: "standard" });
-  assert.equal(budget.capacitySnapshot().availableWeight, 0);
-  assert.throws(() => budget.reserve({ jobId: "job-b", weight: "light" }), /refused claim.*insufficient units/);
-  assert.equal(budget.release("job-a").units, 2);
+  // No unit budget: far more heavy jobs than the old 8-unit total all fit.
+  for (let i = 0; i < 20; i += 1) budget.reserve({ jobId: `heavy-${i}`, weight: "heavy" });
+  assert.equal(budget.residual().reservedUnits, 80);
+  assert.equal(budget.check("heavy").ok, true);
+  for (let i = 0; i < 20; i += 1) budget.release(`heavy-${i}`);
 
   for (const [percent, level] of [[20, "warn"], [5, "critical"]]) {
     freePercent = percent;
-    const refused = budget.check("light");
-    assert.equal(refused.ok, false, level);
-    assert.equal(refused.pressure, level);
-    assert.equal(refused.claimsPaused, true);
-    assert.match(refused.errors.join("; "), /memory pressure is \w+: claims paused until pressure returns to normal/);
-    assert.throws(() => budget.reserve({ jobId: "job-x", weight: "light" }), /refused claim.*memory pressure/);
+    const fit = budget.check("heavy");
+    assert.equal(fit.ok, true, `${level}: pressure never refuses`);
+    assert.equal(fit.pressure, level, "pressure is still reported");
+    assert.equal(fit.claimsPaused, false);
+    assert.equal(budget.claimsPaused(), false);
     const snapshot = budget.capacitySnapshot();
-    assert.equal(snapshot.availableWeight, 0, `${level}: advertised fit is zero while paused`);
-    assert.deepEqual(snapshot.fits, { light: false, standard: false, heavy: false });
+    assert.ok(snapshot.availableWeight > 0, `${level}: capacity stays advertised`);
+    assert.deepEqual(snapshot.fits, { light: true, standard: true, heavy: true });
+    assert.equal(snapshot.pressure, level);
     assert.deepEqual(validateCapacity(snapshot), { ok: true, errors: [] });
-    assert.equal(budget.residual().reservedUnits, 0, "refused claims mutated nothing");
 
-    // A paused host also refuses at launch: nothing spawns, no lease is taken.
-    await assert.rejects(
-      launcher.launch({ jobId: "job-x", weight: "light", command: ["worker", "x"] }),
-      /refused claim.*memory pressure/,
-    );
-    assert.equal(children.byPid.size, 0, `${level}: no child spawned`);
-    assert.equal(spawned.length, 0, `${level}: no caffeinate handle spawned`);
-    assert.equal(launcher.keepAwake.hasHandle(), false);
+    // A launch under pressure starts the job.
+    const job = await launcher.launch({ jobId: `job-${level}`, weight: "heavy", command: ["worker", level] });
+    assert.equal(job.softCapBytes, null);
+    children.byPid.get(job.pid).close(0);
+    await job.done;
+    assert.equal(await job.stop(), true);
   }
+  assert.equal(spawned.length, 2, "each launch under pressure took a keep-awake lease");
 
-  // The heartbeat surface under pressure advertises the pause in-contract.
-  freePercent = 20;
+  // The heartbeat under pressure advertises capacity, not a pause.
+  freePercent = 5;
   const node = createNode({ id: "node-mac-1", now, budget });
   const heartbeat = node.heartbeat();
-  assert.equal(heartbeat.payload.capacity.availableWeight, 0);
-  assert.equal(heartbeat.payload.capacity.claimsPaused, true);
+  assert.ok(heartbeat.payload.capacity.availableWeight > 0);
+  assert.equal(heartbeat.payload.capacity.claimsPaused, false);
   assert.deepEqual(validateNodeHeartbeat(heartbeat.payload), { ok: true, errors: [] });
 
-  // Back to normal: claims resume immediately.
-  freePercent = 60;
-  assert.equal(budget.pressure(), "normal");
-  assert.equal(budget.claimsPaused(), false);
-  assert.equal(budget.check("light").ok, true);
-  budget.reserve({ jobId: "job-b", weight: "light" });
-  assert.equal(budget.residual().reservedUnits, 1);
-  assert.equal(budget.release("job-b").reason, "released");
-
-  // The production async sampler (the exact factory bin/agent-runner.js
-  // wires in), driven by a fake `memory_pressure` runner: sync checks
-  // read the cache refreshPressure fills, and failure fails closed.
+  // The production async sampler still reads `memory_pressure` and
+  // reports its level; a failing sampler reads as warn; neither gates.
   {
-    let prodFreePercent = 60;
+    let prodFreePercent = 5;
     let prodSamplerFails = false;
     const prodRunnerCalls = [];
     const prodRunner = async (argv) => {
@@ -485,43 +476,22 @@ test("memory pressure stops claims until normal; admission is by weight; product
       if (prodSamplerFails) return { code: 1, stdout: "", stderr: "memory_pressure unavailable" };
       return { code: 0, stdout: `System-wide memory free percentage: ${prodFreePercent}%\n`, stderr: "" };
     };
-    const prodBudget = createDarwinBudget({
-      totalUnits: 2,
-      pressureSampler: createMemoryPressureSampler({ runner: prodRunner }),
-    });
-
+    const prodBudget = createDarwinBudget({ pressureSampler: createMemoryPressureSampler({ runner: prodRunner }) });
     await prodBudget.refreshPressure();
     assert.deepEqual(prodRunnerCalls.at(-1), ["memory_pressure"]);
-    assert.equal(prodBudget.pressure(), "normal");
-    assert.equal(prodBudget.check("light").ok, true);
-
-    prodFreePercent = 5;
-    await prodBudget.refreshPressure();
     assert.equal(prodBudget.pressure(), "critical");
-    assert.equal(prodBudget.claimsPaused(), true);
-    assert.equal(prodBudget.check("light").ok, false);
-    assert.match(prodBudget.check("light").errors.join("; "), /memory pressure is critical: claims paused/);
-    assert.equal(prodBudget.capacitySnapshot().availableWeight, 0, "heartbeats advertise no capacity while paused");
-    assert.throws(() => prodBudget.reserve({ jobId: "job-x", weight: "light" }), /refused claim.*memory pressure/);
-
+    assert.equal(prodBudget.claimsPaused(), false);
+    assert.equal(prodBudget.check("light").ok, true);
     prodSamplerFails = true;
     await prodBudget.refreshPressure();
     assert.equal(prodBudget.pressure(), "warn");
-    assert.equal(prodBudget.claimsPaused(), true);
-    assert.equal(prodBudget.capacitySnapshot().availableWeight, 0);
-
-    prodSamplerFails = false;
-    prodFreePercent = 60;
-    await prodBudget.refreshPressure();
-    assert.equal(prodBudget.pressure(), "normal");
-    assert.equal(prodBudget.claimsPaused(), false);
     assert.equal(prodBudget.check("light").ok, true);
+    assert.ok(prodBudget.capacitySnapshot().availableWeight > 0);
   }
 
-  // Production wiring: the Darwin branch really attaches this sampler,
-  // keeps the cached sample fresh while idle, and — before any claim —
-  // awaits the first sample, publishes the heartbeat snapshot, and
-  // gates the pull locally while pressure pauses claims.
+  // Production wiring: the Darwin branch attaches this sampler, keeps
+  // the cached sample fresh while idle, and awaits the first sample and
+  // publishes the heartbeat before any claim.
   const binSource = readFileSync(new URL("../bin/agent-runner.js", import.meta.url), "utf8");
   assert.match(
     binSource,
@@ -620,14 +590,11 @@ test("fake caffeinate handle exists only while leases are live; bounded stop esc
   assert.deepEqual(spawned.at(-1).signals, ["SIGTERM"]);
   await second.stop();
 
-  // A refused claim (pressure) takes no lease and spawns no handle.
+  // Memory pressure never refuses a claim (reported only).
   freePercent = 10;
-  await assert.rejects(
-    launcher.launch({ jobId: "job-refused", weight: "light", command: ["worker", "refused"] }),
-    /memory pressure/,
-  );
+  assert.equal(budget.check("light").ok, true);
   assert.equal(keepAwake.handle, null);
-  assert.equal(spawned.length, 4, "refused claim spawned no caffeinate handle");
+  assert.equal(spawned.length, 4);
   freePercent = 60;
 
   // Unexpected caffeinate exit: while a lease is live the handle is
@@ -707,7 +674,7 @@ test("fake caffeinate handle exists only while leases are live; bounded stop esc
     assert.deepEqual(spawnedS.at(-1).signals, ["SIGTERM"]);
 
     // Even SIGKILL ignored: stop fails (bounded, never hangs) and
-    // retains handle, reservation, watchdog tracking and lease.
+    // retains handle, reservation and lease (no watchdog tracking by default).
     stopMode = "ignore-all";
     const immortal = await stopLauncher.launch({ jobId: "job-immortal", weight: "light", command: ["worker", "immortal"] });
     let settled = false;
@@ -730,7 +697,7 @@ test("fake caffeinate handle exists only while leases are live; bounded stop esc
     assert.equal(immortal.lease.released, false, "keep-awake lease retained while tree alive");
     assert.equal(stopKeepAwake.hasHandle(), true, "caffeinate handle retained while tree alive");
     assert.equal(stopLauncher.hasHandle("job-immortal"), true, "handle retained for reconciliation");
-    assert.equal(stopLauncher.watchdog.has("job-immortal"), true, "watchdog tracking retained");
+    assert.equal(stopLauncher.watchdog.has("job-immortal"), false, "no per-job memory tracking by default");
 
     // Reconcile: the tree is finally observed down; a retried stop
     // releases containment and stays idempotent afterwards.

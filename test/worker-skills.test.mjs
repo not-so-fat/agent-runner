@@ -467,6 +467,8 @@ test("production node service without agent-deck on PATH reads a permitted skill
     assert.equal(status, "completed");
     controller.abort();
     await nodePromise;
+    // No maxJobs passed: the node daemon runs with no job cap by default.
+    assert.ok(logs.some((line) => /pulling from .* no job cap\)/.test(line)), `node has no default job cap: ${logs.join(" | ")}`);
 
     assert.equal(plans.length, 1);
     const plan = plans[0];
