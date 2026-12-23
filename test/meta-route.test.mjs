@@ -119,6 +119,8 @@ test("the operator's Muse login supplies the key on the node and it is redacted 
 });
 
 test("capability discovery agrees with launch setup: missing binary/auth removes availability, either Meta source enables Ember, no credential values published", () => {
+  assert.equal(typeof discoverLocalCapabilities, "function", "discovery shares the launch-setup resolver");
+  assert.equal(typeof checkLaunchCapability, "function", "setup checks discovery through the shared resolver");
   const tmp = mkdtempSync(join(tmpdir(), "runner-meta-"));
   try {
     const SENTINEL_META = "sentinel-meta-key-do-not-publish";
@@ -156,6 +158,25 @@ test("capability discovery agrees with launch setup: missing binary/auth removes
     assert.equal(viaEnv.clients.claude.providers.includes("meta"), true);
     assert.equal(checkLaunchCapability("claude", MODEL, { env: envMeta, binaryAvailable, fileExists: () => false }).ok, true);
     assert.equal(buildLaunchPlan(spec(), { parentEnv: envMeta }).env.ANTHROPIC_AUTH_TOKEN, SENTINEL_META);
+
+    // A model-less Claude launch is an Anthropic launch (the client's
+    // default model), even when Meta is the node's only credential:
+    // discovery offers runtime:claude + Ember, but setup must refuse
+    // for lack of Anthropic auth — the Meta key is never routed into
+    // a non-Ember launch. An Anthropic-only node runs it fine.
+    const metaOnlyDefault = checkLaunchCapability("claude", null, { env: envMeta, binaryAvailable, fileExists: () => false });
+    assert.equal(metaOnlyDefault.ok, false);
+    assert.ok(metaOnlyDefault.missing.includes("provider:anthropic"));
+    assert.ok(!metaOnlyDefault.missing.includes("runtime:claude"));
+    assert.ok(!metaOnlyDefault.missing.includes("model:muse-ember-*"));
+    assert.equal(
+      checkLaunchCapability("claude", null, { env: { ...baseEnv, ANTHROPIC_API_KEY: SENTINEL_ANTHROPIC }, binaryAvailable, fileExists: () => false }).ok,
+      true,
+    );
+    assert.equal(
+      checkLaunchCapability("claude", "", { env: envMeta, binaryAvailable, fileExists: () => false }).missing.includes("provider:anthropic"),
+      true,
+    );
 
     // Meta source 2: the Muse login fallback enables Ember in both.
     mkdirSync(join(tmp, "cfg", "muse"), { recursive: true });

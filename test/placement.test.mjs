@@ -6,7 +6,9 @@ import { join } from "node:path";
 
 import { GOLDEN_VECTORS } from "../src/protocol.js";
 import { createJobDispatcher } from "../src/jobs.js";
-import { discoverLocalCapabilities } from "../src/adapters.js";
+import * as adaptersApi from "../src/adapters.js";
+
+const { discoverLocalCapabilities } = adaptersApi;
 import {
   DeckGrantManager,
   createPlacement,
@@ -849,6 +851,7 @@ test("pool boundaries, capped/unknown quota and Deck grants: absent resume node 
 });
 
 test("runtime capabilities: incapable node cannot claim, capable node outside the host label stays excluded, admission names the missing capability, heartbeat refresh re-enables", async () => {
+  assert.equal(typeof discoverLocalCapabilities, "function", "node discovery shares the launch-setup resolver and feeds registration/heartbeat reports");
   const SENTINEL = "sentinel-meta-key-do-not-publish";
   const installed = new Set(["claude", "codex", "cursor-agent", "muse"]);
   const binaryAvailable = (name) => installed.has(name);
@@ -860,6 +863,15 @@ test("runtime capabilities: incapable node cannot claim, capable node outside th
     env: { HOME: "/home/fixture" },
     binaryAvailable, fileExists: () => false,
   });
+  // Anthropic-only view: Claude runs default/Anthropic models, but
+  // Ember (Meta) is unavailable. `capableView` above is Meta-only:
+  // Ember-capable, but with no Anthropic credential.
+  const anthropicView = () => discoverLocalCapabilities({
+    env: { HOME: "/home/fixture", ANTHROPIC_API_KEY: "sentinel-anthropic-key-do-not-publish" },
+    binaryAvailable, fileExists: () => false,
+  });
+  assert.equal(anthropicView().clients.claude.provider, "anthropic");
+  assert.equal(anthropicView().ember, false);
   assert.equal(capableView().ember, true);
   assert.equal(incapableView().clients.claude.available, false);
 
@@ -926,6 +938,58 @@ test("runtime capabilities: incapable node cannot claim, capable node outside th
     await d.heartbeatNode({ nodeId: "node-vps-1", runtimeCapabilities: capableView() });
     const claim = await d.claimNext({ nodeId: "node-vps-1" });
     assert.equal(claim?.jobId, "job-ember-2");
+
+    // Model-less Claude work is Anthropic work: a Meta-only node
+    // (Ember-capable, no Anthropic credential) must not admit or
+    // claim it, even though it offers runtime:claude. The off-label
+    // Mac is likewise Meta-only, so no eligible live node remains
+    // for host:vps and submission names provider:anthropic.
+    await d.heartbeatNode({ nodeId: "node-vps-1", runtimeCapabilities: capableView() });
+    const defaultModelJob = (id) => {
+      const job = makeJob(id, { clientId: "claude", constraints: { labels: { host: "vps" } } });
+      delete job.model;
+      return job;
+    };
+    const defaultEval = await d.capacity({ job: defaultModelJob("job-default-eval") });
+    const defaultVps = nodeEval(defaultEval, "node-vps-1");
+    assert.ok(defaultVps.reasons.includes("runtime_capability_missing"));
+    assert.ok(defaultVps.missingRuntimeCapabilities.includes("provider:anthropic"));
+    assert.ok(!defaultVps.missingRuntimeCapabilities.includes("runtime:claude"));
+    await assert.rejects(
+      d.submit({ principal: OWNER, job: defaultModelJob("job-default-1") }),
+      (error) => error.code === "missing_capability"
+        && /provider:anthropic/.test(error.message)
+        && !error.message.includes(SENTINEL),
+    );
+
+    // An Anthropic-capable node runs the default-model job: heartbeat
+    // refresh re-enables admission and claim.
+    await d.heartbeatNode({ nodeId: "node-vps-1", runtimeCapabilities: anthropicView() });
+    const defaultSubmitted = await d.submit({ principal: OWNER, job: defaultModelJob("job-default-2") });
+    assert.equal(defaultSubmitted.status, "queued");
+    assert.equal((await d.claimNext({ nodeId: "node-vps-1" }))?.jobId, "job-default-2");
+
+    // Legacy claim path (no placement configured) fails closed when
+    // the node has never reported a capability view: a migrated node
+    // with a null view cannot claim runtime/model work until a
+    // heartbeat reports current capability.
+    const legacy = createJobDispatcher({
+      path: ":memory:",
+      now: makeClock().now,
+      idGenerator: (() => { let n = 0; return () => `legacy-id-${++n}`; })(),
+    });
+    try {
+      await legacy.enrollNode({ nodeId: "legacy-node", capabilities: ["read", "write"] });
+      const legacyJob = makeJob("job-legacy-claude", { clientId: "claude" });
+      delete legacyJob.model;
+      await legacy.submit({ principal: OWNER, job: legacyJob });
+      assert.equal((await legacy.listNodes()).find((n) => n.nodeId === "legacy-node").runtimeCapabilities, null);
+      assert.equal(await legacy.claimNext({ nodeId: "legacy-node" }), null);
+      await legacy.heartbeatNode({ nodeId: "legacy-node", runtimeCapabilities: anthropicView() });
+      assert.equal((await legacy.claimNext({ nodeId: "legacy-node" }))?.jobId, "job-legacy-claude");
+    } finally {
+      legacy.close();
+    }
   } finally {
     d.close();
   }
