@@ -71,6 +71,31 @@ function baseSpec(overrides = {}) {
   };
 }
 
+const builtins = "Read,Write,Edit,Glob,Grep,Bash,Skill";
+const developerTools = [builtins, "mcp__agent-deck__bind_workspace", "mcp__agent-deck__get_playbook",
+  "mcp__agent-deck__get_bound_deck", "mcp__agent-deck__list_service_tools", "mcp__agent-deck__get_session_context"].join(",");
+
+for (const model of ["muse-ember-1.1", "claude-sonnet-fixture"]) {
+  test(model + " has explicit developer grants only in edit mode and Deck in both modes", () => {
+    const url = "http://127.0.0.1:1110/mcp";
+    for (const mode of ["edit", "readonly"]) {
+      const plan = buildLaunchPlan(baseSpec({ runtime: "claude", model, mode,
+        extraMcpServers: [{ name: "agent-deck", url }] }),
+      { parentEnv: { ...PARENT_ENV, META_API_KEY: "fixture-key" } });
+      const args = plan.argv;
+      assert.ok(args.includes('--mcp-config=' + JSON.stringify({ mcpServers: { "agent-deck": { type: "http", url } } })));
+      if (mode === "edit") {
+        assert.equal(args[args.indexOf("--allowedTools") + 1], developerTools);
+        assert.equal(args[args.indexOf("--tools") + 1], builtins);
+      } else {
+        assert.deepEqual(args.slice(args.indexOf("--permission-mode"), args.indexOf("--add-dir=/tmp/scratch-fixture")),
+          ["--permission-mode", "plan", "--disallowedTools", "Edit,Write,NotebookEdit"]);
+        assert.ok(!args.includes("--allowedTools"));
+      }
+    }
+  });
+}
+
 test("snapshots argv, MCP and parsed events for claude, codex, cursor and muse", () => {
   assert.equal(api.buildLaunchPlan, adaptersModule.buildLaunchPlan);
   assert.deepEqual([...LAUNCH_RUNTIMES], ["claude", "codex", "cursor", "muse"]);
@@ -85,6 +110,7 @@ test("snapshots argv, MCP and parsed events for claude, codex, cursor and muse",
     "--resume", "session-claude-1",
     "--effort", "high",
     "--permission-mode", "acceptEdits",
+    "--tools", builtins, "--allowedTools", developerTools,
     "--add-dir=/tmp/scratch-fixture",
     `--mcp-config=${JSON.stringify({
       mcpServers: {

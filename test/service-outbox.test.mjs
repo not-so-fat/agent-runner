@@ -352,6 +352,8 @@ exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=htt
     const ordinaryCli = fakeCli({ nodeRoot });
     const cli = async (plan) => {
       launches.push(plan.cwd);
+      const config = plan.argv.find(a => a.startsWith("--mcp-config="));
+      assert.equal(JSON.parse(config.split("=")[1]).mcpServers["agent-deck"].url, "http://127.0.0.1:1110/mcp");
       if (basename(plan.cwd) === "checkout") {
         assert.equal(git(plan.cwd, "rev-parse", "HEAD"), base);
         assert.ok(!JSON.stringify(plan.env).includes(fixtureToken));
@@ -361,13 +363,16 @@ exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=htt
         // staging needs approval. Only commit with explicit CLI grants.
         const index = plan.argv.indexOf("--allowedTools");
         if (index !== -1) {
-          assert.equal(plan.argv[index + 1], "Bash(git add:*),Bash(git commit:*)");
+          assert.ok(plan.argv[index + 1].split(",").includes("Bash"));
+          assert.equal(plan.argv[plan.argv.indexOf("--effort") + 1], "high");
+          assert.ok(plan.argv.includes("mcp__agent-deck__call_service_tool"));
           git(plan.cwd, "add", "change");
           git(plan.cwd, "commit", "-m", "edit");
         }
         // Job-local remote settings must not redirect the credentialed push.
         git(plan.cwd, "remote", "set-url", "--push", "origin", "file:///missing");
       } else {
+        assert.ok(plan.argv.includes("plan"));
         assert.ok(!plan.argv.includes("--allowedTools"));
       }
       return ordinaryCli(plan);
@@ -391,14 +396,15 @@ exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=htt
         }
       }),
       spawnFn: cli,
-      env: { ...process.env, NODE_NO_WARNINGS: "1", GH_CONFIG_DIR: nodeRoot, GH_TOKEN: "github_pat_ambient" },
+      env: { ...process.env, NODE_NO_WARNINGS: "1", AGENT_RUNNER_CLAUDE_MCP_URL: "http://127.0.0.1:1110/mcp", GH_CONFIG_DIR: nodeRoot, GH_TOKEN: "github_pat_ambient" },
       signal: controller.signal,
       log: () => {},
     });
 
     const repository = { repository: "test/project", ref: branch, sha: base };
     const submit = async (id, workspace) => {
-      await d.submit({ principal: PRINCIPAL, job: { ...makeJob(id), workspace } });
+      await d.submit({ principal: PRINCIPAL, job: { ...makeJob(id), workspace,
+        dealerJob: { effort: "high", permissionPolicy: { worktreeWrite: id !== "job-scratch", outboundMutation: false } } } });
       return waitTerminal(id);
     };
     assert.equal(await submit("job-no-login", repository), "failed");
