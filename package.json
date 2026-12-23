@@ -1,6 +1,6 @@
 {
   "name": "@not-so-fat/agent-runner",
-  "version": "0.5.15",
+  "version": "0.6.0",
   "description": "Standalone Node scheduler and worker runtime.",
   "type": "module",
   "private": true,

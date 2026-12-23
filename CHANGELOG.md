@@ -1,3 +1,17 @@
+## v0.6.0
+
+Runner accepts every Dealer job field in a closed schema, launches readonly Claude in dontAsk mode, reports node client and model capabilities, and binds every client to the assigned Deck
+
+- NOT-1380: agent-runner: Bind every client to the assigned Deck name or UUID over local MCP (#71)
+- Declare every field Dealer sends in dealerJob, typed and still closed (#70)
+- Launch readonly Claude in dontAsk, not plan mode, so Deck bootstrap works (#69)
+- NOT-1400: agent-runner: Report live client and model capabilities and enforce them at admission and claim (#68)
+- NOT-1379: agent-runner: model, effort and resumeAffinity in the published job schema; effort reaches every CLI; unknown fields rejected (#67)
+- NOT-1381: agent-runner: Runner exports the job ID to every worker (#64)
+- NOT-1383: agent-runner: Publish committed edit progress when attempts fail, time out or cancel (#65)
+- NOT-1382: agent-runner: Preserve usage and cost on normalized result events (#66)
+- Default unlabelled Runner jobs to the VPS on both claim paths (#63)
+
 ## v0.5.15
 
 Claude and Ember edit jobs get the developer tool set and local Deck MCP again, so Dealer developer runs on Runner can edit and reach Deck.
