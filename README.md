@@ -941,14 +941,26 @@ mounts. A job names the work in `workspace.repository` (`owner/repo`
 or the equivalent `https://github.com/owner/repo[.git]` URL),
 `workspace.ref` (the exact branch), and optionally `workspace.sha`
 (the pinned 40-hex commit). The preparer asks the injected credential
-provider — a function or `requestCredential(request)` returning one
-short-lived credential per job grant (NOT-1289) — for exactly that
+provider (a function or `requestCredential(request)`) for exactly that
 repository and ref, and validates the returned scope
 (`{ token, repository, ref, sha?, canPush?, expiresAt? }`) before any
 git runs: a cross-repository credential fails
 `workspace_cross_repo_credential`, a ref/sha mismatch fails
 `workspace_ref_mismatch`, and a missing/expired token fails
 `workspace_auth_failed`, all with zero git calls.
+
+The node daemon reads `gh auth token --hostname github.com` for each
+repository job using the node account's `GH_CONFIG_DIR` or default gh
+configuration. Sign in with a fine-grained GitHub token scoped to the
+intended repositories. Edit jobs need Contents write permission and an
+attempt branch named `runner/<issue>/<session>` already pointing at the
+submitted SHA. The agent commits its edits before exit. Runner pushes
+the resulting HEAD to that branch at the original clone URL. The ref
+restriction is enforced by Runner. The GitHub token itself retains its
+configured permissions across jobs. Ambient `GH_TOKEN` and `GITHUB_TOKEN`
+are ignored. A missing login or classic token fails before launch with
+`workspace_auth_failed`. Jobs without a repository keep their authorized
+local path or scratch directory.
 
 The clone runs in an isolated per-run scratch directory with an
 isolated `HOME`/gitconfig, system git config disabled, and credential

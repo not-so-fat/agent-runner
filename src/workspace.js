@@ -534,7 +534,10 @@ export class WorkspacePreparer {
             throw gitFailure(current, { fallbackCode: "workspace_push_failed", token: tokenRef.value, action: "push verification" });
           }
           const result = await this.#run(
-            ["-c", "credential.helper=", "push", "--no-tags", "origin", `HEAD:refs/heads/${target}`],
+            // Use the original clone URL, not a job-edited origin.pushurl.
+            // A checkout's pre-push hook must never inherit the node token.
+            ["-c", "credential.helper=", "-c", "core.hooksPath=/dev/null",
+              "push", "--no-tags", repositoryUrl(request.repository), `HEAD:refs/heads/${target}`],
             { cwd: checkoutDir, env: pushEnv, signal: pushSignal, token: tokenRef.value, fallbackCode: "workspace_push_failed" },
           );
           if (result.exitCode !== 0) {
