@@ -20,13 +20,25 @@ import { createLocalWorker } from "../src/node.js";
 import { createLaunchAdapter } from "../src/adapters.js";
 import { createLinuxBudget } from "../src/linux-budget.js";
 import { resolveWorkerSkillBinding, normalizeWorkerMcpUrl, createWorkerSkillClient } from "../src/worker-skills.js";
-import { runNodeService, startDispatcherService } from "../src/service.js";
+import { nodeSkillServers, runNodeService, startDispatcherService } from "../src/service.js";
 
 const DECK_ID = GOLDEN_VECTORS.deckReadonlyJob.deckId;
 const TOKEN_A = "per-run-token-A-do-not-log";
 const TOKEN_B = "per-run-token-B-do-not-log";
 const TOKEN_EXPIRED = "expired-token-do-not-log";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("Claude local MCP distinguishes deck IDs from aliases and yields to worker grants", () => {
+  const url = "http://127.0.0.1:1110/mcp";
+  const env = { AGENT_RUNNER_CLAUDE_MCP_URL: url };
+  const [local] = nodeSkillServers("claude", env);
+  assert.deepEqual(local({ deckId: "leader" }), { name: "agent-deck", url });
+  assert.deepEqual(local({ deckId: "12345678-1234-1234-1234-123456789abc" }).headers,
+    { "x-agent-deck-deck-id": "${AGENT_DECK_ID}" });
+  const serverFor = () => {};
+  assert.deepEqual(nodeSkillServers("claude", env, { serverFor }), [serverFor]);
+  assert.deepEqual(nodeSkillServers("codex", env), []);
+});
 
 function envelope(res, status, message) {
   const body = { jsonrpc: "2.0", error: { code: -32001, message }, id: null };

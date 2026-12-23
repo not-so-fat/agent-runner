@@ -736,6 +736,15 @@ function mcpConfigOf(servers) {
 
 const tomlString = (value) => JSON.stringify(value);
 
+// Like Codex, pass a local launch header only for real Deck IDs.
+// Grant aliases such as "leader" are not accepted by the listener.
+export function localClaudeDeckServer(url, deckId) {
+  return {
+    name: "agent-deck", url,
+    ...(UUID_RE.test(deckId) ? { headers: { "x-agent-deck-deck-id": "${AGENT_DECK_ID}" } } : {}),
+  };
+}
+
 function codexMcpArgs({ extraMcpServers: servers, deck, jobDeckId }) {
   const args = [];
   // Codex does not forward child env to HTTP MCP servers automatically.

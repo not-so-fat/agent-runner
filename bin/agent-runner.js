@@ -36,6 +36,7 @@ import { createGrantStore } from "../src/grants.js";
 import {
   defaultStateDir,
   dispatcherDbPath,
+  nodeSkillServers,
   resolveWorkerSkillBinding,
   runNodeService,
   startDispatcherService,
@@ -503,11 +504,7 @@ async function runNodeCommand(rest, flags) {
         workspaces: [workspace],
         deck: skillBinding ? { url: skillBinding.origin } : deckUrl ? { url: deckUrl } : undefined,
         deckRunToken: skillBinding ? (job, ctx) => ctx?.grantRef ?? skillBinding.tokenFor(job) : undefined,
-        skillServers: skillBinding
-          ? [skillBinding.serverFor]
-          : deckUrl
-            ? [{ name: "agent-deck", command: process.env.AGENT_DECK_MCP_COMMAND ?? "agent-deck" }]
-            : [],
+        skillServers: nodeSkillServers(runtime, process.env, skillBinding),
         skillPreflightFor: skillBinding ? (ctx) => skillBinding.clientFor(ctx) : undefined,
         // HTTP mode: only this job's own run-scoped credential may
         // authenticate — never the node-wide reference fallback.
