@@ -397,7 +397,7 @@ test("leader grant deckIds: one grant covers the leader deck and listed workers 
   });
   assert.equal(personalGrant.id, "grant-leader-personal-edit-1", "grant id is unchanged");
   assert.deepEqual(personalGrant.subject, { kind: "leader", id: "leader:personal" });
-  assert.deepEqual(personalGrant.scopes, ["job.edit"], "scope is unchanged");
+  assert.deepEqual(personalGrant.scopes, ["job.edit", "job.readonly"]);
   assert.deepEqual(personalGrant.deckIds, ["leader", "planner"]);
   assert.equal(personalGrant.deckId, "leader", "deckId keeps the leader's own deck for legacy readers");
   assert.deepEqual(validateGrantShape(personalGrant), { ok: true, errors: [] });

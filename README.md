@@ -142,9 +142,9 @@ grant provisioned for that leader alone. The exact contract a consumer
 | Owner id | `leader:<name>`; job `owner: { kind: "leader", id: "leader:<name>" }` |
 | Grant id (`job.grantId`) | `grant-leader-<name>-edit-1` |
 | Grant subject | `{ kind: "leader", id: "leader:<name>" }` |
-| Grant scopes | exactly `["job.edit"]` — the existing edit capability, no broader scopes, no wildcard |
+| Grant scopes | exactly `["job.edit", "job.readonly"]` |
 | Grant deck binding | grant `deckIds` = non-empty list of provisioned decks (trusted configuration, see below): the leader's own deck first, then owner-approved worker decks; a legacy grant instead carries `deckId` (the leader's own deck), which normalizes to the singleton list `[deckId]` and is kept on provisioned grants as the first `deckIds` entry |
-| Job | `mode: "edit"`, `requiredScopes: ["job.edit"]`, and `deckId` equal to one of the grant's provisioned `deckIds` — an unlisted deck is rejected and queues no job |
+| Job | `mode: "edit"` or `"readonly"`, the matching `requiredScopes` (`["job.edit"]` or `["job.readonly"]`), and `deckId` equal to one of the grant's provisioned `deckIds` — an unlisted deck is rejected and queues no job |
 | Grant reference | an opaque, per-leader provisioned value (see below) |
 
 **Provisioning.** The operator explicitly configures each leader name

@@ -109,6 +109,12 @@ test("dispatcher authenticates owners against the grant registry and binds decks
     // Worker deck from the registry is accepted; an unregistered deck is not.
     assert.equal((await good.submit(makeJob("rrun-auth-2", { deckId: "planner" }))).status, "queued");
     await assert.rejects(good.submit(makeJob("rrun-auth-3", { deckId: "release" })), (error) => error.code === "invalid_job");
+    const lookup = {
+      ...makeJob("rrun-lookup"), mode: "readonly", profileId: "readonly",
+      constraints: { capabilities: ["read"] }, requiredScopes: ["job.readonly"],
+    };
+    await assert.rejects(good.submit({ ...lookup, deckId: "release" }), (error) => error.code === "invalid_job");
+    assert.equal((await good.submit(lookup)).status, "queued");
     // A wrong reference is refused on every verb.
     const bad = client("not-the-reference");
     await assert.rejects(bad.list(), OwnerAuthError);

@@ -603,7 +603,7 @@ test("status/list/capacity/drain and Dealer stream/completion share one transpor
 
 test("leader grant: configured leader submits as itself to its bound deck; unknown leader and wrong deck cannot reuse its grant", async () => {
   // Provisioning contract: one distinct grant per configured leader,
-  // subject leader:<name>, limited to the existing edit capability and
+  // subject leader:<name>, limited to edit and readonly jobs and
   // bound to that leader's provisioned deck from trusted configuration.
   const aliceDeckId = v.deckEditJob.deckId;
   const leaderGrant = createLeaderGrant("alice", {
@@ -615,7 +615,7 @@ test("leader grant: configured leader submits as itself to its bound deck; unkno
   });
   assert.equal(leaderGrant.id, "grant-leader-alice-edit-1");
   assert.deepEqual(leaderGrant.subject, { kind: "leader", id: "leader:alice" });
-  assert.deepEqual(leaderGrant.scopes, ["job.edit"]);
+  assert.deepEqual(leaderGrant.scopes, ["job.edit", "job.readonly"]);
   assert.equal(leaderGrant.deckId, aliceDeckId, "grant carries the provisioned deck binding");
   assert.equal(api.leaderOwnerId("alice"), "leader:alice");
   assert.equal(api.leaderGrantId("alice"), "grant-leader-alice-edit-1");

@@ -664,12 +664,11 @@ export function createGrantRevokeMessage(grant, options = {}) {
 //
 // A leader owner id is `leader:<name>`. Its grant is distinct per leader:
 // id `grant-leader-<name>-edit-1`, subject `{ kind: "leader", id:
-// "leader:<name>" }`, scopes exactly `[job.edit]` — the same edit
-// capability as the golden deck edit grant, nothing broader — and a
+// "leader:<name>" }`, scopes exactly `[job.edit, job.readonly]` and a
 // `deckIds` binding listing the decks this leader may submit to: its own
 // deck first, then any owner-approved worker decks (a legacy `deckId`
 // normalizes to a singleton list and is kept as the first entry's
-// short-hand, so the grant authorizes edit jobs for those decks only;
+// short-hand, so the grant authorizes edit and readonly jobs for those decks only;
 // `validateJobForGrant` and the Runner authentication path reject any
 // other `job.deckId`). The binding
 // is trusted operator configuration supplied at provisioning time; it is
@@ -717,8 +716,8 @@ export function leaderGrantId(name) {
  * `deckId` is accepted instead and normalizes to the singleton list
  * `[deckId]`; the resulting grant carries both `deckIds` (authoritative)
  * and `deckId` (its first entry, the leader's own deck) so legacy
- * readers keep working. The grant authorizes edit jobs for those decks
- * only. The grant is limited to the edit capability (`job.edit`); expiry
+ * readers keep working. The grant authorizes edit and readonly jobs for those decks
+ * only. Expiry
  * defaults to one hour after issue, mirroring the golden deck grants.
  * Throws TypeError when the leader name or grant fields are invalid.
  * Returns a new frozen grant; independent revocation uses `revokeGrant`
@@ -760,7 +759,7 @@ export function createLeaderGrant(name, { reference, deckId, deckIds, expiresAt,
     subject: { kind: "leader", id: leaderOwnerId(name) },
     deckId: normalizedDeckIds[0],
     deckIds: normalizedDeckIds,
-    scopes: [SCOPES.JOB_EDIT],
+    scopes: [SCOPES.JOB_EDIT, SCOPES.JOB_READONLY],
     issuedAt: issued,
     expiresAt: expires,
     revokedAt: null,
