@@ -216,32 +216,8 @@ test("boundaries reject unknown major, absent scope, stale event shape and secre
   );
   assert.equal(validateGrantForScope(roundTrip(v.deckReadonlyGrant), "job.edit", { now }).ok, false);
 
-  // Published job schema lists model/effort/resumeAffinity; unknown
-  // top-level fields are rejected by name, declared dealerJob retained.
-  assert.ok(api.SCHEMAS.job.required.includes("resumeAffinity"));
-  assert.ok(api.SCHEMAS.job.optional.includes("model"));
-  assert.ok(api.SCHEMAS.job.optional.includes("effort"));
-  assert.ok(api.SCHEMAS.job.fields.includes("model"));
-  assert.ok(api.SCHEMAS.job.fields.includes("effort"));
-  assert.ok(api.SCHEMAS.job.fields.includes("resumeAffinity"));
-  const typo = validateJob({ ...roundTrip(v.deckEditJob), effrot: "high" });
-  assert.equal(typo.ok, false);
-  assert.match(typo.errors.join("; "), /unknown top-level job field: effrot/);
-  const withDealer = { ...roundTrip(v.deckEditJob), dealerJob: { effort: "high", permissionPolicy: { worktreeWrite: true, outboundMutation: false } } };
-  assert.deepEqual(validateJob(withDealer), { ok: true, errors: [] });
-  assert.match(validateJob({ ...withDealer, dealerJob: { effrot: "high" } }).errors.join("; "), /dealerJob\.effrot/);
-  assert.deepEqual(validateJob({ ...roundTrip(v.deckEditJob), clientId: "codex", model: "gpt-fixture", effort: "high" }), { ok: true, errors: [] });
-  assert.match(validateJob({ ...roundTrip(v.deckEditJob), effort: "" }).errors.join("; "), /effort must be a non-empty string/);
-  assert.match(validateJob({ ...roundTrip(v.deckEditJob), model: 42 }).errors.join("; "), /model must be a non-empty string/);
-  const cursorEffort = validateJob({ ...roundTrip(v.deckEditJob), clientId: "cursor", effort: "high" });
-  assert.equal(cursorEffort.ok, false);
-  assert.match(cursorEffort.errors.join("; "), /effort/);
-  assert.match(cursorEffort.errors.join("; "), /cursor/);
-  assert.match(cursorEffort.errors.join("; "), /no effort flag|unsupported/);
-  assert.match(
-    validateJob({ ...roundTrip(v.deckEditJob), clientId: "claude", effort: "ultra" }).errors.join("; "),
-    /effort ultra is not valid for claude/,
-  );
+  // (Published job schema / unknown-field / effort-admission cases live in
+  // the dedicated tests below so each fails independently on its own.)
 
   // Expired and revoked grants fail on virtual time.
   assert.equal(validateGrant(roundTrip(v.deckEditGrant), { now: () => NOW + 99_000_000 }).ok, false);
@@ -401,6 +377,78 @@ test("boundaries reject unknown major, absent scope, stale event shape and secre
   };
   walk(GOLDEN_VECTORS);
   assert.ok(!/sk-live|Bearer\s|password/i.test(JSON.stringify(GOLDEN_VECTORS)));
+});
+
+test("SCHEMAS.job lists model, effort and resumeAffinity", () => {
+  assert.ok(api.SCHEMAS.job.required.includes("resumeAffinity"));
+  assert.ok(api.SCHEMAS.job.optional.includes("model"));
+  assert.ok(api.SCHEMAS.job.optional.includes("effort"));
+  assert.ok(api.SCHEMAS.job.fields.includes("model"));
+  assert.ok(api.SCHEMAS.job.fields.includes("effort"));
+  assert.ok(api.SCHEMAS.job.fields.includes("resumeAffinity"));
+});
+
+test("validateJob rejects an unknown top-level field by name but retains declared dealerJob", () => {
+  const typo = validateJob({ ...roundTrip(GOLDEN_VECTORS.deckEditJob), effrot: "high" });
+  assert.equal(typo.ok, false);
+  assert.match(typo.errors.join("; "), /unknown top-level job field: effrot/);
+  // Declared dealerJob is retained (on the runtime it names: claude).
+  const withDealer = {
+    ...roundTrip(GOLDEN_VECTORS.deckEditJob),
+    clientId: "claude",
+    dealerJob: { effort: "high", permissionPolicy: { worktreeWrite: true, outboundMutation: false } },
+  };
+  assert.deepEqual(validateJob(withDealer), { ok: true, errors: [] });
+  assert.match(validateJob({ ...withDealer, dealerJob: { effrot: "high" } }).errors.join("; "), /dealerJob\.effrot/);
+});
+
+test("validateJob rejects effort for a runtime without effort support at admission", () => {
+  // Valid effort+model for a named runtime is admitted.
+  assert.deepEqual(
+    validateJob({ ...roundTrip(GOLDEN_VECTORS.deckEditJob), clientId: "codex", model: "gpt-fixture", effort: "high" }),
+    { ok: true, errors: [] },
+  );
+  assert.match(validateJob({ ...roundTrip(GOLDEN_VECTORS.deckEditJob), clientId: "codex", effort: "" }).errors.join("; "), /effort must be a non-empty string/);
+  assert.match(validateJob({ ...roundTrip(GOLDEN_VECTORS.deckEditJob), clientId: "codex", model: 42 }).errors.join("; "), /model must be a non-empty string/);
+  // Cursor has no effort flag: refused at submit with a named error.
+  const cursorEffort = validateJob({ ...roundTrip(GOLDEN_VECTORS.deckEditJob), clientId: "cursor", effort: "high" });
+  assert.equal(cursorEffort.ok, false);
+  assert.match(cursorEffort.errors.join("; "), /effort/);
+  assert.match(cursorEffort.errors.join("; "), /cursor/);
+  assert.match(cursorEffort.errors.join("; "), /no effort flag|unsupported/);
+  // A value outside the named runtime's list is refused too.
+  assert.match(
+    validateJob({ ...roundTrip(GOLDEN_VECTORS.deckEditJob), clientId: "claude", effort: "ultra" }).errors.join("; "),
+    /effort ultra is not valid for claude/,
+  );
+});
+
+test("validateJob rejects effort when clientId names no launch runtime (aliased clientId)", () => {
+  // Regression: an aliased/unknown clientId (e.g. the golden
+  // "client-deck-1") must not bypass submit-time support validation.
+  // The node maps such a clientId to its own defaultRuntime, which may
+  // be Cursor (no effort flag) or may reject the value — so admission
+  // cannot determine a supporting runtime and must refuse the effort.
+  const aliased = validateJob({ ...roundTrip(GOLDEN_VECTORS.deckEditJob), clientId: "client-deck-1", effort: "high" });
+  assert.equal(aliased.ok, false);
+  assert.match(aliased.errors.join("; "), /effort/);
+  assert.match(aliased.errors.join("; "), /client-deck-1/);
+  assert.match(aliased.errors.join("; "), /no launch runtime|cannot.*determin|must name a launch runtime|unsupported/);
+  // Same for the retained dealerJob.effort pin.
+  const aliasedDealer = validateJob({
+    ...roundTrip(GOLDEN_VECTORS.deckEditJob),
+    clientId: "client-deck-1",
+    dealerJob: { effort: "high" },
+  });
+  assert.equal(aliasedDealer.ok, false);
+  assert.match(aliasedDealer.errors.join("; "), /dealerJob\.effort/);
+  assert.match(aliasedDealer.errors.join("; "), /client-deck-1/);
+  // Without any effort pin, an aliased clientId remains valid (the node
+  // default-runtime mapping for ordinary jobs is unchanged).
+  assert.deepEqual(
+    validateJob({ ...roundTrip(GOLDEN_VECTORS.deckEditJob), clientId: "client-deck-1" }),
+    { ok: true, errors: [] },
+  );
 });
 
 test("leader grant deckIds: one grant covers the leader deck and listed workers only; legacy deckId normalizes", () => {
