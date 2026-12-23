@@ -9,7 +9,7 @@
 //       any send/listen — and the worker client opens no inbound
 //       socket; node RPCs are fenced from submit/admin traffic.
 //   (2) a healthy labelled Mac gets only matching opt-in work by
-//       default: default (unrehearsed fleet pool, NOT-1311) and
+//       default: unlabelled and
 //       host:vps jobs stay on the VPS, a host:mac job without the
 //       remote flag fits nowhere remote.
 //   (3) lease renewal survives a reconnect (fresh client + pull
@@ -566,17 +566,13 @@ test("a healthy labelled Mac gets only matching opt-in work; default and host:vp
       await d.submit({ principal: OWNER, job });
     }
 
-    // Boundary: placement chooses by explicit opt-in + labels. The
-    // fleet pool is the default (NOT-1311), but this dispatcher has no
-    // attested remote rehearsal, so the Mac stays out of the
-    // unlabelled default pool (`remote_rehearsal_required`, no label
-    // requirement on unlabelled work) and the default job stays VPS.
+    // Default placement pins unlabelled work to the VPS.
     const evalDefault = await d.capacity({ job: jobDefault });
     assert.equal(evalDefault.remote, false);
-    assert.equal(evalDefault.pool, "fleet");
+    assert.equal(evalDefault.pool, "legacy");
     assert.equal(evalDefault.chosenNodeId, "node-vps-1");
-    assert.ok(nodeEval(evalDefault, "node-mac-1").reasons.includes("remote_rehearsal_required"));
-    assert.ok(!nodeEval(evalDefault, "node-mac-1").reasons.includes("label_mismatch"));
+    assert.ok(nodeEval(evalDefault, "node-mac-1").reasons.includes("remote_not_opted_in"));
+    assert.ok(nodeEval(evalDefault, "node-mac-1").reasons.includes("label_mismatch"));
 
     const evalVps = await d.capacity({ job: jobVps });
     assert.equal(evalVps.chosenNodeId, "node-vps-1");

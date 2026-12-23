@@ -110,7 +110,7 @@ async function addMacNode(d, nodeId, opts = {}) {
   });
 }
 
-function makeFleetDispatcher({ clock = makeClock(), caps, remoteRehearsal = false, legacyOptIn = false, defaultLabels } = {}) {
+function makeFleetDispatcher({ clock = makeClock(), caps, pool, remoteRehearsal = false, legacyOptIn = false, defaultLabels } = {}) {
   let n = 0;
   const dispatcher = createJobDispatcher({
     now: clock.now,
@@ -118,6 +118,7 @@ function makeFleetDispatcher({ clock = makeClock(), caps, remoteRehearsal = fals
     tailnet: { bind: "100.64.1.2:8443", serverId: "dispatcher-vps-1", allowRemote: true },
     placement: {
       manualCaps: caps ?? { [`${CLIENT}:${ACCOUNT}`]: 100 },
+      ...(pool && { pool }),
       ...(remoteRehearsal ? { remoteRehearsal: true } : {}),
       ...(legacyOptIn ? { legacyOptIn: true } : {}),
       ...(defaultLabels !== undefined ? { defaultLabels } : {}),
@@ -311,9 +312,23 @@ test("contending claims reserve atomically: only fitting work starts; filters, l
 
 });
 
+test("default placement reserves unlabelled work for the VPS even after remote rehearsal", async () => {
+  const { dispatcher: d } = makeFleetDispatcher({ remoteRehearsal: true });
+  try {
+    await addNode(d, "node-default-vps", { freeSlots: 1 });
+    await addMacNode(d, "node-default-mac", { freeSlots: 2 });
+    const job = makeJob("job-default-vps", { weight: 1 });
+    await d.submit({ principal: OWNER, job });
+    assert.equal(await d.claimNext({ nodeId: "node-default-mac", peerId: "peer-mac-1" }), null);
+    assert.deepEqual((await d.capacity({ job })).labels, { host: "vps" });
+    assert.equal((await d.claimNext({ nodeId: "node-default-vps" })).jobId, "job-default-vps");
+  } finally { d.close(); }
+});
+
 test("fleet pool keeps unlabelled work eligible on both nodes while pinned work waits", async () => {
   {
     const { dispatcher: d } = makeFleetDispatcher({
+      pool: "fleet",
       caps: { [`${CLIENT}:${ACCOUNT}`]: 100, [`${CLIENT}:acct-capped`]: { status: "capped" } },
       remoteRehearsal: true,
     });
@@ -351,7 +366,7 @@ test("fleet pool keeps unlabelled work eligible on both nodes while pinned work 
   }
 
   {
-    const { dispatcher: d } = makeFleetDispatcher({ remoteRehearsal: true });
+    const { dispatcher: d } = makeFleetDispatcher({ pool: "fleet", remoteRehearsal: true });
     try {
       await addNode(d, "node-j2-vps", { freeSlots: 1, availableWeight: 10, totalWeight: 10 });
       await addMacNode(d, "node-j2-mac", { freeSlots: 2 });
@@ -378,7 +393,7 @@ test("fleet pool keeps unlabelled work eligible on both nodes while pinned work 
   // apply only under the legacy override (asserted in case 3).
   {
     const { dispatcher: d } = makeFleetDispatcher({
-      remoteRehearsal: true, defaultLabels: { host: "vps" },
+      pool: "fleet", remoteRehearsal: true, defaultLabels: { host: "vps" },
     });
     try {
       await addNode(d, "node-j3-vps", { freeSlots: 2 });
@@ -401,7 +416,7 @@ test("pool boundaries, capped/unknown quota and Deck grants: absent resume node 
   // work with no recorded node fails `node_unavailable` and assigns
   // nothing, and `legacyOptIn` restores the `host:vps` default.
   {
-    const { dispatcher: d } = makeFleetDispatcher();
+    const { dispatcher: d } = makeFleetDispatcher({ pool: "fleet" });
     try {
       await addNode(d, "node-k-vps", { freeSlots: 2 });
       await addMacNode(d, "node-k-mac", { freeSlots: 2 });
@@ -456,7 +471,7 @@ test("pool boundaries, capped/unknown quota and Deck grants: absent resume node 
   // work still reaches it), and a query/job can never self-attest the
   // rehearsal — only the trusted placement config can.
   {
-    const { dispatcher: d } = makeFleetDispatcher();
+    const { dispatcher: d } = makeFleetDispatcher({ pool: "fleet" });
     try {
       await addNode(d, "node-k-vps", { freeSlots: 2 });
       await addMacNode(d, "node-k-mac", { freeSlots: 2 });
@@ -513,6 +528,7 @@ test("pool boundaries, capped/unknown quota and Deck grants: absent resume node 
   {
     const clock = makeClock();
     const placement = createPlacement({
+      pool: "fleet",
       now: clock.now,
       manualCaps: { [`${CLIENT}:${ACCOUNT}`]: 100 },
     });
