@@ -15,7 +15,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -308,6 +308,47 @@ function stubPull(completions) {
   };
 }
 
+async function runSalvageCase(scratchRoot, workerScratch, { id, commit = false, divergentHead = false, uncommitted = false, mode = "edit", result, throwMessage = null, abortCaller = false }) {
+  const fake = fakeWith();
+  const preparer = createWorkspacePreparer({
+    scratchRoot,
+    now: () => NOW,
+    runGit: fake.runGit,
+    credentialProvider: async (request) => credentialFor(request),
+  });
+  const caller = new AbortController();
+  const adapter = {
+    runtime: "claude",
+    buildLaunch() {},
+    async run(spec) {
+      if (commit) fake.advanceHead(spec.workspaceRoot, SHA_B);
+      if (divergentHead) fake.replaceHead(spec.workspaceRoot, SHA_C);
+      if (uncommitted) writeFileSync(join(spec.workspaceRoot, "wip.txt"), "work in progress, never committed\n");
+      if (abortCaller) caller.abort();
+      if (throwMessage) throw new Error(throwMessage);
+      return result;
+    },
+  };
+  const completions = [];
+  const worker = createLocalWorker({
+    pullNode: stubPull(completions),
+    adapter,
+    workspacePreparer: preparer,
+    scratchRoot: workerScratch,
+  });
+  const job = githubJob({ id, mode });
+  const outcome = await worker.runClaimed(
+    { jobId: id, attemptId: `attempt-${id}`, fencingToken: 7, job },
+    { signal: caller.signal },
+  );
+  return {
+    outcome,
+    completions,
+    remoteMain: fake.remoteRefs()[REPO].main,
+    pushCalls: fake.calls.filter((c) => c.argv.includes("push")).length,
+  };
+}
+
 test("non-code work requests no Git credential; auth failure cleans scratch with a named error and no owner fallback", async () => {
   const scratchRoot = tempRoot("boundary");
   const workerScratch = join(scratchRoot, "worker-scratch");
@@ -467,55 +508,15 @@ test("non-code work requests no Git credential; auth failure cleans scratch with
   }
 });
 
-test("committed edits publish HEAD on timeout, failure and cancel without changing terminal status; uncommitted, unchanged and readonly runs publish nothing", async () => {
+test("committed timed-out, failed and canceled edits publish exact HEAD with original reason; completed return preserved", async () => {
   const scratchRoot = tempRoot("salvage");
   const workerScratch = join(scratchRoot, "worker-scratch");
   try {
-    async function runCase({ id, commit = false, divergentHead = false, uncommitted = false, mode = "edit", result, throwMessage = null, abortCaller = false }) {
-      const fake = fakeWith();
-      const preparer = createWorkspacePreparer({
-        scratchRoot,
-        now: () => NOW,
-        runGit: fake.runGit,
-        credentialProvider: async (request) => credentialFor(request),
-      });
-      const caller = new AbortController();
-      const adapter = {
-        runtime: "claude",
-        buildLaunch() {},
-        async run(spec) {
-          if (commit) fake.advanceHead(spec.workspaceRoot, SHA_B);
-          if (divergentHead) fake.replaceHead(spec.workspaceRoot, SHA_C);
-          if (uncommitted) writeFileSync(join(spec.workspaceRoot, "wip.txt"), "work in progress, never committed\n");
-          if (abortCaller) caller.abort();
-          if (throwMessage) throw new Error(throwMessage);
-          return result;
-        },
-      };
-      const completions = [];
-      const worker = createLocalWorker({
-        pullNode: stubPull(completions),
-        adapter,
-        workspacePreparer: preparer,
-        scratchRoot: workerScratch,
-      });
-      const job = githubJob({ id, mode });
-      const outcome = await worker.runClaimed(
-        { jobId: id, attemptId: `attempt-${id}`, fencingToken: 7, job },
-        { signal: caller.signal },
-      );
-      return {
-        outcome,
-        completions,
-        remoteMain: fake.remoteRefs()[REPO].main,
-        pushCalls: fake.calls.filter((c) => c.argv.includes("push")).length,
-      };
-    }
 
     // Timed-out edit with a commit ahead of the pin: the exact HEAD is
     // published during finalization and the original timeout reason and
     // failed status reach the single completion unchanged.
-    const timedOut = await runCase({
+    const timedOut = await runSalvageCase(scratchRoot, workerScratch, {
       id: "job-ws-salvage-timeout",
       commit: true,
       throwMessage: "adapter timed out after 1000ms",
@@ -532,7 +533,7 @@ test("committed edits publish HEAD on timeout, failure and cancel without changi
     assert.equal(timedOut.completions[0].reason, "adapter timed out after 1000ms");
 
     // Failed edit with a commit: same salvage publication, same rule.
-    const failed = await runCase({
+    const failed = await runSalvageCase(scratchRoot, workerScratch, {
       id: "job-ws-salvage-failed",
       commit: true,
       result: { exitCode: 1, stderrTail: "boom failure\n" },
@@ -549,7 +550,7 @@ test("committed edits publish HEAD on timeout, failure and cancel without changi
     // Canceled edit (caller abort) with a commit: publication still
     // lands during finalization even though the run signal is aborted,
     // and the terminal status/reason stay canceled.
-    const canceled = await runCase({
+    const canceled = await runSalvageCase(scratchRoot, workerScratch, {
       id: "job-ws-salvage-canceled",
       commit: true,
       abortCaller: true,
@@ -565,7 +566,7 @@ test("committed edits publish HEAD on timeout, failure and cancel without changi
 
     // Successful return preserved: a completed committed edit still
     // completes, publishes the same HEAD, and reports it.
-    const completed = await runCase({
+    const completed = await runSalvageCase(scratchRoot, workerScratch, {
       id: "job-ws-salvage-completed",
       commit: true,
       result: { exitCode: 0 },
@@ -577,22 +578,32 @@ test("committed edits publish HEAD on timeout, failure and cancel without changi
     assert.equal(completed.outcome.pushedSha, SHA_B);
     assert.equal(completed.remoteMain, SHA_B);
     assert.equal(completed.completions[0].status, "completed");
+  } finally {
+    rmSync(scratchRoot, { recursive: true, force: true });
+  }
+});
+
+test("uncommitted-only, unchanged and readonly unsuccessful runs publish nothing; divergent and unknown HEAD fail closed", async () => {
+  const scratchRoot = tempRoot("salvage-nopublish");
+  const workerScratch = join(scratchRoot, "worker-scratch");
+  try {
 
     // Uncommitted-only failure: working-tree edits without a commit
     // ahead of the pin publish nothing (no push call at all).
-    const uncommittedOnly = await runCase({
+    const uncommittedOnly = await runSalvageCase(scratchRoot, workerScratch, {
       id: "job-ws-salvage-uncommitted",
       uncommitted: true,
       result: { exitCode: 1, stderrTail: "boom failure\n" },
     });
     assert.equal(uncommittedOnly.outcome.status, "failed");
+    assert.match(uncommittedOnly.outcome.reason, /^adapter exited 1: boom failure$/);
     assert.equal(uncommittedOnly.outcome.published, false);
     assert.equal(uncommittedOnly.outcome.pushedSha, null);
     assert.equal(uncommittedOnly.pushCalls, 0);
     assert.equal(uncommittedOnly.remoteMain, SHA_A);
 
     // Unchanged failure: HEAD still equals the pin, so nothing publishes.
-    const unchanged = await runCase({
+    const unchanged = await runSalvageCase(scratchRoot, workerScratch, {
       id: "job-ws-salvage-unchanged",
       result: { exitCode: 1, stderrTail: "boom failure\n" },
     });
@@ -604,7 +615,7 @@ test("committed edits publish HEAD on timeout, failure and cancel without changi
 
     // Readonly unsuccessful run: even a HEAD ahead of the pin is never
     // published — salvage is for edit jobs only.
-    const readonlyFailed = await runCase({
+    const readonlyFailed = await runSalvageCase(scratchRoot, workerScratch, {
       id: "job-ws-salvage-readonly",
       mode: "readonly",
       commit: true,
@@ -621,7 +632,7 @@ test("committed edits publish HEAD on timeout, failure and cancel without changi
     // from the pin but the pin is NOT its ancestor. Different is not
     // ahead: nothing publishes, the original failure stands, and the
     // refusal is recorded as a publicationError.
-    const divergent = await runCase({
+    const divergent = await runSalvageCase(scratchRoot, workerScratch, {
       id: "job-ws-salvage-divergent",
       divergentHead: true,
       result: { exitCode: 1, stderrTail: "boom failure\n" },
