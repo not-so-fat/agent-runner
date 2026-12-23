@@ -766,6 +766,8 @@ export class LocalWorker {
           : this.#deckRunToken;
         spec = {
           runtime: this.#adapter.runtime,
+          ...(prepared?.kind === "github" && prepared.canPush && job.mode === "edit"
+            ? { commitEdits: true } : {}),
           prompt: job.prompt,
           mode: job.mode ?? "readonly",
           model: job.model,
