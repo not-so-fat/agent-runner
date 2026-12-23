@@ -782,6 +782,10 @@ export class LocalWorker {
           resumeId: job.resumeAffinity ?? undefined,
           workspaceRoot,
           scratchDir: runDir,
+          // Authoritative id from the claim (the same id fencing this run):
+          // the launch adapter exports it to every runtime's child env as
+          // AGENT_RUNNER_JOB_ID, resumed launches included.
+          jobId,
           deckId: job.deckId,
           grantRef,
           deck: this.#deck

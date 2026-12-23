@@ -19,7 +19,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -254,6 +254,7 @@ test("fake CLI receives Deck skill binding, writes local result; status replays 
     assert.deepEqual(launcher.launches[0].command, plans[0].argv);
     assert.equal(plans[0].resumeId, "session-deck-1");
     assert.equal(plans[0].env.LEXICON_ACTOR, "owner-deck-1:job-node-1");
+    assert.equal(plans[0].env.AGENT_RUNNER_JOB_ID, "job-node-1", "resumed launch carries the authoritative job id");
     assert.equal(plans[0].env.AGENT_DECK_ID, GOLDEN_VECTORS.deckEditJob.deckId);
     assert.equal(plans[0].mcpConfig.mcpServers["agent-deck"].env.AGENT_RUN_GRANT_REF, "grant-ref-deck-edit-1");
     const result = JSON.parse(readFileSync(join(workspace, "result.json"), "utf8"));
@@ -618,7 +619,7 @@ test("drain rejects new work while the current run finishes in isolated scratch;
 
     // CLI wiring: `node run-one` runs claim→cleanup against the fixture
     // fake CLI; `dispatcher enrol` issues a credential on a --db file.
-    const cliWorkspace = join(root, "cli-ws");
+    const cliWorkspace = join(realpathSync(root), "cli-ws");
     const runOne = spawnSync(
       process.execPath,
       [BIN, "node", "run-one", "--fixture", "--workspace", cliWorkspace],
@@ -664,8 +665,10 @@ test("drain rejects new work while the current run finishes in isolated scratch;
     // directly and would mask a dropped cwd). When WorkingDirectory is
     // missing the double falls back to a temp dir, so a regression
     // cannot write into the repo cwd.
-    const prodWorkspace = join(root, "prod-ws");
-    mkdirSync(prodWorkspace, { recursive: true });
+    // The launch resolves the workspace path (e.g. /var -> /private/var on
+    // macOS), so fixture expectations use the resolved root.
+    mkdirSync(join(root, "prod-ws"), { recursive: true });
+    const prodWorkspace = join(realpathSync(root), "prod-ws");
     const prodCalls = [];
     let releaseProdGate;
     const prodGate = new Promise((resolvePromise) => { releaseProdGate = resolvePromise; });
@@ -751,6 +754,7 @@ test("drain rejects new work while the current run finishes in isolated scratch;
       assert.ok(runArgv.includes("--wait") && runArgv.includes("--pipe"), `argv: ${runArgv.join(" ")}`);
       assert.ok(runArgv.includes(`WorkingDirectory=${prodWorkspace}`), `systemd argv must carry the adapter cwd as WorkingDirectory: ${runArgv.join(" ")}`);
       assert.ok(runArgv.includes("--setenv=LEXICON_ACTOR=owner-deck-1:job-prod-1"));
+      assert.ok(runArgv.includes("--setenv=AGENT_RUNNER_JOB_ID=job-prod-1"), `contained resumed launch must carry the authoritative job id: ${runArgv.join(" ")}`);
       assert.equal(prodCommandTail[0], "claude");
     } finally {
       releaseProdGate();

@@ -115,6 +115,9 @@ export function createMemoryAdapter(name = "memory") {
 //   extraMcpServers  [{ name, command?, args?, url?, headers?, env? }]
 //   deck         { url, deckId?, runToken?, mcpServerName? } Deck binding
 //   grantRef     opaque scoped-grant reference for playbook access
+//   jobId        authoritative Runner job id; exported to the child as
+//                AGENT_RUNNER_JOB_ID (never taken from spec.env or the
+//                parent environment)
 //   workspaceRoot required workspace path (spawn cwd unless cwd is given)
 //   cwd          optional spawn cwd override
 //   binary       optional executable override (single token, no whitespace)
@@ -124,7 +127,8 @@ export function createMemoryAdapter(name = "memory") {
 // only an allowlist of parent variables (PATH/HOME/…) and each runtime's
 // own provider-auth variables are copied, plus the Deck binding variables
 // AGENT_DECK_URL, AGENT_DECK_ID, AGENT_DECK_WORKSPACE_ROOT,
-// AGENT_DECK_RUN_TOKEN and AGENT_RUN_GRANT_REF taken from the spec.
+// AGENT_DECK_RUN_TOKEN and AGENT_RUN_GRANT_REF taken from the spec, and
+// AGENT_RUNNER_JOB_ID taken from the spec's authoritative jobId.
 // Daemon/dealer secrets in the parent environment (any *SECRET*, *LINEAR*,
 // *PASSWORD*, *_TOKEN*, *_API_KEY* not on the runtime auth allowlist, …)
 // are never copied into the child env, MCP config, argv or events.
@@ -207,6 +211,7 @@ const RESERVED_ENV_KEYS = new Set([
   "AGENT_DECK_WORKSPACE_ROOT",
   "AGENT_DECK_RUN_TOKEN",
   "AGENT_RUN_GRANT_REF",
+  "AGENT_RUNNER_JOB_ID",
   "TMPDIR",
 ]);
 
@@ -425,6 +430,11 @@ export function buildChildEnv(runtime, spec, parentEnv = process.env) {
   if (isNonEmptyString(deckId)) env.AGENT_DECK_ID = deckId;
   if (isNonEmptyString(deck.runToken)) env.AGENT_DECK_RUN_TOKEN = deck.runToken;
   if (isNonEmptyString(spec?.grantRef)) env.AGENT_RUN_GRANT_REF = spec.grantRef;
+  // The authoritative job id for every runtime, fresh and resumed alike.
+  // Set only from the spec's jobId — never copied from the parent env and
+  // never settable via spec.env (reserved above) — so a stale or spoofed
+  // parent value cannot win.
+  if (isNonEmptyString(spec?.jobId)) env.AGENT_RUNNER_JOB_ID = spec.jobId;
   return env;
 }
 
@@ -432,7 +442,7 @@ export function buildChildEnv(runtime, spec, parentEnv = process.env) {
 
 const SPEC_KEYS = new Set([
   "runtime", "prompt", "mode", "model", "resumeId", "resumeAffinity", "sandbox",
-  "scratchDir", "pins", "extraMcpServers", "deck", "deckId", "grantRef",
+  "scratchDir", "pins", "extraMcpServers", "deck", "deckId", "grantRef", "jobId",
   "workspaceRoot", "cwd", "binary", "env", "commitEdits", "denyDeckMutation",
 ]);
 const PIN_KEYS = new Set(["effort", "profile"]);
@@ -593,6 +603,7 @@ function normalizeSpec(spec, parentEnv) {
   }
   if (spec.deckId !== undefined && !isNonEmptyString(spec.deckId)) fail(["deckId must be a non-empty string when present"]);
   if (spec.grantRef !== undefined && !isNonEmptyString(spec.grantRef)) fail(["grantRef must be a non-empty string when present"]);
+  if (spec.jobId !== undefined && !isNonEmptyString(spec.jobId)) fail(["jobId must be a non-empty string when present"]);
 
   const resumeId = spec.resumeId ?? spec.resumeAffinity ?? null;
   if (resumeId !== null && !isNonEmptyString(resumeId)) fail(["resumeId must be a non-empty string when present"]);
@@ -689,6 +700,7 @@ function normalizeSpec(spec, parentEnv) {
       mcpServerName: deck?.mcpServerName ?? "agent-deck",
     },
     grantRef: spec.grantRef ?? null,
+    jobId: spec.jobId ?? null,
     workspaceRoot: spec.workspaceRoot,
     denyDeckMutation: spec.denyDeckMutation === true,
     cwd: spec.cwd ?? spec.workspaceRoot,
@@ -1944,6 +1956,7 @@ function specFromMessage(message) {
     deck: pick(payload.deck, job.deck),
     deckId: pick(payload.deckId, job.deckId),
     grantRef: pick(payload.grantRef, job.grantRef),
+    jobId: pick(payload.jobId, job.id),
     workspaceRoot: pick(payload.workspaceRoot, payload.workspace?.path, job.workspaceRoot, job.workspace?.path),
     cwd: pick(payload.cwd, job.cwd),
     binary: pick(payload.binary, job.binary),

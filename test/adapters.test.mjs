@@ -60,6 +60,7 @@ const EXPECTED_MCP_CONFIG = {
 
 function baseSpec(overrides = {}) {
   return {
+    jobId: "job-fixture-1",
     prompt: "Fix the fixture.",
     mode: "edit",
     workspaceRoot: "/workspaces/fixture",
@@ -193,6 +194,7 @@ test("snapshots argv, MCP and parsed events for claude, codex, cursor and muse",
     assert.equal(plan.env.AGENT_DECK_WORKSPACE_ROOT, "/workspaces/fixture", plan.runtime);
     assert.equal(plan.env.AGENT_DECK_RUN_TOKEN, DECK.runToken, plan.runtime);
     assert.equal(plan.env.AGENT_RUN_GRANT_REF, "grant-ref-fixture", plan.runtime);
+    assert.equal(plan.env.AGENT_RUNNER_JOB_ID, "job-fixture-1", plan.runtime);
     assert.equal(plan.env.PATH, PARENT_ENV.PATH, plan.runtime);
     assert.equal(plan.cwd, "/workspaces/fixture", plan.runtime);
     assert.ok(Object.isFrozen(plan) && Object.isFrozen(plan.argv), "plan is frozen");
@@ -511,6 +513,7 @@ test("boundaries: secrets stay out and unsupported combinations fail before spaw
     DAEMON_SECRET: SENTINEL_DAEMON,
     LINEAR_API_KEY: SENTINEL_LINEAR,
     AGENT_DECK_RUN_TOKEN: "parent-run-token-must-not-win",
+    AGENT_RUNNER_JOB_ID: "parent-job-id-must-not-win",
     ANTHROPIC_API_KEY: "provider-key-claude",
     OPENAI_API_KEY: "provider-key-codex",
     CURSOR_API_KEY: "provider-key-cursor",
@@ -533,6 +536,7 @@ test("boundaries: secrets stay out and unsupported combinations fail before spaw
     // Deck binding comes from the spec, not the parent environment, and
     // playbook access is scoped by the grant reference — never a Linear key.
     assert.equal(plan.env.AGENT_DECK_RUN_TOKEN, "run-token-fixture", runtime);
+    assert.equal(plan.env.AGENT_RUNNER_JOB_ID, "job-fixture-1", `${runtime}: spec job id wins over the parent env`);
     assert.equal(plan.env.AGENT_RUN_GRANT_REF, "grant-ref-fixture", runtime);
     const [authKey, authValue] = authByRuntime[runtime];
     if (authKey) assert.equal(plan.env[authKey], authValue, runtime);
@@ -605,6 +609,7 @@ test("boundaries: secrets stay out and unsupported combinations fail before spaw
     ["spec env linear key", baseSpec({ runtime: "claude", env: { LINEAR_API_KEY: "x" } }), /secret-shaped/],
     ["spec env literal sentinel", baseSpec({ runtime: "claude", env: { SAFE_KEY: SENTINEL_DAEMON } }), /must not embed a parent-environment secret/],
     ["spec env reserved binding", baseSpec({ runtime: "claude", env: { AGENT_DECK_RUN_TOKEN: "x" } }), /reserved/],
+    ["spec env reserved job id", baseSpec({ runtime: "claude", env: { AGENT_RUNNER_JOB_ID: "spoofed-job" } }), /reserved/],
     ["deck non-http url", baseSpec({ runtime: "claude", deck: { url: "ftp://deck.example.test" } }), /valid http/],
   ];
   for (const [label, spec, pattern] of badSpecs) {
