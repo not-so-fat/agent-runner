@@ -37,19 +37,34 @@ import { createGrantStore } from "./grants.js";
 import { DEFAULT_DISPATCHER_ENDPOINT, createHttpNodeDispatcher, createRunnerHttpServer } from "./http.js";
 import { createPullNode } from "./leases.js";
 import { createLocalWorker } from "./node.js";
-import { LAUNCH_RUNTIMES, capabilityStringsForView, createLaunchAdapter, discoverLocalCapabilities, localClaudeDeckServer, missingCapabilities, requiredCapabilitiesForLaunch } from "./adapters.js";
+import { LAUNCH_RUNTIMES, capabilityStringsForView, createLaunchAdapter, discoverLocalCapabilities, localDeckMcpServer, missingCapabilities, requiredCapabilitiesForLaunch } from "./adapters.js";
 import { resolveWorkerSkillBinding } from "./worker-skills.js";
 import { createFencedOutbox, sha256Hex, stagedArtifactRef } from "./outbox.js";
 
-// The VPS Deck daemon serves MCP directly, including for isolated Claude
-// configs. A per-run worker binding always supersedes local configuration.
+/**
+ * The one normal local Deck MCP endpoint for node launches, from
+ * `AGENT_RUNNER_DECK_MCP_URL` (the legacy `AGENT_RUNNER_CLAUDE_MCP_URL`
+ * still works as an alias for the same endpoint). Null when unset: no
+ * Deck MCP server is launched and no stdio `agent-deck` command is
+ * inherited — a client without a configured local endpoint simply has
+ * no Deck server instead of silently binding to the node's default deck.
+ */
+export function resolveLocalDeckMcpUrl(env = process.env) {
+  const url = env?.AGENT_RUNNER_DECK_MCP_URL || env?.AGENT_RUNNER_CLAUDE_MCP_URL;
+  return typeof url === "string" && url.length > 0 ? url : null;
+}
+
+// Every runtime launches against the same local Deck endpoint with the
+// job's deck (name or UUID) and workspace as scope headers; the local
+// binding carries no Authorization/admin header and no per-run token.
+// An explicit worker-skill binding (AGENT_DECK_WORKER_MCP_URL) still
+// supersedes local configuration for remote nodes that opt into it.
 export function nodeSkillServers(runtime, env, skillBinding) {
   if (skillBinding) return [skillBinding.serverFor];
-  const url = env.AGENT_RUNNER_CLAUDE_MCP_URL;
-  if (runtime === "claude" && url) {
-    return [({ deckId }) => localClaudeDeckServer(url, deckId)];
-  }
-  return env.AGENT_DECK_URL ? [{ name: "agent-deck", command: env.AGENT_DECK_MCP_COMMAND ?? "agent-deck" }] : [];
+  const url = resolveLocalDeckMcpUrl(env);
+  if (!url) return [];
+  return [({ deckId, workspaceRoot, job }) =>
+    localDeckMcpServer(url, { deckId: deckId ?? job?.deckId, workspaceRoot })];
 }
 
 export { resolveWorkerSkillBinding } from "./worker-skills.js";
@@ -998,7 +1013,7 @@ export async function runNodeService({
   // http://<vps-tailnet-ip>:2211/mcp): remote nodes without a local Deck
   // CLI consume skills over streamable HTTP with a per-run bearer. An
   // invalid endpoint fails node startup here, sanitized, with no
-  // fallback; unset keeps the default local stdio configuration.
+  // fallback; unset keeps the single local Deck MCP endpoint below.
   const skillBinding = resolveWorkerSkillBinding(env);
   if (skillBinding) {
     log(`agent-runner node ${name}: Deck worker skills over HTTP at ${skillBinding.origin}/mcp (per-run bearer, no local agent-deck CLI)`);
@@ -1078,7 +1093,7 @@ export async function runNodeService({
   const roots = workspaces ?? (env.RUNNER_NODE_WORKSPACES
     ? env.RUNNER_NODE_WORKSPACES.split(":").filter(Boolean)
     : [env.HOME || homedir()]);
-  const deckUrl = env.AGENT_DECK_URL;
+  const deckUrl = resolveLocalDeckMcpUrl(env);
   // Bearers held by live HTTP-mode runs, for the claim loop below: a
   // credential may authenticate at most one concurrent run, even if a
   // provider is misprovisioned to hand the same value to two claims.
@@ -1132,7 +1147,7 @@ export async function runNodeService({
     // HTTP mode (opt-in): streamable HTTP skill server at the configured
     // Deck worker endpoint, per-run bearer resolved per job, preflight
     // verified before spawn — and no local agent-deck invocation at all.
-    // Local Claude HTTP is opt-in. Other local clients keep stdio.
+    // Otherwise the single local Deck MCP endpoint serves every runtime.
     deck: skillBinding ? { url: skillBinding.origin } : deckUrl ? { url: deckUrl } : undefined,
     deckRunToken: skillBinding
       ? (job, ctx) => ctx?.grantRef ?? undefined

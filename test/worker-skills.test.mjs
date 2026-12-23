@@ -28,16 +28,36 @@ const TOKEN_B = "per-run-token-B-do-not-log";
 const TOKEN_EXPIRED = "expired-token-do-not-log";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-test("Claude local MCP distinguishes deck IDs from aliases and yields to worker grants", () => {
+test("local Deck MCP binds deck names and UUIDs for every runtime and yields to worker grants", () => {
   const url = "http://127.0.0.1:1110/mcp";
-  const env = { AGENT_RUNNER_CLAUDE_MCP_URL: url };
-  const [local] = nodeSkillServers("claude", env);
-  assert.deepEqual(local({ deckId: "leader" }), { name: "agent-deck", url });
-  assert.deepEqual(local({ deckId: "12345678-1234-1234-1234-123456789abc" }).headers,
-    { "x-agent-deck-deck-id": "${AGENT_DECK_ID}" });
+  const headers = {
+    "x-agent-deck-deck-id": "${AGENT_DECK_ID}",
+    "x-agent-deck-workspace": "${AGENT_DECK_WORKSPACE_ROOT}",
+  };
+  const env = { AGENT_RUNNER_DECK_MCP_URL: url };
+  for (const runtime of ["claude", "codex", "cursor", "muse"]) {
+    const [local] = nodeSkillServers(runtime, env);
+    for (const deckId of ["planner", "12345678-1234-1234-1234-123456789abc"]) {
+      assert.deepEqual(local({ deckId, workspaceRoot: "/workspaces/fixture" }),
+        { name: "agent-deck", url, headers }, `${runtime} ${deckId}`);
+    }
+    // The legacy Claude-only variable still names the same single endpoint.
+    const [legacy] = nodeSkillServers(runtime, { AGENT_RUNNER_CLAUDE_MCP_URL: url });
+    assert.deepEqual(legacy({ deckId: "planner", workspaceRoot: "/workspaces/fixture" }),
+      { name: "agent-deck", url, headers }, `${runtime} legacy alias`);
+  }
+  // No local endpoint configured: no Deck server at all — the stale stdio
+  // `agent-deck` command fallback (which inherited the node default deck)
+  // is gone, even when AGENT_DECK_URL/AGENT_DECK_MCP_COMMAND are set.
+  for (const runtime of ["claude", "codex", "cursor", "muse"]) {
+    assert.deepEqual(nodeSkillServers(runtime, {
+      AGENT_DECK_URL: "https://deck.example.test",
+      AGENT_DECK_MCP_COMMAND: "deck-mcp",
+    }), [], runtime);
+  }
   const serverFor = () => {};
   assert.deepEqual(nodeSkillServers("claude", env, { serverFor }), [serverFor]);
-  assert.deepEqual(nodeSkillServers("codex", env), []);
+  assert.deepEqual(nodeSkillServers("codex", env, { serverFor }), [serverFor]);
 });
 
 function envelope(res, status, message) {

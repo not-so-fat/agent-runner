@@ -864,8 +864,10 @@ if (args.some((arg) => arg.startsWith("--unit="))) {
   const tail = args.slice(args.indexOf("--") + 1);
   const mcpArg = tail.find((arg) => arg.startsWith("--mcp-config="));
   let skillGrantRef = null;
-  if (mcpArg) { try { skillGrantRef = JSON.parse(mcpArg.slice("--mcp-config=".length)).mcpServers?.["agent-deck"]?.env?.AGENT_RUN_GRANT_REF ?? null; } catch {} }
-  writeFileSync(join(workDir, "result.json"), JSON.stringify({ ok: true, actor: setenv.LEXICON_ACTOR ?? null, grantRef: setenv.AGENT_RUN_GRANT_REF ?? null, skillGrantRef, workingDirectory: props.WorkingDirectory ?? null }) + NL);
+  let skillUrl = null;
+  let skillDeckHeader = null;
+  if (mcpArg) { try { const cfg = JSON.parse(mcpArg.slice("--mcp-config=".length)).mcpServers?.["agent-deck"]; skillGrantRef = cfg?.env?.AGENT_RUN_GRANT_REF ?? null; skillUrl = cfg?.url ?? null; skillDeckHeader = cfg?.headers?.["x-agent-deck-deck-id"] ?? null; } catch {} }
+  writeFileSync(join(workDir, "result.json"), JSON.stringify({ ok: true, actor: setenv.LEXICON_ACTOR ?? null, grantRef: setenv.AGENT_RUN_GRANT_REF ?? null, skillGrantRef, skillUrl, skillDeckHeader, workingDirectory: props.WorkingDirectory ?? null }) + NL);
   const sessionId = "session-prod-bin-1";
   process.stdout.write('{"type":"system","subtype":"init","session_id":"' + sessionId + '"}' + NL);
   process.stdout.write('{"type":"assistant","message":{"content":[{"type":"text","text":"Working."}]},"session_id":"' + sessionId + '"}' + NL);
@@ -884,8 +886,7 @@ process.exit(1);
         timeout: 10_000,
         env: {
           ...process.env,
-          AGENT_DECK_URL: "https://deck.example.test",
-          AGENT_DECK_MCP_COMMAND: "deck-mcp",
+          AGENT_RUNNER_DECK_MCP_URL: "http://127.0.0.1:1110/mcp",
           AGENT_RUNNER_GRANT_REFERENCE: "grant-ref-deck-edit-1",
           AGENT_RUNNER_FAKE_SYSTEMD_LOG: fakeSystemdLog,
         },
@@ -900,7 +901,11 @@ process.exit(1);
       ok: true,
       actor: "owner-deck-1:job-prod-bin-1",
       grantRef: "grant-ref-deck-edit-1",
-      skillGrantRef: "grant-ref-deck-edit-1",
+      // The single local HTTP endpoint carries header templates only: no
+      // stdio env (hence no skill grant ref) and no credential material.
+      skillGrantRef: null,
+      skillUrl: "http://127.0.0.1:1110/mcp",
+      skillDeckHeader: "${AGENT_DECK_ID}",
       workingDirectory: cliWorkspace,
     });
     const binCalls = readFileSync(fakeSystemdLog, "utf8").trim().split("\n").map((line) => JSON.parse(line));
