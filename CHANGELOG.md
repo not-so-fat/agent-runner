@@ -1,3 +1,9 @@
+## v0.5.6
+
+Drop the default node job cap and the Mac unit budget, pressure pause and RSS kill
+
+- agent-runner: no default node job cap; Mac nodes drop the unit budget, pressure pause and RSS kill (#43)
+
 ## v0.5.5
 
 Cursor jobs keep their sandbox where cursor-agent's own probe passes
