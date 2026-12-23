@@ -254,6 +254,7 @@ test("fake CLI receives Deck skill binding, writes local result; status replays 
     assert.deepEqual(launcher.launches[0].command, plans[0].argv);
     assert.equal(plans[0].resumeId, "session-deck-1");
     assert.equal(plans[0].env.LEXICON_ACTOR, "owner-deck-1:job-node-1");
+    assert.equal(plans[0].env.AGENT_RUNNER_JOB_ID, "job-node-1", "resumed launch carries the authoritative job id");
     assert.equal(plans[0].env.AGENT_DECK_ID, GOLDEN_VECTORS.deckEditJob.deckId);
     assert.equal(plans[0].mcpConfig.mcpServers["agent-deck"].env.AGENT_RUN_GRANT_REF, "grant-ref-deck-edit-1");
     const result = JSON.parse(readFileSync(join(workspace, "result.json"), "utf8"));

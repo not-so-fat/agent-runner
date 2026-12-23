@@ -361,6 +361,7 @@ import { createLaunchAdapter } from "@not-so-fat/agent-runner/adapters";
 
 const adapter = createLaunchAdapter("codex");
 const spec = {
+  jobId: "job-1",                  // optional; exported as AGENT_RUNNER_JOB_ID
   prompt: "Fix the fixture.",
   mode: "edit",                    // "readonly" | "edit"
   model: "gpt-fixture",
@@ -394,7 +395,11 @@ The child environment is constructed explicitly: only allowlisted parent
 variables, the runtime's own provider-auth variables, validated `spec.env`
 additions, the scratch `TMPDIR`, and the Deck binding (`AGENT_DECK_URL`,
 `AGENT_DECK_ID`, `AGENT_DECK_WORKSPACE_ROOT`, `AGENT_DECK_RUN_TOKEN`,
-`AGENT_RUN_GRANT_REF`) reach the child. Daemon/dealer secrets in the parent
+`AGENT_RUN_GRANT_REF`) reach the child. When the spec carries a `jobId`, the
+child env also contains `AGENT_RUNNER_JOB_ID` with that value for every
+runtime — fresh and resumed launches alike. The worker sets it from the
+claimed (authoritative) job id; it is a reserved env name, so it cannot be
+set via `spec.env` or inherited from the parent environment. Daemon/dealer secrets in the parent
 environment never appear in the child env, argv, MCP config, events or logs;
 event text is scrubbed of denied parent values and the run token. MCP config
 is canonical (`{ mcpServers }`) on the plan for every runtime: Claude takes
@@ -530,7 +535,9 @@ workspace to an authorized local root or an isolated per-run scratch
 directory, writes a per-run grant file beside the scratch dir, reserves
 containment (a `LinuxBudget` ledger, or a unit launcher that reserves and
 stops the transient unit), and launches through a launch adapter with a
-per-run `LEXICON_ACTOR` env identity and the configured Deck skill
+per-run `LEXICON_ACTOR` env identity, `AGENT_RUNNER_JOB_ID` set from the
+claimed job id in every runtime's child env (resumed launches included),
+and the configured Deck skill
 servers in the launch MCP config. Parsed adapter events stream to the
 dispatcher as sequenced log events under the claim fence; a dispatcher
 cancel observed by poll readback — or a local `worker.cancel(jobId)` —
