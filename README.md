@@ -388,7 +388,16 @@ Codex MCP headers, unknown fields/pins, and secret-shaped env requests.
 
 Native streams normalize to one event shape
 (`{ runtime, kind, text?, sessionId?, toolName?, exitCode?, subtype? }`) via
-`parseRuntimeLine` or the chunk-safe `createEventParser`.
+`parseRuntimeLine` or the chunk-safe `createEventParser`. Result events
+(Claude/Cursor `result`, Codex `turn.completed`, Muse `result`) additionally
+retain the native accounting fields `usage`, `total_cost_usd` and `is_error`
+when the runtime sends them — under their native names and types, so Dealer's
+`extractSpawnUsage` can account for the native token/cost numbers straight off
+the decoded event. Retention is by presence and type, not truthiness: a zero
+cost, zero token counts and `is_error: false` are preserved, absent fields
+stay absent (Codex `turn.completed` carries `usage` only), and non-number /
+non-boolean / non-object shapes are dropped rather than coerced. String leaves
+inside `usage` are scrubbed of the caller's redact values like event text.
 
 The child environment is constructed explicitly: only allowlisted parent
 variables, the runtime's own provider-auth variables, validated `spec.env`
