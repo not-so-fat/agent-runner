@@ -1,3 +1,9 @@
+## v0.5.10
+
+Allow Claude to run git add and git commit in writable GitHub checkouts. Runner still pushes the attempt branch.
+
+- Allow Claude to stage and commit in writable Runner checkouts (#51)
+
 ## v0.5.9
 
 Use the Runner node’s GitHub CLI sign-in to check out Dealer jobs and push attempt branches. The VPS node must be signed in with fine-grained repository access before running these jobs.
