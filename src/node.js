@@ -591,6 +591,9 @@ export class LocalWorker {
       ref: null,
       checkoutSha: null,
       pushedSha: null,
+      published: false,
+      head: null,
+      publicationError: null,
       workspaceError: null,
       workspaceDisposed: false,
       scratchDir: null,
@@ -1239,24 +1242,71 @@ export class LocalWorker {
       // (never the agent process env). A credential that cannot push
       // fails closed with the named error — an edit run must never
       // report completion while its changes are about to be disposed.
+      //
+      // Salvage publication: a failed, timed-out, or canceled edit run
+      // whose HEAD has commits ahead of its checkout pin publishes that
+      // exact HEAD the same way during finalization (before disposal
+      // drops the per-run credential), WITHOUT changing the terminal
+      // status, reason, or exit code — the outcome reports
+      // `published: true` with `head`/`pushedSha` and the original
+      // reason intact. The salvaged push deliberately carries no run
+      // AbortSignal: a timed-out/canceled run's signal is already
+      // aborted, and finalization must still land the push. No salvage
+      // push happens when HEAD equals the pin (unchanged or
+      // uncommitted-only work — a push would publish nothing new), for
+      // readonly runs, or when the run never launched. A salvage push
+      // failure is recorded as `publicationError` and likewise never
+      // masks the original terminal outcome.
       if (
-        status === "completed" &&
         prepared &&
         (prepared.kind === "github" || prepared.repository) &&
-        (job.mode ?? "readonly") === "edit"
+        (job.mode ?? "readonly") === "edit" &&
+        memoryWait === null &&
+        (status === "completed" || status === "failed" || status === "canceled")
       ) {
-        if (prepared.canPush !== true || typeof prepared.push !== "function") {
-          status = "failed";
-          exitCode = 1;
-          reason = `workspace_push_denied: credential for ${prepared.repository ?? job.workspace?.repository} does not permit pushing`;
-        } else {
-          try {
-            const pushed = await prepared.push({ signal: controller.signal });
-            outcome.pushedSha = pushed?.sha ?? outcome.checkoutSha;
-          } catch (error) {
+        if (status === "completed") {
+          if (prepared.canPush !== true || typeof prepared.push !== "function") {
             status = "failed";
             exitCode = 1;
-            reason = `${error?.code ?? "workspace_push_failed"}: ${error?.message ?? String(error)}`;
+            reason = `workspace_push_denied: credential for ${prepared.repository ?? job.workspace?.repository} does not permit pushing`;
+          } else {
+            try {
+              const pushed = await prepared.push({ signal: controller.signal });
+              outcome.pushedSha = pushed?.sha ?? outcome.checkoutSha;
+              outcome.head = outcome.pushedSha;
+              outcome.published = true;
+            } catch (error) {
+              status = "failed";
+              exitCode = 1;
+              reason = `${error?.code ?? "workspace_push_failed"}: ${error?.message ?? String(error)}`;
+            }
+          }
+        } else if (prepared.canPush !== true || typeof prepared.push !== "function") {
+          outcome.publicationError = {
+            code: "workspace_push_denied",
+            message: `credential for ${prepared.repository ?? job.workspace?.repository} does not permit pushing; committed HEAD not published`,
+          };
+        } else {
+          try {
+            const pin = prepared.sha ?? prepared.checkoutSha ?? outcome.checkoutSha ?? null;
+            // A preparer without currentHead cannot prove HEAD moved;
+            // fall back to its push() result sha (the real
+            // WorkspacePreparer always provides currentHead).
+            const head = typeof prepared.currentHead === "function"
+              ? await prepared.currentHead()
+              : null;
+            if (head !== null) outcome.head = head;
+            if (head === null || pin === null || head !== pin) {
+              const pushed = await prepared.push({});
+              outcome.pushedSha = pushed?.sha ?? head ?? pin;
+              outcome.head = outcome.pushedSha;
+              outcome.published = true;
+            }
+          } catch (error) {
+            outcome.publicationError = {
+              code: error?.code ?? "workspace_push_failed",
+              message: error?.message ?? String(error),
+            };
           }
         }
       }

@@ -392,8 +392,8 @@ export class WorkspacePreparer {
    * Prepare the disposable checkout for `job`. Non-code jobs resolve
    * a `{ kind: "local", path: null }` handle without touching the
    * credential provider or git. Code jobs resolve a prepared handle
-   * `{ kind: "github", path, repository, ref, branch, sha, canPush,
-   * push(), dispose() }` (the token stays in the closure — never a
+   * a `{ kind: "github", path, repository, ref, branch, sha, canPush,
+   * currentHead(), push(), dispose() }` (the token stays in the closure — never a
    * property). Any failure cleans the scratch tree and throws a
    * named `WorkspaceError`; there is no fallback retry.
    */
@@ -413,6 +413,9 @@ export class WorkspacePreparer {
         checkoutSha: null,
         canPush: false,
         get disposed() { return disposed; },
+        async currentHead() {
+          throw new WorkspaceError("workspace_push_denied", "a non-code workspace has no repository HEAD to read");
+        },
         async push() {
           throw new WorkspaceError("workspace_push_denied", "a non-code workspace has no repository to push to");
         },
@@ -514,6 +517,21 @@ export class WorkspacePreparer {
         checkoutSha: actualSha,
         canPush: scope.canPush,
         get disposed() { return disposed; },
+        currentHead: async ({ signal: headSignal } = {}) => {
+          if (disposed || !tokenRef.value) {
+            throw new WorkspaceError("workspace_disposed", "workspace was already disposed; its checkout is gone");
+          }
+          const headEnv = this.#gitEnv(tokenRef.value, paths);
+          const current = await this.#run(["rev-parse", "HEAD"], { cwd: checkoutDir, env: headEnv, signal: headSignal, token: tokenRef.value, fallbackCode: "workspace_push_failed" });
+          if (current.exitCode !== 0) {
+            throw gitFailure(current, { fallbackCode: "workspace_push_failed", token: tokenRef.value, action: "HEAD verification" });
+          }
+          const sha = String(current.stdout ?? "").trim().toLowerCase();
+          if (!isSha(sha)) {
+            throw new WorkspaceError("workspace_push_failed", `HEAD verification returned no commit sha: ${redact(current.stdout, tokenRef.value)}`);
+          }
+          return sha;
+        },
         push: async ({ branch, signal: pushSignal } = {}) => {
           if (disposed || !tokenRef.value) {
             throw new WorkspaceError("workspace_push_denied", "workspace was already disposed; its per-run credential is gone");
