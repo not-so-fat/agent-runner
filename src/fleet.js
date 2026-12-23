@@ -25,6 +25,7 @@
 // generators are injected, so tests run on doubles and virtual time.
 
 import { CONTRACT_VERSION, CONTRACT_MAJOR, isSupportedContractVersion } from "./protocol.js";
+import { sanitizeRuntimeCapabilities } from "./adapters.js";
 
 /** Silence after which a node snapshot counts as lost for fleet health. */
 export const FLEET_STALE_AFTER_MS = 60_000;
@@ -126,6 +127,7 @@ function projectNode(node, now, staleAfterMs, runningJobIds) {
     enrolledAt: isFiniteNumber(node?.enrolledAt) ? node.enrolledAt : null,
     heartbeatAt: lastSeenOf(node),
     runningJobIds: [...runningJobIds],
+    runtimeCapabilities: sanitizeRuntimeCapabilities(node?.runtimeCapabilities),
   };
 }
 
@@ -291,7 +293,7 @@ const NODE_KEYS = new Set([
   "nodeId", "health", "state", "draining", "stale", "kind", "labels",
   "capabilities", "os", "freeCpu", "freeRamMb", "freeSlots",
   "load", "cliLogin", "cliAccount", "cliSignedIn", "enrolledAt",
-  "heartbeatAt", "runningJobIds",
+  "heartbeatAt", "runningJobIds", "runtimeCapabilities",
 ]);
 const JOB_KEYS = new Set([
   "jobId", "status", "nodeId", "clientId", "accountId", "reason",
@@ -349,6 +351,23 @@ function validateFleetNode(node, i, errors) {
   if ("runningJobIds" in node
     && (!Array.isArray(node.runningJobIds) || node.runningJobIds.some((id) => !isNonEmptyString(id)))) {
     errors.push(`${path}.runningJobIds must be an array of non-empty strings`);
+  }
+  if ("runtimeCapabilities" in node && node.runtimeCapabilities !== null) {
+    const view = node.runtimeCapabilities;
+    const badView = !isObject(view) || !isObject(view.clients) || !isObject(view.meta)
+      || typeof view.ember !== "boolean"
+      || Object.values(view.clients).some((client) => !isObject(client)
+        || typeof client.binary !== "boolean" || typeof client.auth !== "boolean"
+        || typeof client.available !== "boolean"
+        || !(client.provider === null || isNonEmptyString(client.provider))
+        || !Array.isArray(client.providers)
+        || client.providers.some((p) => !isNonEmptyString(p)))
+      || typeof view.meta.available !== "boolean"
+      || !(view.meta.source === null || view.meta.source === "env" || view.meta.source === "muse-auth")
+      || !(view.meta.provider === null || view.meta.provider === "meta");
+    if (badView) {
+      errors.push(`${path}.runtimeCapabilities must be a sanitized capability view (booleans/provider names only) or null`);
+    }
   }
 }
 

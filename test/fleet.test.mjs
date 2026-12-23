@@ -150,6 +150,7 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
           enrolledAt: NOW,
           heartbeatAt: NOW,
           runningJobIds: ["job-fleet-1"],
+          runtimeCapabilities: null,
         },
         {
           nodeId: "node-vps-2",
@@ -171,6 +172,7 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
           enrolledAt: NOW,
           heartbeatAt: NOW,
           runningJobIds: [],
+          runtimeCapabilities: null,
         },
       ],
       runningJobs: [

@@ -28,7 +28,7 @@ import { GOLDEN_VECTORS, validateEvent, validateEventSequence, validateJobStatus
 import { createJobDispatcher, JobError } from "../src/jobs.js";
 import { createPullNode } from "../src/leases.js";
 import { createLocalWorker } from "../src/node.js";
-import { createLaunchAdapter } from "../src/adapters.js";
+import { createLaunchAdapter, discoverLocalCapabilities } from "../src/adapters.js";
 import { createSubmitClient } from "../src/client.js";
 import { createLinuxBudget, createLinuxUnitLauncher, createSpawnRunner, unitNameForJobId } from "../src/linux-budget.js";
 import { createDarwinBudget, createDarwinLauncher, createDarwinSpawnChild } from "../src/darwin.js";
@@ -38,6 +38,23 @@ import { startDispatcherService } from "../src/service.js";
 const NOW = 1_700_000_000_000;
 const OWNER = { ownerId: "owner-deck-1" };
 const PARENT_ENV = { PATH: "/usr/bin:/bin", HOME: "/home/fixture" };
+// Safe capability view for a node that can run every runtime's work.
+// The spawnFn doubles govern launches, so fixtures report this view
+// explicitly at enrolment/heartbeat (discovered through the shared
+// resolver on fixture seams), exactly as a live reporting node would.
+// Without a reported view the claim path fails closed for jobs naming
+// a runtime/client, so runtime jobs could never be claimed here.
+const ALL_RUNTIME_CAPABILITIES = discoverLocalCapabilities({
+  env: {
+    ...PARENT_ENV,
+    ANTHROPIC_API_KEY: "fixture-anthropic-key",
+    OPENAI_API_KEY: "fixture-openai-key",
+    CURSOR_API_KEY: "fixture-cursor-key",
+    META_API_KEY: "fixture-meta-key",
+  },
+  binaryAvailable: () => true,
+  fileExists: () => false,
+});
 const BIN = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "agent-runner.js");
 const isCode = (code) => (error) => error?.code === code;
 
@@ -159,8 +176,9 @@ async function setupWorker({ dispatcher, intervals, adapter, budget, launcher, w
       capacity: { totalWeight: 10, availableWeight: 10 },
       labels: { host: "vps" },
       os: "linux/x64",
+      runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
     },
-    snapshot: () => ({ capacity: { totalWeight: 10, availableWeight: 10 } }),
+    snapshot: () => ({ capacity: { totalWeight: 10, availableWeight: 10 }, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES }),
     setIntervalFn: intervals.setIntervalFn,
     clearIntervalFn: intervals.clearIntervalFn,
   });

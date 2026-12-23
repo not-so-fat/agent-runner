@@ -91,9 +91,12 @@ accepted, any other major fails validation):
   lease fence (`fencingToken`) a claim is bound to; stale fences fail.
   Enrol/heartbeat also carry optional pull-node snapshot fields — `os`,
   `labels`, `freeCpu`, `freeRamMb`, `freeSlots`, `load`, `cliLogin`,
-  `cliAccount` — and `kind` (`local-vps` by default; `tailnet-mac` for
+  `cliAccount`, `runtimeCapabilities` — and `kind` (`local-vps` by default; `tailnet-mac` for
   remote Mac pull nodes, admitted only through the authenticated
   tailnet transport and only for explicitly remote-opted-in work).
+  `runtimeCapabilities` is the node's live client/model capability view
+  (see "Runtime capabilities" under Placement below): booleans and
+  provider names only, never a credential value.
 - **Events** — sequenced log/artifact/status/terminal events per job with
   cursor encoding and replay (`createCursor`, `replayEvents`). Statuses are
   `queued` (reason required), `running`, `completed`, `failed`, `canceled`
@@ -498,6 +501,59 @@ labels (unlabelled work defaults to `host:vps` in the default
 `legacy` pool, and explicit labels override defaults), resume/affinity node, CPU (`freeCpu` cores against
 `constraints.minFreeCpu`/`cpuMilliCores`), memory (`freeRamMb` against
 `minRamMb`). Reported free slots are diagnostic only.
+
+### Runtime capabilities (client binary/auth and model)
+
+Nodes report a live `runtimeCapabilities` view at registration and on
+every heartbeat: for each launch runtime (`claude`, `codex`, `cursor`,
+`muse`) whether its binary is installed and usable auth is present, and
+whether Meta is usable for Ember (`muse-ember-*` on the Claude runtime)
+via either supported source — `META_API_KEY` in the node environment or
+the operator's Muse login (`providers.meta.api_key` in
+`~/.config/muse/auth.json`). This is the same resolver launch setup uses
+(`discoverLocalCapabilities` / `checkLaunchCapability` in
+`src/adapters.js`), so discovery and setup agree: a missing binary or
+missing auth removes that client, and either Meta source enables Ember.
+File-backed credentials must contain usable auth, not merely exist: the
+Codex login (`$CODEX_HOME/auth.json`, or `~/.codex/auth.json`) counts only
+when it parses as JSON carrying a non-empty API key or OAuth tokens, and
+the Cursor key file (`CURSOR_API_KEY_FILE`) counts only when it holds one
+non-empty credential token (or a JSON object with a key field). An empty,
+whitespace-only, malformed, credential-less, missing or unreadable file
+leaves that client unavailable — at registration, heartbeat, node
+listing, admission, claim and launch setup alike — instead of letting a
+job through to fail at the CLI for missing authentication. File contents
+are only ever inspected locally to answer that boolean; they are never
+published.
+The view carries booleans and provider names only (`binary`, `auth`,
+`available`, `provider(s)`, Meta `source` name) — credential values are
+never stored, listed, logged or echoed in errors, and reports are
+re-sanitized on receipt. The same view appears in the node listing
+(`getNode`/`listNodes`), fleet snapshots and capacity evaluations.
+
+Placement applies its constraints (labels, affinity, health, quota)
+first, then checks the job's required runtime capabilities
+(`runtime:<client>`, `model:muse-ember-*`, `provider:<name>`, derived
+from the job's client/runtime and model) against the node's current
+reported view; a node lacking the client or model reports
+`runtime_capability_missing` and cannot claim. Every non-Ember Claude
+launch requires `provider:anthropic` — including a launch with no
+explicit model (the client's default model) — so a Meta-only node
+(`META_API_KEY` but no Anthropic credential) can run Ember work but
+not default-model Claude work: the Meta key is never routed into a
+non-Ember launch. The same rule applies at launch setup, admission
+and claim. A node that has never reported a capability view (for
+example a migrated node whose stored view is still empty until its
+next registration or heartbeat) fails closed for runtime/model work
+on the legacy claim path: it cannot claim such jobs until it reports
+a current view. The claim transaction
+re-checks the current view, and the worker re-checks at run setup
+before spawning. With placement enabled, submitting a runtime/model job
+that no eligible live node can run fails immediately with
+`missing_capability`, naming the missing capability (a capable node
+outside the job's host label does not count). A Mac without Meta
+credentials therefore stays available for the work it can run instead
+of claiming Ember jobs and failing at setup.
 Leaders (`leader: true`, `role: "leader"`, or a `role=leader` label) rank
 first. Waiting Dealer and pinned jobs do not hold slots.
 

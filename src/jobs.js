@@ -193,6 +193,12 @@ import {
 } from "./fleet.js";
 import { normalizeFailure } from "./failure.js";
 import {
+  capabilityStringsForView,
+  missingCapabilities,
+  requiredCapabilitiesForJob,
+  sanitizeRuntimeCapabilities,
+} from "./adapters.js";
+import {
   RESULT_KIND,
   TRANSCRIPT_KIND,
   createOutboxPreTerminalHook,
@@ -363,7 +369,8 @@ CREATE TABLE IF NOT EXISTS nodes (
   cli_login TEXT,
   cli_account TEXT,
   peer_id TEXT,
-  mcp_endpoint TEXT
+  mcp_endpoint TEXT,
+  runtime_capabilities_json TEXT
 );
 CREATE TABLE IF NOT EXISTS enrolment_tokens (
   token_hash TEXT PRIMARY KEY,
@@ -798,6 +805,7 @@ export class JobDispatcher {
       ["cli_account", "TEXT"],
       ["peer_id", "TEXT"],
       ["mcp_endpoint", "TEXT"],
+      ["runtime_capabilities_json", "TEXT"],
     ];
     for (const [name, type] of additions) {
       if (!columns.has(name)) this.#db.exec(`ALTER TABLE nodes ADD COLUMN ${name} ${type}`);
@@ -903,6 +911,15 @@ export class JobDispatcher {
     return row.draining === 1 || (row.state ?? "active") === "draining";
   }
 
+  #runtimeCapabilitiesOf(row) {
+    if (!row?.runtime_capabilities_json) return null;
+    try {
+      return sanitizeRuntimeCapabilities(JSON.parse(row.runtime_capabilities_json));
+    } catch {
+      return null;
+    }
+  }
+
   #nodeRecord(row) {
     return {
       nodeId: row.node_id,
@@ -927,6 +944,7 @@ export class JobDispatcher {
       peerId: row.peer_id ?? null,
       peerBound: row.peer_id != null,
       mcpEndpoint: row.mcp_endpoint ?? null,
+      runtimeCapabilities: this.#runtimeCapabilitiesOf(row),
     };
   }
 
@@ -952,6 +970,13 @@ export class JobDispatcher {
     bad(fields.cliAccount !== undefined && fields.cliAccount !== null && !(typeof fields.cliAccount === "string" && fields.cliAccount.length > 0), "cliAccount must be a non-empty string or null when present");
     if (fields.kind !== undefined && !NODE_KINDS.includes(fields.kind)) {
       errors.push(`kind must be one of ${NODE_KINDS.join(", ")} (local VPS and tailnet Mac pull nodes are supported)`);
+    }
+    // The runtime capability view is booleans/provider names only; it is
+    // sanitized (allowlisted) before storage, so no credential value a
+    // caller smuggles in can be persisted, listed or echoed in an error.
+    if (fields.runtimeCapabilities !== undefined && fields.runtimeCapabilities !== null
+      && !isPlainLabelObject(fields.runtimeCapabilities)) {
+      errors.push("runtimeCapabilities must be an object when present");
     }
     if (errors.length > 0) fail("validation", errors.join("; "));
   }
@@ -1367,6 +1392,48 @@ export class JobDispatcher {
     });
   }
 
+  // Admission for runtime/model work (placement enabled): placement
+  // constraints (labels, affinity, health) are evaluated first; when at
+  // least one live node exists but every live node that fits those
+  // constraints lacks the job's client/model capability, submission
+  // fails immediately naming the missing capability instead of queueing
+  // work no live node can run. With no live node, or when the only
+  // blockers are non-capability dimensions (quota, grants, unknown
+  // login), the job queues exactly as before.
+  #assertRuntimeCapacityAdmission(job) {
+    const required = requiredCapabilitiesForJob(job);
+    if (required.length === 0) return;
+    const evaluation = this.#placement.evaluate({
+      job,
+      jobId: job.id ?? null,
+      nodes: this.#placementContext().nodes,
+    });
+    if (evaluation.admissible) return;
+    const unavailable = new Set(["node_offline", "node_draining", "node_removed", "node_unavailable", "node_stale"]);
+    const capabilityReasons = new Set(["capability_missing", "runtime_capability_missing"]);
+    const live = evaluation.nodes.filter(
+      (n) => !n.reasons.some((r) => unavailable.has(r)),
+    );
+    if (live.length === 0) return;
+    const fittingExceptCapability = live.filter(
+      (n) => n.reasons.every((r) => capabilityReasons.has(r)),
+    );
+    if (fittingExceptCapability.length === 0) return;
+    const offered = new Set();
+    for (const n of fittingExceptCapability) {
+      for (const cap of capabilityStringsForView(n.runtimeCapabilities)) offered.add(cap);
+      for (const cap of n.capabilities ?? []) offered.add(cap);
+    }
+    const missing = missingCapabilities(offered, required);
+    const named = missing.length > 0 ? missing : required;
+    fail(
+      "missing_capability",
+      `no eligible live node can run this job: missing capability ${named.join(", ")} `
+        + `(required ${required.join(", ")}; placement constraints fit live node(s) `
+        + `${fittingExceptCapability.map((n) => n.nodeId).join(", ")} but none offers it)`,
+    );
+  }
+
   // Revoke a terminal job's Deck grant after its commit has landed. The
   // manager never throws for a Deck outage (it enqueues a durable retry),
   // and this hook additionally guards the already-committed terminal
@@ -1659,6 +1726,12 @@ export class JobDispatcher {
         return this.#record(existing, { deduplicated: true });
       }
 
+      // Placement-first admission: a runtime/model job no live,
+      // label-fitting node can run fails now, naming the missing
+      // capability (a deduplicated resubmit above returns the existing
+      // job regardless of later capability changes).
+      if (this.#placement) this.#assertRuntimeCapacityAdmission(job);
+
       const jobId = typeof job.id === "string" && job.id.length > 0 ? job.id : this.#generateId("job");
       if (this.#jobRow(jobId)) {
         fail("validation", `job id already exists under a different owner/key: ${jobId}`);
@@ -1947,20 +2020,23 @@ export class JobDispatcher {
   async enrolNodeWithToken({
     enrolmentToken, nodeId, capabilities = [], labels = {}, os, kind,
     freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, peerId, mcpEndpoint,
+    runtimeCapabilities,
   } = {}) {
     if (typeof enrolmentToken !== "string" || enrolmentToken.length === 0) {
       fail("validation", "enrolmentToken must be a non-empty string");
     }
     if (typeof nodeId !== "string" || nodeId.length === 0) fail("validation", "nodeId must be a non-empty string");
-    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind });
+    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind, runtimeCapabilities });
     this.#requireRemoteEnrolment(kind, peerId, mcpEndpoint);
     const boundPeerId = kind === TAILNET_NODE_KIND ? peerId : null;
     const boundMcpEndpoint = kind === TAILNET_NODE_KIND ? mcpEndpoint : null;
+    const safeRuntimeCapabilities = sanitizeRuntimeCapabilities(runtimeCapabilities);
     const at = this.#now();
     const enrolCheck = validateNodeEnrol({
       contractVersion: CONTRACT_VERSION, nodeId, capabilities, labels, enrolledAt: at,
       ...(kind !== undefined ? { kind } : {}),
       ...(os !== undefined ? { os } : {}),
+      ...(safeRuntimeCapabilities !== null ? { runtimeCapabilities: safeRuntimeCapabilities } : {}),
     });
     if (!enrolCheck.ok) fail("validation", `invalid enrol: ${enrolCheck.errors.join("; ")}`);
     const credential = this.#generateSecret("node-credential");
@@ -1997,21 +2073,25 @@ export class JobDispatcher {
         this.#db.prepare(
           `UPDATE nodes SET capabilities_json = ?, labels_json = ?, kind = ?, os = ?,
              free_cpu = ?, free_ram_mb = ?, free_slots = ?, load = ?, cli_login = ?, cli_account = ?,
-             credential_hash = ?, peer_id = ?, mcp_endpoint = ?, state = 'active', draining = 0, available = 1,
+             credential_hash = ?, peer_id = ?, mcp_endpoint = ?, runtime_capabilities_json = ?,
+             state = 'active', draining = 0, available = 1,
              enrolled_at = ?, heartbeat_at = ?
            WHERE node_id = ?`,
         ).run(JSON.stringify(capabilities), snap.labelsJson, snap.kind, snap.os,
           snap.freeCpu, snap.freeRamMb, snap.freeSlots, snap.load, snap.cliLogin, snap.cliAccount,
-          credentialHash, boundPeerId, boundMcpEndpoint, at, at, nodeId);
+          credentialHash, boundPeerId, boundMcpEndpoint,
+          safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null, at, at, nodeId);
       } else {
         this.#db.prepare(
           `INSERT INTO nodes (node_id, capabilities_json, available,
              enrolled_at, heartbeat_at, credential_hash, state, kind, labels_json, os,
-             free_cpu, free_ram_mb, free_slots, load, cli_login, cli_account, peer_id, mcp_endpoint)
-           VALUES (?, ?, 1, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             free_cpu, free_ram_mb, free_slots, load, cli_login, cli_account, peer_id, mcp_endpoint,
+             runtime_capabilities_json)
+           VALUES (?, ?, 1, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(nodeId, JSON.stringify(capabilities), at, at, credentialHash, snap.kind,
           snap.labelsJson, snap.os, snap.freeCpu, snap.freeRamMb, snap.freeSlots, snap.load,
-          snap.cliLogin, snap.cliAccount, boundPeerId, boundMcpEndpoint);
+          snap.cliLogin, snap.cliAccount, boundPeerId, boundMcpEndpoint,
+          safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null);
       }
       return { ...this.#nodeRecord(this.#requireNodeRow(nodeId)), credential };
     });
@@ -2026,10 +2106,11 @@ export class JobDispatcher {
    * single-use token (`unauthorized`). New pull nodes should use
    * `createEnrolmentToken` + `enrolNodeWithToken` instead.
    */
-  async enrollNode({ nodeId, capabilities = [], labels, os, kind, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, peerId, mcpEndpoint } = {}) {
+  async enrollNode({ nodeId, capabilities = [], labels, os, kind, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, peerId, mcpEndpoint, runtimeCapabilities } = {}) {
     if (typeof nodeId !== "string" || nodeId.length === 0) fail("validation", "nodeId must be a non-empty string");
-    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind });
+    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind, runtimeCapabilities });
     this.#requireRemoteEnrolment(kind, peerId, mcpEndpoint);
+    const safeRuntimeCapabilities = sanitizeRuntimeCapabilities(runtimeCapabilities);
     const at = this.#now();
     this.#tx(() => {
       const existing = this.#nodeRow(nodeId);
@@ -2039,8 +2120,8 @@ export class JobDispatcher {
       const snap = this.#snapshotColumns({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind });
       this.#db.prepare(
         `INSERT INTO nodes (node_id, capabilities_json, available, enrolled_at, heartbeat_at,
-           state, kind, labels_json, os, free_cpu, free_ram_mb, free_slots, load, cli_login, cli_account, peer_id, mcp_endpoint)
-         VALUES (?, ?, 1, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           state, kind, labels_json, os, free_cpu, free_ram_mb, free_slots, load, cli_login, cli_account, peer_id, mcp_endpoint, runtime_capabilities_json)
+         VALUES (?, ?, 1, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(node_id) DO UPDATE SET capabilities_json = excluded.capabilities_json,
            available = 1, state = 'active', draining = 0,
            heartbeat_at = excluded.heartbeat_at,
@@ -2048,12 +2129,14 @@ export class JobDispatcher {
            free_cpu = excluded.free_cpu, free_ram_mb = excluded.free_ram_mb,
            free_slots = excluded.free_slots, load = excluded.load,
            cli_login = excluded.cli_login, cli_account = excluded.cli_account,
-           peer_id = excluded.peer_id, mcp_endpoint = excluded.mcp_endpoint`,
+           peer_id = excluded.peer_id, mcp_endpoint = excluded.mcp_endpoint,
+           runtime_capabilities_json = excluded.runtime_capabilities_json`,
       ).run(nodeId, JSON.stringify(capabilities), at, at, snap.kind,
         snap.labelsJson ?? "{}", snap.os, snap.freeCpu, snap.freeRamMb, snap.freeSlots,
         snap.load, snap.cliLogin, snap.cliAccount,
         kind === TAILNET_NODE_KIND ? peerId : null,
-        kind === TAILNET_NODE_KIND ? mcpEndpoint : null);
+        kind === TAILNET_NODE_KIND ? mcpEndpoint : null,
+        safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null);
       return this.#nodeRecord(this.#requireNodeRow(nodeId));
     });
     // Enrolment is a recovery observation for a returning node.
@@ -2170,13 +2253,13 @@ export class JobDispatcher {
    */
   async heartbeatNode({
     nodeId, credential, peerId, runningJobIds = [], os, labels, freeCpu, freeRamMb,
-    freeSlots, load, cliLogin, cliAccount, ts,
+    freeSlots, load, cliLogin, cliAccount, ts, runtimeCapabilities,
   } = {}) {
     if (ts !== undefined && !Number.isFinite(ts)) fail("validation", "ts must be a finite number when present");
     if (!Array.isArray(runningJobIds) || runningJobIds.some((v) => typeof v !== "string" || v.length === 0)) {
       fail("validation", "runningJobIds must be an array of non-empty strings");
     }
-    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount });
+    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, runtimeCapabilities });
     const at = this.#now();
     const record = this.#tx(() => {
       const row = this.#requireNodeRow(nodeId);
@@ -2196,6 +2279,13 @@ export class JobDispatcher {
       put("load", load);
       put("cli_login", cliLogin);
       put("cli_account", cliAccount);
+      if (runtimeCapabilities !== undefined) {
+        // Refresh the reported capability view (sanitized: booleans and
+        // provider names only); an explicit null clears it.
+        sets.push("runtime_capabilities_json = ?");
+        const safe = sanitizeRuntimeCapabilities(runtimeCapabilities);
+        params.push(safe ? JSON.stringify(safe) : null);
+      }
       params.push(nodeId);
       this.#db.prepare(`UPDATE nodes SET ${sets.join(", ")} WHERE node_id = ?`).run(...params);
       const renewedJobIds = [];
@@ -2459,6 +2549,24 @@ export class JobDispatcher {
         const job = JSON.parse(candidate.job_json);
         const required = job.constraints?.capabilities ?? [];
         if (!required.every((cap) => capabilities.has(cap))) continue;
+        // Runtime/model capability, re-checked from the node's current
+        // reported view (placement constraints/labels below still apply;
+        // the placed path evaluates the same requirement inside
+        // placement). A missing view fails closed for runtime/model
+        // work: a migrated node whose runtime_capabilities_json is
+        // still null (not yet re-registered/heartbeated) has no current
+        // capability evidence, so it cannot claim such work.
+        // Jobs with no runtime requirement are unaffected.
+        const requiredRuntime = requiredCapabilitiesForJob(job);
+        const reportedView = this.#runtimeCapabilitiesOf(node);
+        if (requiredRuntime.length > 0) {
+          if (reportedView === null) continue;
+          const offered = new Set([
+            ...capabilities,
+            ...capabilityStringsForView(reportedView),
+          ]);
+          if (missingCapabilities(offered, requiredRuntime).length > 0) continue;
+        }
         const nodeLabels = JSON.parse(node.labels_json ?? "{}");
         const jobLabels = isPlainLabelObject(job.constraints?.labels) ? job.constraints.labels
           : isPlainLabelObject(job.labels) ? job.labels : {};
@@ -3423,6 +3531,7 @@ export class JobDispatcher {
         const statusByCode = {
           unauthenticated: 401, forbidden: 403, not_found: 404, validation: 400,
           stale_fence: 409, already_terminal: 409, node_unavailable: 409, owner_conflict: 409,
+          missing_capability: 409,
           unauthorized: 401, enrolment_invalid: 401, enrolment_reused: 409,
           enrolment_expired: 409, already_enrolled: 409,
         };

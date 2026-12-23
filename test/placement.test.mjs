@@ -6,6 +6,9 @@ import { join } from "node:path";
 
 import { GOLDEN_VECTORS } from "../src/protocol.js";
 import { createJobDispatcher } from "../src/jobs.js";
+import * as adaptersApi from "../src/adapters.js";
+
+const { discoverLocalCapabilities } = adaptersApi;
 import {
   DeckGrantManager,
   createPlacement,
@@ -80,6 +83,7 @@ async function addNode(d, nodeId, opts = {}) {
     ...(freeSlots !== undefined ? { freeSlots } : {}),
     ...(cliLogin !== undefined ? { cliLogin } : {}),
     ...(cliAccount !== undefined ? { cliAccount } : {}),
+    ...(opts.runtimeCapabilities !== undefined ? { runtimeCapabilities: opts.runtimeCapabilities } : {}),
   });
 }
 
@@ -843,5 +847,172 @@ test("pool boundaries, capped/unknown quota and Deck grants: absent resume node 
     await manager.renewDue();
     assert.equal(renewDeck.calls.renew.length, before);
   }
+  }
+});
+
+test("runtime capabilities: incapable node cannot claim, capable node outside the host label stays excluded, admission names the missing capability, heartbeat refresh re-enables", async () => {
+  assert.equal(typeof discoverLocalCapabilities, "function", "node discovery shares the launch-setup resolver and feeds registration/heartbeat reports");
+  const SENTINEL = "sentinel-meta-key-do-not-publish";
+  const installed = new Set(["claude", "codex", "cursor-agent", "muse"]);
+  const binaryAvailable = (name) => installed.has(name);
+  const capableView = () => discoverLocalCapabilities({
+    env: { HOME: "/home/fixture", META_API_KEY: SENTINEL },
+    binaryAvailable, fileExists: () => false,
+  });
+  const incapableView = () => discoverLocalCapabilities({
+    env: { HOME: "/home/fixture" },
+    binaryAvailable, fileExists: () => false,
+  });
+  // Anthropic-only view: Claude runs default/Anthropic models, but
+  // Ember (Meta) is unavailable. `capableView` above is Meta-only:
+  // Ember-capable, but with no Anthropic credential.
+  const anthropicView = () => discoverLocalCapabilities({
+    env: { HOME: "/home/fixture", ANTHROPIC_API_KEY: "sentinel-anthropic-key-do-not-publish" },
+    binaryAvailable, fileExists: () => false,
+  });
+  assert.equal(anthropicView().clients.claude.provider, "anthropic");
+  assert.equal(anthropicView().ember, false);
+  assert.equal(capableView().ember, true);
+  assert.equal(incapableView().clients.claude.available, false);
+
+  const { dispatcher: d } = makeDispatcher();
+  try {
+    // host:vps node lacks the Claude auth/Meta capability; the capable
+    // node sits outside the job's host:vps label.
+    await addNode(d, "node-vps-1", { labels: { host: "vps" }, runtimeCapabilities: incapableView() });
+    await addNode(d, "node-mac-1", { labels: { host: "mac" }, runtimeCapabilities: capableView() });
+
+    // Registration reports the sanitized view only — sentinel never lands.
+    const listed = await d.listNodes();
+    assert.ok(!JSON.stringify(listed).includes(SENTINEL));
+    assert.equal(listed.find((n) => n.nodeId === "node-mac-1").runtimeCapabilities.ember, true);
+    assert.equal(listed.find((n) => n.nodeId === "node-vps-1").runtimeCapabilities.clients.claude.available, false);
+
+    const emberJob = (id) => {
+      const job = makeJob(id, { clientId: "claude", constraints: { labels: { host: "vps" } } });
+      job.model = "muse-ember-1.1";
+      return job;
+    };
+
+    // No eligible live node for host:vps Ember work: submission fails
+    // immediately, naming the missing capability (the capable Mac is
+    // excluded by the host label, the VPS node lacks client/model).
+    await assert.rejects(
+      d.submit({ principal: OWNER, job: emberJob("job-ember-1") }),
+      (error) => error.code === "missing_capability"
+        && /missing capability/.test(error.message)
+        && /model:muse-ember-\*/.test(error.message)
+        && !error.message.includes(SENTINEL),
+    );
+    assert.deepEqual(await d.list({ principal: OWNER }), []);
+
+    // Heartbeat refresh: the VPS node gains Ember capability (with a
+    // smuggled sentinel field that sanitization must drop).
+    const refreshed = await d.heartbeatNode({
+      nodeId: "node-vps-1",
+      runtimeCapabilities: { ...capableView(), token: SENTINEL, meta: { ...capableView().meta, api_key: SENTINEL } },
+    });
+    assert.equal(refreshed.runtimeCapabilities.ember, true);
+    assert.ok(!JSON.stringify(refreshed).includes(SENTINEL));
+    assert.ok(!JSON.stringify(await d.listNodes()).includes(SENTINEL));
+    const fleet = await d.fleetSnapshot({ principal: OWNER });
+    assert.equal(fleet.nodes.find((n) => n.nodeId === "node-vps-1").runtimeCapabilities.ember, true);
+    assert.ok(!JSON.stringify(fleet).includes(SENTINEL));
+
+    const submitted = await d.submit({ principal: OWNER, job: emberJob("job-ember-2") });
+    assert.equal(submitted.status, "queued");
+
+    // Capability lost again before claim: placement (checked inside the
+    // claim transaction against the current view) refuses the claim,
+    // and the capable Mac stays excluded by the host label.
+    await d.heartbeatNode({ nodeId: "node-vps-1", runtimeCapabilities: incapableView() });
+    const evaluation = await d.capacity({ job: submitted.job });
+    const vpsNode = nodeEval(evaluation, "node-vps-1");
+    assert.ok(vpsNode.reasons.includes("runtime_capability_missing"));
+    assert.ok(vpsNode.missingRuntimeCapabilities.includes("model:muse-ember-*"));
+    assert.ok(nodeEval(evaluation, "node-mac-1").reasons.includes("label_mismatch"));
+    assert.equal(await d.claimNext({ nodeId: "node-vps-1" }), null);
+    assert.equal(await d.claimNext({ nodeId: "node-mac-1" }), null);
+
+    // Capability restored: the label-fitting node claims.
+    await d.heartbeatNode({ nodeId: "node-vps-1", runtimeCapabilities: capableView() });
+    const claim = await d.claimNext({ nodeId: "node-vps-1" });
+    assert.equal(claim?.jobId, "job-ember-2");
+
+    // Model-less Claude work is Anthropic work: a Meta-only node
+    // (Ember-capable, no Anthropic credential) must not admit or
+    // claim it, even though it offers runtime:claude. The off-label
+    // Mac is likewise Meta-only, so no eligible live node remains
+    // for host:vps and submission names provider:anthropic.
+    await d.heartbeatNode({ nodeId: "node-vps-1", runtimeCapabilities: capableView() });
+    const defaultModelJob = (id) => {
+      const job = makeJob(id, { clientId: "claude", constraints: { labels: { host: "vps" } } });
+      delete job.model;
+      return job;
+    };
+    const defaultEval = await d.capacity({ job: defaultModelJob("job-default-eval") });
+    const defaultVps = nodeEval(defaultEval, "node-vps-1");
+    assert.ok(defaultVps.reasons.includes("runtime_capability_missing"));
+    assert.ok(defaultVps.missingRuntimeCapabilities.includes("provider:anthropic"));
+    assert.ok(!defaultVps.missingRuntimeCapabilities.includes("runtime:claude"));
+    await assert.rejects(
+      d.submit({ principal: OWNER, job: defaultModelJob("job-default-1") }),
+      (error) => error.code === "missing_capability"
+        && /provider:anthropic/.test(error.message)
+        && !error.message.includes(SENTINEL),
+    );
+
+    // An Anthropic-capable node runs the default-model job: heartbeat
+    // refresh re-enables admission and claim.
+    await d.heartbeatNode({ nodeId: "node-vps-1", runtimeCapabilities: anthropicView() });
+    const defaultSubmitted = await d.submit({ principal: OWNER, job: defaultModelJob("job-default-2") });
+    assert.equal(defaultSubmitted.status, "queued");
+    assert.equal((await d.claimNext({ nodeId: "node-vps-1" }))?.jobId, "job-default-2");
+  } finally {
+    d.close();
+  }
+});
+
+test("runtime capabilities: legacy claim fails closed when the node has reported no capability view", async () => {
+  const client = (available, provider) => ({
+    binary: available, auth: available, available,
+    provider: available ? provider : null, providers: available ? [provider] : [],
+  });
+  const metaView = {
+    clients: { claude: client(true, "meta"), codex: client(false), cursor: client(false), muse: client(false) },
+    meta: { available: true, source: "env", provider: "meta" },
+    ember: true,
+    token: "sentinel-meta-key-do-not-publish",
+  };
+  const anthropicView = {
+    clients: { claude: client(true, "anthropic"), codex: client(false), cursor: client(false), muse: client(false) },
+    meta: { available: false, source: null, provider: null },
+    ember: false,
+  };
+  // Legacy claim path (no placement configured): a migrated node
+  // whose stored view is still null (never re-registered/heartbeated
+  // since the capability column landed) cannot claim runtime/model
+  // work until a heartbeat reports current capability. Registration
+  // reports are sanitized (a smuggled credential field never lands).
+  const legacy = createJobDispatcher({
+    path: ":memory:",
+    now: makeClock().now,
+    idGenerator: (() => { let n = 0; return () => `legacy-id-${++n}`; })(),
+  });
+  try {
+    await legacy.enrollNode({ nodeId: "legacy-node", capabilities: ["read", "write"] });
+    await legacy.enrollNode({ nodeId: "reporting-node", capabilities: ["read", "write"], runtimeCapabilities: metaView });
+    const listed = await legacy.listNodes();
+    assert.equal(listed.find((n) => n.nodeId === "reporting-node")?.runtimeCapabilities?.ember, true);
+    assert.ok(!JSON.stringify(listed).includes("sentinel-meta-key-do-not-publish"));
+    const legacyJob = makeJob("job-legacy-claude", { clientId: "claude" });
+    delete legacyJob.model;
+    await legacy.submit({ principal: OWNER, job: legacyJob });
+    assert.equal(listed.find((n) => n.nodeId === "legacy-node").runtimeCapabilities, null);
+    assert.equal(await legacy.claimNext({ nodeId: "legacy-node" }), null);
+    await legacy.heartbeatNode({ nodeId: "legacy-node", runtimeCapabilities: anthropicView });
+    assert.equal((await legacy.claimNext({ nodeId: "legacy-node" }))?.jobId, "job-legacy-claude");
+  } finally {
+    legacy.close();
   }
 });

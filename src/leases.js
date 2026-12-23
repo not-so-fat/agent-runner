@@ -31,7 +31,7 @@ export { ENROLMENT_TOKEN_TTL_MS, HEARTBEAT_INTERVAL_MS, LEASE_MS, STALE_AFTER_MS
 
 const SNAPSHOT_FIELDS = [
   "os", "labels", "freeCpu", "freeRamMb", "freeSlots",
-  "load", "cliLogin", "cliAccount",
+  "load", "cliLogin", "cliAccount", "runtimeCapabilities",
 ];
 
 function pickSnapshot(source) {
@@ -140,6 +140,7 @@ export class PullNode {
       load: this.#enrolFields.load ?? snap.load,
       cliLogin: this.#enrolFields.cliLogin ?? snap.cliLogin,
       cliAccount: this.#enrolFields.cliAccount ?? snap.cliAccount,
+      runtimeCapabilities: this.#enrolFields.runtimeCapabilities ?? snap.runtimeCapabilities,
       peerId: this.#peerId ?? this.#enrolFields.peerId,
       mcpEndpoint: this.#mcpEndpoint ?? this.#enrolFields.mcpEndpoint,
     });

@@ -13,7 +13,8 @@
 
 import { sendInput } from "./worker-input.js";
 import { spawn, execFile, execFileSync } from "node:child_process";
-import { tmpdir } from "node:os";
+import { accessSync, constants as fsConstants } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { JOB_MODES, RUNTIME_EFFORTS } from "./protocol.js";
@@ -282,21 +283,32 @@ export function metaAuthFilePath(env = process.env) {
 }
 
 /**
+ * The node-local Meta credential resolution: `META_API_KEY` in `env` wins,
+ * otherwise `providers.meta.api_key` from the Muse login. Returns the key
+ * (for launch setup only) plus `source` — `"env"`, `"muse-auth"` or null —
+ * the only part of this resolution that may ever be published. Never throws
+ * and never logs.
+ */
+export function readMetaCredential(env = process.env, { readFile = readFileSync } = {}) {
+  const fromEnv = env?.[META_API_KEY_ENV]?.trim();
+  if (fromEnv) return { key: fromEnv, source: "env" };
+  try {
+    const parsed = JSON.parse(readFile(metaAuthFilePath(env), "utf8"));
+    const key = parsed?.providers?.meta?.api_key;
+    if (typeof key === "string" && key.trim()) return { key: key.trim(), source: "muse-auth" };
+  } catch {
+    // Missing or malformed login: the launch fails closed in buildChildEnv.
+  }
+  return { key: null, source: null };
+}
+
+/**
  * The node-local Meta API key, or null. `META_API_KEY` in `env` wins;
  * otherwise `providers.meta.api_key` from the Muse login. Never throws and
  * never logs.
  */
 export function readMetaApiKey(env = process.env, { readFile = readFileSync } = {}) {
-  const fromEnv = env?.[META_API_KEY_ENV]?.trim();
-  if (fromEnv) return fromEnv;
-  try {
-    const parsed = JSON.parse(readFile(metaAuthFilePath(env), "utf8"));
-    const key = parsed?.providers?.meta?.api_key;
-    if (typeof key === "string" && key.trim()) return key.trim();
-  } catch {
-    // Missing or malformed login: the launch fails closed in buildChildEnv.
-  }
-  return null;
+  return readMetaCredential(env, { readFile }).key;
 }
 
 /**
@@ -378,6 +390,399 @@ export function resolveLaunchParentEnv(runtime, spec, parentEnv = process.env, o
   const key = readMetaApiKey(parentEnv, options);
   return key ? { ...parentEnv, [META_API_KEY_ENV]: key } : parentEnv;
 }
+
+// -- local capability discovery (shared by run setup and node reports) -------
+//
+// The same facts launch setup resolves here — installed binaries and usable
+// auth per runtime, with Meta resolved through `META_API_KEY` or the Muse
+// login fallback — are published as a safe capability view so node discovery
+// (registration, heartbeat, node listing) and placement agree with what a
+// launch on this node would actually do. The view carries booleans and
+// provider names only: no credential value, path or env content ever enters
+// it, and `sanitizeRuntimeCapabilities` re-derives it from untrusted input
+// before anything is stored or reported.
+
+/** Provider names a capability view may carry. */
+export const RUNTIME_CAPABILITY_PROVIDERS = Object.freeze(["anthropic", "meta", "openai", "cursor"]);
+const CAPABILITY_PROVIDER_SET = new Set(RUNTIME_CAPABILITY_PROVIDERS);
+
+/** Whether `binary` resolves to an executable on `env.PATH` (or as a path). */
+export function binaryOnPath(binary, env = process.env) {
+  if (!isNonEmptyString(binary)) return false;
+  const executable = (path) => {
+    try {
+      accessSync(path, fsConstants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (binary.includes("/")) return executable(binary);
+  for (const dir of String(env?.PATH ?? "").split(":").filter(Boolean)) {
+    if (executable(join(dir, binary))) return true;
+  }
+  return false;
+}
+
+const usableCredentialString = (value) => typeof value === "string" && value.trim().length > 0;
+
+/** Credential-file contents as text, or null when missing/unreadable. Never throws. */
+function readCredentialText(path, readFile) {
+  try {
+    const value = readFile(path, "utf8");
+    if (typeof value === "string") return value;
+    if (Buffer.isBuffer(value)) return value.toString("utf8");
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether a Codex `auth.json` contains usable authentication: a parseable
+ * JSON object carrying a non-empty API key (`OPENAI_API_KEY` /
+ * `openai_api_key`) or OAuth tokens (`tokens.access_token` /
+ * `refresh_token` / `id_token`, also under a `providers.openai` entry).
+ * An empty, whitespace-only, malformed, credential-less (e.g. `{}` or
+ * null-valued keys), missing or unreadable file is not auth — merely
+ * existing on disk must never advertise a runnable Codex client. The
+ * file contents themselves are never returned, logged or published.
+ */
+function codexAuthFileHasUsableAuth(path, readFile) {
+  const text = readCredentialText(path, readFile);
+  if (!usableCredentialString(text)) return false;
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  if (!isObject(parsed)) return false;
+  const direct = [
+    parsed.OPENAI_API_KEY,
+    parsed.openai_api_key,
+    parsed.api_key,
+    parsed.access_token,
+    parsed.token,
+    parsed.providers?.openai?.api_key,
+    parsed.providers?.openai?.access_token,
+    parsed.openai?.api_key,
+  ];
+  if (direct.some(usableCredentialString)) return true;
+  const tokens = parsed.tokens;
+  if (usableCredentialString(tokens)) return true;
+  if (isObject(tokens)) {
+    return [tokens.access_token, tokens.refresh_token, tokens.id_token].some(usableCredentialString);
+  }
+  return false;
+}
+
+/**
+ * Whether a `CURSOR_API_KEY_FILE` contains a usable Cursor credential:
+ * either one non-empty credential token (the plain key-file form,
+ * optionally newline-terminated) or a JSON object carrying a non-empty
+ * key field. Empty, whitespace-only, multi-token/garbage, malformed,
+ * missing or unreadable files are not auth. Contents are never returned.
+ */
+function cursorKeyFileHasUsableAuth(path, readFile) {
+  if (!usableCredentialString(path)) return false;
+  const text = readCredentialText(path.trim(), readFile);
+  if (!usableCredentialString(text)) return false;
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{")) {
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return false;
+    }
+    if (!isObject(parsed)) return false;
+    return [
+      parsed.CURSOR_API_KEY,
+      parsed.cursor_api_key,
+      parsed.api_key,
+      parsed.key,
+      parsed.access_token,
+      parsed.token,
+    ].some(usableCredentialString);
+  }
+  // Plain key-file form: a single credential token. Internal whitespace
+  // or JSON punctuation means the file holds something else (a malformed
+  // document or prose), not a key.
+  if (/\s/.test(trimmed) || /["'{}[\],;`]/.test(trimmed)) return false;
+  if (trimmed === "null" || trimmed === "undefined") return false;
+  return true;
+}
+
+function museAuthProviderList(env, readFile) {
+  try {
+    const parsed = JSON.parse(readFile(metaAuthFilePath(env), "utf8"));
+    const providers = isObject(parsed?.providers) ? parsed.providers : {};
+    const named = [];
+    for (const [name, entry] of Object.entries(providers)) {
+      const key = entry?.api_key;
+      if (typeof key === "string" && key.trim()) {
+        named.push(CAPABILITY_PROVIDER_SET.has(name) ? name : "meta");
+      }
+    }
+    return [...new Set(named)];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Discover this node's live client/model capabilities: for each launch
+ * runtime (`claude`, `codex`, `cursor`, `muse`) whether its binary is
+ * installed and usable auth is present, plus Meta availability for Ember
+ * (`muse-ember-*` on the Claude runtime) via either supported source
+ * (`META_API_KEY`, else the Muse login). Injectable seams
+ * (`binaryAvailable`, `readFile`) keep tests on fixtures; `readFile` is
+ * authoritative for file-backed credentials (Codex `auth.json`, the
+ * Cursor key file, the Muse login) — a file merely existing never
+ * counts as usable auth, its contents must validate. (`fileExists` is
+ * still accepted for caller compatibility but no longer decides
+ * anything.) The result is the safe published view only — booleans,
+ * provider names and the Meta source name (`"env"` | `"muse-auth"` |
+ * null), never a credential value.
+ */
+export function discoverLocalCapabilities({
+  env = process.env,
+  binaryAvailable = (name) => binaryOnPath(name, env),
+  readFile = readFileSync,
+  fileExists: _fileExists,
+} = {}) {
+  const meta = readMetaCredential(env, { readFile });
+  const metaAvailable = meta.key !== null;
+  const museProviders = museAuthProviderList(env, readFile);
+  const home = env?.HOME || homedir();
+  const codexHome = usableCredentialString(env?.CODEX_HOME) ? env.CODEX_HOME.trim() : join(home, ".codex");
+  const cursorFile = usableCredentialString(env?.CURSOR_API_KEY_FILE) ? env.CURSOR_API_KEY_FILE : null;
+  const authOf = {
+    claude: {
+      // Usable Claude auth is Anthropic auth and/or Meta (Ember models
+      // route to Meta); the provider list says which, per model.
+      auth: isNonEmptyString(env?.ANTHROPIC_API_KEY?.trim()) || isNonEmptyString(env?.CLAUDE_CODE_OAUTH_TOKEN?.trim()) || metaAvailable,
+      providers: [
+        ...(isNonEmptyString(env?.ANTHROPIC_API_KEY?.trim()) || isNonEmptyString(env?.CLAUDE_CODE_OAUTH_TOKEN?.trim()) ? ["anthropic"] : []),
+        ...(metaAvailable ? ["meta"] : []),
+      ],
+    },
+    codex: {
+      auth: isNonEmptyString(env?.OPENAI_API_KEY?.trim())
+        || codexAuthFileHasUsableAuth(join(codexHome, "auth.json"), readFile),
+      providers: ["openai"],
+    },
+    cursor: {
+      auth: isNonEmptyString(env?.CURSOR_API_KEY?.trim())
+        || cursorKeyFileHasUsableAuth(cursorFile, readFile),
+      providers: ["cursor"],
+    },
+    muse: {
+      auth: museProviders.length > 0 || metaAvailable,
+      providers: [...new Set([...museProviders, ...(metaAvailable ? ["meta"] : [])])],
+    },
+  };
+  const clients = {};
+  for (const runtime of LAUNCH_RUNTIMES) {
+    const binary = binaryAvailable(RUNTIME_INFO[runtime].binary) === true;
+    const { auth, providers } = authOf[runtime];
+    const usableProviders = auth ? providers : [];
+    clients[runtime] = {
+      binary,
+      auth: auth === true,
+      available: binary && auth === true,
+      provider: usableProviders[0] ?? null,
+      providers: usableProviders,
+    };
+  }
+  return sanitizeRuntimeCapabilities({
+    clients,
+    meta: { available: metaAvailable, source: metaAvailable ? meta.source : null },
+  });
+}
+
+/**
+ * Re-derive the safe published capability view from arbitrary input:
+ * only booleans, known provider names and the Meta source name survive;
+ * `available` is recomputed (`binary && auth`) and every other field is
+ * dropped, so a credential value smuggled into a report can never be
+ * stored, listed or logged. Returns null for a non-object view.
+ */
+export function sanitizeRuntimeCapabilities(view) {
+  if (!isObject(view)) return null;
+  const clients = {};
+  for (const runtime of LAUNCH_RUNTIMES) {
+    const raw = isObject(view.clients?.[runtime]) ? view.clients[runtime] : {};
+    const binary = raw.binary === true;
+    const auth = raw.auth === true;
+    const providers = [];
+    for (const name of [...(Array.isArray(raw.providers) ? raw.providers : []), raw.provider]) {
+      if (typeof name === "string" && CAPABILITY_PROVIDER_SET.has(name) && !providers.includes(name)) {
+        providers.push(name);
+      }
+    }
+    clients[runtime] = {
+      binary,
+      auth,
+      available: binary && auth,
+      provider: providers[0] ?? null,
+      providers: auth ? providers : [],
+    };
+  }
+  const metaRaw = isObject(view.meta) ? view.meta : {};
+  const metaAvailable = metaRaw.available === true
+    && (metaRaw.source === "env" || metaRaw.source === "muse-auth");
+  return {
+    clients,
+    meta: {
+      available: metaAvailable,
+      source: metaAvailable ? metaRaw.source : null,
+      provider: metaAvailable ? "meta" : null,
+    },
+    ember: clients.claude.binary === true && metaAvailable,
+  };
+}
+
+/**
+ * Capability strings a launch needs: `runtime:<runtime>` plus, for a
+ * Meta-served Ember model, `model:muse-ember-*` and `provider:meta`; for
+ * an Anthropic Claude model, `provider:anthropic`; Codex/Cursor launches
+ * need their own provider. These are the exact strings discovery
+ * advertises back (see `capabilityStringsForView`), so setup, discovery
+ * and placement cannot drift apart.
+ */
+export function requiredCapabilitiesForLaunch(runtime, model) {
+  if (!RUNTIME_INFO[runtime]) return [];
+  const required = [`runtime:${runtime}`];
+  if (isMetaClaudeModel(runtime, model)) {
+    required.push("model:muse-ember-*", "provider:meta");
+  } else if (runtime === "claude") {
+    // Every non-Ember Claude launch — including one with no explicit
+    // model (the client's default model) — runs on Anthropic auth. A
+    // Meta-only node (META_API_KEY but no Anthropic credential) must
+    // not satisfy it: the Meta key is never routed into a non-Ember
+    // launch, so such a launch would fail at setup for lack of auth.
+    required.push("provider:anthropic");
+  } else if (runtime === "codex") {
+    required.push("provider:openai");
+  } else if (runtime === "cursor") {
+    required.push("provider:cursor");
+  }
+  return required;
+}
+
+function runtimeOfJob(job) {
+  const candidates = [
+    job?.runtime, job?.client, job?.clientId,
+    job?.constraints?.runtime, job?.constraints?.clientId, job?.constraints?.client,
+    job?.dealerJob?.runtime, job?.launch?.runtime,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && RUNTIME_INFO[candidate.toLowerCase()]) {
+      return candidate.toLowerCase();
+    }
+  }
+  return null;
+}
+
+function modelOfJob(job) {
+  for (const candidate of [job?.model, job?.constraints?.model, job?.dealerJob?.model, job?.launch?.model]) {
+    if (typeof candidate === "string" && candidate.length > 0) return candidate;
+  }
+  return null;
+}
+
+/**
+ * Capability strings a job needs, derived from its runtime/client and
+ * model (an Ember model implies the Claude runtime), plus any explicit
+ * `runtime:`/`model:`/`provider:` strings in `constraints.capabilities`.
+ * Jobs naming no known runtime and no model need no runtime capability.
+ */
+export function requiredCapabilitiesForJob(job) {
+  if (!isObject(job)) return [];
+  const explicit = (Array.isArray(job.constraints?.capabilities) ? job.constraints.capabilities : [])
+    .filter((cap) => typeof cap === "string" && /^(runtime|model|provider):/.test(cap));
+  let runtime = runtimeOfJob(job);
+  const model = modelOfJob(job);
+  if (!runtime && model !== null && META_CLAUDE_MODEL_RE.test(model)) runtime = "claude";
+  const derived = runtime ? requiredCapabilitiesForLaunch(runtime, model) : [];
+  return [...new Set([...derived, ...explicit])];
+}
+
+function clientViewAvailable(client) {
+  if (!isObject(client)) return false;
+  return client.available === true || (client.binary === true && client.auth === true);
+}
+
+/**
+ * The capability strings a published view offers: `runtime:<r>` per
+ * available client, `provider:<p>` per usable provider, and
+ * `model:muse-ember-*` when the Claude binary is present and Meta is
+ * usable (either source). Read tolerantly: a hand-built view with only
+ * `available: true` per client still advertises its runtime.
+ */
+export function capabilityStringsForView(view) {
+  const offered = new Set();
+  if (!isObject(view)) return offered;
+  const metaAvailable = view.meta?.available === true || view.meta?.source === "env" || view.meta?.source === "muse-auth";
+  for (const runtime of LAUNCH_RUNTIMES) {
+    const client = view.clients?.[runtime];
+    if (!clientViewAvailable(client)) continue;
+    offered.add(`runtime:${runtime}`);
+    const providers = [...(Array.isArray(client.providers) ? client.providers : []), client.provider];
+    for (const name of providers) {
+      if (typeof name === "string" && CAPABILITY_PROVIDER_SET.has(name)) offered.add(`provider:${name}`);
+    }
+  }
+  if (metaAvailable) offered.add("provider:meta");
+  const claude = view.clients?.claude;
+  if (view.ember === true || (clientViewAvailable(claude) && metaAvailable)) {
+    offered.add("runtime:claude");
+    offered.add("model:muse-ember-*");
+    offered.add("provider:meta");
+  }
+  return offered;
+}
+
+function capabilitySatisfied(offered, required) {
+  if (offered.has(required)) return true;
+  // Wildcard patterns (`model:muse-ember-*`) match by prefix, either way.
+  for (const candidate of offered) {
+    if (candidate.endsWith("*") && required.startsWith(candidate.slice(0, -1))) return true;
+    if (required.endsWith("*") && candidate.startsWith(required.slice(0, -1))) return true;
+  }
+  return false;
+}
+
+/** Whether every required capability string is offered (wildcard-aware). */
+export function capabilitiesSatisfy(offered, required) {
+  const have = offered instanceof Set ? offered : new Set(offered ?? []);
+  return (required ?? []).every((cap) => capabilitySatisfied(have, cap));
+}
+
+/** The required capabilities not offered (wildcard-aware), in order. */
+export function missingCapabilities(offered, required) {
+  const have = offered instanceof Set ? offered : new Set(offered ?? []);
+  return (required ?? []).filter((cap) => !capabilitySatisfied(have, cap));
+}
+
+/**
+ * Setup check shared with discovery: discover this node's capabilities
+ * and report which of a launch's required capabilities are missing.
+ * `{ ok, missing, required, capabilities }` — `capabilities` is the safe
+ * published view (booleans/provider names only).
+ */
+export function checkLaunchCapability(runtime, model, options = {}) {
+  const capabilities = discoverLocalCapabilities(options);
+  const required = requiredCapabilitiesForLaunch(runtime, model);
+  const missing = missingCapabilities(capabilityStringsForView(capabilities), required);
+  return { ok: missing.length === 0, missing, required, capabilities };
+}
+
+/** Alias for discoverLocalCapabilities (node-discovery wording). */
+export const discoverNodeCapabilities = discoverLocalCapabilities;
+
 
 function applyMetaClaudeRoute(env, spec, parentEnv) {
   const key = parentEnv?.[META_API_KEY_ENV]?.trim();

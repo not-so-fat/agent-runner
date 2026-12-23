@@ -30,6 +30,20 @@ function freePort() {
   });
 }
 
+// Safe capability view for a node that can run Anthropic Claude work
+// (all other clients unavailable). Manual enrolments in this file pass
+// it explicitly, as a reporting node would at registration/heartbeat.
+const CLAUDE_ANTHROPIC_CAPABILITIES = {
+  clients: {
+    claude: { binary: true, auth: true, available: true, provider: "anthropic", providers: ["anthropic"] },
+    codex: { binary: false, auth: false, available: false, provider: null, providers: [] },
+    cursor: { binary: false, auth: false, available: false, provider: null, providers: [] },
+    muse: { binary: false, auth: false, available: false, provider: null, providers: [] },
+  },
+  meta: { available: false, source: null, provider: null },
+  ember: false,
+};
+
 function makeJob(id, { deckId = "leader", workspace = "/nonexistent" } = {}) {
   return {
     contractVersion: "1.0.0",
@@ -152,6 +166,7 @@ test("dispatcher --bind service enforces host placement labels for HTTP-enrolled
         enrolmentToken: token.enrolmentToken,
         nodeId,
         capabilities: ["read", "write"],
+        runtimeCapabilities: CLAUDE_ANTHROPIC_CAPABILITIES,
         labels,
         os,
       });
@@ -274,9 +289,19 @@ process.exit(1);
     assert.equal(lastJson(canceled.stdout).status, "canceled");
 
     // Start the pull node; it enrols through the local admin token.
+    // The node reports live runtime capabilities, so give discovery a
+    // deterministic capable Claude: a fixture binary on PATH plus a
+    // fixture Anthropic key in the node env (the launch itself still
+    // runs through the fake-systemd double below).
+    const fixtureBin = join(root, "fixture-bin");
+    mkdirSync(fixtureBin, { recursive: true });
+    writeFileSync(join(fixtureBin, "claude"), "#!/bin/sh\nexit 0\n");
+    chmodSync(join(fixtureBin, "claude"), 0o755);
     const node = daemon(["node", "--name", "test-node"], {
       ...baseEnv,
       HOME: root,
+      PATH: `${fixtureBin}:${baseEnv.PATH ?? ""}`,
+      ANTHROPIC_API_KEY: "fixture-anthropic-key-for-capability-discovery",
       RUNNER_NODE_WORKSPACES: workspace,
       AGENT_RUNNER_SYSTEMD_RUNNER: fakeSystemd,
     });

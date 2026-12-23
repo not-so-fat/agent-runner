@@ -22,7 +22,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync,
+  existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync,
   statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -41,6 +41,21 @@ const RESULT_BYTES = '{  "portable" : true,\n  "note" : "verbatim bytes"\n}\n';
 const RESULT_BYTES_A = `${JSON.stringify({ phase: "A", ok: true })}\n`;
 const SECRET = "SECRET-LEDGER-BYTES-DO-NOT-DELIVER";
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+// Safe capability view for a node that can run Anthropic Claude work.
+// The spawnFn doubles govern launches, so fixtures report this view
+// explicitly (enrolment field / capabilityDiscovery override), exactly
+// as a live reporting node would.
+const CLAUDE_ANTHROPIC_CAPABILITIES = {
+  clients: {
+    claude: { binary: true, auth: true, available: true, provider: "anthropic", providers: ["anthropic"] },
+    codex: { binary: false, auth: false, available: false, provider: null, providers: [] },
+    cursor: { binary: false, auth: false, available: false, provider: null, providers: [] },
+    muse: { binary: false, auth: false, available: false, provider: null, providers: [] },
+  },
+  meta: { available: false, source: null, provider: null },
+  ember: false,
+};
 
 function makeJob(id, workspacePath, { outboxReturn } = {}) {
   const job = {
@@ -192,6 +207,7 @@ test("production services: portable job returns exact result bytes to the VPS ou
       enrolmentToken: token.enrolmentToken,
       nodeId: "portable-node",
       capabilities: ["read", "write"],
+      runtimeCapabilities: CLAUDE_ANTHROPIC_CAPABILITIES,
       capacity: { totalWeight: 10, availableWeight: 10 },
       labels: { host: "vps" },
       os: "linux/x64",
@@ -280,7 +296,7 @@ test("production services: portable job returns exact result bytes to the VPS ou
     assert.equal(readFileSync(join(destDir("job-phase-a"), "transcript.log"), "utf8"), "transcript-a\n");
     const publishedA = service.outbox.inspect({ jobId: "job-phase-a" });
     assert.equal(publishedA.status, "published");
-    assert.ok(publishedA.destination.startsWith(briefsRoot), "destination resolved inside the VPS briefs root");
+    assert.ok(publishedA.destination.startsWith(realpathSync(briefsRoot)), "destination resolved inside the VPS briefs root");
 
     // Post-terminal retry: refused, accepted bundle untouched.
     const beforeRetry = statSync(join(destDir("job-phase-a"), "result.json"));
@@ -396,6 +412,7 @@ exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=htt
         }
       }),
       spawnFn: cli,
+      capabilityDiscovery: () => structuredClone(CLAUDE_ANTHROPIC_CAPABILITIES),
       env: { ...process.env, NODE_NO_WARNINGS: "1", AGENT_RUNNER_CLAUDE_MCP_URL: "http://127.0.0.1:1110/mcp", GH_CONFIG_DIR: nodeRoot, GH_TOKEN: "github_pat_ambient" },
       signal: controller.signal,
       log: () => {},
