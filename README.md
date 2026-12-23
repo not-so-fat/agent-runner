@@ -954,7 +954,9 @@ repository job using the node account's `GH_CONFIG_DIR` or default gh
 configuration. Sign in with a fine-grained GitHub token scoped to the
 intended repositories. Edit jobs need Contents write permission and an
 attempt branch named `runner/<issue>/<session>` already pointing at the
-submitted SHA. The agent commits its edits before exit. Runner pushes
+submitted SHA. The agent commits its edits before exit. On these writable
+checkouts Runner preapproves `git add` and `git commit` for noninteractive
+Claude sessions, including those with isolated settings. Runner pushes
 the resulting HEAD to that branch at the original clone URL. The ref
 restriction is enforced by Runner. The GitHub token itself retains its
 configured permissions across jobs. Ambient `GH_TOKEN` and `GITHUB_TOKEN`

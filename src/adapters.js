@@ -432,7 +432,7 @@ export function buildChildEnv(runtime, spec, parentEnv = process.env) {
 const SPEC_KEYS = new Set([
   "runtime", "prompt", "mode", "model", "resumeId", "resumeAffinity", "sandbox",
   "scratchDir", "pins", "extraMcpServers", "deck", "deckId", "grantRef",
-  "workspaceRoot", "cwd", "binary", "env",
+  "workspaceRoot", "cwd", "binary", "env", "commitEdits",
 ]);
 const PIN_KEYS = new Set(["effort", "profile"]);
 const MCP_SERVER_KEYS = new Set(["name", "command", "args", "url", "headers", "env"]);
@@ -581,6 +581,9 @@ function normalizeSpec(spec, parentEnv) {
   const mode = spec.mode ?? "readonly";
   if (!JOB_MODES.includes(mode)) fail([`mode must be one of ${JOB_MODES.join(", ")}`]);
   if (!isNonEmptyString(spec.workspaceRoot)) fail(["workspaceRoot must be a non-empty string"]);
+  if (spec.commitEdits !== undefined && (typeof spec.commitEdits !== "boolean" || (spec.commitEdits && mode !== "edit"))) {
+    fail(["commitEdits must be boolean and requires edit mode when enabled"]);
+  }
   if (spec.cwd !== undefined && !isNonEmptyString(spec.cwd)) fail(["cwd must be a non-empty string when present"]);
   if (spec.model !== undefined && !isNonEmptyString(spec.model)) fail(["model must be a non-empty string when present"]);
   if (spec.scratchDir !== undefined && !isNonEmptyString(spec.scratchDir)) fail(["scratchDir must be a non-empty string when present"]);
@@ -685,6 +688,7 @@ function normalizeSpec(spec, parentEnv) {
     },
     grantRef: spec.grantRef ?? null,
     workspaceRoot: spec.workspaceRoot,
+    commitEdits: spec.commitEdits === true,
     cwd: spec.cwd ?? spec.workspaceRoot,
     binary: spec.binary ?? info.binary,
     env: spec.env ?? {},
@@ -775,6 +779,9 @@ function argsForClaude(n) {
     args.push("--permission-mode", "plan", "--disallowedTools", "Edit,Write,NotebookEdit");
   } else {
     args.push("--permission-mode", "acceptEdits");
+    // Isolated Claude config has no operator approvals. acceptEdits
+    // permits file edits but still prompts for staging and committing.
+    if (n.commitEdits) args.push("--allowedTools", "Bash(git add:*),Bash(git commit:*)");
   }
   if (n.scratchDir) args.push(`--add-dir=${n.scratchDir}`);
   if (n.extraMcpServers.length) {
