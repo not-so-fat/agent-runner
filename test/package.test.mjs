@@ -147,6 +147,27 @@ test("release version is consistent across manifest, lockfile, protocol, README 
   assert.ok(changelog.startsWith(`## v${VERSION}\n`), "CHANGELOG must lead with the current release");
 });
 
+test("the current release is the next patch and documents the placement-label fix", () => {
+  const changelog = readFileSync(join(root, "CHANGELOG.md"), "utf8");
+  const headings = [...changelog.matchAll(/^## (v\d+\.\d+\.\d+)$/gm)].map((m) => m[1]);
+  assert.ok(headings.length > 1, "CHANGELOG must carry both the current and previous releases");
+  assert.equal(headings[0], `v${VERSION}`);
+  // The bump in this tree must be exactly one patch beyond the previous
+  // released section, i.e. the release is included here rather than
+  // postponed to a follow-up: a stale version still equal to the previous
+  // release would leave the current section describing older work.
+  const previous = headings[1].slice(1).split(".").map(Number);
+  const current = VERSION.split(".").map(Number);
+  assert.deepEqual(current, [previous[0], previous[1], previous[2] + 1]);
+  const topSection = changelog.slice(
+    changelog.indexOf(`## v${VERSION}`),
+    changelog.indexOf(`## ${headings[1]}`),
+  );
+  assert.match(topSection, /placement labels/i, "current release must document the placement-label fix");
+  assert.match(topSection, /host:vps/, "current release must name the host:vps pin");
+  assert.match(topSection, /host:mac/, "current release must name the host:mac pin");
+});
+
 test("production import graph has no forbidden imports and protocol starts no service", async () => {
   const srcDir = join(root, "src");
   const prodFiles = readdirSync(srcDir)
