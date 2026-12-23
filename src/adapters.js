@@ -421,7 +421,7 @@ export function buildChildEnv(runtime, spec, parentEnv = process.env) {
   if (isNonEmptyString(spec?.workspaceRoot)) env.AGENT_DECK_WORKSPACE_ROOT = spec.workspaceRoot;
   const deck = spec?.deck ?? {};
   if (isNonEmptyString(deck.url)) env.AGENT_DECK_URL = deck.url;
-  const deckId = deck.deckId ?? spec?.deckId;
+  const deckId = spec?.deckId ?? deck.deckId;
   if (isNonEmptyString(deckId)) env.AGENT_DECK_ID = deckId;
   if (isNonEmptyString(deck.runToken)) env.AGENT_DECK_RUN_TOKEN = deck.runToken;
   if (isNonEmptyString(spec?.grantRef)) env.AGENT_RUN_GRANT_REF = spec.grantRef;
@@ -649,7 +649,7 @@ function normalizeSpec(spec, parentEnv) {
       fail([`deck.mcpServerName must match ${MCP_NAME_RE}`]);
     }
   }
-  const resolvedDeckId = deck?.deckId ?? spec.deckId ?? null;
+  const resolvedDeckId = spec.deckId ?? deck?.deckId ?? null;
 
   const deniedValues = deniedParentValues(runtime, parentEnv);
   if (spec.env !== undefined) {
@@ -680,6 +680,7 @@ function normalizeSpec(spec, parentEnv) {
     sandbox,
     sandboxExplicit,
     scratchDir: spec.scratchDir ?? null,
+    jobDeckId: spec.deckId,
     pins: { effort: pins.effort ?? null, profile: pins.profile ?? null },
     deck: {
       url: deck?.url ?? null,
@@ -735,8 +736,15 @@ function mcpConfigOf(servers) {
 
 const tomlString = (value) => JSON.stringify(value);
 
-function codexMcpArgs(servers) {
+function codexMcpArgs({ extraMcpServers: servers, deck, jobDeckId }) {
   const args = [];
+  // Codex does not forward child env to HTTP MCP servers automatically.
+  // The inherited local Deck endpoint expects a UUID, not a grant alias
+  // such as "leader". Stdio servers already receive the binding env.
+  const server = servers.find((entry) => entry.name === deck.mcpServerName);
+  if (UUID_RE.test(jobDeckId) && !server?.command) {
+    args.push("-c", `mcp_servers.${deck.mcpServerName}.env_http_headers.x-agent-deck-deck-id="AGENT_DECK_ID"`);
+  }
   for (const server of servers) {
     const base = `mcp_servers.${server.name}`;
     if (server.command !== undefined) {
@@ -796,7 +804,7 @@ function argsForCodex(n) {
     const args = ["exec", "resume", "--json", "--skip-git-repo-check"];
     if (n.model) args.push("--model", n.model);
     if (n.pins.effort) args.push("-c", `model_reasoning_effort=${tomlString(n.pins.effort)}`);
-    args.push(...codexMcpArgs(n.extraMcpServers));
+    args.push(...codexMcpArgs(n));
     args.push(n.resumeId, "-");
     return args;
   }
@@ -810,7 +818,7 @@ function argsForCodex(n) {
   if (n.scratchDir) args.push("--add-dir", n.scratchDir);
   if (n.pins.profile) args.push("--profile", n.pins.profile);
   if (n.pins.effort) args.push("-c", `model_reasoning_effort=${tomlString(n.pins.effort)}`);
-  args.push(...codexMcpArgs(n.extraMcpServers), "-");
+  args.push(...codexMcpArgs(n), "-");
   return args;
 }
 

@@ -173,7 +173,7 @@ async function setupWorker({ dispatcher, intervals, adapter, budget, launcher, w
     launcher,
     workspaces,
     scratchRoot,
-    deck: { url: "https://deck.example.test", ...(runToken ? { runToken } : {}) },
+    deck: { url: "https://deck.example.test", deckId: "node-default", ...(runToken ? { runToken } : {}) },
     skillServers: [{ name: "agent-deck", command: "deck-mcp" }],
     grantReferences: { "grant-deck-edit-1": "grant-ref-deck-edit-1" },
     setIntervalFn: intervals.setIntervalFn,
