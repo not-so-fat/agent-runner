@@ -147,7 +147,7 @@ test("release version is consistent across manifest, lockfile, protocol, README 
   assert.ok(changelog.startsWith(`## v${VERSION}\n`), "CHANGELOG must lead with the current release");
 });
 
-test("the current release is the next patch and documents the placement-label fix", () => {
+test("the current release is the next patch and v0.5.14 documents the placement-label fix", () => {
   const changelog = readFileSync(join(root, "CHANGELOG.md"), "utf8");
   const headings = [...changelog.matchAll(/^## (v\d+\.\d+\.\d+)$/gm)].map((m) => m[1]);
   assert.ok(headings.length > 1, "CHANGELOG must carry both the current and previous releases");
@@ -159,13 +159,17 @@ test("the current release is the next patch and documents the placement-label fi
   const previous = headings[1].slice(1).split(".").map(Number);
   const current = VERSION.split(".").map(Number);
   assert.deepEqual(current, [previous[0], previous[1], previous[2] + 1]);
-  const topSection = changelog.slice(
-    changelog.indexOf(`## v${VERSION}`),
-    changelog.indexOf(`## ${headings[1]}`),
+  // The placement-label fix shipped in v0.5.14; later releases keep that
+  // section rather than repeating it at the top.
+  const placementIndex = headings.indexOf("v0.5.14");
+  assert.ok(placementIndex >= 0, "CHANGELOG must keep the v0.5.14 section");
+  const placementSection = changelog.slice(
+    changelog.indexOf("## v0.5.14\n"),
+    headings[placementIndex + 1] ? changelog.indexOf(`## ${headings[placementIndex + 1]}\n`) : undefined,
   );
-  assert.match(topSection, /placement labels/i, "current release must document the placement-label fix");
-  assert.match(topSection, /host:vps/, "current release must name the host:vps pin");
-  assert.match(topSection, /host:mac/, "current release must name the host:mac pin");
+  assert.match(placementSection, /placement labels/i, "v0.5.14 must document the placement-label fix");
+  assert.match(placementSection, /host:vps/, "v0.5.14 must name the host:vps pin");
+  assert.match(placementSection, /host:mac/, "v0.5.14 must name the host:mac pin");
 });
 
 test("production import graph has no forbidden imports and protocol starts no service", async () => {

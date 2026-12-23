@@ -1,3 +1,9 @@
+## v0.5.15
+
+Claude and Ember edit jobs get the developer tool set and local Deck MCP again, so Dealer developer runs on Runner can edit and reach Deck.
+
+- Restore Claude and Ember edit tools and local Deck MCP on Runner (#61)
+
 ## v0.5.14
 
 Dispatcher legacy claims now enforce explicit job placement labels for every node kind, so a host:vps node never takes host:mac work and vice versa. Unlabelled jobs remain claimable by any otherwise eligible node.
