@@ -1,3 +1,9 @@
+## v0.5.5
+
+Cursor jobs keep their sandbox where cursor-agent's own probe passes
+
+- Keep cursor's sandbox on where cursor-agent's own probe passes (#41)
+
 ## v0.5.4
 
 Launch codex jobs outside git repos and cursor jobs on hosts where AppArmor blocks its sandbox
