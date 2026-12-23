@@ -1,6 +1,6 @@
 // Focused packaging checks for @not-so-fat/agent-runner.
 //
-// Three deterministic cases, doubles and virtual time only, no live service
+// Deterministic cases, doubles and virtual time only, no live service
 // calls: (1) pack dry-run lists the five entry points and the binary,
 // (2) an offline tarball install runs `agent-runner --version` -> the package version,
 // (3) the production import graph stays standalone and loading protocol
@@ -44,6 +44,10 @@ function npmEnv(cacheDir) {
 function tempDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
 }
+
+test("test processes start without ambient Runner or Box configuration", () => {
+  assert.deepEqual(Object.keys(process.env).filter((key) => /^AGENT_(RUNNER|BOX)_/.test(key)), []);
+});
 
 test("npm pack --dry-run lists the five entry points and the binary", () => {
   const cacheDir = tempDir("agent-runner-cache-");
