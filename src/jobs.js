@@ -141,17 +141,9 @@
 // signed-in CLI, affinity, labels, CPU, memory, free slot and
 // account quota). The default pool is now the fleet: unlabelled work
 // fits every healthy eligible node (Macs included once `remoteRehearsal`
-// is attested), explicit labels pin as before, the configured pinned
-// VPS capacity (`vpsReserveSlots`/`vpsReserveWeight`) is held for
-// waiting `host:vps` work, and `legacyOptIn: true` restores the old
-// `host:vps` default. Placement prefers leaders, holds one slot
-// for waiting Dealer work, and checks the job's Deck grant before starting
-// (explicit denial fails closed; an outage leaves the job queued). The
-// capacity check and the in-node slots and free-slot decrements land in
-// the same serialized claim transaction, so contending claims cannot
-// both take the same capacity. Terminal commits free node slots and
-// the reserved slot and the placement reservation, then revoke the
-// job's Deck grant through the grant manager
+// is attested). Explicit labels pin work to matching hosts. Placement
+// prefers leaders and verifies grants before starting work. Terminal
+// commits release the claimed slot and revoke the job's Deck grant
 // (durable pending-revoke retry on outage; see placement.js). Without
 // placement options, claim behaviour is exactly the legacy path above.
 
@@ -185,7 +177,6 @@ import {
   DEFAULT_PLACEMENT_LABELS,
   DeckGrantManager,
   Placement,
-  isDealerWork,
   isRemoteOptInJob,
   normalizePlacementQuery,
 } from "./placement.js";
@@ -1367,52 +1358,21 @@ export class JobDispatcher {
 
   // -- placement / Deck grants -----------------------------------------
 
-  // Fresh placement inputs from the durable rows: node snapshots, account
-  // usage summed over running jobs, and queued Dealer work awaiting a slot.
   // Read inside the claim transaction for the authoritative decision, and
   // outside it only to decide which jobs are worth a Deck grant check.
   #placementContext() {
     const nodes = this.#db.prepare("SELECT * FROM nodes ORDER BY enrolled_at ASC, node_id ASC")
       .all().map((row) => this.#nodeRecord(row));
-    let waitingDealerCount = 0;
-    const waitingDealerJobs = [];
-    const waitingPinnedJobs = [];
-    for (const row of this.#db.prepare(
-      "SELECT job_json, original_node_id FROM jobs WHERE status = 'queued'",
-    ).all()) {
-      const job = JSON.parse(row.job_json);
-      const withAffinity = () => {
-        const copy = { ...job };
-        if (row.original_node_id && !job.constraints?.affinityNodeId && !job.constraints?.nodeId) {
-          copy.constraints = { ...(job.constraints ?? {}), affinityNodeId: row.original_node_id };
-        }
-        return copy;
-      };
-      if (isDealerWork(job)) {
-        waitingDealerCount += 1;
-        // Carry the recorded-node affinity into the job so per-node
-        // Dealer eligibility sees exactly what a claim on that node sees.
-        waitingDealerJobs.push(withAffinity());
-      }
-      // Explicitly `host:vps`-pinned queued work holds the configured
-      // fleet-pool VPS reserve on nodes it actually fits (NOT-1311).
-      const jobLabels = isPlainLabelObject(job.constraints?.labels) ? job.constraints.labels
-        : isPlainLabelObject(job.labels) ? job.labels : {};
-      if (jobLabels.host === "vps") waitingPinnedJobs.push(withAffinity());
-    }
-    return { nodes, waitingDealerCount, waitingDealerJobs, waitingPinnedJobs };
+    return { nodes };
   }
 
-  #placementEvaluate({ job, jobId, nodeId, affinityNodeId, context, grantStatus, waitingDealerJobs, waitingPinnedJobs }) {
+  #placementEvaluate({ job, jobId, nodeId, affinityNodeId, context, grantStatus }) {
     return this.#placement.evaluate({
       job,
       jobId,
       nodeId,
       affinityNodeId: affinityNodeId ?? null,
       nodes: context.nodes,
-      waitingDealerCount: context.waitingDealerCount,
-      waitingDealerJobs: waitingDealerJobs ?? context.waitingDealerJobs,
-      waitingPinnedJobs: waitingPinnedJobs ?? context.waitingPinnedJobs,
       grantStatus,
       useReservations: false,
     });
@@ -1438,8 +1398,8 @@ export class JobDispatcher {
   }
 
   /**
-   * Weighted capacity for `capacity(client, account, weight, labels)` or a
-   * query/job object, against the enrolled nodes and running account usage
+   * Placement for `capacity(client, account, labels)` or a
+   * query/job object, against the enrolled nodes
    * in this dispatcher. With placement enabled this is the same evaluation
    * `claimNext` admits by; without it, account status reports `unknown`
    * (distinctly from a capped zero) rather than inventing a quota. When a
@@ -1457,36 +1417,9 @@ export class JobDispatcher {
       const check = await manager.check({ jobId: query.jobId, job: query.job, grantId: query.grantId });
       grantStatus = check.status;
     }
-    // A waiting Dealer job whose grant Deck explicitly denies can never
-    // take the held slot, so it reserves nothing; an unknown (outage)
-    // result keeps the hold. Only the dispatcher's own queued list is
-    // filtered — a caller-supplied list is taken as given.
-    let waitingDealerJobs = query.waitingDealerJobs ?? context.waitingDealerJobs;
-    let waitingPinnedJobs = query.waitingPinnedJobs ?? context.waitingPinnedJobs;
-    if (manager && query.waitingDealerJobs === undefined && waitingDealerJobs.length > 0) {
-      const kept = [];
-      for (const dealerJob of waitingDealerJobs) {
-        const check = await manager.check({ jobId: dealerJob.id, job: dealerJob, grantId: dealerJob.grantId });
-        if (check.status !== "denied") kept.push(dealerJob);
-      }
-      waitingDealerJobs = kept;
-    }
-    // A pinned job whose grant Deck explicitly denies can never take
-    // the reserved VPS so it holds no reserve either.
-    if (manager && query.waitingPinnedJobs === undefined && waitingPinnedJobs.length > 0) {
-      const kept = [];
-      for (const pinnedJob of waitingPinnedJobs) {
-        const check = await manager.check({ jobId: pinnedJob.id, job: pinnedJob, grantId: pinnedJob.grantId });
-        if (check.status !== "denied") kept.push(pinnedJob);
-      }
-      waitingPinnedJobs = kept;
-    }
     return placement.evaluate({
       ...query,
       nodes: query.nodes ?? context.nodes,
-      waitingDealerCount: query.waitingDealerCount ?? context.waitingDealerCount,
-      waitingDealerJobs,
-      waitingPinnedJobs,
       grantStatus,
       useReservations: false,
     });
@@ -2433,49 +2366,24 @@ export class JobDispatcher {
     this.#requireClaimableNode(nodeId, credential, peerId);
     const manager = this.grantManager;
     const allowed = new Map();
-    // Jobs Deck explicitly denied. A denied Dealer job can never take
-    // the slot it would otherwise hold, so once a denial is known the
-    // pre-check re-evaluates with that job removed from the waiting
-    // Dealer list — otherwise an admissible normal job behind the hold
-    // would never even reach its own grant check. An outage (unknown)
-    // keeps the hold: that Dealer job may become claimable on recovery.
-    const grantDenied = new Set();
     {
       const context = this.#placementContext();
       const candidates = this.#db.prepare(
         "SELECT * FROM jobs WHERE status = 'queued' ORDER BY created_at ASC, job_id ASC",
       ).all();
-      const checked = new Set();
-      const checkAdmissible = async (waitingDealerJobs, waitingPinnedJobs) => {
         for (const candidate of candidates) {
-          if (checked.has(candidate.job_id)) continue;
           const job = JSON.parse(candidate.job_json);
           const evaluation = this.#placementEvaluate({
             job, jobId: candidate.job_id, nodeId,
             affinityNodeId: candidate.original_node_id ?? undefined, context,
-            waitingDealerJobs,
-            waitingPinnedJobs,
           });
           if (!evaluation.admissible) continue;
-          checked.add(candidate.job_id);
           const grantCheck = manager
             ? await manager.check({ jobId: candidate.job_id, job, grantId: job.grantId })
             : { status: "allowed", grant: null };
-          if (grantCheck.status === "denied") grantDenied.add(candidate.job_id);
           if (grantCheck.status !== "allowed") continue;
           allowed.set(candidate.job_id, grantCheck);
         }
-      };
-      await checkAdmissible(context.waitingDealerJobs, context.waitingPinnedJobs);
-      while (manager && grantDenied.size > 0) {
-        const filtered = context.waitingDealerJobs.filter((job) => !grantDenied.has(job.id));
-        const filteredPinned = context.waitingPinnedJobs.filter((job) => !grantDenied.has(job.id));
-        if (filtered.length === context.waitingDealerJobs.length
-          && filteredPinned.length === context.waitingPinnedJobs.length) break;
-        const before = checked.size;
-        await checkAdmissible(filtered, filteredPinned);
-        if (checked.size === before) break;
-      }
     }
     if (allowed.size === 0 && manager) return null;
     let appended = null;
@@ -2489,12 +2397,6 @@ export class JobDispatcher {
       const candidates = this.#db.prepare(
         "SELECT * FROM jobs WHERE status = 'queued' ORDER BY created_at ASC, job_id ASC",
       ).all();
-      const reserveDealerJobs = context.waitingDealerJobs.filter(
-        (job) => !grantDenied.has(job.id),
-      );
-      const reservePinnedJobs = context.waitingPinnedJobs.filter(
-        (job) => !grantDenied.has(job.id),
-      );
       for (const candidate of candidates) {
         if (manager && !allowed.has(candidate.job_id)) continue;
         const job = JSON.parse(candidate.job_json);
@@ -2502,8 +2404,6 @@ export class JobDispatcher {
           job, jobId: candidate.job_id, nodeId,
           affinityNodeId: candidate.original_node_id ?? undefined, context,
           grantStatus: "allowed",
-          waitingDealerJobs: reserveDealerJobs,
-          waitingPinnedJobs: reservePinnedJobs,
         });
         if (!evaluation.admissible) continue;
         const row = { ...candidate };
