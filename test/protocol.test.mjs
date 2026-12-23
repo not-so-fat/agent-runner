@@ -386,6 +386,21 @@ test("SCHEMAS.job lists model, effort and resumeAffinity", () => {
   assert.ok(api.SCHEMAS.job.fields.includes("model"));
   assert.ok(api.SCHEMAS.job.fields.includes("effort"));
   assert.ok(api.SCHEMAS.job.fields.includes("resumeAffinity"));
+  // The published descriptor is coherent, not just inclusive: the
+  // declared dealerJob exception is listed as optional, `fields` is
+  // exactly contractVersion + required + optional with no duplicates,
+  // and no field is both required and optional — so the closed
+  // schema validateJob enforces is the schema SCHEMAS.job publishes.
+  assert.ok(api.SCHEMAS.job.optional.includes("dealerJob"));
+  assert.deepEqual(
+    api.SCHEMAS.job.fields,
+    ["contractVersion", ...api.SCHEMAS.job.required, ...api.SCHEMAS.job.optional],
+  );
+  assert.equal(new Set(api.SCHEMAS.job.fields).size, api.SCHEMAS.job.fields.length);
+  assert.deepEqual(
+    api.SCHEMAS.job.required.filter((field) => api.SCHEMAS.job.optional.includes(field)),
+    [],
+  );
 });
 
 test("validateJob rejects an unknown top-level field by name but retains declared dealerJob", () => {
@@ -400,6 +415,12 @@ test("validateJob rejects an unknown top-level field by name but retains declare
   };
   assert.deepEqual(validateJob(withDealer), { ok: true, errors: [] });
   assert.match(validateJob({ ...withDealer, dealerJob: { effrot: "high" } }).errors.join("; "), /dealerJob\.effrot/);
+  // The typed constructor enforces the same closed schema by name, so
+  // a typo cannot be queued through createJob either.
+  assert.throws(
+    () => api.createJob({ ...roundTrip(GOLDEN_VECTORS.deckEditJob), effrot: "high" }),
+    /unknown top-level job field: effrot/,
+  );
 });
 
 test("validateJob rejects effort for a runtime without effort support at admission", () => {
