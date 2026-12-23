@@ -956,13 +956,34 @@ export function buildLaunchPlan(spec, { parentEnv = process.env, cursorSandboxAv
 // -- stream normalization ------------------------------------------------------
 //
 // One parsed-event shape for every runtime:
-//   { runtime, kind, text?, sessionId?, toolName?, exitCode?, subtype? }
+//   { runtime, kind, text?, sessionId?, toolName?, exitCode?, subtype?,
+//     usage?, total_cost_usd?, is_error? }
 // kind is "session" | "message" | "tool" | "result" | "error" | "log".
 // Only those fields are copied out of a native line — unknown fields are
 // dropped, so parent secrets and provider payloads cannot leak into
 // events. Text is scrubbed with the caller's redact values. Non-JSON
 // lines and unrecognized objects become log events; known noise
 // (partial-message deltas, reasoning items, item.started) is dropped.
+//
+// Result events (Claude-like `result`, Codex `turn.completed`, Muse
+// `result`) additionally retain the native accounting fields `usage`,
+// `total_cost_usd` and `is_error` under their native names and types, so
+// Dealer's extractSpawnUsage can account for the native numbers off the
+// normalized event. Retention is by presence and type, never truthiness:
+// a zero cost, zero token counts and `is_error: false` are preserved,
+// while absent fields stay absent and non-number/non-boolean/non-object
+// shapes are dropped rather than coerced.
+
+/** Deep-copy a native `usage` value, scrubbing any string leaves. */
+function copyUsage(value, redactValues) {
+  if (Array.isArray(value)) return value.map((item) => copyUsage(item, redactValues));
+  if (isObject(value)) {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [key, copyUsage(item, redactValues)]),
+    );
+  }
+  return typeof value === "string" ? redactSecrets(value, redactValues) : value;
+}
 
 function makeEvent(runtime, kind, fields, redactValues) {
   const out = { runtime, kind };
@@ -971,6 +992,11 @@ function makeEvent(runtime, kind, fields, redactValues) {
   if (fields.toolName) out.toolName = fields.toolName;
   if (Number.isInteger(fields.exitCode)) out.exitCode = fields.exitCode;
   if (fields.subtype) out.subtype = fields.subtype;
+  if (isObject(fields.usage)) out.usage = copyUsage(fields.usage, redactValues);
+  if (typeof fields.total_cost_usd === "number" && Number.isFinite(fields.total_cost_usd)) {
+    out.total_cost_usd = fields.total_cost_usd;
+  }
+  if (typeof fields.is_error === "boolean") out.is_error = fields.is_error;
   return out;
 }
 
@@ -1031,7 +1057,10 @@ function parseClaudeLike(runtime, obj, redactValues) {
       const subtype = obj.subtype;
       const text = typeof obj.result === "string" ? obj.result : obj.message;
       const kind = obj.type === "error" || subtype?.startsWith?.("error") ? "error" : "result";
-      return [makeEvent(runtime, kind, { text, sessionId, subtype }, redactValues)];
+      return [makeEvent(runtime, kind, {
+        text, sessionId, subtype,
+        usage: obj.usage, total_cost_usd: obj.total_cost_usd, is_error: obj.is_error,
+      }, redactValues)];
     }
     case "tool_call":
       return [makeEvent(runtime, "tool", {
@@ -1071,7 +1100,9 @@ function parseCodexEvent(obj, redactValues) {
       return text ? [makeEvent(runtime, "tool", { toolName: item.tool ?? item.server ?? item.type, text }, redactValues)] : [];
     }
     case "turn.completed":
-      return [makeEvent(runtime, "result", {}, redactValues)];
+      return [makeEvent(runtime, "result", {
+        usage: obj.usage, total_cost_usd: obj.total_cost_usd, is_error: obj.is_error,
+      }, redactValues)];
     case "turn.failed":
       return [makeEvent(runtime, "error", { text: obj.error?.message ?? obj.message }, redactValues)];
     case "error":
@@ -1092,7 +1123,10 @@ function parseMuseEvent(obj, redactValues) {
   }
   if (obj.type === "result") {
     const raw = obj.result ?? obj.text ?? obj.output;
-    return [makeEvent(runtime, "result", { text: typeof raw === "string" ? raw : contentText(raw), sessionId, subtype: obj.subtype }, redactValues)];
+    return [makeEvent(runtime, "result", {
+      text: typeof raw === "string" ? raw : contentText(raw), sessionId, subtype: obj.subtype,
+      usage: obj.usage, total_cost_usd: obj.total_cost_usd, is_error: obj.is_error,
+    }, redactValues)];
   }
   if (obj.type === "tool_call" || obj.type === "tool_use" || obj.type === "tool") {
     return [makeEvent(runtime, "tool", {
