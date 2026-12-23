@@ -19,3 +19,20 @@ To reproduce from the exact tag run `npm run release:smoke`. It builds
 two git archives, compares packs and tests a fresh offline installation.
 In the receiving directory run `sha256sum -c *.tgz.sha256` against the
 trusted checksum and `npm install --offline --ignore-scripts ./not-so-fat-agent-runner-X.Y.Z.tgz`.
+
+## v0.5.14 prepared at the NOT-1363 tip
+
+0.5.14 is consistent across `package.json`, `package-lock.json`,
+`src/protocol.js`, `README.md` and `CHANGELOG.md` (exactly one patch
+beyond v0.5.13, enforced by `test/package.test.mjs`) and ships the
+placement-label fix: dispatcher legacy claims enforce explicit job
+placement labels for every node kind. Finish the release only after
+this branch squash-merges to main, via step 2 above: `release:finish`
+tags the landed main commit, and release.yml runs check-version,
+`npm run lint`, `npm test`, `npm run release:smoke` (two identical
+packs, offline CLI install, tarball + SHA-256 under `.temporal/release`)
+and publishes the release notes with that checksum. Do not push a
+`v0.5.14` tag pointing at the pre-merge branch tip instead:
+`scripts/release.mjs verify` asserts the tagged commit is current
+main, so a branch-tip tag would fail the release workflow rather than
+produce the asset and checksum.

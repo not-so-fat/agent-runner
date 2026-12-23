@@ -13,7 +13,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { createGrantStore } from "../src/grants.js";
-import { createHttpTransport } from "../src/http.js";
+import { createHttpNodeDispatcher, createHttpTransport } from "../src/http.js";
 import { createSubmitClient, OwnerAuthError } from "../src/client.js";
 import { startDispatcherService } from "../src/service.js";
 
@@ -128,6 +128,67 @@ test("dispatcher authenticates owners against the grant registry and binds decks
     await assert.rejects(good.list(), OwnerAuthError);
   } finally {
     for (const c of clients) c.close();
+    await service.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("dispatcher --bind service enforces host placement labels for HTTP-enrolled local-vps nodes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-http-labels-"));
+  const stateDir = join(root, "state");
+  const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir, log: () => {} });
+  const endpoint = `127.0.0.1:${service.address.port}`;
+  const principal = { ownerId: "leader:personal" };
+  try {
+    // Both production nodes enrol over HTTP as kind local-vps (the kind
+    // is omitted, exactly like the deployed vps and macbook-pro-2021
+    // enrolments); only their labels differ.
+    const adminToken = readFileSync(join(stateDir, "admin-token"), "utf8").trim();
+    const adminProxy = createHttpNodeDispatcher({ endpoint, adminToken });
+    const proxy = createHttpNodeDispatcher({ endpoint });
+    const enrol = async (nodeId, labels, os) => {
+      const token = await adminProxy.createEnrolmentToken({ nodeId });
+      const enrolled = await proxy.enrolNodeWithToken({
+        enrolmentToken: token.enrolmentToken,
+        nodeId,
+        capabilities: ["read", "write"],
+        labels,
+        os,
+      });
+      assert.equal(enrolled.kind, "local-vps", `${nodeId} enrols as local-vps`);
+      assert.deepEqual(enrolled.labels, labels);
+      return enrolled.credential;
+    };
+    const vpsCredential = await enrol("vps", { host: "vps" }, "linux/x64");
+    const macCredential = await enrol("macbook-pro-2021", { host: "mac" }, "darwin/arm64");
+    const claim = (nodeId, credential) => proxy.claimNext({ nodeId, credential });
+    const submit = (id, labels, createdAt) => service.dispatcher.submit({
+      principal,
+      job: {
+        ...makeJob(id),
+        createdAt,
+        constraints: { capabilities: ["read", "write"], ...(labels ? { labels } : {}) },
+      },
+    });
+
+    // A host:mac job (the portable opt-in) must never be claimed by the
+    // host:vps node; the matching Mac node claims it.
+    await submit("rrun-label-mac-1", { host: "mac" }, 1_700_000_000_000);
+    assert.equal(await claim("vps", vpsCredential), null, "host:vps node must not claim a host:mac job");
+    assert.equal((await claim("macbook-pro-2021", macCredential)).jobId, "rrun-label-mac-1");
+
+    // The reverse: a host:vps job must never be claimed by the Mac node;
+    // the matching VPS node claims it.
+    await submit("rrun-label-vps-1", { host: "vps" }, 1_700_000_001_000);
+    assert.equal(await claim("macbook-pro-2021", macCredential), null, "host:mac node must not claim a host:vps job");
+    assert.equal((await claim("vps", vpsCredential)).jobId, "rrun-label-vps-1");
+
+    // An unlabelled job remains claimable by any otherwise eligible node.
+    await submit("rrun-label-free-1", null, 1_700_000_002_000);
+    await submit("rrun-label-free-2", null, 1_700_000_003_000);
+    assert.equal((await claim("macbook-pro-2021", macCredential)).jobId, "rrun-label-free-1");
+    assert.equal((await claim("vps", vpsCredential)).jobId, "rrun-label-free-2");
+  } finally {
     await service.close();
     rmSync(root, { recursive: true, force: true });
   }

@@ -1,3 +1,9 @@
+## v0.5.14
+
+Dispatcher legacy claims now enforce explicit job placement labels for every node kind, so a host:vps node never takes host:mac work and vice versa. Unlabelled jobs remain claimable by any otherwise eligible node.
+
+- Enforce job placement labels for every node kind on legacy claims (#53)
+
 ## v0.5.13
 
 Use the job’s Agent Deck when it differs from the node default. Codex now sends the selected deck in the MCP request header.

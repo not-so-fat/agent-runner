@@ -4,7 +4,8 @@
 // calls: (1) pack dry-run lists the five entry points and the binary,
 // (2) an offline tarball install runs `agent-runner --version` -> the package version,
 // (3) the production import graph stays standalone and loading protocol
-// starts no service.
+// starts no service, (4) the release version agrees across the manifest,
+// lockfile, protocol, README and CHANGELOG.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -115,6 +116,56 @@ test("offline tarball install prints the package version for agent-runner --vers
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("release version is consistent across manifest, lockfile, protocol, README and CHANGELOG", async () => {
+  const lock = JSON.parse(readFileSync(join(root, "package-lock.json"), "utf8"));
+  assert.equal(lock.version, VERSION);
+  assert.equal(lock.packages[""].version, VERSION);
+
+  const { PROTOCOL_VERSION } = await import("../src/protocol.js");
+  assert.equal(PROTOCOL_VERSION, VERSION);
+
+  const readme = readFileSync(join(root, "README.md"), "utf8");
+  assert.ok(readme.includes(`(currently \`${VERSION}\`)`), "README must name the current version");
+  // Every versioned example the release replaces wholesale (tarball names in
+  // the install instructions, the `agent-runner/<version>` protocol banner)
+  // must carry the current version too, so a postponed or half-applied bump
+  // fails here instead of shipping stale release instructions.
+  const tarballVersions = [...readme.matchAll(/not-so-fat-agent-runner-(\d+\.\d+\.\d+)\.tgz/g)].map((m) => m[1]);
+  assert.ok(tarballVersions.length > 0, "README must show the current tarball name");
+  for (const tarballVersion of tarballVersions) {
+    assert.equal(tarballVersion, VERSION, "README tarball examples must name the current version");
+  }
+  const bannerVersions = [...readme.matchAll(/agent-runner\/(\d+\.\d+\.\d+)/g)].map((m) => m[1]);
+  assert.ok(bannerVersions.length > 0, "README must show the current protocol banner");
+  for (const bannerVersion of bannerVersions) {
+    assert.equal(bannerVersion, VERSION, "README protocol banner must name the current version");
+  }
+
+  const changelog = readFileSync(join(root, "CHANGELOG.md"), "utf8");
+  assert.ok(changelog.startsWith(`## v${VERSION}\n`), "CHANGELOG must lead with the current release");
+});
+
+test("the current release is the next patch and documents the placement-label fix", () => {
+  const changelog = readFileSync(join(root, "CHANGELOG.md"), "utf8");
+  const headings = [...changelog.matchAll(/^## (v\d+\.\d+\.\d+)$/gm)].map((m) => m[1]);
+  assert.ok(headings.length > 1, "CHANGELOG must carry both the current and previous releases");
+  assert.equal(headings[0], `v${VERSION}`);
+  // The bump in this tree must be exactly one patch beyond the previous
+  // released section, i.e. the release is included here rather than
+  // postponed to a follow-up: a stale version still equal to the previous
+  // release would leave the current section describing older work.
+  const previous = headings[1].slice(1).split(".").map(Number);
+  const current = VERSION.split(".").map(Number);
+  assert.deepEqual(current, [previous[0], previous[1], previous[2] + 1]);
+  const topSection = changelog.slice(
+    changelog.indexOf(`## v${VERSION}`),
+    changelog.indexOf(`## ${headings[1]}`),
+  );
+  assert.match(topSection, /placement labels/i, "current release must document the placement-label fix");
+  assert.match(topSection, /host:vps/, "current release must name the host:vps pin");
+  assert.match(topSection, /host:mac/, "current release must name the host:mac pin");
 });
 
 test("production import graph has no forbidden imports and protocol starts no service", async () => {
