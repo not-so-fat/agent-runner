@@ -332,3 +332,134 @@ process.exit(1);
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("deck-key set/list/remove round-trips one key per deck UUID without printing the key", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-deck-keys-"));
+  const dbPath = join(root, "dispatcher.db");
+  const env = { ...process.env, NODE_NO_WARNINGS: "1", AGENT_RUNNER_STATE_DIR: join(root, "state") };
+  delete env.AGENT_RUNNER_TRANSPORT;
+  const outputs = [];
+  const cli = async (args, input) => {
+    const result = await run(args, { env, input });
+    outputs.push(`${result.stdout}\n${result.stderr}`);
+    return result;
+  };
+  const deckKey = "adg_testkey-first-1234567890";
+  const replacementKey = "adg_testkey-second-0987654321";
+  const upperReplacementKey = "adg_testkey-third-1357924680";
+  const upperDeck = LEADER_DECK.toUpperCase();
+  try {
+    const set = await cli(["deck-key", "set", "--deck", LEADER_DECK, "--db", dbPath], `${deckKey}\n`);
+    assert.equal(set.status, 0, set.stderr);
+    assert.equal(lastJson(set.stdout).deckId, LEADER_DECK);
+
+    let listed = await cli(["deck-key", "list", "--db", dbPath]);
+    assert.equal(listed.status, 0, listed.stderr);
+    const entries = lastJson(listed.stdout).deckKeys;
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].deckId, LEADER_DECK);
+    assert.equal(typeof entries[0].setAt, "number");
+
+    // Loaded lazily (after the CLI assertions above) so that on a base
+    // revision without src/standing-keys.js this test fails on the missing
+    // deck-key CLI behaviour, not on a module-load import error.
+    const { createDeckKeyStore } = await import("../src/standing-keys.js");
+
+    // The raw key is readable back from the dispatcher database store.
+    let store = createDeckKeyStore({ path: dbPath });
+    try {
+      assert.equal(store.get({ deckId: LEADER_DECK }), deckKey);
+    } finally {
+      store.close();
+    }
+
+    // A second set for the same deck replaces the first.
+    const reset = await cli(["deck-key", "set", "--deck", LEADER_DECK, "--db", dbPath], replacementKey);
+    assert.equal(reset.status, 0, reset.stderr);
+    store = createDeckKeyStore({ path: dbPath });
+    try {
+      assert.equal(store.get({ deckId: LEADER_DECK }), replacementKey);
+    } finally {
+      store.close();
+    }
+
+    // Alternate UUID casing is the same deck: it replaces the one row
+    // rather than creating a second, and lookup works in either casing.
+    const upperReset = await cli(["deck-key", "set", "--deck", upperDeck, "--db", dbPath], upperReplacementKey);
+    assert.equal(upperReset.status, 0, upperReset.stderr);
+    assert.equal(lastJson(upperReset.stdout).deckId, LEADER_DECK);
+    listed = await cli(["deck-key", "list", "--db", dbPath]);
+    assert.equal(listed.status, 0, listed.stderr);
+    assert.equal(lastJson(listed.stdout).deckKeys.length, 1, "alternate casing must not create a second row");
+    assert.equal(lastJson(listed.stdout).deckKeys[0].deckId, LEADER_DECK);
+    store = createDeckKeyStore({ path: dbPath });
+    try {
+      assert.equal(store.get({ deckId: LEADER_DECK }), upperReplacementKey);
+      assert.equal(store.get({ deckId: upperDeck }), upperReplacementKey);
+    } finally {
+      store.close();
+    }
+
+    const removed = await cli(["deck-key", "remove", "--deck", upperDeck, "--db", dbPath]);
+    assert.equal(removed.status, 0, removed.stderr);
+    assert.equal(lastJson(removed.stdout).deckId, LEADER_DECK);
+    assert.equal(lastJson(removed.stdout).removed, true);
+
+    listed = await cli(["deck-key", "list", "--db", dbPath]);
+    assert.equal(listed.status, 0, listed.stderr);
+    assert.deepEqual(lastJson(listed.stdout).deckKeys, []);
+
+    store = createDeckKeyStore({ path: dbPath });
+    try {
+      assert.equal(store.get({ deckId: LEADER_DECK }), null);
+    } finally {
+      store.close();
+    }
+
+    for (const output of outputs) {
+      assert.equal(output.includes(deckKey), false, "the first key must never be printed");
+      assert.equal(output.includes(replacementKey), false, "the replacement key must never be printed");
+      assert.equal(output.includes(upperReplacementKey), false, "the uppercase-casing replacement key must never be printed");
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("deck-key rejects a non-UUID deck, empty stdin and a whitespace token without echoing input", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-deck-keys-invalid-"));
+  const dbPath = join(root, "dispatcher.db");
+  const env = { ...process.env, NODE_NO_WARNINGS: "1", AGENT_RUNNER_STATE_DIR: join(root, "state") };
+  delete env.AGENT_RUNNER_TRANSPORT;
+  const badDeck = "not-a-deck-uuid-secret-deck";
+  const secretToken = "adg_should-never-be-printed";
+  try {
+    const badDeckRun = await run(["deck-key", "set", "--deck", badDeck, "--db", dbPath], { env, input: `${secretToken}\n` });
+    assert.notEqual(badDeckRun.status, 0, "a non-UUID --deck must fail");
+    assert.equal(`${badDeckRun.stdout}\n${badDeckRun.stderr}`.includes(badDeck), false);
+    assert.equal(`${badDeckRun.stdout}\n${badDeckRun.stderr}`.includes(secretToken), false);
+
+    const emptyRun = await run(["deck-key", "set", "--deck", LEADER_DECK, "--db", dbPath], { env, input: "" });
+    assert.notEqual(emptyRun.status, 0, "empty stdin must fail");
+    assert.equal(`${emptyRun.stdout}\n${emptyRun.stderr}`.includes(secretToken), false);
+
+    const whitespaceToken = `${secretToken} word`;
+    const whitespaceRun = await run(["deck-key", "set", "--deck", LEADER_DECK, "--db", dbPath], { env, input: `${whitespaceToken}\n` });
+    assert.notEqual(whitespaceRun.status, 0, "stdin with whitespace inside the token must fail");
+    assert.equal(`${whitespaceRun.stdout}\n${whitespaceRun.stderr}`.includes(whitespaceToken), false);
+    assert.equal(`${whitespaceRun.stdout}\n${whitespaceRun.stderr}`.includes(secretToken), false);
+
+    const listed = await run(["deck-key", "list", "--db", dbPath], { env });
+    assert.equal(listed.status, 0, listed.stderr);
+    assert.deepEqual(lastJson(listed.stdout).deckKeys, [], "nothing was stored by the rejected sets");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("deck-key is named in agent-runner --help", async () => {
+  const result = await run(["--help"], { env: { ...process.env, NODE_NO_WARNINGS: "1" } });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(result.stdout.includes("deck-key"), "--help must name deck-key so box feature detection finds it");
+});
+

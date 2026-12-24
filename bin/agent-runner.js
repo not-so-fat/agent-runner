@@ -33,7 +33,8 @@ import { eligibilityAcrossNodes } from "../src/eligibility.js";
 import { createLinuxBudget, createLinuxUnitLauncher, createSpawnRunner } from "../src/linux-budget.js";
 import { createDarwinBudget, createDarwinLauncher, createMemoryPressureSampler } from "../src/darwin.js";
 import { DEFAULT_DISPATCHER_ENDPOINT, createHttpTransport } from "../src/http.js";
-import { createGrantStore } from "../src/grants.js";
+import { DECK_UUID_PATTERN, createGrantStore } from "../src/grants.js";
+import { createDeckKeyStore } from "../src/standing-keys.js";
 import { prepareJobSubmission } from "../src/contract.js";
 import {
   defaultStateDir,
@@ -103,6 +104,14 @@ Commands:
                     Mint (or rotate) a leader grant on the dispatcher
                     database; --out writes {"deckId","reference"} (0600)
   grant list | grant revoke --owner leader:<name>
+  deck-key set --deck <uuid>
+                    Store the one standing Deck key for a deck UUID on the
+                    dispatcher database; the key is read from stdin (never
+                    argv) and replaces any key already stored for that deck
+  deck-key list     List the deck UUIDs with a stored key and the time each
+                    was set (never a key)
+  deck-key remove --deck <uuid>
+                    Remove the stored Deck key for a deck UUID
 
 Without --fixture, client commands talk to the dispatcher daemon
 (--dispatcher <host:port>, AGENT_RUNNER_DISPATCHER, default 127.0.0.1:2210)
@@ -391,6 +400,55 @@ function runGrantCommand(rest, flags) {
         return 0;
       default:
         throw new CliError("grant requires one of: issue, list, revoke");
+    }
+  } finally {
+    store.close();
+  }
+}
+
+// Operator Deck key store on the dispatcher database: one standing Deck
+// key per deck UUID. The key is read from stdin only (never argv) and is
+// never printed; error messages carry neither the deck nor the key.
+function runDeckKeyCommand(rest, flags) {
+  const [sub] = rest;
+  const oneDeck = (verb) => {
+    const decks = flags.deck ?? [];
+    if (decks.length !== 1 || !DECK_UUID_PATTERN.test(decks[0])) {
+      throw new CliError(`deck-key ${verb} requires --deck <deck UUID>`);
+    }
+    // Deck UUIDs are stored lowercase; normalize here too so printed
+    // output matches the stored spelling whatever case was typed.
+    return decks[0].toLowerCase();
+  };
+  const store = createDeckKeyStore({ path: flags.db ?? dispatcherDbPath(stateDir()) });
+  try {
+    switch (sub) {
+      case "set": {
+        const deckId = oneDeck("set");
+        // Surrounding whitespace (the trailing newline of a pipe) is cut;
+        // anything left must be one non-empty token, which the store
+        // enforces without ever echoing it.
+        const key = readFileSync(0, "utf8").trim();
+        let stored;
+        try {
+          stored = store.set({ deckId, key });
+        } catch (error) {
+          if (error?.code === "validation") throw new CliError(error.message);
+          throw error;
+        }
+        print(stored);
+        return 0;
+      }
+      case "list":
+        print({ deckKeys: store.list() });
+        return 0;
+      case "remove": {
+        const deckId = oneDeck("remove");
+        print({ deckId, removed: store.remove({ deckId }) });
+        return 0;
+      }
+      default:
+        throw new CliError("deck-key requires one of: set, list, remove");
     }
   } finally {
     store.close();
@@ -786,6 +844,7 @@ async function main() {
   if (command === "dispatcher" && rest.length === 0 && flags.bind !== undefined) return runDispatcherDaemon(flags);
   if (command === "dispatcher") return runDispatcherCommand(rest, flags);
   if (command === "grant") return runGrantCommand(rest, flags);
+  if (command === "deck-key") return runDeckKeyCommand(rest, flags);
   if (command === "submit" && flags.dryRun) {
     try {
       return await runSubmitDryRun(flags);
