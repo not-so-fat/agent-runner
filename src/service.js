@@ -40,39 +40,60 @@ import { createLocalWorker } from "./node.js";
 import { USAGE_LIMIT_DEFAULT_BACKOFF_MS } from "./failure.js";
 import { LAUNCH_RUNTIMES, activeCappedUntil, capabilityStringsForView, createLaunchAdapter, discoverLocalCapabilities, localDeckMcpServer, missingCapabilities, requiredCapabilitiesForLaunch, sanitizeRuntimeCapabilities } from "./adapters.js";
 import { PROTOCOL_VERSION } from "./protocol.js";
-import { createLocalDeckPreflightClient, resolveWorkerSkillBinding } from "./worker-skills.js";
+import { DECK_TOKEN_TEMPLATE, createLocalDeckPreflightClient, resolveNodeDeckEndpoint } from "./mcp-endpoint.js";
 import { createFencedOutbox, sha256Hex, stagedArtifactRef } from "./outbox.js";
 
 /**
- * The one normal local Deck MCP endpoint for node launches, from
- * `AGENT_RUNNER_DECK_MCP_URL` (the legacy `AGENT_RUNNER_CLAUDE_MCP_URL`
- * still works as an alias for the same endpoint). Null when unset: no
- * Deck MCP server is launched and no stdio `agent-deck` command is
- * inherited — a client without a configured local endpoint simply has
- * no Deck server instead of silently binding to the node's default deck.
+ * The node's Deck MCP endpoint URL from `AGENT_RUNNER_DECK_MCP_URL` (the
+ * legacy `AGENT_RUNNER_CLAUDE_MCP_URL` still works as an alias). Null when
+ * unset: no Deck MCP server is launched and no stdio `agent-deck` command
+ * is inherited — a client without a configured endpoint simply has no
+ * Deck server instead of silently binding to the node's default deck.
  */
 export function resolveLocalDeckMcpUrl(env = process.env) {
   const url = env?.AGENT_RUNNER_DECK_MCP_URL || env?.AGENT_RUNNER_CLAUDE_MCP_URL;
   return typeof url === "string" && url.length > 0 ? url : null;
 }
 
-// Every runtime launches against the same local Deck endpoint with the
-// job's deck and workspace as scope headers; the local binding carries
-// no Authorization/admin header and no per-run token. Before launch the
-// node preflights that bind (initialize with the scope headers, session
-// closed) so an unbindable deck fails the job instead of stranding the
-// worker at its Deck gate.
-// An explicit worker-skill binding (AGENT_DECK_WORKER_MCP_URL) still
-// supersedes local configuration for remote nodes that opt into it.
-export function nodeSkillServers(runtime, env, skillBinding) {
-  if (skillBinding) return [skillBinding.serverFor];
-  const url = resolveLocalDeckMcpUrl(env);
-  if (!url) return [];
-  return [({ deckId, workspaceRoot, job }) =>
-    localDeckMcpServer(url, { deckId: deckId ?? job?.deckId, workspaceRoot })];
+// Every runtime launches against the node's one Deck endpoint (loopback,
+// or remote with the node's standing Deck grant) with the job's deck and
+// workspace as scope headers. With a grant (AGENT_RUNNER_DECK_MCP_TOKEN_FILE)
+// the entry also carries `Authorization: Bearer ${AGENT_DECK_RUN_TOKEN}`,
+// an env template the runtime expands from its child env; the secret never
+// enters argv or MCP config. Before launch the node preflights that bind
+// (initialize with the same headers, session closed) so an unbindable deck
+// fails the job instead of stranding the worker at its Deck gate.
+export function nodeSkillServers(runtime, env, endpoint = resolveNodeDeckEndpoint(env)) {
+  if (!endpoint) return [];
+  return [({ deckId, workspaceRoot, job }) => {
+    const server = localDeckMcpServer(endpoint.url, { deckId: deckId ?? job?.deckId, workspaceRoot });
+    if (!endpoint.token) return server;
+    return { ...server, headers: { Authorization: DECK_TOKEN_TEMPLATE, ...(server.headers ?? {}) } };
+  }];
 }
 
-export { resolveWorkerSkillBinding } from "./worker-skills.js";
+/**
+ * LocalWorker Deck options for the node's endpoint (shared by the node
+ * daemon and `agent-runner node --once`): the Deck binding, the launch
+ * entry, the node grant handed to each child env as AGENT_DECK_RUN_TOKEN,
+ * and the pre-launch bind check. Empty when no endpoint is configured.
+ */
+export function nodeDeckOptions(runtime, endpoint) {
+  if (!endpoint) return {};
+  return {
+    deck: { url: endpoint.url },
+    skillServers: nodeSkillServers(runtime, null, endpoint),
+    ...(endpoint.token ? { deckRunToken: endpoint.token } : {}),
+    deckPreflightFor: (ctx) => createLocalDeckPreflightClient({
+      url: endpoint.url,
+      token: endpoint.token,
+      deckId: ctx.deckId ?? ctx.job?.deckId,
+      workspaceRoot: ctx.workspaceRoot,
+    }),
+  };
+}
+
+export { resolveNodeDeckEndpoint } from "./mcp-endpoint.js";
 
 /**
  * Per-grant credential map for the node daemon: grantId -> scoped grant
@@ -86,11 +107,7 @@ export { resolveWorkerSkillBinding } from "./worker-skills.js";
  * example: `{"grant-leader-alice-edit-1":"<reference>"}`). The option
  * wins per grantId over the env. Without a map entry the legacy
  * node-wide `AGENT_RUNNER_GRANT_REFERENCE` fallback still applies in
- * default local mode (see the worker wiring in runNodeService) — but
- * neither source may authenticate a Deck worker HTTP run: a grantId is
- * reusable across jobs, so a per-grant (or node-wide) bearer would be
- * shared by concurrent runs. HTTP mode requires a claim/job-scoped
- * credential instead (see `runGrantCredentialFor`). Invalid input fails
+ * (see the worker wiring in runNodeService). Invalid input fails
  * node startup with a sanitized error — the raw value is never echoed
  * (it carries credentials).
  */
@@ -138,10 +155,7 @@ function validateGrantReferenceMap(value, label) {
  * dispatcher attaches one (`grantRef` on the claim record / claim, a
  * `grantReference`, or `grant.reference`), or on the claimed job itself
  * (`job.grantRef`): the scoped credential issued for this claim's job
- * only, so concurrent runs never share a bearer. Returns null when the
- * claim/job carries none — in HTTP mode the run then fails closed
- * unless a `runGrantCredentialFor` provider supplies a per-claim
- * credential; reusable per-grant/node-wide references never qualify.
+ * only. Returns null when the claim/job carries none.
  */
 export function claimGrantCredential(claim) {
   for (const candidate of [
@@ -1017,26 +1031,24 @@ export async function runNodeService({
     throw new TypeError("node --name must match [A-Za-z0-9][A-Za-z0-9_-]*");
   }
   ensurePrivateDir(stateDir);
-  // Opt-in Deck worker HTTP skills (AGENT_DECK_WORKER_MCP_URL, e.g.
-  // http://<vps-tailnet-ip>:2211/mcp): remote nodes without a local Deck
-  // CLI consume skills over streamable HTTP with a per-run bearer. An
-  // invalid endpoint fails node startup here, sanitized, with no
-  // fallback; unset keeps the single local Deck MCP endpoint below.
-  const skillBinding = resolveWorkerSkillBinding(env);
-  if (skillBinding) {
-    log(`agent-runner node ${name}: Deck worker skills over HTTP at ${skillBinding.origin}/mcp (per-run bearer, no local agent-deck CLI)`);
+  // The node's one Deck MCP endpoint (AGENT_RUNNER_DECK_MCP_URL), with
+  // the node's standing Deck grant when AGENT_RUNNER_DECK_MCP_TOKEN_FILE
+  // is set. A bad endpoint or token file fails node startup here,
+  // sanitized, with no fallback.
+  const deckEndpoint = resolveNodeDeckEndpoint(env);
+  if (deckEndpoint?.token) {
+    log(`agent-runner node ${name}: Deck MCP at ${new URL(deckEndpoint.url).origin}/mcp with the node's standing Deck grant`);
   }
   // Per-grant scoped credentials for default local mode: job contracts
   // carry only grantId, so the daemon resolves each claim's grant
   // reference from this map (option, else AGENT_RUNNER_GRANT_REFERENCES)
   // keyed by that grantId. An invalid map fails startup sanitized, with
-  // no fallback. This map never authenticates a Deck worker HTTP run
-  // (see workerFor): grantIds are reusable across jobs.
+  // no fallback.
   const nodeGrantReferences = resolveNodeGrantReferences({ env, grantReferences });
   // A systemd user unit's PATH omits ~/.local/bin, where the runtime CLIs
   // (claude, codex, cursor-agent, muse) are installed for the service
   // user (and, in default local skill mode, agent-deck); put it first so
-  // launches resolve them. HTTP worker-skill mode needs no local Deck CLI.
+  // launches resolve them.
   const localBin = join(env.HOME || homedir(), ".local", "bin");
   const pathParts = (env.PATH ?? "").split(":").filter(Boolean);
   if (!pathParts.includes(localBin)) env.PATH = [localBin, ...pathParts].join(":");
@@ -1176,22 +1188,12 @@ export async function runNodeService({
   const roots = workspaces ?? (env.RUNNER_NODE_WORKSPACES
     ? env.RUNNER_NODE_WORKSPACES.split(":").filter(Boolean)
     : [env.HOME || homedir()]);
-  const deckUrl = resolveLocalDeckMcpUrl(env);
-  // Bearers held by live HTTP-mode runs, for the claim loop below: a
-  // credential may authenticate at most one concurrent run, even if a
-  // provider is misprovisioned to hand the same value to two claims.
-  const liveRunCredentials = new Map();
   const workerFor = (runtime, claim) => {
-    // Run-scoped credential for this claim only: carried on the
-    // authenticated claim/job, or supplied by the node's
-    // `runGrantCredentialFor(claim)` provider keyed by the claimed
-    // job/attempt. HTTP mode accepts ONLY this — never the per-grant
-    // map (grantIds are reusable across jobs) and never the node-wide
-    // AGENT_RUNNER_GRANT_REFERENCE / AGENT_DECK_WORKER_MCP_TOKEN
-    // fallbacks, either of which would let concurrent runs share one
-    // bearer and could carry broader Deck access than this run's
-    // grant. Without a run-scoped credential the run fails closed at
-    // skill preflight (worker_skill_auth_missing) before any spawn.
+    // Runner grant reference for this claim (AGENT_RUN_GRANT_REF): carried
+    // on the authenticated claim/job, or supplied by the node's
+    // `runGrantCredentialFor(claim)` provider, else the per-grant map.
+    // This is Runner's execution credential, never a Deck credential:
+    // Deck access comes only from the node's endpoint and standing grant.
     let claimCredential = claimGrantCredential(claim);
     if (!claimCredential && typeof runGrantCredentialFor === "function") {
       try {
@@ -1199,27 +1201,12 @@ export async function runNodeService({
         if (typeof provided === "string" && provided.length > 0) claimCredential = provided;
       } catch { claimCredential = null; }
     }
-    let liveCredential = null;
-    if (skillBinding && claimCredential) {
-      if (liveRunCredentials.has(claimCredential)) {
-        // Already authenticating another live run: refuse this one
-        // rather than letting two concurrent runs reuse one bearer.
-        claimCredential = null;
-      } else {
-        liveRunCredentials.set(claimCredential, claim?.jobId ?? null);
-        liveCredential = claimCredential;
-      }
-    }
-    const perClaimGrantReferences = skillBinding
-      ? {}
-      : { ...nodeGrantReferences };
+    const perClaimGrantReferences = { ...nodeGrantReferences };
     const claimedGrantId = claim?.grantId ?? claim?.claim?.grantId;
     if (claimCredential && typeof claimedGrantId === "string" && claimedGrantId.length > 0) {
       perClaimGrantReferences[claimedGrantId] = claimCredential;
     }
-    let worker;
-    try {
-      worker = createLocalWorker({
+    return createLocalWorker({
     pullNode: pull,
     adapter: createLaunchAdapter(runtime, { parentEnv: env, ...(spawnFn ? { spawnFn } : {}) }),
     dispatcher,
@@ -1227,27 +1214,10 @@ export async function runNodeService({
     launcher,
     workspaces: roots,
     workspacePreparer: nodeWorkspacePreparer(env),
-    // HTTP mode (opt-in): streamable HTTP skill server at the configured
-    // Deck worker endpoint, per-run bearer resolved per job, preflight
-    // verified before spawn — and no local agent-deck invocation at all.
-    // Otherwise the single local Deck MCP endpoint serves every runtime.
-    deck: skillBinding ? { url: skillBinding.origin } : deckUrl ? { url: deckUrl } : undefined,
-    deckRunToken: skillBinding
-      ? (job, ctx) => ctx?.grantRef ?? undefined
-      : undefined,
-    skillServers: nodeSkillServers(runtime, env, skillBinding),
-    skillPreflightFor: skillBinding ? (ctx) => skillBinding.clientFor(ctx) : undefined,
-    // Local mode: preflight the Deck bind with this job's scope headers
-    // (initialize only, session closed) before any CLI starts. HTTP
-    // worker-skill mode above supersedes it; with no local endpoint
-    // configured there is no Deck server to preflight.
-    deckPreflightFor: !skillBinding && deckUrl
-      ? (ctx) => createLocalDeckPreflightClient({
-        url: deckUrl,
-        deckId: ctx.deckId ?? ctx.job?.deckId,
-        workspaceRoot: ctx.workspaceRoot,
-      })
-      : undefined,
+    // The node's one Deck endpoint serves every runtime (with the node's
+    // standing Deck grant when configured), and the Deck bind is
+    // preflighted with this job's scope headers before any CLI starts.
+    ...nodeDeckOptions(runtime, deckEndpoint),
     outbox: remoteOutbox,
     // Setup capability re-check through the shared discovery resolver
     // (only when this node reports a live view; see above).
@@ -1298,20 +1268,10 @@ export async function runNodeService({
         );
       }
     },
-    // Default local mode: per-grant map, then the legacy node-wide
-    // fallback. HTTP mode: only this claim's run-scoped credential
-    // (claim/job-carried or provider-supplied above) — the per-grant
-    // map and node-wide reference are never consulted as bearers.
+    // Per-grant map, then the legacy node-wide fallback.
     grantReferences: perClaimGrantReferences,
-    grantRef: skillBinding
-      ? () => claimCredential ?? undefined
-      : (job) => job.grantRef ?? env.AGENT_RUNNER_GRANT_REFERENCE ?? undefined,
+    grantRef: (job) => job.grantRef ?? env.AGENT_RUNNER_GRANT_REFERENCE ?? undefined,
     });
-    } catch (error) {
-      if (liveCredential) liveRunCredentials.delete(liveCredential);
-      throw error;
-    }
-    return { worker, liveCredential };
   };
 
   const running = new Map();
@@ -1349,12 +1309,11 @@ export async function runNodeService({
       const requested = claim.job?.clientId;
       const runtime = LAUNCH_RUNTIMES.includes(requested) ? requested : defaultRuntime;
       log(`agent-runner node ${name}: claimed ${claim.jobId} (${runtime})`);
-      const { worker, liveCredential } = workerFor(runtime, claim);
+      const worker = workerFor(runtime, claim);
       const task = worker.runClaimed(claim)
         .then((outcome) => log(`agent-runner node ${name}: ${claim.jobId} ${outcome?.status ?? "done"}${outcome?.reason ? ` (${outcome.reason})` : ""}`))
         .catch((error) => log(`agent-runner node ${name}: ${claim.jobId} failed: ${error?.message ?? error}`))
         .finally(() => {
-          if (liveCredential) liveRunCredentials.delete(liveCredential);
           running.delete(claim.jobId); wake();
         });
       running.set(claim.jobId, task);

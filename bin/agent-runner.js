@@ -38,14 +38,12 @@ import { prepareJobSubmission } from "../src/contract.js";
 import {
   defaultStateDir,
   dispatcherDbPath,
-  nodeSkillServers,
-  resolveLocalDeckMcpUrl,
-  resolveWorkerSkillBinding,
+  nodeDeckOptions,
+  resolveNodeDeckEndpoint,
   runNodeService,
   startDispatcherService,
   writePrivateFile,
 } from "../src/service.js";
-import { createLocalDeckPreflightClient } from "../src/worker-skills.js";
 
 const FIXTURE_NOW = 1_700_000_000_000;
 
@@ -625,11 +623,9 @@ async function runNodeCommand(rest, flags) {
         }),
       });
       const adapter = createLaunchAdapter(runtime, { parentEnv: process.env });
-      const deckUrl = resolveLocalDeckMcpUrl(process.env);
-      // Opt-in Deck worker HTTP skills, same binding as the node daemon
-      // (src/service.js): per-run bearer over streamable HTTP, no local
-      // agent-deck CLI; unset uses the single local Deck MCP endpoint.
-      const skillBinding = resolveWorkerSkillBinding(process.env);
+      // The node's one Deck endpoint (with its standing Deck grant when
+      // configured), same wiring as the node daemon (src/service.js).
+      const deckEndpoint = resolveNodeDeckEndpoint(process.env);
       const worker = createLocalWorker({
         pullNode: pull,
         adapter,
@@ -637,24 +633,8 @@ async function runNodeCommand(rest, flags) {
         budget,
         launcher,
         workspaces: [workspace],
-        deck: skillBinding ? { url: skillBinding.origin } : deckUrl ? { url: deckUrl } : undefined,
-        deckRunToken: skillBinding ? (job, ctx) => ctx?.grantRef ?? skillBinding.tokenFor(job) : undefined,
-        skillServers: nodeSkillServers(runtime, process.env, skillBinding),
-        skillPreflightFor: skillBinding ? (ctx) => skillBinding.clientFor(ctx) : undefined,
-        // Local mode: preflight the Deck bind before launch, same as the
-        // node daemon (src/service.js).
-        deckPreflightFor: !skillBinding && deckUrl
-          ? (ctx) => createLocalDeckPreflightClient({
-            url: deckUrl,
-            deckId: ctx.deckId ?? ctx.job?.deckId,
-            workspaceRoot: ctx.workspaceRoot,
-          })
-          : undefined,
-        // HTTP mode: only this job's own run-scoped credential may
-        // authenticate — never the node-wide reference fallback.
-        grantRef: skillBinding
-          ? (job) => job.grantRef ?? undefined
-          : (job) => job.grantRef ?? process.env.AGENT_RUNNER_GRANT_REFERENCE ?? undefined,
+        ...nodeDeckOptions(runtime, deckEndpoint),
+        grantRef: (job) => job.grantRef ?? process.env.AGENT_RUNNER_GRANT_REFERENCE ?? undefined,
       });
       let pressureTimer = null;
       if (isDarwin) {

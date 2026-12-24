@@ -419,7 +419,6 @@ export class LocalWorker {
   #deck;
   #skillServers;
   #deckRunToken;
-  #skillPreflightFor;
   #deckPreflightFor;
   #grantReferences;
   #grantRefOption;
@@ -452,7 +451,7 @@ export class LocalWorker {
   constructor({
     pullNode, adapter, dispatcher = null, budget = null, launcher = null,
     workspaces = [], workspacePreparer = null, scratchRoot = tmpdir(), deck, skillServers = [],
-    deckRunToken = null, skillPreflightFor = null, deckPreflightFor = null,
+    deckRunToken = null, deckPreflightFor = null,
     grantReferences = {}, grantRef, actorForJob: actorFn,
     capabilityCheck = null, onRuntimeAuthFailed = null, onRuntimeUsageLimited = null,
     now = Date.now,
@@ -513,7 +512,6 @@ export class LocalWorker {
     this.#deck = deck;
     this.#skillServers = [...skillServers];
     this.#deckRunToken = deckRunToken;
-    this.#skillPreflightFor = skillPreflightFor;
     this.#deckPreflightFor = deckPreflightFor;
     this.#grantReferences = { ...grantReferences };
     this.#grantRefOption = grantRef;
@@ -724,7 +722,6 @@ export class LocalWorker {
       cleanupErrors: [],
       completionError: null,
       heartbeatError: null,
-      skillPreflight: null,
       deckPreflight: null,
       memoryWait: null,
       usageWait: null,
@@ -926,9 +923,8 @@ export class LocalWorker {
     if (reason === null) {
       try {
         // Per-run skill resolution: skill server entries may be factories
-        // `(ctx) => server | null` (the Deck worker HTTP binding builds
-        // its URL/scope headers from this job), and the Deck run token may
-        // be a per-job resolver, so concurrent runs never share a bearer.
+        // `(ctx) => server | null` (the node's Deck entry builds its scope
+        // headers from this job), and the Deck run token may be a resolver.
         skillCtx = {
           job,
           claim,
@@ -1169,59 +1165,31 @@ export class LocalWorker {
 
       let runError = null;
       let adapterAttempted = false;
-      // Worker skill / Deck preflight (opt-in HTTP mode, and local-mode
-      // Deck bind): initialize the endpoint with this run's scoped
-      // headers BEFORE any spawn; the session is closed on every path
-      // (success, failure, cancellation). A failed preflight fails the
-      // run closed — never a fallback to a local Deck CLI or broader
-      // access. In local mode a failed bind ends the job
-      // `deck_bind_failed` with Deck's own message as the reason.
-      let skillClient = null;
-      let preflightIsDeck = false;
+      // Deck bind preflight: initialize the node's Deck endpoint with
+      // this run's scope headers (and the node's standing Deck grant, when
+      // configured) BEFORE any spawn; the session is closed on every path.
+      // A failed bind ends the job `deck_bind_failed` with Deck's own
+      // message as the reason, and no CLI starts.
+      let deckClient = null;
       try {
         if (this.#deckPreflightFor && skillCtx) {
-          preflightIsDeck = true;
-          skillClient = await this.#deckPreflightFor(skillCtx);
-        } else if (this.#skillPreflightFor && skillCtx) {
-          skillClient = await this.#skillPreflightFor(skillCtx);
-          if (skillClient?.deckPreflight) preflightIsDeck = true;
-        }
-        if (skillClient) {
-          const verified = await skillClient.verify({ signal: controller.signal });
-          const record = {
-            status: "ok",
-            tools: Array.isArray(verified?.tools) ? verified.tools : [],
-          };
-          if (preflightIsDeck) outcome.deckPreflight = record;
-          else outcome.skillPreflight = record;
+          deckClient = await this.#deckPreflightFor(skillCtx);
+          await deckClient.verify({ signal: controller.signal });
+          outcome.deckPreflight = { status: "ok" };
         }
       } catch (error) {
-        runError = error;
         let message = error?.deckMessage ?? error?.message ?? String(error);
         for (const secret of failureSecrets) {
           if (isNonEmptyStringValue(secret)) message = message.split(secret).join("[REDACTED]");
         }
         message = message.slice(0, 500);
-        if (preflightIsDeck) {
-          try { error.message = message; } catch { /* reason carries it below */ }
-          runError = error;
-          failureCode = "deck_bind_failed";
-          outcome.deckPreflight = {
-            status: "failed",
-            code: "deck_bind_failed",
-            message,
-          };
-        } else {
-          failureCode = error?.code ?? "worker_skill_failed";
-          outcome.skillPreflight = {
-            status: "failed",
-            code: error?.code ?? "worker_skill_failed",
-            message,
-          };
-        }
+        try { error.message = message; } catch { /* reason carries it below */ }
+        runError = error;
+        failureCode = "deck_bind_failed";
+        outcome.deckPreflight = { status: "failed", code: "deck_bind_failed", message };
       } finally {
-        if (skillClient) {
-          try { await skillClient.close(); } catch { /* session cleanup is best-effort */ }
+        if (deckClient) {
+          try { await deckClient.close(); } catch { /* session cleanup is best-effort */ }
         }
       }
       if (!runError) {
