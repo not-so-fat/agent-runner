@@ -841,8 +841,12 @@ export class LocalWorker {
             ? ["runtime-capability"]
             : Array.isArray(check?.missing) ? check.missing : [];
           if (check === false || check?.ok === false || missing.length > 0) {
+            // A missing provider capability at launch is a sign-in
+            // failure: the job ends `failed: runtime_auth_failed` and
+            // the node marks that runtime `no` until a probe passes.
+            const authFailed = missing.some((cap) => typeof cap === "string" && cap.startsWith("provider:"));
             throw new WorkerError(
-              "missing_capability",
+              authFailed ? "runtime_auth_failed" : "missing_capability",
               `missing capability ${missing.join(", ") || "runtime-capability"} for runtime ${spec.runtime ?? "unknown"}${spec.model ? ` model ${spec.model}` : ""}; this node cannot run this job`,
             );
           }
@@ -856,6 +860,8 @@ export class LocalWorker {
         // to queued below instead of completing failed.
         if (isMemoryOnlyRefusal(error)) {
           memoryWait = awaitingMemoryReason(error);
+        } else if (error?.code === "runtime_auth_failed") {
+          reason = `runtime_auth_failed: ${error?.message ?? String(error)}`;
         } else {
           reason = `run setup failed: ${error?.message ?? String(error)}`;
         }

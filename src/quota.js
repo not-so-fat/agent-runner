@@ -9,10 +9,9 @@
 // an allowlist of numeric/status fields from its result and from node
 // observations, so login names, tokens and any other credential fields
 // are dropped at ingestion and can never appear in an observation or in
-// `diagnostics()`. Consumption is through the placement-shaped
-// `accountProvider(clientId, accountId)` (see src/placement.js), which
-// the durable dispatcher accepts directly or via its `quotaRegistry`
-// option.
+// `diagnostics()`. Consumption is through
+// `accountProvider(clientId, accountId)`, which the durable dispatcher
+// accepts via its `quotaRegistry` option for fleet account status.
 //
 // This module is pure: no sockets, no timers, no I/O. Clock and probe
 // are injected, so tests run on doubles and virtual time.

@@ -26,6 +26,7 @@
 
 import { CONTRACT_VERSION, CONTRACT_MAJOR, isSupportedContractVersion } from "./protocol.js";
 import { sanitizeRuntimeCapabilities } from "./adapters.js";
+import { nodeCompatibility } from "./eligibility.js";
 
 /** Silence after which a node snapshot counts as lost for fleet health. */
 export const FLEET_STALE_AFTER_MS = 60_000;
@@ -104,9 +105,15 @@ export function fleetNodeHealth(node, { now = Date.now, staleAfterMs = FLEET_STA
   return { health, state, draining, stale };
 }
 
-function projectNode(node, now, staleAfterMs, runningJobIds) {
+function projectNode(node, now, staleAfterMs, runningJobIds, { minRunnerVersion } = {}) {
   const { health, state, draining, stale } = fleetNodeHealth(node, { now, staleAfterMs });
   const cliLogin = typeof node?.cliLogin === "string" ? node.cliLogin : null;
+  const report = sanitizeRuntimeCapabilities(node?.runtimeCapabilities);
+  const compatibility = nodeCompatibility(
+    { runtimeCapabilities: report, runnerVersion: node?.runnerVersion ?? null },
+    { minRunnerVersion },
+  );
+  const labels = isObject(node?.labels) ? { ...node.labels } : {};
   return {
     nodeId: nodeIdOf(node),
     health,
@@ -114,7 +121,12 @@ function projectNode(node, now, staleAfterMs, runningJobIds) {
     draining,
     stale,
     kind: node?.kind ?? "local-vps",
-    labels: isObject(node?.labels) ? { ...node.labels } : {},
+    host: typeof labels.host === "string" ? labels.host : null,
+    online: health === "healthy" || health === "drained",
+    runnerVersion: typeof node?.runnerVersion === "string" ? node.runnerVersion : null,
+    compatible: compatibility === "compatible",
+    compatibility,
+    labels,
     capabilities: Array.isArray(node?.capabilities) ? [...node.capabilities] : [],
     os: node?.os ?? null,
     freeCpu: isFiniteNumber(node?.freeCpu) ? node.freeCpu : null,
@@ -127,7 +139,26 @@ function projectNode(node, now, staleAfterMs, runningJobIds) {
     enrolledAt: isFiniteNumber(node?.enrolledAt) ? node.enrolledAt : null,
     heartbeatAt: lastSeenOf(node),
     runningJobIds: [...runningJobIds],
-    runtimeCapabilities: sanitizeRuntimeCapabilities(node?.runtimeCapabilities),
+    runtimeCapabilities: report,
+    // Feasibility read for a leader choosing a client: each client's
+    // sign-in state + reason, and the model constraints this node
+    // meets. No secrets, no probe output (the report is sanitized).
+    clients: report === null ? null : Object.fromEntries(
+      Object.entries(report.clients).map(([runtime, client]) => [runtime, {
+        state: client.state,
+        reason: client.reason,
+      }]),
+    ),
+    modelConstraints: [
+      {
+        constraint: "ember",
+        model: "muse-ember-*",
+        met: report?.ember === true,
+        reason: report?.meta?.available === true
+          ? "meta key present on this node"
+          : "ember models need the Meta API key on this node (meta: no)",
+      },
+    ],
   };
 }
 
@@ -180,6 +211,7 @@ export function buildFleetSnapshot({
   now = Date.now,
   ts,
   staleAfterMs = FLEET_STALE_AFTER_MS,
+  minRunnerVersion,
 } = {}) {
   if (!Array.isArray(nodes)) throw new TypeError("fleet nodes must be an array");
   if (!Array.isArray(jobs)) throw new TypeError("fleet jobs must be an array");
@@ -198,7 +230,7 @@ export function buildFleetSnapshot({
   const runningJobs = projectedJobs.filter((j) => j.status === "running");
   const queuedJobs = projectedJobs
     .filter((j) => j.status === "queued")
-    .map((j) => ({ ...j, reason: j.reason ?? "awaiting-capacity" }));
+    .map((j) => ({ ...j, reason: j.reason ?? "waiting: queued for an eligible node" }));
 
   const runningByNode = new Map();
   for (const job of runningJobs) {
@@ -218,7 +250,7 @@ export function buildFleetSnapshot({
     // heartbeat reported but no job row backs are kept alongside.
     const reported = Array.isArray(node?.runningJobIds) ? node.runningJobIds.filter(isNonEmptyString) : [];
     const ids = [...new Set([...(runningByNode.get(nodeId) ?? []), ...reported])].sort();
-    projectedNodes.push(projectNode(node, at, staleAfterMs, ids));
+    projectedNodes.push(projectNode(node, at, staleAfterMs, ids, { minRunnerVersion }));
   }
   projectedNodes.sort((a, b) => a.nodeId.localeCompare(b.nodeId));
 
@@ -294,6 +326,8 @@ const NODE_KEYS = new Set([
   "capabilities", "os", "freeCpu", "freeRamMb", "freeSlots",
   "load", "cliLogin", "cliAccount", "cliSignedIn", "enrolledAt",
   "heartbeatAt", "runningJobIds", "runtimeCapabilities",
+  "host", "online", "runnerVersion", "compatible", "compatibility",
+  "clients", "modelConstraints",
 ]);
 const JOB_KEYS = new Set([
   "jobId", "status", "nodeId", "clientId", "accountId", "reason",
@@ -352,6 +386,27 @@ function validateFleetNode(node, i, errors) {
     && (!Array.isArray(node.runningJobIds) || node.runningJobIds.some((id) => !isNonEmptyString(id)))) {
     errors.push(`${path}.runningJobIds must be an array of non-empty strings`);
   }
+  for (const field of ["host", "runnerVersion"]) {
+    if (field in node && !isStringOrNull(node[field])) errors.push(`${path}.${field} must be a string or null`);
+  }
+  if ("compatibility" in node && !isNonEmptyString(node.compatibility)) errors.push(`${path}.compatibility must be a non-empty string`);
+  for (const field of ["online", "compatible"]) {
+    if (field in node && typeof node[field] !== "boolean") errors.push(`${path}.${field} must be a boolean`);
+  }
+  if ("clients" in node && node.clients !== null) {
+    const badClients = !isObject(node.clients)
+      || Object.values(node.clients).some((client) => !isObject(client)
+        || !["yes", "no", "unknown"].includes(client.state)
+        || !isNonEmptyString(client.reason));
+    if (badClients) errors.push(`${path}.clients must map each runtime to {state, reason} or be null`);
+  }
+  if ("modelConstraints" in node) {
+    const badConstraints = !Array.isArray(node.modelConstraints)
+      || node.modelConstraints.some((entry) => !isObject(entry)
+        || !isNonEmptyString(entry.constraint) || !isNonEmptyString(entry.model)
+        || typeof entry.met !== "boolean" || !isNonEmptyString(entry.reason));
+    if (badConstraints) errors.push(`${path}.modelConstraints must be an array of {constraint, model, met, reason}`);
+  }
   if ("runtimeCapabilities" in node && node.runtimeCapabilities !== null) {
     const view = node.runtimeCapabilities;
     const badView = !isObject(view) || !isObject(view.clients) || !isObject(view.meta)
@@ -359,6 +414,8 @@ function validateFleetNode(node, i, errors) {
       || Object.values(view.clients).some((client) => !isObject(client)
         || typeof client.binary !== "boolean" || typeof client.auth !== "boolean"
         || typeof client.available !== "boolean"
+        || !["yes", "no", "unknown"].includes(client.state)
+        || !isNonEmptyString(client.reason)
         || !(client.provider === null || isNonEmptyString(client.provider))
         || !Array.isArray(client.providers)
         || client.providers.some((p) => !isNonEmptyString(p)))

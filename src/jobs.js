@@ -133,21 +133,17 @@
 // they are not worker successes, and their staged partials stay
 // inspectable in the outbox.
 //
-// Placement (src/placement.js) is opt-in — pass a `Placement`
-// instance or placement config as `placement`, manual account caps as
-// `accountCaps`/`manualCaps`, a live quota registry as `quotaRegistry`
-// (src/quota.js: deduplicated per-account probes consumed here as the
-// placement account provider), and/or a Deck grant client as `deckGrants`.
-// When enabled, `claimNext` admits work only where placement fits (health,
-// signed-in CLI, affinity, labels, CPU, memory and
-// account quota). Unlabelled work defaults to host:vps unless
-// the operator selects the fleet pool. Explicit labels pin hosts. Placement
-// prefers leaders and verifies grants before starting work. Terminal
-// commits revoke the job's Deck grant
-// (durable pending-revoke retry on outage; see placement.js). Without
-// placement options, claim behaviour is exactly the legacy path above
-// (capabilities, resume affinity, and explicit-label matching for
-// every node kind).
+// Eligibility (src/eligibility.js) is the one rule for submit, claim and
+// status: `eligibility(job, node)` checks, in order, node compatibility
+// (capability report + runnerVersion), host placement, remote opt-in,
+// runtime sign-in state, the Ember Meta key, resume affinity, node
+// online/draining state, and memory headroom. A submit every enrolled
+// node answers `never` is rejected `unschedulable` with per-node reasons
+// and stores nothing; a queued job no node can run yet shows
+// `waiting: <not_now reasons>`, one every node answers `never` for shows
+// `blocked: <never reasons>` (computed at read time) and ends
+// `failed: unschedulable` after BLOCKED_EXPIRY_MS blocked. The former
+// Placement engine and its separate placed claim path are gone.
 
 import { createRequire } from "node:module";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
@@ -160,6 +156,7 @@ import {
   NODE_KINDS,
   TAILNET_NODE_KIND,
   TERMINAL_JOB_STATUSES,
+  PROTOCOL_VERSION,
   createArtifactEvent,
   createClaim,
   createCursor,
@@ -172,13 +169,6 @@ import {
   validateNodeEnrol,
 } from "./protocol.js";
 import { computeCallbackBackoffMs, invokeCallbackHook } from "./callback.js";
-import {
-  DEFAULT_PLACEMENT_LABELS,
-  DeckGrantManager,
-  Placement,
-  isRemoteOptInJob,
-  normalizePlacementQuery,
-} from "./placement.js";
 import { resolveTailnetConfig } from "./tailnet.js";
 import {
   buildFleetSnapshot as projectFleetSnapshot,
@@ -190,11 +180,16 @@ import {
 } from "./fleet.js";
 import { normalizeFailure } from "./failure.js";
 import {
-  capabilityStringsForView,
-  missingCapabilities,
-  requiredCapabilitiesForJob,
   sanitizeRuntimeCapabilities,
 } from "./adapters.js";
+import {
+  BLOCKED_EXPIRY_MS,
+  MIN_RUNNER_VERSION,
+  DISPATCHER_DEFAULT_HOST,
+  eligibility,
+  eligibilityAcrossNodes,
+  runtimeOfJob,
+} from "./eligibility.js";
 import {
   RESULT_KIND,
   TRANSCRIPT_KIND,
@@ -222,7 +217,7 @@ export class JobError extends Error {
 }
 
 const TERMINAL = new Set(TERMINAL_JOB_STATUSES);
-const QUEUED_REASON = "awaiting-capacity";
+export { BLOCKED_EXPIRY_MS, MIN_RUNNER_VERSION };
 const UNASSIGNED_NODE = "unassigned";
 
 function fail(code, message) {
@@ -312,6 +307,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   next_seq INTEGER NOT NULL DEFAULT 1,
   wake_target_json TEXT,
   failure_json TEXT,
+  blocked_since INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   UNIQUE (owner_id, idempotency_key)
@@ -368,7 +364,8 @@ CREATE TABLE IF NOT EXISTS nodes (
   cli_account TEXT,
   peer_id TEXT,
   mcp_endpoint TEXT,
-  runtime_capabilities_json TEXT
+  runtime_capabilities_json TEXT,
+  runner_version TEXT
 );
 CREATE TABLE IF NOT EXISTS enrolment_tokens (
   token_hash TEXT PRIMARY KEY,
@@ -404,17 +401,6 @@ CREATE TABLE IF NOT EXISTS fleet_login_state (
   node_id TEXT PRIMARY KEY,
   signed_in INTEGER NOT NULL DEFAULT 0
 );
-CREATE TABLE IF NOT EXISTS pending_grant_revokes (
-  job_id TEXT PRIMARY KEY,
-  grant_id TEXT,
-  grant_json TEXT,
-  terminal_status TEXT,
-  attempts INTEGER NOT NULL DEFAULT 0,
-  next_attempt_at INTEGER NOT NULL,
-  last_error TEXT,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);
 CREATE INDEX IF NOT EXISTS idx_jobs_owner_status ON jobs (owner_id, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs (status, created_at);
 CREATE INDEX IF NOT EXISTS idx_events_job_seq ON events (job_id, seq);
@@ -435,9 +421,9 @@ export class JobDispatcher {
   #callbackChain = Promise.resolve();
   #waiters = new Map();
   #closed = false;
-  #placement = null;
   #quotaRegistry = null;
-  #grantManager = null;
+  #dispatcherHost = DISPATCHER_DEFAULT_HOST;
+  #minRunnerVersion = MIN_RUNNER_VERSION;
   #preTerminalHook = null;
   #recoverDeferredPublication = null;
   // Deferred publications whose commit failed after the terminal
@@ -462,19 +448,9 @@ export class JobDispatcher {
     callbackTimeoutMs = 0,
     preTerminalHook = null,
     recoverDeferredPublication = null,
-    placement = null,
-    deckGrants = null,
-    grantClient = null,
-    accountCaps,
-    manualCaps,
-    accounts,
-    accountProvider,
+    dispatcherHost = DISPATCHER_DEFAULT_HOST,
+    minRunnerVersion = MIN_RUNNER_VERSION,
     quotaRegistry = null,
-    grantTtlMs,
-    grantRetryBaseMs,
-    grantRetryMaxMs,
-    revokeStore,
-    grantManager: suppliedGrantManager = null,
     tailnet = null,
     outbox = null,
     outboxDestination = "briefs",
@@ -562,109 +538,30 @@ export class JobDispatcher {
     this.#ensureCallbackArtifacts();
     this.#ensureNodeColumns();
 
-    // Placement is opt-in (see the module header). A plain-object
-    // `placement` config, manual-cap shorthands, or a Deck grant client
-    // enable it; a supplied Placement/DeckGrantManager instance is used
-    // as-is. The dispatcher-created manager persists pending revokes in
-    // SQLite, so a revoke retry survives a restart on the same file.
-    const deckClient = deckGrants ?? grantClient ?? null;
-    const shorthand = {};
-    if (accountCaps !== undefined) shorthand.manualCaps = accountCaps;
-    if (manualCaps !== undefined) shorthand.manualCaps = manualCaps;
-    if (accounts !== undefined) shorthand.accounts = accounts;
-    if (accountProvider !== undefined) shorthand.accountProvider = accountProvider;
-    // Centralized live quota (src/quota.js): the registry's synchronous
-    // per-account provider feeds placement unless an explicit provider
-    // was supplied; manual caps still win over it (placement resolves
-    // manual entries first).
+    // Centralized live quota (src/quota.js) is optional: when supplied
+    // it feeds the fleet snapshot's per-account status. Eligibility
+    // does not gate on quota (see src/eligibility.js).
     if (quotaRegistry !== null && quotaRegistry !== undefined) {
       if (typeof quotaRegistry.accountProvider !== "function" || typeof quotaRegistry.diagnostics !== "function") {
         throw new TypeError("quotaRegistry must provide accountProvider()/diagnostics() (see AccountQuotaRegistry)");
       }
       this.#quotaRegistry = quotaRegistry;
-      if (accountProvider === undefined) {
-        shorthand.accountProvider = (clientId, accountId) => quotaRegistry.accountProvider(clientId, accountId);
-      }
     }
-    if (placement instanceof Placement) {
-      this.#placement = placement;
-      // Dispatcher shorthand (manual caps / explicit provider / quota
-      // registry) applies to a supplied instance exactly as it does to
-      // one created below — otherwise `placement: new Placement(...)`
-      // plus `quotaRegistry` would silently leave the instance's
-      // account provider unset and capacity forever unknown.
-      const shorthandProvider = shorthand.accountProvider
-        ?? (typeof shorthand.accounts === "function" ? shorthand.accounts : undefined);
-      if (shorthandProvider) placement.setAccountProvider(shorthandProvider);
-      const manualSource = shorthand.manualCaps
-        ?? (shorthand.accounts && typeof shorthand.accounts === "object" ? shorthand.accounts : undefined);
-      if (manualSource) {
-        const entries = manualSource instanceof Map ? manualSource.entries() : Object.entries(manualSource);
-        for (const [key, entry] of entries) placement.setAccountCap(key, undefined, entry);
-      }
-      if ((deckClient || suppliedGrantManager) && !placement.grantManager && !suppliedGrantManager) {
-        placement.grantManager = new DeckGrantManager({
-          client: deckClient,
-          now,
-          store: revokeStore ?? this.#grantRevokeStore(),
-          grantTtlMs: grantTtlMs ?? leaseMs,
-          retryBaseMs: grantRetryBaseMs,
-          retryMaxMs: grantRetryMaxMs,
-        });
-      }
-    } else if (placement !== null && placement !== undefined) {
-      if (typeof placement !== "object" || Array.isArray(placement)) {
-        throw new TypeError("placement must be a Placement instance or a config object");
-      }
-      const { deckGrants: pDeck, grantClient: pGrantClient, deck: pDeckAlias, ...placementConfig } = placement;
-      const client = deckClient ?? pDeck ?? pGrantClient ?? pDeckAlias ?? null;
-      let manager = suppliedGrantManager ?? placementConfig.grantManager ?? null;
-      if (!manager && client) {
-        manager = new DeckGrantManager({
-          client,
-          now,
-          store: revokeStore ?? placementConfig.revokeStore ?? placementConfig.grantRevokeStore ?? this.#grantRevokeStore(),
-          grantTtlMs: grantTtlMs ?? placementConfig.grantTtlMs ?? leaseMs,
-          retryBaseMs: grantRetryBaseMs ?? placementConfig.grantRetryBaseMs,
-          retryMaxMs: grantRetryMaxMs ?? placementConfig.grantRetryMaxMs,
-        });
-      }
-      this.#placement = new Placement({
-        now: placementConfig.now ?? now,
-        ...placementConfig,
-        ...shorthand,
-        grantManager: manager ?? undefined,
-      });
-      if (manager) this.#placement.grantManager = manager;
-    } else if (Object.keys(shorthand).length > 0 || deckClient || suppliedGrantManager) {
-      let manager = suppliedGrantManager ?? null;
-      if (!manager && deckClient) {
-        manager = new DeckGrantManager({
-          client: deckClient,
-          now,
-          store: revokeStore ?? this.#grantRevokeStore(),
-          grantTtlMs: grantTtlMs ?? leaseMs,
-          retryBaseMs: grantRetryBaseMs,
-          retryMaxMs: grantRetryMaxMs,
-        });
-      }
-      this.#placement = new Placement({ now, ...shorthand, grantManager: manager ?? undefined });
-      if (manager) this.#placement.grantManager = manager;
+    if (typeof dispatcherHost !== "string" || dispatcherHost.length === 0) {
+      throw new TypeError("dispatcherHost must be a non-empty string");
     }
-    this.#grantManager = suppliedGrantManager ?? this.#placement?.grantManager ?? null;
-    if (this.#grantManager && this.#placement && !this.#placement.grantManager) {
-      this.#placement.grantManager = this.#grantManager;
-    }
+    this.#dispatcherHost = dispatcherHost;
+    this.#minRunnerVersion = minRunnerVersion;
   }
 
-  /** The configured Placement, or null when placement is not enabled. */
-  get placement() { return this.#placement; }
+  /** The dispatcher host new work defaults to (the only default host). */
+  get dispatcherHost() { return this.#dispatcherHost; }
 
-  /** The centralized quota registry feeding placement, or null when none was supplied. */
+  /** Minimum runnerVersion accepted for runtime work. */
+  get minRunnerVersion() { return this.#minRunnerVersion; }
+
+  /** The centralized quota registry feeding the fleet snapshot, or null. */
   get quotaRegistry() { return this.#quotaRegistry; }
-
-  /** The Deck grant manager, or null when no grant client is configured. */
-  get grantManager() { return this.#grantManager ?? this.#placement?.grantManager ?? null; }
 
   /** The configured pre-terminal hook, or null when none is configured. */
   get preTerminalHook() { return this.#preTerminalHook; }
@@ -677,45 +574,6 @@ export class JobDispatcher {
 
   /** Resolved tailnet listener config, or null when remote access is off. */
   get tailnet() { return this.#tailnet; }
-
-  // SQLite-backed pending-revoke store for the DeckGrantManager: a revoke
-  // that met a Deck outage is retried after a restart on the same file.
-  #grantRevokeStore() {
-    const db = this.#db;
-    const toRecord = (row) => ({
-      jobId: row.job_id,
-      grantId: row.grant_id ?? null,
-      grant: row.grant_json ? JSON.parse(row.grant_json) : null,
-      terminalStatus: row.terminal_status ?? null,
-      attempts: row.attempts,
-      nextAttemptAt: row.next_attempt_at,
-      lastError: row.last_error ?? null,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    });
-    return {
-      listPending: () => db.prepare(
-        "SELECT * FROM pending_grant_revokes ORDER BY created_at ASC, job_id ASC",
-      ).all().map(toRecord),
-      putPending: (record) => {
-        db.prepare(
-          `INSERT INTO pending_grant_revokes (job_id, grant_id, grant_json, terminal_status, attempts, next_attempt_at, last_error, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(job_id) DO UPDATE SET grant_id = excluded.grant_id, grant_json = excluded.grant_json,
-             terminal_status = excluded.terminal_status, attempts = excluded.attempts,
-             next_attempt_at = excluded.next_attempt_at, last_error = excluded.last_error,
-             updated_at = excluded.updated_at`,
-        ).run(
-          record.jobId, record.grantId ?? null, record.grant ? JSON.stringify(record.grant) : null,
-          record.terminalStatus ?? null, record.attempts ?? 0, record.nextAttemptAt,
-          record.lastError ?? null, record.createdAt, record.updatedAt,
-        );
-      },
-      deletePending: (jobId) => {
-        db.prepare("DELETE FROM pending_grant_revokes WHERE job_id = ?").run(jobId);
-      },
-    };
-  }
 
   // Databases created before lease bounds were persisted lack the columns;
   // add them in place so reopening an existing file keeps every job row.
@@ -736,6 +594,9 @@ export class JobDispatcher {
     // status read can explain the failure. Legacy rows keep null.
     if (!columns.has("failure_json")) {
       this.#db.exec("ALTER TABLE jobs ADD COLUMN failure_json TEXT");
+    }
+    if (!columns.has("blocked_since")) {
+      this.#db.exec("ALTER TABLE jobs ADD COLUMN blocked_since INTEGER");
     }
   }
 
@@ -804,6 +665,7 @@ export class JobDispatcher {
       ["peer_id", "TEXT"],
       ["mcp_endpoint", "TEXT"],
       ["runtime_capabilities_json", "TEXT"],
+      ["runner_version", "TEXT"],
     ];
     for (const [name, type] of additions) {
       if (!columns.has(name)) this.#db.exec(`ALTER TABLE nodes ADD COLUMN ${name} ${type}`);
@@ -919,11 +781,14 @@ export class JobDispatcher {
   }
 
   #nodeRecord(row) {
+    const labels = JSON.parse(row.labels_json ?? "{}");
     return {
       nodeId: row.node_id,
       id: row.node_id,
+      runnerVersion: row.runner_version ?? null,
+      host: typeof labels?.host === "string" ? labels.host : null,
       capabilities: JSON.parse(row.capabilities_json ?? "[]"),
-      labels: JSON.parse(row.labels_json ?? "{}"),
+      labels,
       kind: row.kind ?? DEFAULT_NODE_KIND,
       state: row.state ?? "active",
       draining: this.#isDraining(row),
@@ -976,6 +841,9 @@ export class JobDispatcher {
       && !isPlainLabelObject(fields.runtimeCapabilities)) {
       errors.push("runtimeCapabilities must be an object when present");
     }
+    bad(fields.runnerVersion !== undefined && fields.runnerVersion !== null
+      && !(typeof fields.runnerVersion === "string" && fields.runnerVersion.length > 0),
+    "runnerVersion must be a non-empty string or null when present");
     if (errors.length > 0) fail("validation", errors.join("; "));
   }
 
@@ -1029,7 +897,6 @@ export class JobDispatcher {
     });
     this.#persistJob(row);
     this.#insertOutboxRow(row, { seq: event.seq, status: "lost" });
-    this.#placement?.release(row.job_id);
     return event;
   }
 
@@ -1079,7 +946,7 @@ export class JobDispatcher {
       ownerId: row.owner_id,
       owner: { id: row.owner_id },
       status: row.status,
-      reason: row.status_reason ?? null,
+      reason: row.status === "queued" ? this.#effectiveQueuedReason(row) : (row.status_reason ?? null),
       originalNodeId: row.original_node_id ?? null,
       nodeId: row.current_node_id ?? null,
       currentNodeId: row.current_node_id ?? null,
@@ -1195,8 +1062,9 @@ export class JobDispatcher {
       contractVersion: CONTRACT_VERSION,
       jobId: row.job_id,
       status: row.status,
-      // validateJobStatus requires a reason for queued; keep one present.
-      reason: row.status === "queued" ? (row.status_reason ?? QUEUED_REASON) : (row.status_reason ?? null),
+      // validateJobStatus requires a reason for queued: the eligibility
+      // verdict computed at read time (waiting:/blocked: ...).
+      reason: row.status === "queued" ? this.#effectiveQueuedReason(row) : (row.status_reason ?? null),
       seq: Math.max(1, row.next_seq - 1),
       ts: row.updated_at,
       ...(failure ? { failure } : {}),
@@ -1246,13 +1114,13 @@ export class JobDispatcher {
       `UPDATE jobs SET owner_id = ?, job_json = ?, status = ?, status_reason = ?, original_node_id = ?,
          current_node_id = ?, attempt_id = ?, lease_id = ?,
          lease_acquired_at = ?, lease_expires_at = ?,
-         fencing_token = ?, next_seq = ?, wake_target_json = ?, failure_json = ?, updated_at = ? WHERE job_id = ?`,
+         fencing_token = ?, next_seq = ?, wake_target_json = ?, failure_json = ?, updated_at = ?, blocked_since = ? WHERE job_id = ?`,
     ).run(
       row.owner_id, row.job_json,
       row.status, row.status_reason ?? null, row.original_node_id ?? null,
       row.current_node_id ?? null, row.attempt_id ?? null, row.lease_id ?? null,
       row.lease_acquired_at ?? null, row.lease_expires_at ?? null,
-      row.fencing_token, row.next_seq, row.wake_target_json ?? null, row.failure_json ?? null, row.updated_at, row.job_id,
+      row.fencing_token, row.next_seq, row.wake_target_json ?? null, row.failure_json ?? null, row.updated_at, row.blocked_since ?? null, row.job_id,
     );
   }
 
@@ -1369,113 +1237,184 @@ export class JobDispatcher {
   }
 
 
-  // -- placement / Deck grants -----------------------------------------
+  // -- eligibility (the one rule for submit, claim and status) ---------
 
-  // Read inside the claim transaction for the authoritative decision, and
-  // outside it only to decide which jobs are worth a Deck grant check.
-  #placementContext() {
-    const nodes = this.#db.prepare("SELECT * FROM nodes ORDER BY enrolled_at ASC, node_id ASC")
-      .all().map((row) => this.#nodeRecord(row));
-    return { nodes };
+  #eligibilityOptions() {
+    return { dispatcherHost: this.#dispatcherHost, minRunnerVersion: this.#minRunnerVersion };
   }
 
-  #placementEvaluate({ job, jobId, nodeId, affinityNodeId, context, grantStatus }) {
-    return this.#placement.evaluate({
-      job,
-      jobId,
-      nodeId,
-      affinityNodeId: affinityNodeId ?? null,
-      nodes: context.nodes,
-      grantStatus,
-    });
+  // Enrolled, non-removed node records, oldest enrolment first.
+  #nodeRecords() {
+    return this.#db.prepare("SELECT * FROM nodes ORDER BY enrolled_at ASC, node_id ASC")
+      .all()
+      .filter((row) => (row.state ?? "active") !== "removed")
+      .map((row) => this.#nodeRecord(row));
   }
 
-  // Admission for runtime/model work (placement enabled): placement
-  // constraints (labels, affinity, health) are evaluated first; when at
-  // least one live node exists but every live node that fits those
-  // constraints lacks the job's client/model capability, submission
-  // fails immediately naming the missing capability instead of queueing
-  // work no live node can run. With no live node, or when the only
-  // blockers are non-capability dimensions (quota, grants, unknown
-  // login), the job queues exactly as before.
-  #assertRuntimeCapacityAdmission(job) {
-    const required = requiredCapabilitiesForJob(job);
-    if (required.length === 0) return;
-    const evaluation = this.#placement.evaluate({
-      job,
-      jobId: job.id ?? null,
-      nodes: this.#placementContext().nodes,
-    });
-    if (evaluation.admissible) return;
-    const unavailable = new Set(["node_offline", "node_draining", "node_removed", "node_unavailable", "node_stale"]);
-    const capabilityReasons = new Set(["capability_missing", "runtime_capability_missing"]);
-    const live = evaluation.nodes.filter(
-      (n) => !n.reasons.some((r) => unavailable.has(r)),
+  // Verdicts for one stored job row across every enrolled node, with the
+  // row's recorded claiming node carried as resume affinity.
+  #verdictsForRow(row, job) {
+    const parsed = job ?? JSON.parse(row.job_json);
+    return eligibilityAcrossNodes(
+      { ...parsed, originalNodeId: row.original_node_id ?? parsed.originalNodeId ?? undefined },
+      this.#nodeRecords(),
+      this.#eligibilityOptions(),
     );
-    if (live.length === 0) return;
-    const fittingExceptCapability = live.filter(
-      (n) => n.reasons.every((r) => capabilityReasons.has(r)),
-    );
-    if (fittingExceptCapability.length === 0) return;
-    const offered = new Set();
-    for (const n of fittingExceptCapability) {
-      for (const cap of capabilityStringsForView(n.runtimeCapabilities)) offered.add(cap);
-      for (const cap of n.capabilities ?? []) offered.add(cap);
+  }
+
+  // Display reason for a queued job, computed at read time from the
+  // current node records: `waiting: ...`, `blocked: ...`, or eligible.
+  // A memory-released claim keeps its awaiting-memory reason (the node
+  // budget, not the dispatcher snapshot, owns that wait).
+  #effectiveQueuedReason(row) {
+    if (typeof row.status_reason === "string" && row.status_reason.startsWith("awaiting memory")) {
+      return row.status_reason;
     }
-    const missing = missingCapabilities(offered, required);
-    const named = missing.length > 0 ? missing : required;
-    fail(
-      "missing_capability",
-      `no eligible live node can run this job: missing capability ${named.join(", ")} `
-        + `(required ${required.join(", ")}; placement constraints fit live node(s) `
-        + `${fittingExceptCapability.map((n) => n.nodeId).join(", ")} but none offers it)`,
-    );
-  }
-
-  // Revoke a terminal job's Deck grant after its commit has landed. The
-  // manager never throws for a Deck outage (it enqueues a durable retry),
-  // and this hook additionally guards the already-committed terminal
-  // record: a grant problem can never un-commit or lose a terminal job.
-  async #revokeGrantTerminal(jobId, status) {
-    const manager = this.grantManager;
-    if (!manager) return null;
-    let grantId = null;
     try {
-      const row = this.#jobRow(jobId);
-      grantId = row ? (JSON.parse(row.job_json).grantId ?? null) : null;
-    } catch { grantId = null; }
-    try {
-      return await manager.revokeForJob(jobId, { status, grantId });
+      return this.#verdictsForRow(row).reason;
     } catch {
-      return null;
+      return row.status_reason ?? "waiting: queued for an eligible node";
     }
+  }
+
+  // The blocked-expiry timer: a queued job every enrolled node answers
+  // `never` for, continuously for BLOCKED_EXPIRY_MS, ends
+  // `failed: unschedulable` with the per-node reasons — the terminal
+  // commit inserts the one outbox delivery that wakes the owner.
+  // `blocked_since` is stamped at submit (candidate start), cleared
+  // when a sweep observes the job unblocked, and stamped on the first
+  // blocked observation after that. Returns expired job ids; callers
+  // notify waiters. Runs inside its own transaction.
+  #sweepBlockedJobs() {
+    const expired = [];
+    this.#tx(() => {
+      const at = this.#now();
+      const queued = this.#db.prepare(
+        "SELECT * FROM jobs WHERE status = 'queued' ORDER BY created_at ASC, job_id ASC",
+      ).all();
+      for (const candidate of queued) {
+        let verdicts;
+        try { verdicts = this.#verdictsForRow(candidate); } catch { continue; }
+        const blocked = verdicts.verdicts.length > 0 && verdicts.state === "blocked";
+        if (!blocked) {
+          if (candidate.blocked_since != null) {
+            this.#db.prepare("UPDATE jobs SET blocked_since = NULL WHERE job_id = ?").run(candidate.job_id);
+          }
+          continue;
+        }
+        if (candidate.blocked_since == null) {
+          this.#db.prepare("UPDATE jobs SET blocked_since = ? WHERE job_id = ?").run(at, candidate.job_id);
+          continue;
+        }
+        if (at - candidate.blocked_since >= BLOCKED_EXPIRY_MS) {
+          const row = { ...candidate };
+          row.fencing_token += 1;
+          const reason = `unschedulable: ${verdicts.verdicts.map((v) => `${v.nodeId}: ${v.reason}`).join("; ")}`;
+          this.#commitTerminal(row, { status: "failed", reason });
+          expired.push(row.job_id);
+        }
+      }
+    });
+    return expired;
+  }
+
+  // Sweep blocked jobs, then notify their waiters. Safe to call after
+  // any node/job change and at the head of reads and the stale sweep.
+  #expireBlockedJobs() {
+    let expired = [];
+    try { expired = this.#sweepBlockedJobs(); } catch { return []; }
+    for (const jobId of expired) this.#notify(jobId);
+    return expired;
+  }
+
+  // A launch that failed on sign-in marks that runtime `no` on the
+  // holding node until its next passing probe (heartbeat) overwrites
+  // the report. Runs inside the terminal transaction.
+  #markRuntimeAuthFailedTx(row) {
+    let job;
+    try { job = JSON.parse(row.job_json); } catch { return; }
+    const runtime = runtimeOfJob(job);
+    if (!runtime || !row.current_node_id) return;
+    const nodeRow = this.#nodeRow(row.current_node_id);
+    if (!nodeRow) return;
+    const report = this.#runtimeCapabilitiesOf(nodeRow);
+    if (!report || !report.clients?.[runtime]) return;
+    const client = report.clients[runtime];
+    report.clients[runtime] = {
+      ...client,
+      auth: false,
+      available: false,
+      providers: runtime === "claude" ? client.providers.filter((name) => name === "meta") : [],
+      provider: runtime === "claude" ? (client.providers.includes("meta") ? "meta" : null) : null,
+      state: "no",
+      reason: "no: auth failed at launch",
+    };
+    report.ember = report.clients.claude.binary === true && report.meta?.available === true;
+    this.#db.prepare("UPDATE nodes SET runtime_capabilities_json = ? WHERE node_id = ?")
+      .run(JSON.stringify(sanitizeRuntimeCapabilities(report)), nodeRow.node_id);
   }
 
   /**
-   * Placement for `capacity(client, account, labels)` or a
-   * query/job object, against the enrolled nodes
-   * in this dispatcher. With placement enabled this is the same evaluation
-   * `claimNext` admits by; without it, account status reports `unknown`
-   * (distinctly from a capped zero) rather than inventing a quota. When a
-   * `jobId`/`job` with a grant is named and a Deck grant client is
-   * configured, the grant is checked through Deck and folded in as
-   * `grantStatus` (`allowed`/`denied`/`unknown`).
+   * Capacity read in eligibility terms: `capacity(client, account,
+   * labels)`, `capacity({ clientId, accountId, labels })`, or
+   * `capacity({ job })` — per-node eligibility verdicts against the
+   * enrolled nodes. `status` is `ok` when some node can take the work,
+   * `refused` when every node answers never, and `waiting` otherwise;
+   * the account status comes from the optional quota registry
+   * (`unknown` when none is configured).
    */
   async capacity(...args) {
-    const query = normalizePlacementQuery(...args);
-    const context = this.#placementContext();
-    const placement = this.#placement ?? new Placement({ now: this.#now });
-    let grantStatus = query.grantStatus;
-    const manager = this.grantManager;
-    if (manager && (query.jobId || query.job) && grantStatus === undefined) {
-      const check = await manager.check({ jobId: query.jobId, job: query.job, grantId: query.grantId });
-      grantStatus = check.status;
+    let raw = {};
+    if (args.length === 1 && isPlainLabelObject(args[0])) {
+      raw = { ...args[0] };
+    } else if (args.length >= 2) {
+      const idOf = (v) => (typeof v === "string" ? v : v?.id ?? null);
+      let rest = args.slice(2);
+      if (typeof rest[0] === "number") rest = rest.slice(1);
+      raw = {
+        clientId: idOf(args[0]),
+        accountId: idOf(args[1]),
+        labels: isPlainLabelObject(rest[0]) ? rest[0] : {},
+        ...(isPlainLabelObject(args[args.length - 1]) && args.length > 3 ? args[args.length - 1] : {}),
+      };
     }
-    return placement.evaluate({
-      ...query,
-      nodes: query.nodes ?? context.nodes,
-      grantStatus,
+    const job = isPlainLabelObject(raw.job) ? raw.job : {
+      clientId: raw.clientId ?? null,
+      accountId: raw.accountId ?? null,
+      constraints: { labels: isPlainLabelObject(raw.labels) ? raw.labels : {} },
+    };
+    const nodes = this.#nodeRecords();
+    const verdicts = nodes.map((node) => {
+      const verdict = eligibility(job, node, this.#eligibilityOptions());
+      return {
+        nodeId: node.nodeId,
+        eligible: verdict.ok === true,
+        ok: verdict.ok === true,
+        ...(verdict.ok === true ? { reasons: [] } : { kind: verdict.kind, reasons: [verdict.reason], reason: verdict.reason }),
+        labels: { ...node.labels },
+        capabilities: [...(node.capabilities ?? [])],
+        runtimeCapabilities: node.runtimeCapabilities ?? null,
+      };
     });
+    const chosen = verdicts.find((v) => v.eligible) ?? null;
+    let accountStatus = "unknown";
+    if (this.#quotaRegistry) {
+      try {
+        accountStatus = this.#quotaRegistry.accountProvider(job.clientId ?? null, job.accountId ?? null)?.status ?? "unknown";
+      } catch { accountStatus = "unknown"; }
+    }
+    return {
+      status: chosen ? "ok" : verdicts.length > 0 && verdicts.every((v) => v.kind === "never") ? "refused" : "waiting",
+      admissible: chosen !== null,
+      chosenNodeId: chosen?.nodeId ?? null,
+      labels: isPlainLabelObject(job.constraints?.labels) ? { ...job.constraints.labels } : {},
+      nodes: verdicts,
+      account: {
+        clientId: job.clientId ?? null,
+        accountId: job.accountId ?? null,
+        status: accountStatus,
+      },
+    };
   }
 
   // -- fleet snapshot / health events -------------------------------------------
@@ -1488,7 +1427,7 @@ export class JobDispatcher {
 
   #buildFleetSnapshot() {
     const at = this.#now();
-    const context = this.#placementContext();
+    const nodes = this.#nodeRecords();
     const jobRows = this.#db.prepare(
       "SELECT * FROM jobs ORDER BY created_at ASC, job_id ASC",
     ).all();
@@ -1497,39 +1436,22 @@ export class JobDispatcher {
       return {
         jobId: row.job_id,
         status: row.status,
-        reason: row.status_reason ?? null,
+        // Queued reasons are the eligibility verdict computed now.
+        reason: row.status === "queued" ? this.#effectiveQueuedReason(row) : (row.status_reason ?? null),
         nodeId: row.current_node_id ?? null,
         originalNodeId: row.original_node_id ?? null,
         clientId: job.clientId ?? null,
         accountId: job.accountId ?? null,
       };
     });
-    const placement = this.#placement ?? new Placement({ now: this.#now });
     const pairs = new Map();
     const addPair = (clientId, accountId) => {
       if (!clientId && !accountId) return;
       pairs.set(JSON.stringify([clientId ?? null, accountId ?? null]), [clientId ?? null, accountId ?? null]);
     };
     for (const job of jobs) addPair(job.clientId, job.accountId);
-    const manualCaps = this.#placement?.config?.manualCapsMap;
-    if (manualCaps instanceof Map) {
-      for (const key of manualCaps.keys()) {
-        if (typeof key !== "string") continue;
-        const colon = key.indexOf(":");
-        if (colon >= 0) {
-          addPair(key.slice(0, colon) || null, key.slice(colon + 1) || null);
-        } else {
-          const byAccount = jobs.find((j) => j.accountId === key);
-          const byClient = jobs.find((j) => j.clientId === key);
-          if (byAccount) addPair(byAccount.clientId, byAccount.accountId);
-          else if (byClient) addPair(byClient.clientId, byClient.accountId);
-          else addPair(null, key);
-        }
-      }
-    }
     // Accounts known only to the quota registry (probed/observed, with
-    // no job naming them yet) still project once, resolved through the
-    // same placement evaluation below.
+    // no job naming them yet) still project once.
     if (this.#quotaRegistry) {
       for (const entry of this.#quotaRegistry.diagnostics().accounts) {
         addPair(entry.clientId, entry.accountId);
@@ -1537,18 +1459,15 @@ export class JobDispatcher {
     }
     const accounts = [];
     for (const [clientId, accountId] of pairs.values()) {
-      const evaluation = placement.evaluate({
-        clientId,
-        accountId,
-        nodes: context.nodes,
-      });
-      accounts.push({
-        clientId: evaluation.account.clientId,
-        accountId: evaluation.account.accountId,
-        status: evaluation.account.status,
-      });
+      let status = "unknown";
+      if (this.#quotaRegistry) {
+        try { status = this.#quotaRegistry.accountProvider(clientId, accountId)?.status ?? "unknown"; } catch { status = "unknown"; }
+      }
+      accounts.push({ clientId, accountId, status });
     }
-    return projectFleetSnapshot({ nodes: context.nodes, jobs, accounts, now: at });
+    return projectFleetSnapshot({
+      nodes, jobs, accounts, now: at, minRunnerVersion: this.#minRunnerVersion,
+    });
   }
 
   // Publish newly active fleet incidents (node_lost / login_expired /
@@ -1732,11 +1651,21 @@ export class JobDispatcher {
         return this.#record(existing, { deduplicated: true });
       }
 
-      // Placement-first admission: a runtime/model job no live,
-      // label-fitting node can run fails now, naming the missing
-      // capability (a deduplicated resubmit above returns the existing
-      // job regardless of later capability changes).
-      if (this.#placement) this.#assertRuntimeCapacityAdmission(job);
+      // The one eligibility rule at submit: verdicts against every
+      // enrolled (non-removed) node. When every node answers `never`
+      // the submit is rejected `unschedulable` with per-node reasons
+      // and nothing is stored (a deduplicated resubmit above returns
+      // the existing job regardless of later changes). With no enrolled
+      // nodes the job queues as waiting for enrolment.
+      const nodes = this.#nodeRecords();
+      const aggregate = eligibilityAcrossNodes(job, nodes, this.#eligibilityOptions());
+      if (nodes.length > 0 && aggregate.state === "blocked") {
+        fail(
+          "unschedulable",
+          `unschedulable: ${aggregate.verdicts.map((v) => `${v.nodeId}: ${v.reason}`).join("; ")}`,
+        );
+      }
+      const queuedReason = aggregate.reason;
 
       const jobId = typeof job.id === "string" && job.id.length > 0 ? job.id : this.#generateId("job");
       if (this.#jobRow(jobId)) {
@@ -1749,7 +1678,8 @@ export class JobDispatcher {
         idempotency_key: job.idempotencyKey,
         job_json: JSON.stringify(job),
         status: "queued",
-        status_reason: QUEUED_REASON,
+        status_reason: queuedReason,
+        blocked_since: at,
         original_node_id: null,
         current_node_id: null,
         attempt_id: this.#generateId("attempt"),
@@ -1765,15 +1695,15 @@ export class JobDispatcher {
       this.#db.prepare(
         `INSERT INTO jobs (job_id, owner_id, idempotency_key, job_json, status, status_reason,
            original_node_id, current_node_id, attempt_id, lease_id, lease_acquired_at, lease_expires_at,
-           fencing_token, next_seq, wake_target_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           fencing_token, next_seq, wake_target_json, created_at, updated_at, blocked_since)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(row.job_id, row.owner_id, row.idempotency_key, row.job_json, row.status, row.status_reason,
         null, null, row.attempt_id, null, null, null, row.fencing_token, 1, row.wake_target_json,
-        row.created_at, row.updated_at);
+        row.created_at, row.updated_at, row.blocked_since);
       createdEvent = this.#insertEvent(row, {
         kind: "status",
         status: "queued",
-        reason: QUEUED_REASON,
+        reason: queuedReason,
         attemptId: row.attempt_id,
         nodeId: UNASSIGNED_NODE,
         fencingToken: row.fencing_token,
@@ -1789,9 +1719,10 @@ export class JobDispatcher {
   /**
    * Dry-run a submit through the same door as `submit` — validation, the
    * grant check and the deck check — without storing anything. Resolves
-   * with `{ accept: true, jobId, contractVersion }` or
+   * with `{ accept: true, jobId, contractVersion, eligibility }` or
    * `{ accept: false, code, message }` (the rejection `submit` would
-   * throw with). No eligibility/capability step runs yet (ticket 2).
+   * throw with). `eligibility` is the same verdict submit applies:
+   * `{ ok, state, reason, verdicts }` over every enrolled node.
    */
   async dryRunSubmit({ principal, job, grant, wakeTarget } = {}) {
     const ownerId = requirePrincipal(principal);
@@ -1814,17 +1745,25 @@ export class JobDispatcher {
       now: this.#now,
     });
     if (!door.ok) return { accept: false, code: door.code, message: door.message };
+    const aggregate = eligibilityAcrossNodes(door.job, this.#nodeRecords(), this.#eligibilityOptions());
     return {
       accept: true,
       jobId: door.job.id,
       contractVersion: job.contractVersion ?? CONTRACT_VERSION,
       ownerId,
       grantId: door.job.grantId ?? null,
+      eligibility: {
+        ok: aggregate.state === "eligible",
+        state: aggregate.state,
+        reason: aggregate.reason,
+        verdicts: aggregate.verdicts,
+      },
     };
   }
 
   /** Job + status snapshot for the owner; a different owner fails `forbidden`. */
   async status({ principal, jobId } = {}) {
+    this.#expireBlockedJobs();
     const row = this.#requireJob(jobId);
     requireOwner(row, principal);
     return { ...this.#record(row), snapshot: this.#statusSnapshot(row) };
@@ -1832,6 +1771,7 @@ export class JobDispatcher {
 
   /** Owner-scoped list, oldest first; other owners' jobs are never included. */
   async list({ principal, status } = {}) {
+    this.#expireBlockedJobs();
     const ownerId = requirePrincipal(principal);
     const sql = status
       ? "SELECT * FROM jobs WHERE owner_id = ? AND status = ? ORDER BY created_at ASC, job_id ASC"
@@ -1957,13 +1897,11 @@ export class JobDispatcher {
       if (TERMINAL.has(row.status)) return this.#record(row, { deduplicated: true });
       row.fencing_token += 1;
       appended = this.#commitTerminal(row, { status: "canceled", reason });
-      this.#placement?.release(row.job_id);
-      return this.#record(row, { deduplicated: false, event: appended });
+        return this.#record(row, { deduplicated: false, event: appended });
     });
     if (appended) {
       this.#publishFleetHealth();
       this.#notify(jobId);
-      await this.#revokeGrantTerminal(jobId, "canceled");
     }
     record.snapshot = this.#statusSnapshot(this.#requireJob(jobId));
     return record;
@@ -2014,7 +1952,6 @@ export class JobDispatcher {
       this.#persistJob(row);
       return this.#record(row, { resumed: true, nodeId: resumeTarget, event: appended });
     });
-    this.grantManager?.updateLease(jobId, record.leaseExpiresAt);
     if (appended) this.#notify(jobId);
     record.snapshot = this.#statusSnapshot(this.#requireJob(jobId));
     return record;
@@ -2063,13 +2000,13 @@ export class JobDispatcher {
   async enrolNodeWithToken({
     enrolmentToken, nodeId, capabilities = [], labels = {}, os, kind,
     freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, peerId, mcpEndpoint,
-    runtimeCapabilities,
+    runtimeCapabilities, runnerVersion,
   } = {}) {
     if (typeof enrolmentToken !== "string" || enrolmentToken.length === 0) {
       fail("validation", "enrolmentToken must be a non-empty string");
     }
     if (typeof nodeId !== "string" || nodeId.length === 0) fail("validation", "nodeId must be a non-empty string");
-    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind, runtimeCapabilities });
+    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind, runtimeCapabilities, runnerVersion });
     this.#requireRemoteEnrolment(kind, peerId, mcpEndpoint);
     const boundPeerId = kind === TAILNET_NODE_KIND ? peerId : null;
     const boundMcpEndpoint = kind === TAILNET_NODE_KIND ? mcpEndpoint : null;
@@ -2116,28 +2053,29 @@ export class JobDispatcher {
         this.#db.prepare(
           `UPDATE nodes SET capabilities_json = ?, labels_json = ?, kind = ?, os = ?,
              free_cpu = ?, free_ram_mb = ?, free_slots = ?, load = ?, cli_login = ?, cli_account = ?,
-             credential_hash = ?, peer_id = ?, mcp_endpoint = ?, runtime_capabilities_json = ?,
+             credential_hash = ?, peer_id = ?, mcp_endpoint = ?, runtime_capabilities_json = ?, runner_version = ?,
              state = 'active', draining = 0, available = 1,
              enrolled_at = ?, heartbeat_at = ?
            WHERE node_id = ?`,
         ).run(JSON.stringify(capabilities), snap.labelsJson, snap.kind, snap.os,
           snap.freeCpu, snap.freeRamMb, snap.freeSlots, snap.load, snap.cliLogin, snap.cliAccount,
           credentialHash, boundPeerId, boundMcpEndpoint,
-          safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null, at, at, nodeId);
+          safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null, runnerVersion ?? null, at, at, nodeId);
       } else {
         this.#db.prepare(
           `INSERT INTO nodes (node_id, capabilities_json, available,
              enrolled_at, heartbeat_at, credential_hash, state, kind, labels_json, os,
              free_cpu, free_ram_mb, free_slots, load, cli_login, cli_account, peer_id, mcp_endpoint,
-             runtime_capabilities_json)
-           VALUES (?, ?, 1, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             runtime_capabilities_json, runner_version)
+           VALUES (?, ?, 1, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(nodeId, JSON.stringify(capabilities), at, at, credentialHash, snap.kind,
           snap.labelsJson, snap.os, snap.freeCpu, snap.freeRamMb, snap.freeSlots, snap.load,
           snap.cliLogin, snap.cliAccount, boundPeerId, boundMcpEndpoint,
-          safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null);
+          safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null, runnerVersion ?? null);
       }
       return { ...this.#nodeRecord(this.#requireNodeRow(nodeId)), credential };
     });
+    this.#expireBlockedJobs();
     this.#publishFleetHealth();
     return enrolled;
   }
@@ -2149,9 +2087,9 @@ export class JobDispatcher {
    * single-use token (`unauthorized`). New pull nodes should use
    * `createEnrolmentToken` + `enrolNodeWithToken` instead.
    */
-  async enrollNode({ nodeId, capabilities = [], labels, os, kind, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, peerId, mcpEndpoint, runtimeCapabilities } = {}) {
+  async enrollNode({ nodeId, capabilities = [], labels, os, kind, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, peerId, mcpEndpoint, runtimeCapabilities, runnerVersion } = {}) {
     if (typeof nodeId !== "string" || nodeId.length === 0) fail("validation", "nodeId must be a non-empty string");
-    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind, runtimeCapabilities });
+    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind, runtimeCapabilities, runnerVersion });
     this.#requireRemoteEnrolment(kind, peerId, mcpEndpoint);
     const safeRuntimeCapabilities = sanitizeRuntimeCapabilities(runtimeCapabilities);
     const at = this.#now();
@@ -2163,8 +2101,8 @@ export class JobDispatcher {
       const snap = this.#snapshotColumns({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind });
       this.#db.prepare(
         `INSERT INTO nodes (node_id, capabilities_json, available, enrolled_at, heartbeat_at,
-           state, kind, labels_json, os, free_cpu, free_ram_mb, free_slots, load, cli_login, cli_account, peer_id, mcp_endpoint, runtime_capabilities_json)
-         VALUES (?, ?, 1, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           state, kind, labels_json, os, free_cpu, free_ram_mb, free_slots, load, cli_login, cli_account, peer_id, mcp_endpoint, runtime_capabilities_json, runner_version)
+         VALUES (?, ?, 1, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(node_id) DO UPDATE SET capabilities_json = excluded.capabilities_json,
            available = 1, state = 'active', draining = 0,
            heartbeat_at = excluded.heartbeat_at,
@@ -2173,17 +2111,19 @@ export class JobDispatcher {
            free_slots = excluded.free_slots, load = excluded.load,
            cli_login = excluded.cli_login, cli_account = excluded.cli_account,
            peer_id = excluded.peer_id, mcp_endpoint = excluded.mcp_endpoint,
+           runner_version = excluded.runner_version,
            runtime_capabilities_json = excluded.runtime_capabilities_json`,
       ).run(nodeId, JSON.stringify(capabilities), at, at, snap.kind,
         snap.labelsJson ?? "{}", snap.os, snap.freeCpu, snap.freeRamMb, snap.freeSlots,
         snap.load, snap.cliLogin, snap.cliAccount,
         kind === TAILNET_NODE_KIND ? peerId : null,
         kind === TAILNET_NODE_KIND ? mcpEndpoint : null,
-        safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null);
+        safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null, runnerVersion ?? null);
       return this.#nodeRecord(this.#requireNodeRow(nodeId));
     });
     // Enrolment is a recovery observation for a returning node.
     const enrolled = this.#nodeRecord(this.#requireNodeRow(nodeId));
+    this.#expireBlockedJobs();
     this.#publishFleetHealth();
     return enrolled;
   }
@@ -2281,7 +2221,6 @@ export class JobDispatcher {
     });
     this.#publishFleetHealth();
     for (const jobId of lostJobIds) this.#notify(jobId);
-    for (const jobId of lostJobIds) await this.#revokeGrantTerminal(jobId, "lost");
     return { ...record, lostJobIds };
   }
 
@@ -2296,13 +2235,13 @@ export class JobDispatcher {
    */
   async heartbeatNode({
     nodeId, credential, peerId, runningJobIds = [], os, labels, freeCpu, freeRamMb,
-    freeSlots, load, cliLogin, cliAccount, ts, runtimeCapabilities,
+    freeSlots, load, cliLogin, cliAccount, ts, runtimeCapabilities, runnerVersion,
   } = {}) {
     if (ts !== undefined && !Number.isFinite(ts)) fail("validation", "ts must be a finite number when present");
     if (!Array.isArray(runningJobIds) || runningJobIds.some((v) => typeof v !== "string" || v.length === 0)) {
       fail("validation", "runningJobIds must be an array of non-empty strings");
     }
-    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, runtimeCapabilities });
+    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, runtimeCapabilities, runnerVersion });
     const at = this.#now();
     const record = this.#tx(() => {
       const row = this.#requireNodeRow(nodeId);
@@ -2322,6 +2261,7 @@ export class JobDispatcher {
       put("load", load);
       put("cli_login", cliLogin);
       put("cli_account", cliAccount);
+      put("runner_version", runnerVersion);
       if (runtimeCapabilities !== undefined) {
         // Refresh the reported capability view (sanitized: booleans and
         // provider names only); an explicit null clears it.
@@ -2347,15 +2287,11 @@ export class JobDispatcher {
         ts: at, runningJobIds: [...runningJobIds], renewedJobIds,
       };
     });
-    // Keep tracked Deck-grant leases in step with heartbeat renewals, so
-    // half-TTL renewal only ever fires for a lease that is still live.
-    const manager = this.grantManager;
-    if (manager) {
-      for (const renewedJobId of record.renewedJobIds) manager.updateLease(renewedJobId, at + this.#leaseMs);
-    }
     // A heartbeat is a recovery observation: it rearms lost-node and
     // login incidents for this node (and publishes an expired login when
-    // the heartbeat clears cliLogin), exactly once per incident.
+    // the heartbeat clears cliLogin), exactly once per incident. It also
+    // observes blocked expiries under the fresh report.
+    this.#expireBlockedJobs();
     this.#publishFleetHealth();
     return record;
   }
@@ -2405,11 +2341,12 @@ export class JobDispatcher {
       }
     });
     // Publish one node_lost event per newly offline node; repeating the
-    // sweep while the node stays lost publishes nothing further.
+    // sweep while the node stays lost publishes nothing further. The
+    // same sweep owns blocked-job expiry (the one timer).
+    const blockedExpired = this.#expireBlockedJobs();
     this.#publishFleetHealth();
     for (const jobId of lostJobIds) this.#notify(jobId);
-    for (const jobId of lostJobIds) await this.#revokeGrantTerminal(jobId, "lost");
-    return { at, expiredAt: at, offlineNodeIds, lostJobIds, lostJobs };
+    return { at, expiredAt: at, offlineNodeIds, lostJobIds, lostJobs, blockedExpiredJobIds: blockedExpired };
   }
 
   /** Alias for expireStaleNodes. */
@@ -2422,9 +2359,7 @@ export class JobDispatcher {
    */
   async claimNext({ nodeId, credential, peerId } = {}) {
     const run = async () => {
-      const out = this.#placement
-        ? await this.#claimNextPlaced(nodeId, credential, peerId)
-        : this.#claimNextTx(nodeId, credential, peerId);
+      const out = this.#claimNextTx(nodeId, credential, peerId);
       // Starting work can consume the last of an account's quota: observe
       // so a newly capped account publishes exactly one event here.
       if (out) this.#publishFleetHealth();
@@ -2458,123 +2393,6 @@ export class JobDispatcher {
     return node;
   }
 
-  /**
-   * Placed claim: serialized on the claim chain (so the async Deck grant
-   * check cannot interleave with a contending claim), then re-evaluated
-   * and reserved inside one BEGIN IMMEDIATE transaction — the placement
-   * fit check and the job's running transition
-   * commit atomically, so only fitting work starts. Grant
-   * checks run only for jobs that already fit this node: an explicit
-   * denial fails closed (the job stays queued, unstarted) and a Deck
-   * outage reports unknown and likewise leaves it queued — one queued
-   * job, never lost or duplicated, process alive.
-   */
-  async #claimNextPlaced(nodeId, credential, peerId) {
-    // Pre-check keeps credential/drain/offline error semantics identical
-    // to the legacy path (a placed no-fit returns null, a bad node throws).
-    this.#requireClaimableNode(nodeId, credential, peerId);
-    const manager = this.grantManager;
-    const allowed = new Map();
-    {
-      const context = this.#placementContext();
-      const candidates = this.#db.prepare(
-        "SELECT * FROM jobs WHERE status = 'queued' ORDER BY created_at ASC, job_id ASC",
-      ).all();
-      for (const candidate of candidates) {
-        const job = JSON.parse(candidate.job_json);
-        const evaluation = this.#placementEvaluate({
-          job, jobId: candidate.job_id, nodeId,
-          affinityNodeId: candidate.original_node_id ?? undefined, context,
-        });
-        if (!evaluation.admissible) continue;
-        const grantCheck = manager
-          ? await manager.check({ jobId: candidate.job_id, job, grantId: job.grantId })
-          : { status: "allowed", grant: null };
-        if (grantCheck.status !== "allowed") continue;
-        allowed.set(candidate.job_id, grantCheck);
-      }
-    }
-    if (allowed.size === 0 && manager) return null;
-    let appended = null;
-    let claimOut = null;
-    let planned = null;
-    let grantForClaim = null;
-    const record = this.#tx(() => {
-      const node = this.#requireClaimableNode(nodeId, credential, peerId);
-      const capabilities = new Set(JSON.parse(node.capabilities_json));
-      const context = this.#placementContext();
-      const candidates = this.#db.prepare(
-        "SELECT * FROM jobs WHERE status = 'queued' ORDER BY created_at ASC, job_id ASC",
-      ).all();
-      for (const candidate of candidates) {
-        if (manager && !allowed.has(candidate.job_id)) continue;
-        const job = JSON.parse(candidate.job_json);
-        const evaluation = this.#placementEvaluate({
-          job, jobId: candidate.job_id, nodeId,
-          affinityNodeId: candidate.original_node_id ?? undefined, context,
-          grantStatus: "allowed",
-        });
-        if (!evaluation.admissible) continue;
-        const row = { ...candidate };
-        row.fencing_token += 1;
-        row.attempt_id = this.#generateId("attempt");
-        row.lease_id = this.#generateId("lease");
-        const at = this.#now();
-        row.lease_acquired_at = at;
-        row.lease_expires_at = at + this.#leaseMs;
-        row.current_node_id = nodeId;
-        row.original_node_id = row.original_node_id ?? nodeId;
-        row.status = "running";
-        row.status_reason = null;
-        appended = this.#insertEvent(row, {
-          kind: "status", status: "running",
-          attemptId: row.attempt_id, nodeId, fencingToken: row.fencing_token,
-        });
-        this.#persistJob(row);
-        const lease = createLeaseFence({
-          leaseId: row.lease_id, jobId: row.job_id, nodeId,
-          fencingToken: row.fencing_token,
-          acquiredAt: row.lease_acquired_at, expiresAt: row.lease_expires_at,
-        }, { now: this.#now });
-        const enrol = {
-          contractVersion: CONTRACT_VERSION, nodeId,
-          capabilities: [...capabilities],
-          labels: JSON.parse(node.labels_json ?? "{}"),
-          enrolledAt: node.enrolled_at,
-        };
-        claimOut = createClaim({
-          claimId: this.#generateId("claim"), nodeId, jobId: row.job_id,
-          lease,
-        }, { job, node: enrol, now: this.#now });
-        planned = {
-          jobId: row.job_id, nodeId,
-          clientId: job.clientId, accountId: job.accountId,
-          grantId: job.grantId ?? null,
-          labels: { ...evaluation.labels },
-          reservedAt: at,
-        };
-        grantForClaim = allowed.get(row.job_id) ?? null;
-        return this.#record(row);
-      }
-      return null;
-    });
-    if (!record || !planned) return null;
-    // Record the reservation and track the Deck grant only after the claim
-    // has committed, still inside this serialized claim step.
-    this.#placement.recordReservation(planned);
-    if (manager) {
-      manager.register({
-        jobId: planned.jobId,
-        grant: grantForClaim?.grant ?? undefined,
-        grantId: planned.grantId ?? grantForClaim?.grantId ?? null,
-        leaseExpiresAt: record.leaseExpiresAt,
-        acquiredAt: record.leaseAcquiredAt,
-      });
-    }
-    if (appended) this.#notify(record.jobId);
-    return { ...record, claim: claimOut, lease: claimOut.lease, reservation: planned, snapshot: this.#statusSnapshot(this.#requireJob(record.jobId)) };
-  }
-
   /** Alias for claimNext (outbound pull claim). */
   async claim(options) { return this.claimNext(options); }
 
@@ -2588,41 +2406,19 @@ export class JobDispatcher {
       const candidates = this.#db.prepare(
         "SELECT * FROM jobs WHERE status = 'queued' ORDER BY created_at ASC, job_id ASC",
       ).all();
+      const nodeRecord = this.#nodeRecord(node);
       for (const candidate of candidates) {
         const job = JSON.parse(candidate.job_json);
-        const required = job.constraints?.capabilities ?? [];
-        if (!required.every((cap) => capabilities.has(cap))) continue;
-        // Runtime/model capability, re-checked from the node's current
-        // reported view (placement constraints/labels below still apply;
-        // the placed path evaluates the same requirement inside
-        // placement). A missing view fails closed for runtime/model
-        // work: a migrated node whose runtime_capabilities_json is
-        // still null (not yet re-registered/heartbeated) has no current
-        // capability evidence, so it cannot claim such work.
-        // Jobs with no runtime requirement are unaffected.
-        const requiredRuntime = requiredCapabilitiesForJob(job);
-        const reportedView = this.#runtimeCapabilitiesOf(node);
-        if (requiredRuntime.length > 0) {
-          if (reportedView === null) continue;
-          const offered = new Set([
-            ...capabilities,
-            ...capabilityStringsForView(reportedView),
-          ]);
-          if (missingCapabilities(offered, requiredRuntime).length > 0) continue;
-        }
-        const nodeLabels = JSON.parse(node.labels_json ?? "{}");
-        const jobLabels = isPlainLabelObject(job.constraints?.labels) ? job.constraints.labels
-          : isPlainLabelObject(job.labels) ? job.labels : {};
-        const remote = (node.kind ?? DEFAULT_NODE_KIND) === TAILNET_NODE_KIND;
-        if (remote && !isRemoteOptInJob(job)) continue;
-        // HTTP-enrolled Macs also use local-vps. Check host labels regardless
-        // of kind, retaining hostless local nodes for pre-label installations.
-        const defaultHost = !candidate.original_node_id && (remote || nodeLabels.host !== undefined);
-        const requiredLabels = defaultHost ? { ...DEFAULT_PLACEMENT_LABELS, ...jobLabels } : jobLabels;
-        if (!Object.entries(requiredLabels).every(([key, value]) => nodeLabels[key] === value)) continue;
-        // Resume affinity: a queued job that already ran is only claimable
-        // by its recorded node.
-        if (candidate.original_node_id && candidate.original_node_id !== nodeId) continue;
+        // The one eligibility rule at claim: this node takes the oldest
+        // queued job for which it answers ok (compatibility, host,
+        // remote opt-in, runtime sign-in, Ember Meta key, resume
+        // affinity, online/draining, memory headroom).
+        const verdict = eligibility(
+          { ...job, originalNodeId: candidate.original_node_id ?? undefined },
+          nodeRecord,
+          this.#eligibilityOptions(),
+        );
+        if (!verdict.ok) continue;
         const row = { ...candidate };
         row.fencing_token += 1;
         row.attempt_id = this.#generateId("attempt");
@@ -2936,13 +2732,15 @@ export class JobDispatcher {
             `job ${row.job_id} owner changed from ${hookOwnerId} to ${row.owner_id} while completion was in flight; ` +
             `refusing to commit under the new owner with a bundle prepared for the stale owner — retry under the current owner`);
         }
+        if (status === "failed" && typeof reason === "string" && reason.includes("runtime_auth_failed")) {
+          this.#markRuntimeAuthFailedTx(row);
+        }
         event = this.#commitTerminal(row, {
           status, reason: reason ?? null, exitCode, failure,
           callbackStatus: gated ? "held" : "pending",
           descriptors: gated ? deferred.map((entry) => entry.descriptor) : null,
         });
-        this.#placement?.release(row.job_id);
-        return this.#record(row, { event, artifactRefs });
+            return this.#record(row, { event, artifactRefs });
       });
     } catch (error) {
       await this.#abortDeferred(deferred);
@@ -2987,7 +2785,6 @@ export class JobDispatcher {
     // Terminal commits free quota: observe so a capped account rearms.
     this.#publishFleetHealth();
     this.#notify(jobId);
-    await this.#revokeGrantTerminal(jobId, status);
     if (deferredError) throw deferredError;
     record.snapshot = this.#statusSnapshot(this.#requireJob(jobId));
     return record;
@@ -3027,9 +2824,9 @@ export class JobDispatcher {
       }
       releasingNodeId = row.current_node_id;
       row.fencing_token += 1;
-      this.#placement?.release(row.job_id);
-      row.status = "queued";
+        row.status = "queued";
       row.status_reason = waitReason;
+      row.blocked_since = this.#now();
       row.current_node_id = null;
       row.lease_id = null;
       row.lease_acquired_at = null;
@@ -3074,14 +2871,12 @@ export class JobDispatcher {
         const row = { ...candidate };
         row.fencing_token += 1;
         const event = this.#commitTerminal(row, { status: "lost", reason });
-        this.#placement?.release(row.job_id);
-        lost.push(row.job_id);
+            lost.push(row.job_id);
         swept.push({ ...this.#record(row, { event }), snapshot: this.#statusSnapshot(row) });
       }
     });
     if (lost.length > 0) this.#publishFleetHealth();
     for (const jobId of lost) this.#notify(jobId);
-    for (const jobId of lost) await this.#revokeGrantTerminal(jobId, "lost");
     return swept;
   }
 
@@ -3574,7 +3369,7 @@ export class JobDispatcher {
         const statusByCode = {
           unauthenticated: 401, forbidden: 403, not_found: 404, validation: 400,
           stale_fence: 409, already_terminal: 409, node_unavailable: 409, owner_conflict: 409,
-          missing_capability: 409,
+          missing_capability: 409, unschedulable: 409,
           unauthorized: 401, enrolment_invalid: 401, enrolment_reused: 409,
           enrolment_expired: 409, already_enrolled: 409,
         };

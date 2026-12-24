@@ -28,7 +28,8 @@ import { serveMcpStdio } from "../src/mcp.js";
 import { createJobDispatcher } from "../src/jobs.js";
 import { createPullNode } from "../src/leases.js";
 import { createLocalWorker } from "../src/node.js";
-import { createLaunchAdapter } from "../src/adapters.js";
+import { createLaunchAdapter, discoverLocalCapabilities } from "../src/adapters.js";
+import { eligibilityAcrossNodes } from "../src/eligibility.js";
 import { createLinuxBudget, createLinuxUnitLauncher, createSpawnRunner } from "../src/linux-budget.js";
 import { createDarwinBudget, createDarwinLauncher, createMemoryPressureSampler } from "../src/darwin.js";
 import { DEFAULT_DISPATCHER_ENDPOINT, createHttpTransport } from "../src/http.js";
@@ -70,8 +71,8 @@ Commands:
   --help, -h        Show this help
   protocol          Print the protocol identifier (agent-runner/<version>)
   submit            Submit a job; prints run ID, queued reason and cursor
-                    submit --dry-run --job <file>: validate + grant/deck check only,
-                    print the verdict, store nothing (nonzero exit on reject)
+                    submit --dry-run --job <file>: validate + grant/deck check and
+                    print the eligibility verdict, store nothing (nonzero exit on reject)
   status <runId>    Print a job status snapshot (--cursor also prints events)
   list              List jobs visible to the authenticated owner
   wait <runId>      Block until a terminal status, streaming events
@@ -404,16 +405,18 @@ function loadJob(spec) {
 }
 
 // `submit --dry-run`: run the job through the submit door (validation,
-// the grant check and the deck check) and print the verdict, storing
-// nothing. The grant is resolved from the same local configuration a
-// real submit uses — a configured leader grant
-// (AGENT_RUNNER_LEADERS), the golden fixture grant under --fixture, or
-// the local grant registry (the dispatcher's database, when it exists
-// locally and AGENT_RUNNER_GRANT_ID + AGENT_RUNNER_GRANT_REFERENCE
-// authenticate against it — the opaque-credential path). When no grant
-// can be resolved locally the door validates the job alone and the
-// dispatcher applies the binding at real submit. No
-// eligibility/capability step runs (ticket 2 adds it).
+// the grant check and the deck check), print the verdict including the
+// eligibility verdict per enrolled node, and store nothing. The grant
+// is resolved from the same local configuration a real submit uses — a
+// configured leader grant (AGENT_RUNNER_LEADERS), the golden fixture
+// grant under --fixture, or the local grant registry (the dispatcher's
+// database, when it exists locally and AGENT_RUNNER_GRANT_ID +
+// AGENT_RUNNER_GRANT_REFERENCE authenticate against it — the
+// opaque-credential path). When no grant can be resolved locally the
+// door validates the job alone and the dispatcher applies the binding
+// at real submit. Eligibility verdicts come from the local dispatcher
+// database when one is present (--db or the default state dir), else
+// from the fleet snapshot of the fixture/HTTP transport.
 function registryGrantForDryRun(ownerId, flags, reference) {
   if (!ownerId?.startsWith(LEADER_OWNER_PREFIX) || !reference) return undefined;
   const grantId = process.env.AGENT_RUNNER_GRANT_ID
@@ -430,7 +433,7 @@ function registryGrantForDryRun(ownerId, flags, reference) {
   }
 }
 
-function runSubmitDryRun(flags) {
+async function runSubmitDryRun(flags) {
   const job = loadJob(flags.job);
   const envReference = process.env.AGENT_RUNNER_GRANT_REFERENCE;
   let ownerId = flags.owner ?? process.env.AGENT_RUNNER_OWNER_ID ?? undefined;
@@ -463,6 +466,40 @@ function runSubmitDryRun(flags) {
     now: () => FIXTURE_NOW,
   });
   if (!verdict.ok) throw new CliError(verdict.message, verdict.code);
+  let eligibilityVerdict = null;
+  const localDbPath = flags.db ?? dispatcherDbPath(stateDir());
+  if (existsSync(localDbPath)) {
+    const dispatcher = createJobDispatcher({ path: localDbPath });
+    try {
+      const res = await dispatcher.dryRunSubmit({
+        principal: { ownerId }, job, grant, wakeTarget: flags["wake-target"],
+      });
+      eligibilityVerdict = res.eligibility ?? null;
+    } finally {
+      dispatcher.close();
+    }
+  } else {
+    try {
+      const client = submitClient({ flags });
+      try {
+        const fleet = await client.fleet();
+        const aggregate = eligibilityAcrossNodes(
+          verdict.job,
+          (fleet.nodes ?? []).filter((n) => n.state !== "removed"),
+        );
+        eligibilityVerdict = {
+          ok: aggregate.state === "eligible",
+          state: aggregate.state,
+          reason: aggregate.reason,
+          verdicts: aggregate.verdicts,
+        };
+      } finally {
+        client.close();
+      }
+    } catch {
+      eligibilityVerdict = { ok: false, state: "waiting", reason: "waiting: no enrolled nodes", verdicts: [] };
+    }
+  }
   print({
     accept: true,
     dryRun: true,
@@ -470,6 +507,7 @@ function runSubmitDryRun(flags) {
     contractVersion: job.contractVersion ?? "1.0.0",
     ownerId,
     grantId: verdict.job.grantId ?? null,
+    eligibility: eligibilityVerdict,
   });
   return 0;
 }
@@ -560,12 +598,15 @@ async function runNodeCommand(rest, flags) {
       const launcher = isDarwin
         ? createDarwinLauncher({ budget })
         : createLinuxUnitLauncher({ budget, runner: createSystemdRunner(flags["systemd-runner"] ?? null) });
+      const probedCapabilities = discoverLocalCapabilities({ env: process.env });
       const pull = createPullNode({
         dispatcher,
         nodeId,
         credential,
         snapshot: () => ({
           runningJobIds: budget.runningJobIds(),
+          runnerVersion: VERSION,
+          runtimeCapabilities: probedCapabilities,
         }),
       });
       const adapter = createLaunchAdapter(runtime, { parentEnv: process.env });
@@ -674,6 +715,8 @@ async function runDispatcherCommand(rest, flags) {
           nodeId,
           capabilities: ["read", "write"],
           labels: { host: "vps" },
+          runnerVersion: VERSION,
+          runtimeCapabilities: discoverLocalCapabilities({ env: process.env }),
         });
         print({ nodeId, credential: enrolled.credential, state: enrolled.state });
         return 0;
@@ -729,7 +772,7 @@ async function main() {
   if (command === "grant") return runGrantCommand(rest, flags);
   if (command === "submit" && flags.dryRun) {
     try {
-      return runSubmitDryRun(flags);
+      return await runSubmitDryRun(flags);
     } catch (error) {
       if (error instanceof CliError) throw error;
       if (error instanceof SyntaxError) throw new CliError(`job file is not valid JSON: ${error.message}`);
@@ -741,6 +784,16 @@ async function main() {
   if (!known.includes(command)) {
     console.error(`unknown argument: ${command}\n\n${USAGE}`);
     return 1;
+  }
+
+  if (command === "fleet" && flags.db && !flags.events) {
+    const dispatcher = createJobDispatcher({ path: flags.db });
+    try {
+      print(await dispatcher.fleetSnapshot({}));
+    } finally {
+      dispatcher.close();
+    }
+    return 0;
   }
 
   const client = submitClient({ flags });

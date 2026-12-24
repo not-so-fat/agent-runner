@@ -37,7 +37,8 @@ import { createGrantStore } from "./grants.js";
 import { DEFAULT_DISPATCHER_ENDPOINT, createHttpNodeDispatcher, createRunnerHttpServer } from "./http.js";
 import { createPullNode } from "./leases.js";
 import { createLocalWorker } from "./node.js";
-import { LAUNCH_RUNTIMES, capabilityStringsForView, createLaunchAdapter, discoverLocalCapabilities, localDeckMcpServer, missingCapabilities, requiredCapabilitiesForLaunch } from "./adapters.js";
+import { LAUNCH_RUNTIMES, capabilityStringsForView, createLaunchAdapter, discoverLocalCapabilities, localDeckMcpServer, missingCapabilities, requiredCapabilitiesForLaunch, sanitizeRuntimeCapabilities } from "./adapters.js";
+import { PROTOCOL_VERSION } from "./protocol.js";
 import { resolveWorkerSkillBinding } from "./worker-skills.js";
 import { createFencedOutbox, sha256Hex, stagedArtifactRef } from "./outbox.js";
 
@@ -999,6 +1000,8 @@ export async function runNodeService({
   grantReferences,
   runGrantCredentialFor,
   capabilityDiscovery = null,
+  capabilityProbeIntervalMs = 300_000,
+  capabilityProbeTimeoutMs,
   log = (line) => process.stderr.write(`${line}\n`),
 } = {}) {
   if (runGrantCredentialFor !== undefined && runGrantCredentialFor !== null
@@ -1057,25 +1060,71 @@ export async function runNodeService({
     }
   }
   const snapshot = () => ({ runningJobIds: budget.runningJobIds() });
-  // Live capability discovery (binaries + usable auth per runtime, Meta
-  // via META_API_KEY or the Muse login): refreshed at registration and
-  // on every heartbeat snapshot, and re-checked at run setup through the
-  // same resolver. With an injected `spawnFn` the host binaries/auth do
-  // not govern launches (doubles/contained practice), so no view is
-  // reported unless a `capabilityDiscovery` override is supplied.
-  const discoverCapabilities = typeof capabilityDiscovery === "function"
+  // Live capability discovery: each CLI is asked whether it is signed
+  // in (`claude auth status`, `codex login status`, `cursor-agent
+  // status`; env keys count without probing, Muse keeps its auth-file
+  // check). The node probes at start and every
+  // `capabilityProbeIntervalMs` (5 minutes by default); heartbeats
+  // carry the cached report plus `runnerVersion`. A launch that fails
+  // on sign-in marks that runtime `no` here (see the capability check
+  // below) until the next probe passes. With an injected `spawnFn` the
+  // host binaries/auth do not govern launches (doubles/contained
+  // practice), so no view is reported unless a `capabilityDiscovery`
+  // override is supplied.
+  const rawDiscover = typeof capabilityDiscovery === "function"
     ? capabilityDiscovery
     : spawnFn
       ? null
-      : () => discoverLocalCapabilities({ env });
+      : () => discoverLocalCapabilities({
+        env,
+        ...(capabilityProbeTimeoutMs !== undefined ? { probeTimeoutMs: capabilityProbeTimeoutMs } : {}),
+      });
+  const authFailedRuntimes = new Set();
+  let cachedReport = null;
+  let cachedReportAt = 0;
+  const applyAuthFailures = (report) => {
+    if (!report || authFailedRuntimes.size === 0) return report;
+    const clients = {};
+    for (const [runtime, client] of Object.entries(report.clients ?? {})) {
+      if (!authFailedRuntimes.has(runtime)) { clients[runtime] = client; continue; }
+      if (client?.state === "yes") { authFailedRuntimes.delete(runtime); clients[runtime] = client; continue; }
+      clients[runtime] = {
+        ...client,
+        auth: false,
+        available: false,
+        providers: runtime === "claude" ? (client.providers ?? []).filter((name) => name === "meta") : [],
+        provider: runtime === "claude" && (client.providers ?? []).includes("meta") ? "meta" : null,
+        state: "no",
+        reason: "no: auth failed at launch",
+      };
+    }
+    return sanitizeRuntimeCapabilities({ ...report, clients });
+  };
+  const discoverCapabilities = rawDiscover === null ? null : () => {
+    let base;
+    if (typeof capabilityDiscovery === "function") {
+      base = rawDiscover();
+    } else {
+      const t = Date.now();
+      if (cachedReport === null || t - cachedReportAt >= capabilityProbeIntervalMs) {
+        cachedReport = rawDiscover();
+        cachedReportAt = t;
+        authFailedRuntimes.clear();
+      }
+      base = cachedReport;
+    }
+    return applyAuthFailures(base);
+  };
   const liveSnapshot = () => ({
     ...snapshot(),
+    runnerVersion: PROTOCOL_VERSION,
     ...(discoverCapabilities ? { runtimeCapabilities: discoverCapabilities() } : {}),
   });
   const enrolFields = {
     capabilities: ["read", "write"],
     labels: defaultLabels(),
     os: `${process.platform}/${process.arch}`,
+    runnerVersion: PROTOCOL_VERSION,
     ...(discoverCapabilities ? { runtimeCapabilities: discoverCapabilities() } : {}),
   };
   const credential = await nodeCredential({ name, endpoint, stateDir, enrolFields, env, log, signal });
@@ -1161,10 +1210,24 @@ export async function runNodeService({
       ? {
         capabilityCheck: (spec) => {
           const view = discoverCapabilities();
-          const missing = missingCapabilities(
+          let missing = missingCapabilities(
             capabilityStringsForView(view),
             requiredCapabilitiesForLaunch(spec.runtime, spec.model ?? null),
           );
+          // `unknown` is schedulable: a timed-out probe does not fail a
+          // launch either (the launch itself will surface a real
+          // sign-in failure, which then marks the runtime `no`).
+          const client = view?.clients?.[spec.runtime];
+          if (client?.state === "unknown") {
+            missing = missing.filter((cap) => cap !== `runtime:${spec.runtime}` && !cap.startsWith("provider:"));
+          }
+          // A missing auth provider at launch is a sign-in failure:
+          // mark this runtime `no` on the node until a probe passes.
+          const ownProvider = { claude: "anthropic", codex: "openai", cursor: "cursor", muse: "meta" }[spec.runtime];
+          const emberLaunch = spec.runtime === "claude" && typeof spec.model === "string" && /^muse-ember-/.test(spec.model);
+          if (!emberLaunch && ownProvider && missing.includes(`provider:${ownProvider}`)) {
+            authFailedRuntimes.add(spec.runtime);
+          }
           return { ok: missing.length === 0, missing, capabilities: view };
         },
       }

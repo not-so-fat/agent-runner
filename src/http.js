@@ -104,6 +104,8 @@ function clientCode(code) {
       return "job_terminal";
     case "owner_conflict":
       return "owner_conflict";
+    case "unschedulable":
+      return "unschedulable";
     default:
       return "service_error";
   }
@@ -115,7 +117,7 @@ function snapshotOf(record) {
     contractVersion: CONTRACT_VERSION,
     jobId: record.jobId,
     status: record.status,
-    reason: record.status === "queued" ? (record.reason ?? "awaiting-capacity") : (record.reason ?? null),
+    reason: record.status === "queued" ? (record.reason ?? "waiting: queued for an eligible node") : (record.reason ?? null),
     seq: Math.max(1, record.seq ?? 1),
     ts: record.updatedAt ?? Date.now(),
     wakeTarget: record.wakeTarget,
