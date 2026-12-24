@@ -767,7 +767,7 @@ export class SubmitClient {
     const check = validateJobV2(job);
     if (!check.ok) throw new TypeError(`invalid_job: ${check.errors.join("; ")}`);
     if (isObject(this.#grant)) {
-      const forGrant = grantDeckErrorsForV2(job, this.#grant);
+      const forGrant = grantDeckErrorsForV2(job, this.#grant, { now: this.#now });
       if (forGrant.length > 0) {
         throw new OwnerAuthError(`owner grant does not authorize job: ${forGrant.join("; ")}`);
       }

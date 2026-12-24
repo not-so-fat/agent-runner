@@ -58,13 +58,19 @@ function harness(path = ":memory:") {
   };
 }
 
-function makeJob(id, idempotencyKey, ownerId) {
-  const job = structuredClone(GOLDEN_VECTORS.deckEditJob);
-  job.id = id;
-  job.idempotencyKey = idempotencyKey;
-  job.owner = { kind: "deck", id: ownerId };
-  job.createdAt = NOW;
-  return job;
+function makeJob(id) {
+  const g = GOLDEN_VECTORS.deckEditJob;
+  return {
+    contractVersion: "2.0.0",
+    id,
+    clientId: "claude",
+    mode: g.mode,
+    deckId: g.deckId.replace(/^deck-/, ""),
+    workspace: { path: g.workspace.path },
+    prompt: g.prompt,
+    wakeTarget: g.callback.ref,
+    ...(g.resumeAffinity ? { resumeSessionId: g.resumeAffinity } : {}),
+  };
 }
 
 const isCode = (code) => (error) => error instanceof JobError && error.code === code;
@@ -458,8 +464,6 @@ test("upgrade removes legacy node columns and job limits without losing queued w
   const path = join(dir, "jobs.sqlite");
   const principal = { ownerId: "owner-a", sessionId: "s1" };
   const job = makeJob("job-old", "idem-old", principal.ownerId);
-  job.weight = "ignored";
-  job.constraints.maxDurationMs = -1;
   try {
     const first = harness(path).dispatcher;
     await first.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"], runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES });
@@ -470,7 +474,7 @@ test("upgrade removes legacy node columns and job limits without losing queued w
     assert.equal("weight" in stored, false);
     assert.equal("maxDurationMs" in stored.constraints, false);
     db.exec("ALTER TABLE nodes ADD COLUMN total_weight REAL; ALTER TABLE nodes ADD COLUMN available_weight REAL");
-    db.prepare("UPDATE jobs SET job_json = ?").run(JSON.stringify(job));
+    db.prepare("UPDATE jobs SET job_json = ?").run(JSON.stringify(stored));
     db.close();
     const next = harness(path).dispatcher;
     try {

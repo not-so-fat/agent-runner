@@ -399,8 +399,23 @@ function runGrantCommand(rest, flags) {
   }
 }
 
+function goldenJobV2() {
+  const g = GOLDEN_VECTORS.deckEditJob;
+  return {
+    contractVersion: "2.0.0",
+    id: g.id,
+    clientId: "claude",
+    mode: g.mode,
+    deckId: g.deckId.replace(/^deck-/, ""),
+    workspace: { path: g.workspace.path },
+    prompt: g.prompt,
+    wakeTarget: g.callback.ref,
+    ...(g.resumeAffinity ? { resumeSessionId: g.resumeAffinity } : {}),
+  };
+}
+
 function loadJob(spec) {
-  if (spec === undefined) return structuredClone(GOLDEN_VECTORS.deckEditJob);
+  if (spec === undefined) return goldenJobV2();
   const text = spec === "-" ? readFileSync(0, "utf8") : readFileSync(spec, "utf8");
   return JSON.parse(text);
 }
@@ -458,7 +473,6 @@ async function runSubmitDryRun(flags) {
     if (envReference) grant.reference = envReference;
     ownerId ??= grant.subject.id;
   }
-  ownerId ??= (job !== null && typeof job === "object" ? job.owner?.id : undefined);
   if (!ownerId) throw new CliError("owner authentication required: set AGENT_RUNNER_OWNER_ID or --owner", "owner_unauthorized");
   const verdict = prepareJobSubmission(job, {
     ownerId,
@@ -688,13 +702,12 @@ async function runNodeCommand(rest, flags) {
       },
     });
     await pull.enrol();
-    const job = structuredClone(GOLDEN_VECTORS.deckEditJob);
+    const job = goldenJobV2();
     job.id = "job-node-cli-1";
-    job.idempotencyKey = "idem-node-cli-1";
-    job.workspace = { ...job.workspace, path: workspace };
-    if (runtime === "muse") job.resumeAffinity = null;
+    job.workspace = { path: workspace };
+    if (runtime === "muse") delete job.resumeSessionId;
     await dispatcher.submit({
-      principal: { ownerId: job.owner.id },
+      principal: { ownerId: GOLDEN_VECTORS.deckEditJob.owner.id },
       job,
       grant: structuredClone(GOLDEN_VECTORS.deckEditGrant),
     });

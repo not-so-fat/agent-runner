@@ -369,9 +369,9 @@ export function prepareJobSubmission(job, { ownerId, grant, wakeTarget, now = Da
  * be held and the deckId must be one of the grant's provisioned decks.
  * Returns the existing refusal messages, or [] when authorized.
  */
-export function grantDeckErrorsForV2(job, grant) {
+export function grantDeckErrorsForV2(job, grant, { now = Date.now } = {}) {
   const errors = [];
-  errors.push(...validateGrant(grant).errors);
+  errors.push(...validateGrant(grant, { now }).errors);
   const scope = requiredScopeForMode(job?.mode);
   if (scope !== null && Array.isArray(grant?.scopes) && !grant.scopes.includes(scope)) {
     errors.push(`grant is missing required scope: ${scope}`);
