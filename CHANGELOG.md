@@ -1,3 +1,9 @@
+## v0.7.0
+
+Contract v2 only: job contract v1, its converter and the retired stored-job fields are gone
+
+- NOT-1415: agent-runner: Remove job contract v1 and its converter (#82)
+
 ## v0.6.2
 
 Job contract v2, one eligibility rule, Deck preflight and usage-limit capping
