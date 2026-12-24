@@ -17,7 +17,8 @@
 // jobs declaring `outboxReturn` (`{ destination?, resultFileName? }`
 // on the job) return their exact result file + transcript through
 // `RemoteOutboxClient` over the authenticated node transport and are
-// staged + published on the VPS (`<briefsRoot>/<leaderId>/<jobId>/`).
+// staged + published on the VPS (`<briefsRoot>/<leaderSegment>/<jobId>/`,
+// leader segment derived from the job owner: `leader:<name>` -> `<name>`).
 // See README "Portable outbox return through the production service".
 
 import {

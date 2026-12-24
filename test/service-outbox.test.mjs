@@ -817,3 +817,89 @@ test("remote outbox client (portable chdir walk, the macOS mechanism): control s
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("portable job owned by leader:personal stages under the personal folder inside the briefs root", { timeout: 60_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-service-outbox-leader-"));
+  const vpsRoot = join(root, "vps");
+  const nodeRoot = join(root, "node");
+  const vpsState = join(vpsRoot, "state");
+  const nodeState = join(nodeRoot, "state");
+  const briefsRoot = join(vpsRoot, "briefs");
+  const vpsOutboxRoot = join(vpsRoot, "outbox");
+  const workspacesRoot = join(nodeRoot, "workspaces");
+  mkdirSync(workspacesRoot, { recursive: true });
+  const workspace = join(workspacesRoot, "leaderws");
+  mkdirSync(workspace, { recursive: true });
+  const LEADER_PRINCIPAL = { ownerId: "leader:personal" };
+
+  const service = await startDispatcherService({
+    bind: "127.0.0.1:0",
+    stateDir: vpsState,
+    log: () => {},
+    briefsRoot,
+    outboxRoot: vpsOutboxRoot,
+  });
+  seedDeckKey(service.dispatcher, "7eb62206-f3a3-44d1-99e5-8f40b39be084");
+  const endpoint = `127.0.0.1:${service.address.port}`;
+  const d = service.dispatcher;
+  try {
+    const adminToken = readFileSync(join(vpsState, "admin-token"), "utf8").trim();
+    const adminProxy = createHttpNodeDispatcher({ endpoint, adminToken });
+    const proxy = createHttpNodeDispatcher({ endpoint });
+    const token = await adminProxy.createEnrolmentToken({ nodeId: "portable-node" });
+    const enrolled = await proxy.enrolNodeWithToken({
+      enrolmentToken: token.enrolmentToken,
+      nodeId: "portable-node",
+      capabilities: ["read", "write"],
+      runtimeCapabilities: CLAUDE_ANTHROPIC_CAPABILITIES,
+      capacity: { totalWeight: 10, availableWeight: 10 },
+      labels: { host: "vps" },
+      os: "linux/x64",
+    });
+    const credential = enrolled.credential;
+    assert.equal(typeof credential, "string");
+    writePrivateFile(join(nodeState, "nodes", "portable-node.credential"), `${credential}\n`);
+
+    await d.submit({
+      principal: LEADER_PRINCIPAL,
+      job: makeJob("job-leader-personal", workspace, { outboxReturn: { destination: "briefs", resultFileName: "result.json" } }),
+    });
+    const claim = await proxy.claimNext({ nodeId: "portable-node", credential });
+    assert.equal(claim.jobId, "job-leader-personal");
+    const fence = {
+      jobId: claim.jobId, nodeId: "portable-node",
+      attemptId: claim.attemptId, fencingToken: claim.fencingToken,
+      leaseExpiresAt: claim.leaseExpiresAt ?? claim.lease?.expiresAt ?? null,
+    };
+    const srcDir = join(nodeRoot, "srcs");
+    mkdirSync(srcDir, { recursive: true });
+    const resultSrc = join(srcDir, "result-src.json");
+    writeFileSync(resultSrc, RESULT_BYTES_A);
+
+    const client = createRemoteOutboxClient({
+      dispatcher: proxy, nodeId: "portable-node", credential, retryDelayMs: 1,
+    });
+    const entry = await client.stage({
+      jobId: claim.jobId, leaderId: "leader:personal", fence, kind: RESULT_KIND,
+      sourcePath: resultSrc, destination: "briefs", resultFileName: "result.json",
+    });
+    assert.equal(entry.stagedRef, `outbox:${claim.jobId}:result`);
+
+    const completed = await proxy.complete({
+      jobId: claim.jobId, nodeId: "portable-node", credential,
+      attemptId: fence.attemptId, fencingToken: fence.fencingToken,
+      status: "completed", exitCode: 0,
+      artifactRefs: [entry.stagedRef],
+    });
+    assert.equal(completed.status, "completed");
+    const destDir = join(briefsRoot, "personal", "job-leader-personal");
+    assert.equal(readFileSync(join(destDir, "result.json"), "utf8"), RESULT_BYTES_A);
+    const published = service.outbox.inspect({ jobId: "job-leader-personal" });
+    assert.equal(published.status, "published");
+    assert.ok(published.destination.startsWith(realpathSync(briefsRoot)), "destination resolved inside the VPS briefs root");
+    assert.equal(published.destination, join(realpathSync(briefsRoot), "personal", "job-leader-personal"));
+  } finally {
+    await service.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

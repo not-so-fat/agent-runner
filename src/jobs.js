@@ -193,6 +193,7 @@ export { eligibility, eligibilityAcrossNodes, nodeCompatibility, runtimeOfJob };
 import {
   RESULT_KIND,
   TRANSCRIPT_KIND,
+  assertOutboxLeaderSegment,
   createOutboxPreTerminalHook,
   createOutboxPublicationRecoverer,
   sha256Hex,
@@ -516,8 +517,9 @@ export class JobDispatcher {
     // (`stageOutboxArtifact`): a remote node uploads artifact bytes
     // over the authenticated node transport under its claim fence,
     // and the bytes are staged into the VPS outbox here — final
-    // destination resolution (`<briefsRoot>/<leaderId>/<jobId>/`,
-    // leader derived from the job row) never leaves the VPS.
+    // destination resolution (`<briefsRoot>/<leaderSegment>/<jobId>/`,
+    // leader segment derived from the job-row owner, e.g.
+    // `leader:personal` -> `personal`) never leaves the VPS.
     // Supplying `outbox` without explicit hooks wires the standard
     // gated publication hook/recoverer: they act only for jobs that
     // declare `outboxReturn`, so ordinary jobs keep the legacy
@@ -2718,7 +2720,11 @@ export class JobDispatcher {
    * the job (`outboxReturn.destination`, default `briefs`) and this
    * dispatcher's configured `outboxDestination`, and the filesystem
    * destination is derived by the outbox as
-   * `<briefsRoot>/<leaderId>/<jobId>/` — never from node input.
+   * `<briefsRoot>/<leaderSegment>/<jobId>/` — never from node input.
+   * The leader segment is the job-row owner mapped by
+   * `outboxLeaderSegment` (`leader:<name>` -> `<name>`, e.g.
+   * `leader:personal` -> `personal`), validated as a single safe
+   * segment (`unsafe_path`) before any byte is written.
    *
    * Decoded bytes are length/hash-checked against the caller's
    * declaration, written once to a private upload temp file inside
@@ -2767,6 +2773,9 @@ export class JobDispatcher {
     if (leaderId !== undefined && leaderId !== leader) {
       fail("other_leader", `job ${jobId} belongs to leader ${leader}; leader ${leaderId} may not stage its outbox artifacts`);
     }
+    // Owner -> outbox folder segment (`leader:personal` -> `personal`);
+    // an owner unsafe after mapping is refused before anything is written.
+    const leaderSegment = assertOutboxLeaderSegment(leader);
     if (kind === RESULT_KIND) {
       const declaredResult = declared.resultFileName ?? "result.json";
       if (resultFileName !== undefined && resultFileName !== declaredResult) {
@@ -2797,7 +2806,7 @@ export class JobDispatcher {
       writeFileSync(tmpPath, bytes, { flag: "wx", mode: 0o600 });
       return this.#outbox.stage({
         jobId,
-        leaderId: leader,
+        leaderId: leaderSegment,
         fence: {
           jobId,
           nodeId: row.current_node_id,

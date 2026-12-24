@@ -242,6 +242,8 @@ export {
   OutboxError,
   FencedOutbox,
   createFencedOutbox,
+  outboxLeaderSegment,
+  assertOutboxLeaderSegment,
   createOutboxPreTerminalHook,
   createOutboxPublicationRecoverer,
   sha256Hex,

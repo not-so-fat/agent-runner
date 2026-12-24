@@ -998,8 +998,14 @@ terminal transaction inserts the terminal event and its callback
 outbox row. On a `completed` completion it re-validates every staged
 file (regular file, length, hash — a swapped-in symlink is refused)
 and writes the bundle to a hidden temp directory beside its final
-name under `<briefsRoot>/<leaderId>/<jobId>/` (leader = job owner;
-symlinked destination components refused), with `manifest.json` last
+name under `<briefsRoot>/<leaderSegment>/<jobId>/` (the leader segment
+is derived from the job owner: an owner of the form `leader:<name>`
+maps to the folder `<name>` — so a job owned by `leader:personal`
+publishes under `<briefsRoot>/personal/<jobId>/` — and any other owner
+is used as-is; the mapped segment must be a single safe path segment,
+so owners that are unsafe after mapping (`leader:..`, `leader:a/b`,
+`leader:`) are refused with `unsafe_path`; symlinked destination
+components refused), with `manifest.json` last
 inside the temp bundle. The rename into place is deferred: the
 dispatcher commits it only after the terminal transaction succeeds
 under the same owner and fence snapshotted before the hook ran (the
@@ -1075,7 +1081,7 @@ A job opts in by declaring `outboxReturn` on the job itself:
 
 | Field | Meaning |
 |---|---|
-| `outboxReturn.destination` (optional, default `"briefs"`) | Logical destination name, never a filesystem path. It must match both the destination this dispatcher accepts (`outboxDestination`, default `"briefs"`) and the destination declared on the job; the VPS resolves it to `<briefsRoot>/<leaderId>/<jobId>/` (leader = job-row owner) inside the outbox. A mismatch is refused with `forbidden_destination` and nothing is written. |
+| `outboxReturn.destination` (optional, default `"briefs"`) | Logical destination name, never a filesystem path. It must match both the destination this dispatcher accepts (`outboxDestination`, default `"briefs"`) and the destination declared on the job; the VPS resolves it to `<briefsRoot>/<leaderSegment>/<jobId>/` inside the outbox, where the leader segment is derived from the job-row owner (`leader:<name>` maps to folder `<name>`, e.g. `leader:personal` -> `personal`; any other owner is used as-is, and an owner unsafe after mapping is refused with `unsafe_path`). A mismatch is refused with `forbidden_destination` and nothing is written. |
 | `outboxReturn.resultFileName` (optional, default `"result.json"`) | The exact result-file name the worker reads: `join(workspaceRoot, resultFileName)`, bytes verbatim (nested safe relative paths allowed). Absolute paths and empty/`.`/`..` segments are rejected at submit (`validation`) and re-checked in the worker (`unsafe_path`); the canonical path must stay inside the workspace root. |
 
 Jobs without `outboxReturn` never touch either side of this path and

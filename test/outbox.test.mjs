@@ -34,10 +34,10 @@ import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
 import {
   existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
-  readFileSync, rmSync, symlinkSync, writeFileSync,
+  readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 
 import { GOLDEN_VECTORS, PROTOCOL_VERSION, validateEventSequence } from "../src/protocol.js";
 import { createJobDispatcher } from "../src/jobs.js";
@@ -1125,3 +1125,82 @@ test("boundary rejections: traversal, symlink, other leader, wrong fence, ledger
   }
 });
 
+
+test("leader:<name> owner stages under the mapped <name> folder; unsafe mapped owners refused", async () => {
+  const root = tempRoot("leader-owner");
+  const workspace = join(root, "ws");
+  const briefsRoot = join(root, "briefs");
+  mkdirSync(workspace, { recursive: true });
+  const goodSrc = join(workspace, "good.json");
+  writeFileSync(goodSrc, '{"ok":true}\n');
+  const t = NOW;
+  const outbox = createFencedOutbox({
+    root: join(root, "outbox-node"),
+    briefsRoot,
+    allowedSourceRoots: [workspace],
+    now: () => t,
+  });
+  const fence = (jobId, over = {}) => ({
+    jobId, nodeId: "node-vps-1", attemptId: "attempt-1",
+    fencingToken: 3, leaseExpiresAt: NOW + 60_000, ...over,
+  });
+  try {
+    // leader:personal maps to the `personal` folder under the briefs root.
+    outbox.stage({
+      jobId: "job-leader-personal", leaderId: "leader:personal",
+      fence: fence("job-leader-personal"), kind: RESULT_KIND, sourcePath: goodSrc,
+    });
+    const published = outbox.publish({
+      jobId: "job-leader-personal", leaderId: "leader:personal",
+      fence: fence("job-leader-personal"),
+    });
+    const expectedDest = join(realpathSync(briefsRoot), "personal", "job-leader-personal");
+    assert.equal(published.destination, expectedDest);
+    assert.ok(
+      realpathSync(published.destination).startsWith(realpathSync(briefsRoot) + sep),
+      "resolved destination stays inside the briefs root",
+    );
+    assert.equal(readFileSync(join(expectedDest, "result.json"), "utf8"), '{"ok":true}\n');
+    assert.equal(existsSync(join(briefsRoot, "leader:personal")), false);
+
+    // The pre-terminal hook (ownerId = job owner) publishes the same way.
+    outbox.stage({
+      jobId: "job-leader-hook", leaderId: "leader:personal",
+      fence: fence("job-leader-hook"), kind: RESULT_KIND, sourcePath: goodSrc,
+    });
+    const hook = createOutboxPreTerminalHook(outbox);
+    const prepared = await hook({
+      jobId: "job-leader-hook", nodeId: "node-vps-1", attemptId: "attempt-1", fencingToken: 3,
+      status: "completed", ownerId: "leader:personal", leaseExpiresAt: NOW + 60_000,
+    });
+    if (prepared && typeof prepared.commit === "function") prepared.commit();
+    assert.equal(
+      readFileSync(join(briefsRoot, "personal", "job-leader-hook", "result.json"), "utf8"),
+      '{"ok":true}\n',
+    );
+
+    // Owners unsafe after mapping are refused with unsafe_path.
+    for (const [jobId, leaderId] of [
+      ["job-leader-dotdot", "leader:.."],
+      ["job-leader-slash", "leader:a/b"],
+      ["job-leader-empty", "leader:"],
+    ]) {
+      assert.throws(
+        () => outbox.stage({
+          jobId, leaderId, fence: fence(jobId), kind: RESULT_KIND, sourcePath: goodSrc,
+        }),
+        isOutboxCode("unsafe_path"),
+        `${leaderId} must be refused unsafe_path`,
+      );
+      assert.equal(outbox.inspect({ jobId }), null, `${leaderId} staged nothing`);
+    }
+    assert.throws(
+      () => outbox.publish({
+        jobId: "job-leader-personal", leaderId: "leader:..", fence: fence("job-leader-personal"),
+      }),
+      isOutboxCode("unsafe_path"),
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

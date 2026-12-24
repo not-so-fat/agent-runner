@@ -24,9 +24,13 @@
 //
 // *Publish* re-validates every staged file (symlink, length, hash)
 // before writing the bundle to a temporary directory inside the
-// authorized destination `<briefsRoot>/<leaderId>/<jobId>/` and
+// authorized destination `<briefsRoot>/<leaderSegment>/<jobId>/` and
 // atomically renaming it into place — the manifest lands last inside
 // the bundle, so a destination directory is either complete or absent.
+// The leader segment is derived from the job owner: an owner of the
+// form `leader:<name>` maps to folder `<name>` (the `leader:` prefix
+// is stripped), and any other owner is used as-is; the result must
+// still be a single safe path segment (see `outboxLeaderSegment`).
 // Publishing is driven by the dispatcher's pre-terminal hook
 // (`createOutboxPreTerminalHook`, wired as `preTerminalHook` in
 // jobs.js), but the hook only *prepares* the bundle (temp dir beside
@@ -161,6 +165,30 @@ function assertSafeSegment(value, field) {
     fail("unsafe_path", `${field} must be a single safe path segment, got ${JSON.stringify(value)}`);
   }
   return value;
+}
+
+const LEADER_OWNER_PREFIX = "leader:";
+
+/**
+ * Map a job owner to its outbox leader folder segment: a `leader:<name>`
+ * owner maps to `<name>` (the `leader:` prefix is stripped, so
+ * `leader:personal` publishes under `personal`); any other owner is
+ * returned unchanged. Pure mapping only — validation is
+ * `assertOutboxLeaderSegment`'s job, so unsafe mapped owners (`..`,
+ * containing `/`, or empty) are still refused `unsafe_path` there
+ * and at every `FencedOutbox` entry point. The safety regex itself
+ * is unchanged for all other values.
+ */
+export function outboxLeaderSegment(ownerId) {
+  if (typeof ownerId === "string" && ownerId.startsWith(LEADER_OWNER_PREFIX)) {
+    return ownerId.slice(LEADER_OWNER_PREFIX.length);
+  }
+  return ownerId;
+}
+
+/** `outboxLeaderSegment` plus the single-safe-segment check (`unsafe_path`). */
+export function assertOutboxLeaderSegment(ownerId) {
+  return assertSafeSegment(outboxLeaderSegment(ownerId), "leaderId");
 }
 
 // Canonical form of a path: longest existing prefix resolved with
@@ -337,7 +365,7 @@ export class FencedOutbox {
   }
 
   #checkLeaderBinding(manifest, leaderId) {
-    if (manifest.leaderId !== leaderId) {
+    if (outboxLeaderSegment(manifest.leaderId) !== outboxLeaderSegment(leaderId)) {
       fail(
         "other_leader",
         `job ${manifest.jobId} was staged for leader ${manifest.leaderId}; leader ${leaderId} may not publish it`,
@@ -583,7 +611,7 @@ export class FencedOutbox {
    */
   stage({ jobId, leaderId, fence, kind, sourcePath, mediaType, sizeBytes, sha256 } = {}) {
     assertSafeSegment(jobId, "jobId");
-    assertSafeSegment(leaderId, "leaderId");
+    leaderId = assertOutboxLeaderSegment(leaderId);
     if (!KIND_NAMES.has(kind)) {
       fail("validation", `kind must be one of ${[...KIND_NAMES].join(", ")}, got ${JSON.stringify(kind)}`);
     }
@@ -720,7 +748,7 @@ export class FencedOutbox {
     if (!published || typeof published !== "object") conflict("has no readable manifest");
     if (published.version !== 1) conflict("has an unsupported manifest version");
     if (published.jobId !== jobId) conflict(`names job ${JSON.stringify(published.jobId ?? null)}`);
-    if (published.leaderId !== leaderId) conflict(`names leader ${JSON.stringify(published.leaderId ?? null)}`);
+    if (outboxLeaderSegment(published.leaderId) !== outboxLeaderSegment(leaderId)) conflict(`names leader ${JSON.stringify(published.leaderId ?? null)}`);
     if (published.status !== "published") {
       conflict(`is not marked published (status ${JSON.stringify(published.status ?? null)})`);
     }
@@ -841,7 +869,7 @@ export class FencedOutbox {
   // writing anything. Shared by publish() and preparePublish().
   #publishContext({ jobId, leaderId, fence, requiredKinds = [RESULT_KIND] } = {}) {
     assertSafeSegment(jobId, "jobId");
-    assertSafeSegment(leaderId, "leaderId");
+    leaderId = assertOutboxLeaderSegment(leaderId);
     if (!Array.isArray(requiredKinds) || requiredKinds.some((k) => !KIND_NAMES.has(k))) {
       fail("validation", `requiredKinds must be a subset of ${[...KIND_NAMES].join(", ")}`);
     }
@@ -1059,7 +1087,8 @@ export class FencedOutbox {
 
   /**
    * Atomically publish the staged bundle for a job to
-   * `<briefsRoot>/<leaderId>/<jobId>/`: prepare the validated temp
+   * `<briefsRoot>/<leaderSegment>/<jobId>/` (leader segment derived
+   * from the owner via `outboxLeaderSegment`): prepare the validated temp
    * bundle and immediately commit (rename) it into place.
    * Re-publishing an identical bundle deduplicates without rewriting;
    * different published bytes conflict.
@@ -1172,13 +1201,13 @@ export class FencedOutbox {
       if (!descriptor || descriptor.kind !== "outbox_bundle" || descriptor.version !== 1) {
         return false;
       }
-      const { jobId, leaderId, destDir } = descriptor;
+      const { jobId, destDir } = descriptor;
+      const leaderId = assertOutboxLeaderSegment(descriptor.leaderId);
       assertSafeSegment(jobId, "jobId");
-      assertSafeSegment(leaderId, "leaderId");
       const leaderDir = join(this.#briefsRoot, leaderId);
       if (destDir !== join(leaderDir, jobId)) return false;
       const manifest = this.#loadManifest(jobId);
-      if (!manifest || manifest.leaderId !== leaderId) return false;
+      if (!manifest || outboxLeaderSegment(manifest.leaderId) !== leaderId) return false;
       if (descriptor.fencingToken !== manifest.fence?.fencingToken) return false;
       const entries = Object.values(manifest.artifacts ?? {}).sort((a, b) => a.seq - b.seq);
       const descEntries = Array.isArray(descriptor.entries) ? descriptor.entries : null;
@@ -1235,9 +1264,13 @@ export function createOutboxPreTerminalHook(outbox, { requiredKinds = [RESULT_KI
   }
   return async (ctx) => {
     if (!ctx || ctx.status !== "completed") return null;
+    const rawLeaderId = ctx.ownerId ?? ctx.leaderId;
     const request = {
       jobId: ctx.jobId,
-      leaderId: ctx.ownerId ?? ctx.leaderId,
+      // Map the job owner (`leader:<name>`) to its safe folder segment
+      // (`<name>`) before handing it to the outbox; the outbox applies
+      // the same mapping, so this also holds for outbox doubles.
+      leaderId: rawLeaderId == null ? rawLeaderId : assertOutboxLeaderSegment(rawLeaderId),
       fence: {
         jobId: ctx.jobId,
         nodeId: ctx.nodeId,
