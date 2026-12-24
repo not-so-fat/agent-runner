@@ -28,6 +28,7 @@ import { join } from "node:path";
 
 import { GOLDEN_VECTORS, PROTOCOL_VERSION } from "../src/protocol.js";
 import { createJobDispatcher, JobError } from "../src/jobs.js";
+import { seedDeckKey } from "./seed-deck-key.mjs";
 import { createSubmitClient, OwnerAuthError, OwnerConflictError } from "../src/client.js";
 import { createFixtureTransport } from "../src/fixture.js";
 import { createMcpHandler } from "../src/mcp.js";
@@ -110,7 +111,7 @@ function rig(dbPath) {
     tick(ms = 1_000) { t += ms; return t; },
     set(ms) { t = ms; },
     open({ hook = null, withHook = true } = {}) {
-      return createJobDispatcher({
+      const dispatcher = createJobDispatcher({
         path: dbPath,
         now: () => t,
         idGenerator: () => `id-${++n}`,
@@ -119,6 +120,8 @@ function rig(dbPath) {
         callbackBaseMs: 1_000,
         callbackMaxMs: 30_000,
       });
+      seedDeckKey(dispatcher, GOLDEN_VECTORS.deckEditJob.deckId);
+      return dispatcher;
     },
   };
 }

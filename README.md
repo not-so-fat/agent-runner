@@ -33,6 +33,7 @@ requires SQLite).
 | `@not-so-fat/agent-runner/tailnet` | Authenticated tailnet transport for remote Mac pull nodes: explicit dispatcher bind, verified-peer-bound enrolment/credentials, server authentication, the node-RPC fence, and the outbound-only worker client. |
 | `@not-so-fat/agent-runner/http` | Production loopback HTTP transport: dispatcher server, SubmitClient transport and node RPC client. |
 | `@not-so-fat/agent-runner/grants` | Durable leader grant registry (hashed references, registry-bound decks). |
+| `@not-so-fat/agent-runner/deck-keys` | Durable standing Deck key store: one Deck key per deck UUID in the dispatcher database. |
 | `@not-so-fat/agent-runner/service` | Dispatcher and pull-node daemons behind `dispatcher --bind` and `node --name`. |
 | `@not-so-fat/agent-runner/workspace` | Disposable GitHub checkouts with per-run credentials: exact repository/ref grant validation, job-scoped git transport, checkout-SHA verification, authorized-branch push, and cleanup on failure/cancel/dispose. |
 
@@ -181,7 +182,9 @@ eight-place runtime/model lookup across job/launch
 fields is gone.
 
 **Dry run.** `agent-runner submit --dry-run --job <file>` runs the job
-through the same door — validation, the grant check and the deck check —
+through the same door — validation, the grant check, the deck check and
+the standing Deck key check (`deck_key_missing` when the dispatcher
+holds no key for the job's deck; see "The node's Deck MCP endpoint" below) —
 prints `{ "accept": true, ... }` or the reject code, exits nonzero on
 reject, and stores nothing (also available in-process as
 `JobDispatcher.dryRunSubmit`). The grant is resolved from a configured
@@ -904,6 +907,21 @@ setting a key for a deck that already has one replaces it. Deck UUIDs are
 stored in lowercase, so the uppercase and lowercase spellings of a UUID
 are the same deck — setting, listing and removing under either spelling
 acts on the one stored key.
+
+At submit, after the existing grant and deck authorization passes, the
+dispatcher refuses a job whose `deckId` has no stored Deck key with code
+`deck_key_missing` and the message `Runner holds no Deck key for deck
+<uuid>; run box setup or: agent-runner deck-key set --deck <uuid>` —
+nothing is stored and no job is created, instead of starting a job that
+would die at Deck's pre-launch bind check. `agent-runner submit --dry-run`
+reports the same verdict. The order matters: a submitter whose Runner
+grant does not list the deck gets the existing grant refusal, so it
+learns nothing about which decks have keys. A dispatcher that starts
+with an empty key store therefore refuses every submit until its keys
+are set (box setup sets them in the same pass that installs the Runner).
+Presence only is checked at submit — the key is never validated against
+Deck there; Deck's own answer at the pre-launch bind check stays the
+source of truth.
 
 The port-2211 Deck worker mode (`AGENT_DECK_WORKER_MCP_URL`, per-run Deck
 bearers) is removed: Deck 4.0.0 retired that listener and per-run grants.

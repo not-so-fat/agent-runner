@@ -21,6 +21,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import * as api from "../src/index.js";
+import { seedDeckKey } from "./seed-deck-key.mjs";
 import * as clientModule from "../src/client.js";
 import * as fixtureModule from "../src/fixture.js";
 import * as mcpModule from "../src/mcp.js";
@@ -715,6 +716,7 @@ test("leader grant: configured leader submits as itself to its bound deck; unkno
   assert.equal(fx.jobs().some((job) => job.id === wrongDeckJob.id), false);
 
   const dispatcher = api.createJobDispatcher({ path: ":memory:", now });
+  seedDeckKey(dispatcher, aliceDeckId);
   try {
     await assert.rejects(
       dispatcher.submit({
@@ -863,6 +865,7 @@ test("leader grant deckIds: personal grant admits leader and listed planner work
   assert.equal(fx.jobs().some((job) => job.id === unlistedJob.id), false);
 
   const dispatcher = api.createJobDispatcher({ path: ":memory:", now });
+  seedDeckKey(dispatcher, [LEADER_DECK, PLANNER_DECK]);
   try {
     const dispatched = await dispatcher.submit({
       principal: { ownerId: "leader:personal" },

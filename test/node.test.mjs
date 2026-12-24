@@ -27,6 +27,7 @@ import { fileURLToPath } from "node:url";
 
 import { GOLDEN_VECTORS, validateEvent, validateEventSequence, validateJobStatus } from "../src/protocol.js";
 import { createJobDispatcher, JobError } from "../src/jobs.js";
+import { seedDeckKey } from "./seed-deck-key.mjs";
 import { createPullNode } from "../src/leases.js";
 import { createLocalWorker } from "../src/node.js";
 import { createLaunchAdapter, discoverLocalCapabilities } from "../src/adapters.js";
@@ -85,6 +86,7 @@ function harness({ path } = {}) {
     now: () => t,
     idGenerator: () => `id-${++n}`,
   });
+  seedDeckKey(dispatcher, GOLDEN_VECTORS.deckEditJob.deckId);
   return {
     dispatcher,
     tick(ms = 1_000) { t += ms; return t; },
@@ -852,6 +854,7 @@ test("drain rejects new work while the current run finishes in isolated scratch;
     const dbFile = join(root, "dispatcher.sqlite");
     {
       const seed = createJobDispatcher({ path: dbFile, now: () => NOW });
+      seedDeckKey(seed, GOLDEN_VECTORS.deckEditJob.deckId);
       try {
         await seed.submit({
           principal: OWNER,

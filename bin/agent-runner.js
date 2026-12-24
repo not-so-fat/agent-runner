@@ -25,7 +25,7 @@ import {
 import { createSubmitClient } from "../src/client.js";
 import { createFixtureTransport } from "../src/fixture.js";
 import { serveMcpStdio } from "../src/mcp.js";
-import { createJobDispatcher } from "../src/jobs.js";
+import { DECK_KEY_MISSING_CODE, createJobDispatcher, deckKeyMissingMessage } from "../src/jobs.js";
 import { createPullNode } from "../src/leases.js";
 import { createLocalWorker } from "../src/node.js";
 import { createLaunchAdapter, discoverLocalCapabilities } from "../src/adapters.js";
@@ -477,7 +477,9 @@ function loadJob(spec) {
 }
 
 // `submit --dry-run`: run the job through the submit door (validation,
-// the grant check and the deck check), print the verdict including the
+// the grant check and the deck check), then the dispatcher's standing
+// Deck key presence check for the job's deck (`deck_key_missing` when
+// the local store holds none), print the verdict including the
 // eligibility verdict per enrolled node, and store nothing. The grant
 // is resolved from the same local configuration a real submit uses — a
 // configured leader grant (AGENT_RUNNER_LEADERS), the golden fixture
@@ -545,11 +547,21 @@ async function runSubmitDryRun(flags) {
       const res = await dispatcher.dryRunSubmit({
         principal: { ownerId }, job, grant, wakeTarget: flags["wake-target"],
       });
+      if (!res.accept) throw new CliError(res.message, res.code);
       eligibilityVerdict = res.eligibility ?? null;
     } finally {
       dispatcher.close();
     }
   } else {
+    // No local dispatcher database: the local standing Deck key store is
+    // empty, so a (non-fixture) dry-run gets the same `deck_key_missing`
+    // verdict a dispatcher with an empty store returns at submit. The
+    // fixture transport is an in-memory double with no key store, so its
+    // dry-runs keep the door-only verdict below.
+    const fixtureMode = flags.fixture || process.env.AGENT_RUNNER_TRANSPORT === "fixture";
+    if (!fixtureMode) {
+      throw new CliError(deckKeyMissingMessage(verdict.job.deckId), DECK_KEY_MISSING_CODE);
+    }
     try {
       const client = submitClient({ flags });
       try {
@@ -748,6 +760,11 @@ async function runNodeCommand(rest, flags) {
     job.id = "job-node-cli-1";
     job.workspace = { path: workspace };
     if (runtime === "muse") delete job.resumeSessionId;
+    // Fixture smoke mode only: stand in for box setup having stored the
+    // golden deck's standing key in this throwaway in-memory dispatcher
+    // (the golden grant references here are already public test doubles).
+    // Production dispatchers get keys only via `deck-key set`.
+    dispatcher.deckKeyStore.set({ deckId: job.deckId, key: "adg_fixture-smoke-key" });
     await dispatcher.submit({
       principal: { ownerId: GOLDEN_VECTORS.deckEditGrant.subject.id },
       job,

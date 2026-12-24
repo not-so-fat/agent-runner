@@ -15,6 +15,7 @@ import * as failure from "../src/failure.js";
 import { createLaunchAdapter, discoverLocalCapabilities, parseRuntimeLine, sanitizeRuntimeCapabilities } from "../src/adapters.js";
 import { eligibility } from "../src/eligibility.js";
 import { createJobDispatcher } from "../src/jobs.js";
+import { seedDeckKey } from "./seed-deck-key.mjs";
 import { createPullNode } from "../src/leases.js";
 import { createLocalWorker } from "../src/node.js";
 import { PROTOCOL_VERSION } from "../src/protocol.js";
@@ -162,6 +163,7 @@ async function rig({ adapter, runtime = "codex", nowHolder }) {
   const workspace = join(root, "ws");
   mkdirSync(workspace, { recursive: true });
   const d = createJobDispatcher({ path: ":memory:", now: () => nowHolder.now });
+  seedDeckKey(d, "7eb62206-f3a3-44d1-99e5-8f40b39be084");
   const allCapabilities = discoverLocalCapabilities({
     env: {
       PATH: "/usr/bin:/bin", HOME: root,

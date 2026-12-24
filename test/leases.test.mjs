@@ -17,6 +17,7 @@ import assert from "node:assert/strict";
 
 import { GOLDEN_VECTORS, PROTOCOL_VERSION } from "../src/protocol.js";
 import { createJobDispatcher, JobError } from "../src/jobs.js";
+import { seedDeckKey } from "./seed-deck-key.mjs";
 import {
   HEARTBEAT_INTERVAL_MS,
   LEASE_MS,
@@ -49,6 +50,7 @@ function harness() {
     now: () => t,
     idGenerator: () => `id-${++n}`,
   });
+  seedDeckKey(dispatcher, GOLDEN_VECTORS.deckEditJob.deckId);
   return {
     dispatcher,
     tick(ms = 1_000) { t += ms; return t; },

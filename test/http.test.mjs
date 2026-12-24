@@ -16,6 +16,7 @@ import { createGrantStore } from "../src/grants.js";
 import { createHttpNodeDispatcher, createHttpTransport } from "../src/http.js";
 import { createSubmitClient, OwnerAuthError } from "../src/client.js";
 import { startDispatcherService } from "../src/service.js";
+import { seedDeckKey } from "./seed-deck-key.mjs";
 
 const BIN = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "agent-runner.js");
 
@@ -92,6 +93,7 @@ test("dispatcher authenticates owners against the grant registry and binds decks
   const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir: join(root, "state"), log: () => {} });
   const endpoint = `127.0.0.1:${service.address.port}`;
   const issued = service.grants.issue({ ownerId: "leader:personal", deckIds: [LEADER_DECK, PLANNER_DECK] });
+  seedDeckKey(service.dispatcher, [LEADER_DECK, PLANNER_DECK]);
   const clients = [];
   const client = (reference) => {
     const c = createSubmitClient({
@@ -142,6 +144,7 @@ test("dispatcher --bind service enforces host placement labels for HTTP-enrolled
   const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir, log: () => {} });
   const endpoint = `127.0.0.1:${service.address.port}`;
   const principal = { ownerId: "leader:personal" };
+  seedDeckKey(service.dispatcher, LEADER_DECK);
   try {
     // Both production nodes enrol over HTTP as kind local-vps (the kind
     // is omitted, exactly like the deployed vps and macbook-pro-2021
@@ -262,6 +265,8 @@ process.exit(1);
     assert.equal(issued.status, 0, issued.stderr);
     assert.equal(readFileSync(grantFile, "utf8").includes(`"deckId":"${LEADER_DECK}"`), true);
     const { reference } = JSON.parse(readFileSync(grantFile, "utf8"));
+    const deckKeySet = await run(["deck-key", "set", "--deck", LEADER_DECK, "--db", join(stateDir, "dispatcher.db")], { env: baseEnv, input: "adg_daemon-test-key\n" });
+    assert.equal(deckKeySet.status, 0, deckKeySet.stderr);
     // The leader env agent-box renders (leader-runner-env.py), plus the dispatcher address default.
     const leaderEnv = {
       ...process.env,
@@ -461,5 +466,90 @@ test("deck-key is named in agent-runner --help", async () => {
   const result = await run(["--help"], { env: { ...process.env, NODE_NO_WARNINGS: "1" } });
   assert.equal(result.status, 0, result.stderr);
   assert.ok(result.stdout.includes("deck-key"), "--help must name deck-key so box feature detection finds it");
+});
+
+test("submit is refused deck_key_missing when Runner holds no key for the deck, dry-run agrees, and deck-key set admits it", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-deck-key-missing-"));
+  const stateDir = join(root, "state");
+  const dbPath = join(stateDir, "dispatcher.db");
+  const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir, log: () => {} });
+  const endpoint = `127.0.0.1:${service.address.port}`;
+  const issued = service.grants.issue({ ownerId: "leader:personal", deckIds: [LEADER_DECK] });
+  const client = createSubmitClient({
+    transport: createHttpTransport({ endpoint }),
+    ownerId: "leader:personal",
+    grantId: "grant-leader-personal-edit-1",
+    authReference: issued.reference,
+  });
+  const expectedMessage = `Runner holds no Deck key for deck ${LEADER_DECK}; run box setup or: agent-runner deck-key set --deck ${LEADER_DECK}`;
+  try {
+    // The deck is on the submitter's Runner grant, but Runner holds no
+    // stored Deck key for it: refused deck_key_missing, zero jobs.
+    await assert.rejects(client.submit(makeJob("rrun-nokey-1")), (error) => {
+      assert.equal(error.code, "deck_key_missing");
+      assert.equal(error.message, expectedMessage);
+      return true;
+    });
+    assert.deepEqual(await client.list(), [], "a deck_key_missing refusal stores no job");
+
+    // submit --dry-run prints the same verdict and stores nothing.
+    const jobFile = join(root, "job.json");
+    writeFileSync(jobFile, JSON.stringify(makeJob("rrun-nokey-1")));
+    const dryEnv = {
+      ...process.env,
+      NODE_NO_WARNINGS: "1",
+      AGENT_RUNNER_STATE_DIR: stateDir,
+      AGENT_RUNNER_OWNER_ID: "leader:personal",
+      AGENT_RUNNER_GRANT_ID: issued.grantId,
+      AGENT_RUNNER_GRANT_REFERENCE: issued.reference,
+    };
+    delete dryEnv.AGENT_RUNNER_TRANSPORT;
+    delete dryEnv.AGENT_RUNNER_LEADERS;
+    const dryRun = await run(["submit", "--dry-run", "--db", dbPath, "--job", jobFile], { env: dryEnv });
+    assert.notEqual(dryRun.status, 0, "dry-run exits nonzero on deck_key_missing");
+    assert.ok(dryRun.stderr.includes("deck_key_missing"), dryRun.stderr);
+    assert.ok(dryRun.stderr.includes(expectedMessage), dryRun.stderr);
+    assert.deepEqual(await client.list(), [], "dry-run stored nothing");
+
+    // After deck-key set for that deck the same submit is accepted.
+    const setKey = await run(["deck-key", "set", "--deck", LEADER_DECK, "--db", dbPath], { env: dryEnv, input: "adg_nokey-case-key\n" });
+    assert.equal(setKey.status, 0, setKey.stderr);
+    assert.equal((await client.submit(makeJob("rrun-nokey-1"))).status, "queued");
+    assert.equal((await client.list()).length, 1);
+  } finally {
+    client.close();
+    await service.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a deck outside the submitter's grant gets the grant refusal, not deck_key_missing, with or without a stored key", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-deck-key-order-"));
+  const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir: join(root, "state"), log: () => {} });
+  try {
+    const issued = service.grants.issue({ ownerId: "leader:personal", deckIds: [LEADER_DECK] });
+    const grant = service.grants.authenticate({
+      ownerId: "leader:personal", grantId: issued.grantId, reference: issued.reference,
+    });
+    const principal = { ownerId: "leader:personal" };
+    const outsideGrant = (id) => assert.rejects(
+      service.dispatcher.submit({ principal, job: makeJob(id, { deckId: PLANNER_DECK }), grant }),
+      (error) => {
+        assert.notEqual(error.code, "deck_key_missing");
+        assert.match(error.message, /job\.deckId must match the deck bound to the grant/);
+        return true;
+      },
+    );
+    // No key stored for the outside deck: still the grant refusal, so the
+    // submitter learns nothing about which decks have keys.
+    await outsideGrant("rrun-outside-1");
+    // With a key stored for the outside deck: the same grant refusal.
+    seedDeckKey(service.dispatcher, PLANNER_DECK);
+    await outsideGrant("rrun-outside-2");
+    assert.deepEqual(await service.dispatcher.list({ principal }), [], "both refusals stored no job");
+  } finally {
+    await service.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 

@@ -41,6 +41,7 @@ import { join } from "node:path";
 
 import { GOLDEN_VECTORS, PROTOCOL_VERSION, validateEventSequence } from "../src/protocol.js";
 import { createJobDispatcher } from "../src/jobs.js";
+import { seedDeckKey } from "./seed-deck-key.mjs";
 import { createPullNode } from "../src/leases.js";
 import { createLocalWorker } from "../src/node.js";
 import { createLaunchAdapter, discoverLocalCapabilities } from "../src/adapters.js";
@@ -241,6 +242,7 @@ test("staged result + transcript publish through the pre-terminal hook before th
       return published;
     },
   });
+  seedDeckKey(d, GOLDEN_VECTORS.deckEditJob.deckId);
   try {
     mkdirSync(join(root, "ledger"), { recursive: true });
     const intervals = intervalCapture();
@@ -361,6 +363,7 @@ test("required missing result surfaces failure; hook rejection withholds termina
       return result;
     },
   });
+  seedDeckKey(d, GOLDEN_VECTORS.deckEditJob.deckId);
   try {
     mkdirSync(join(root, "ledger"), { recursive: true });
     const intervals = intervalCapture();
@@ -600,6 +603,7 @@ test("required missing result surfaces failure; hook rejection withholds termina
       recoverDeferredPublication: createOutboxPublicationRecoverer(outbox),
     });
     let dF = makeDispatcherF();
+    seedDeckKey(dF, GOLDEN_VECTORS.deckEditJob.deckId);
     const intervalsF = intervalCapture();
     const { pull: pullF } = await setupWorker({
       dispatcher: dF, intervals: intervalsF, cli: fakeCli({}), budget: createLinuxBudget(), outbox, root,
@@ -680,6 +684,7 @@ test("required missing result surfaces failure; hook rejection withholds termina
       // Deliberately no recoverDeferredPublication: retained-commit
       // retry is the only recovery path in this part.
     });
+    seedDeckKey(dG, GOLDEN_VECTORS.deckEditJob.deckId);
     try {
       const intervalsG = intervalCapture();
       const { pull: pullG } = await setupWorker({

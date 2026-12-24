@@ -14,6 +14,7 @@ import { join } from "node:path";
 
 import { GOLDEN_VECTORS, PROTOCOL_VERSION } from "../src/protocol.js";
 import { createJobDispatcher } from "../src/jobs.js";
+import { seedDeckKey } from "./seed-deck-key.mjs";
 import { createPullNode } from "../src/leases.js";
 import { createLocalWorker } from "../src/node.js";
 import { buildLaunchPlan, createLaunchAdapter, discoverLocalCapabilities } from "../src/adapters.js";
@@ -506,6 +507,7 @@ test("production node service with a standing Deck grant: launch carries the bea
   const plans = [];
   const logs = [];
   const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir: join(root, "state"), log: () => {} });
+  seedDeckKey(service.dispatcher, DECK_ID);
   const controller = new AbortController();
   let nodePromise = null;
   try {
@@ -613,6 +615,7 @@ test("wrong grant, redirect and unavailable endpoints fail deck_bind_failed with
   try {
     const runCase = async ({ label, endpoint, configure, expectReason }) => {
       const dispatcher = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
+      seedDeckKey(dispatcher, DECK_ID);
       let spawns = 0;
       const { pull, worker } = await setupGrantWorker({
         root, dispatcher, endpoint,
@@ -704,6 +707,7 @@ test("local mode preflights the Deck bind before launch and fails closed with De
     stateDir: join(root, "state"),
     log: () => {},
   });
+  seedDeckKey(service.dispatcher, DECK_ID);
   const controller = new AbortController();
   let nodePromise = null;
   const plans = [];

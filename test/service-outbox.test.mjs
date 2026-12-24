@@ -35,6 +35,7 @@ import { RESULT_KIND, TRANSCRIPT_KIND } from "../src/outbox.js";
 import {
   createRemoteOutboxClient, runNodeService, startDispatcherService, writePrivateFile,
 } from "../src/service.js";
+import { seedDeckKey } from "./seed-deck-key.mjs";
 
 const OWNER = "leader-personal";
 const PRINCIPAL = { ownerId: OWNER };
@@ -167,6 +168,7 @@ test("production services: portable job returns exact result bytes to the VPS ou
     outboxRoot: vpsOutboxRoot,
     outboxForbiddenRoots: [join(vpsRoot, "ledger")],
   });
+  seedDeckKey(service.dispatcher, "7eb62206-f3a3-44d1-99e5-8f40b39be084");
   assert.ok(service.outbox, "dispatcher service exposes the configured VPS outbox");
   const endpoint = `127.0.0.1:${service.address.port}`;
   const d = service.dispatcher;
