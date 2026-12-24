@@ -514,7 +514,10 @@ test("production node service with a standing Deck grant: launch carries the bea
   const plans = [];
   const logs = [];
   const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir: join(root, "state"), log: () => {} });
-  seedDeckKey(service.dispatcher, DECK_ID);
+  // Submit requires a stored key (NOT-1433) and the claim carries it,
+  // winning over the node's key file — so the stored key is the same
+  // TOKEN_A the file holds and the fake Deck accepts for this deck.
+  seedDeckKey(service.dispatcher, DECK_ID, TOKEN_A);
   const controller = new AbortController();
   let nodePromise = null;
   try {
@@ -566,8 +569,10 @@ test("production node service with a standing Deck grant: launch carries the bea
     const otherDeck = "99999999-9999-4999-8999-999999999999";
     // Seed Runner's standing key for the out-of-grant deck too, so the
     // submit passes the dispatcher's deck_key_missing check and the job
-    // reaches the node, where Deck's own grant refusal fails it.
-    seedDeckKey(service.dispatcher, otherDeck);
+    // reaches the node, where Deck's own grant refusal fails it. The
+    // seeded key is TOKEN_A (claim key wins over the file): a valid
+    // grant, but for DECK_ID only, so the refusal is out-of-scope.
+    seedDeckKey(service.dispatcher, otherDeck, TOKEN_A);
     const job2 = { ...makeJob("job-node-grant-2", grant.id, workspace), deckId: otherDeck };
     await service.dispatcher.submit({ principal: { ownerId: "owner-deck-1" }, job: job2, grant });
     statuses = await waitForTerminalStatuses(service, [job2]);
@@ -727,6 +732,11 @@ test("local mode preflights the Deck bind before launch and fails closed with De
     const job = { ...makeJob("job-local-preflight-1", GOLDEN_VECTORS.deckReadonlyGrant.id, workspace) };
     const grant = { ...structuredClone(GOLDEN_VECTORS.deckReadonlyGrant), issuedAt: now, expiresAt: now + 3_600_000 };
     await service.dispatcher.submit({ principal: { ownerId: "owner-deck-1" }, job, grant });
+    // Local mode is bearer-free: remove the stored key the submit
+    // required before the node claims, so the claim carries no key and
+    // the fallback keeps this leg bearer-free (claim-key precedence is
+    // covered by the claim-key cases below).
+    removeDispatcherDeckKey(root, DECK_ID);
     nodePromise = runNodeService({
       name: "node-vps-1",
       endpoint: `127.0.0.1:${service.address.port}`,
@@ -767,7 +777,12 @@ test("local mode preflights the Deck bind before launch and fails closed with De
     // Deck headers as before, and the preflight session is closed.
     fakeDeck.mode = "ok";
     const job2 = { ...makeJob("job-local-preflight-2", GOLDEN_VECTORS.deckReadonlyGrant.id, workspace) };
+    seedDeckKey(service.dispatcher, DECK_ID); // submit requires a stored key again
     await service.dispatcher.submit({ principal: { ownerId: "owner-deck-1" }, job: job2, grant });
+    // As above: keep this leg bearer-free. The removal runs synchronously
+    // in the same turn as the submit resolves, before the node's next
+    // poll can claim the job.
+    removeDispatcherDeckKey(root, DECK_ID);
     statuses = await waitForTerminalStatuses(service, [job2]);
     controller.abort();
     await nodePromise;
