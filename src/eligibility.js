@@ -160,15 +160,13 @@ export function eligibility(job, node, {
   {
     const compatibility = nodeCompatibility(node, { minRunnerVersion });
     if (compatibility !== "compatible") {
-      // Runtime work always needs a current report + version. Generic
-      // work is still blocked for a node that reports its version but
-      // no capability report (a modern node that claims nothing until
-      // it reports), and for any explicit below-minimum version. A
-      // legacy node with neither report nor version may still claim
-      // generic work, exactly as before capability reports existed.
+      // Runtime work always needs a current report + version. An
+      // explicit below-minimum version blocks everything. A node with
+      // no report (and no below-minimum version) may still claim
+      // generic work, exactly as legacy nodes did before capability
+      // reports existed; the fleet read still shows it incompatible.
       if (gatesRuntimeWork) return never(compatibility);
       if (compatibilitylabelIsVersion(compatibility)) return never(compatibility);
-      if (report === null && isNonEmptyString(node?.runnerVersion)) return never(compatibility);
     }
   }
   if (report === null && gatesRuntimeWork) {
