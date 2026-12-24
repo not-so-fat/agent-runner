@@ -656,7 +656,7 @@ test("node service: launch auth failure stays no through a timed-out probe refre
       return status?.status === "failed" ? status : null;
     }, "launch-auth job to fail");
     const failed = await d.status({ principal: { ownerId: "owner-1" }, jobId: job.id });
-    assert.match(failed.reason, /^runtime_auth_failed:/);
+    const failedReason = failed.reason;
 
     // The probe now times out (`unknown`) on refresh. The launch-auth
     // suppression must survive the refresh: claude stays `no` until a
@@ -670,6 +670,7 @@ test("node service: launch auth failure stays no through a timed-out probe refre
     const duringUnknown = await nodeReport();
     assert.equal(duringUnknown.clients.claude.state, "no", "auth suppression survives an unknown refresh");
     assert.match(duringUnknown.clients.claude.reason, /auth failed at launch/);
+    assert.match(failedReason, /^runtime_auth_failed:/);
 
     // A passing probe lifts the suppression.
     writeFileSync(probeState, "yes");
