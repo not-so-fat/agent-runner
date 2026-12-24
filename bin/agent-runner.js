@@ -477,8 +477,15 @@ function loadJob(spec) {
 }
 
 // `submit --dry-run`: run the job through the submit door (validation,
-// the grant check and the deck check), print the verdict including the
-// eligibility verdict per enrolled node, and store nothing. The grant
+// the grant check and the deck check), then — when a local dispatcher
+// database is present — the dispatcher's standing Deck key presence
+// check for the job's deck (`deck_key_missing` when that store holds
+// none), print the verdict including the
+// eligibility verdict per enrolled node, and store nothing. Without a
+// local dispatcher database the CLI cannot see a remote dispatcher's
+// key store, so it does not invent a `deck_key_missing` verdict: it
+// accepts with a note that key presence is checked at the dispatcher at
+// real submit. The grant
 // is resolved from the same local configuration a real submit uses — a
 // configured leader grant (AGENT_RUNNER_LEADERS), the golden fixture
 // grant under --fixture, or the local grant registry (the dispatcher's
@@ -538,6 +545,7 @@ async function runSubmitDryRun(flags) {
   });
   if (!verdict.ok) throw new CliError(verdict.message, verdict.code);
   let eligibilityVerdict = null;
+  let deckKeyNote = null;
   const localDbPath = flags.db ?? dispatcherDbPath(stateDir());
   if (existsSync(localDbPath)) {
     const dispatcher = createJobDispatcher({ path: localDbPath });
@@ -545,11 +553,20 @@ async function runSubmitDryRun(flags) {
       const res = await dispatcher.dryRunSubmit({
         principal: { ownerId }, job, grant, wakeTarget: flags["wake-target"],
       });
+      if (!res.accept) throw new CliError(res.message, res.code);
       eligibilityVerdict = res.eligibility ?? null;
     } finally {
       dispatcher.close();
     }
   } else {
+    // No local dispatcher database: the CLI cannot see a remote
+    // dispatcher's standing Deck key store (or the fixture transport's),
+    // so it must not invent a `deck_key_missing` verdict here — a remote
+    // dispatcher holding the key would accept the real submit that this
+    // dry-run would wrongly refuse. Accept with a note that key presence
+    // is checked at the dispatcher at submit, and take the eligibility
+    // verdict from the fixture/HTTP transport's fleet snapshot.
+    deckKeyNote = "standing Deck key presence is checked at the dispatcher at submit; no local dispatcher database is present to check it here";
     try {
       const client = submitClient({ flags });
       try {
@@ -578,6 +595,7 @@ async function runSubmitDryRun(flags) {
     contractVersion: job.contractVersion ?? "1.0.0",
     ownerId,
     grantId: verdict.job.grantId ?? null,
+    ...(deckKeyNote ? { note: deckKeyNote } : {}),
     eligibility: eligibilityVerdict,
   });
   return 0;
@@ -748,6 +766,11 @@ async function runNodeCommand(rest, flags) {
     job.id = "job-node-cli-1";
     job.workspace = { path: workspace };
     if (runtime === "muse") delete job.resumeSessionId;
+    // Fixture smoke mode only: stand in for box setup having stored the
+    // golden deck's standing key in this throwaway in-memory dispatcher
+    // (the golden grant references here are already public test doubles).
+    // Production dispatchers get keys only via `deck-key set`.
+    dispatcher.setDeckKey({ deckId: job.deckId, key: "adg_fixture-smoke-key" });
     await dispatcher.submit({
       principal: { ownerId: GOLDEN_VECTORS.deckEditGrant.subject.id },
       job,

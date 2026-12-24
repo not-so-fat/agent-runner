@@ -380,6 +380,11 @@ export class SubmitClient {
       if (code === "unschedulable") {
         throw new SubmitError(String(error?.message ?? "unschedulable"), { code, jobId });
       }
+      // `deck_key_missing` carries the deck UUID and the deck-key fix
+      // (no key material): surface both rather than flattening the code.
+      if (code === "deck_key_missing") {
+        throw new SubmitError(String(error?.message ?? "deck_key_missing"), { code, jobId });
+      }
       const safeCode = ["invalid_job", "job_terminal", "unsupported_type"].includes(code) ? code : "service_error";
       throw new SubmitError("service request failed", { code: safeCode, jobId });
     }

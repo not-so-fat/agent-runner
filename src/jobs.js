@@ -198,6 +198,15 @@ import {
   sha256Hex,
 } from "./outbox.js";
 import { prepareJobSubmission } from "./contract.js";
+import { DeckKeyStore } from "./standing-keys.js";
+
+/** Refusal code when Runner holds no standing Deck key for a job's deck. */
+export const DECK_KEY_MISSING_CODE = "deck_key_missing";
+
+/** The one `deck_key_missing` message: names the deck UUID and the fix. */
+export function deckKeyMissingMessage(deckId) {
+  return `Runner holds no Deck key for deck ${deckId}; run box setup or: agent-runner deck-key set --deck ${deckId}`;
+}
 
 /** Pull-node heartbeat cadence in milliseconds (15s). */
 export const HEARTBEAT_INTERVAL_MS = 15_000;
@@ -437,6 +446,7 @@ export class JobDispatcher {
   #tailnet = null;
   #outbox = null;
   #outboxDestination = "briefs";
+  #deckKeyStore = null;
 
   constructor({
     path = ":memory:",
@@ -456,6 +466,7 @@ export class JobDispatcher {
     tailnet = null,
     outbox = null,
     outboxDestination = "briefs",
+    deckKeyStore = null,
   } = {}) {
     if (typeof now !== "function") throw new TypeError("now must be a function");
     if (!Number.isFinite(leaseMs) || leaseMs <= 0) throw new TypeError("leaseMs must be a positive finite number");
@@ -540,6 +551,24 @@ export class JobDispatcher {
     this.#ensureCallbackArtifacts();
     this.#ensureJobBindingColumns();
     this.#ensureNodeColumns();
+    // One standing Deck key per deck UUID (src/standing-keys.js), read at
+    // submit after the grant/deck authorization passes: a submit whose
+    // deck has no stored key is refused `deck_key_missing` and stores
+    // nothing. By default the store is the `deck_keys` table in this
+    // dispatcher's own database — the same database `agent-runner
+    // deck-key set --db <file>` writes — so a dispatcher that starts
+    // with an empty key store refuses every submit until its keys are
+    // set. There is no default key and no switch that turns the refusal
+    // off; a caller may supply its own store (same `get({ deckId })`
+    // shape), which is then the store consulted.
+    if (deckKeyStore !== null && deckKeyStore !== undefined) {
+      if (typeof deckKeyStore.get !== "function") {
+        throw new TypeError("deckKeyStore must provide get({ deckId }) (see DeckKeyStore)");
+      }
+      this.#deckKeyStore = deckKeyStore;
+    } else {
+      this.#deckKeyStore = new DeckKeyStore({ db: this.#db, now });
+    }
 
     // Centralized live quota (src/quota.js) is optional: when supplied
     // it feeds the fleet snapshot's per-account status. Eligibility
@@ -577,6 +606,35 @@ export class JobDispatcher {
 
   /** Resolved tailnet listener config, or null when remote access is off. */
   get tailnet() { return this.#tailnet; }
+
+  // True when the store holds a standing Deck key for `deckId`. Presence
+  // only — the key itself never leaves the store here, and its validity
+  // against Deck is Deck's own pre-launch bind check, not a submit check.
+  // This (and setDeckKey below) is the dispatcher's public seam for key
+  // presence/writes; the raw store — and its key-returning get() — stays
+  // private so key material is not handed to every dispatcher holder.
+  hasDeckKey(deckId) {
+    const key = this.#deckKeyStore.get({ deckId });
+    return key !== null && key !== undefined;
+  }
+
+  /** Store `key` as the standing Deck key for `deckId` (see DeckKeyStore.set). */
+  setDeckKey({ deckId, key } = {}) {
+    if (typeof this.#deckKeyStore.set !== "function") {
+      throw new TypeError("the configured deckKeyStore does not support set({ deckId, key })");
+    }
+    return this.#deckKeyStore.set({ deckId, key });
+  }
+
+  // Refuse (throw) when no standing Deck key is stored for `deckId`.
+  // Callers invoke this only after the submit door's grant/deck
+  // authorization has passed, so a submitter whose grant does not list
+  // the deck gets the grant refusal and learns nothing about keys.
+  #requireDeckKey(deckId) {
+    if (!this.hasDeckKey(deckId)) {
+      fail(DECK_KEY_MISSING_CODE, deckKeyMissingMessage(deckId));
+    }
+  }
 
   // Databases created before lease bounds were persisted lack the columns;
   // add them in place so reopening an existing file keeps every job row.
@@ -1723,7 +1781,9 @@ export class JobDispatcher {
    * the published v2 contract and expanded to the stored job, with the
    * owner/grant/account bindings carried on the record columns (never
    * on the job); a v1 job is rejected `invalid_job` naming the retired
-   * contract version and nothing is stored. Idempotent by
+   * contract version and nothing is stored. After the grant/deck check
+   * passes, a job whose deck has no stored standing Deck key is refused
+   * `deck_key_missing` and nothing is stored. Idempotent by
    * (owner, job id) — a repeat submit with the same owner and id returns
    * the first job with no second row. An optional opaque `wakeTarget`
    * is persisted as the record's wake-target column (default: the job's
@@ -1745,6 +1805,13 @@ export class JobDispatcher {
       now: this.#now,
     });
     if (!door.ok) fail(door.code, door.message);
+    // Grant/deck authorization has passed (the door above). Runner must
+    // hold a standing Deck key for the job's deck before anything is
+    // stored: a new deck, or one whose key was never issued, fails here
+    // with `deck_key_missing` instead of starting a job that would die
+    // at Deck's pre-launch bind check. Presence only — no check of the
+    // key against Deck happens at submit.
+    this.#requireDeckKey(door.job.deckId);
     job = door.job;
     wakeTarget = door.wakeTarget;
     const grantId = door.grantId ?? null;
@@ -1857,6 +1924,12 @@ export class JobDispatcher {
       now: this.#now,
     });
     if (!door.ok) return { accept: false, code: door.code, message: door.message };
+    // Same order as submit: grant/deck authorization first (the door),
+    // then the standing Deck key presence check — the dry-run verdict is
+    // the verdict a real submit would get, and still stores nothing.
+    if (!this.hasDeckKey(door.job.deckId)) {
+      return { accept: false, code: DECK_KEY_MISSING_CODE, message: deckKeyMissingMessage(door.job.deckId) };
+    }
     const aggregate = eligibilityAcrossNodes(door.job, this.#nodeRecords(), this.#eligibilityOptions());
     return {
       accept: true,
@@ -3482,7 +3555,7 @@ export class JobDispatcher {
         const statusByCode = {
           unauthenticated: 401, forbidden: 403, not_found: 404, validation: 400,
           stale_fence: 409, already_terminal: 409, node_unavailable: 409, owner_conflict: 409,
-          missing_capability: 409, unschedulable: 409,
+          missing_capability: 409, unschedulable: 409, deck_key_missing: 400,
           unauthorized: 401, enrolment_invalid: 401, enrolment_reused: 409,
           enrolment_expired: 409, already_enrolled: 409,
         };

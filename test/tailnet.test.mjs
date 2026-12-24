@@ -26,6 +26,7 @@ import assert from "node:assert/strict";
 
 import { GOLDEN_VECTORS, PROTOCOL_VERSION } from "../src/protocol.js";
 import { createJobDispatcher, JobError } from "../src/jobs.js";
+import { seedDeckKey } from "./seed-deck-key.mjs";
 import { createPullNode } from "../src/leases.js";
 import {
   TailnetError,
@@ -94,6 +95,7 @@ function harness() {
       now: () => t,
     }),
   });
+  seedDeckKey(dispatcher, GOLDEN_VECTORS.deckEditJob.deckId);
   return {
     dispatcher,
     tick(ms = 1_000) { t += ms; return t; },
