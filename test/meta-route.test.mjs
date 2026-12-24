@@ -226,6 +226,23 @@ test("capability discovery agrees with launch setup: missing binary/auth removes
       assert.equal(discoverLocalCapabilities({ env: claudeEnv, binaryAvailable }).clients.claude.auth, false, `unusable Claude login (${JSON.stringify(bad.slice(0, 20))}) must not count as auth`);
     }
 
+    // The Cursor CLI's own login (`cursor-agent login` writes
+    // <XDG_CONFIG_HOME>/cursor/auth.json) is Cursor auth with no API key.
+    const SENTINEL_CURSOR_LOGIN = "sentinel-cursor-login-do-not-publish";
+    const cursorCfg = join(tmp, "cursor-cfg");
+    mkdirSync(join(cursorCfg, "cursor"), { recursive: true });
+    const cursorLogin = join(cursorCfg, "cursor", "auth.json");
+    const cursorLoginEnv = { ...noAuthEnv, XDG_CONFIG_HOME: cursorCfg };
+    writeFileSync(cursorLogin, JSON.stringify({ accessToken: SENTINEL_CURSOR_LOGIN, refreshToken: SENTINEL_CURSOR_LOGIN }));
+    const viaCursorLogin = discoverLocalCapabilities({ env: cursorLoginEnv, binaryAvailable });
+    assert.equal(viaCursorLogin.clients.cursor.available, true);
+    assert.deepEqual(viaCursorLogin.clients.cursor.providers, ["cursor"]);
+    assert.ok(!JSON.stringify(viaCursorLogin).includes(SENTINEL_CURSOR_LOGIN), "Cursor login contents leaked into capability view");
+    for (const bad of ["", "{not json", "{}", JSON.stringify({ accessToken: " ", refreshToken: null })]) {
+      writeFileSync(cursorLogin, bad);
+      assert.equal(discoverLocalCapabilities({ env: cursorLoginEnv, binaryAvailable }).clients.cursor.auth, false, `unusable Cursor login (${JSON.stringify(bad.slice(0, 20))}) must not count as auth`);
+    }
+
     // File-backed Codex/Cursor credentials must contain usable auth, not
     // merely exist: empty, whitespace-only, malformed, credential-less or
     // missing files leave the client unavailable in discovery and in the

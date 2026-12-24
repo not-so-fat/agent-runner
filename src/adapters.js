@@ -499,6 +499,25 @@ function claudeLoginFileHasUsableAuth(path, readFile) {
 }
 
 /**
+ * Whether the Cursor CLI's own login file (`<XDG_CONFIG_HOME or
+ * ~/.config>/cursor/auth.json`, written by `cursor-agent login`) holds a
+ * non-empty access or refresh token. Missing, empty or malformed files
+ * are not auth. Contents are never returned.
+ */
+function cursorLoginFileHasUsableAuth(path, readFile) {
+  const text = readCredentialText(path, readFile);
+  if (!usableCredentialString(text)) return false;
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  if (!isObject(parsed)) return false;
+  return [parsed.accessToken, parsed.refreshToken].some(usableCredentialString);
+}
+
+/**
  * Whether a `CURSOR_API_KEY_FILE` contains a usable Cursor credential:
  * either one non-empty credential token (the plain key-file form,
  * optionally newline-terminated) or a JSON object carrying a non-empty
@@ -579,6 +598,7 @@ export function discoverLocalCapabilities({
   const home = env?.HOME || homedir();
   const codexHome = usableCredentialString(env?.CODEX_HOME) ? env.CODEX_HOME.trim() : join(home, ".codex");
   const cursorFile = usableCredentialString(env?.CURSOR_API_KEY_FILE) ? env.CURSOR_API_KEY_FILE : null;
+  const cursorConfigHome = usableCredentialString(env?.XDG_CONFIG_HOME) ? env.XDG_CONFIG_HOME.trim() : join(home, ".config");
   const claudeConfigDir = usableCredentialString(env?.CLAUDE_CONFIG_DIR) ? env.CLAUDE_CONFIG_DIR.trim() : join(home, ".claude");
   // Anthropic auth: an env key/token, or the CLI's own subscription login.
   const anthropicAvailable = isNonEmptyString(env?.ANTHROPIC_API_KEY?.trim())
@@ -601,7 +621,8 @@ export function discoverLocalCapabilities({
     },
     cursor: {
       auth: isNonEmptyString(env?.CURSOR_API_KEY?.trim())
-        || cursorKeyFileHasUsableAuth(cursorFile, readFile),
+        || cursorKeyFileHasUsableAuth(cursorFile, readFile)
+        || cursorLoginFileHasUsableAuth(join(cursorConfigHome, "cursor", "auth.json"), readFile),
       providers: ["cursor"],
     },
     muse: {
@@ -1290,6 +1311,12 @@ function claudeMcpConfig(servers) {
 }
 
 const CLAUDE_EDIT_TOOLS = "Read,Write,Edit,Glob,Grep,Bash,Skill";
+// Readonly Claude gets Bash for read-only git only: reviewers must run
+// `git cat-file`, `git diff --shortstat` and similar checks. dontAsk denies
+// every Bash command not pre-approved below.
+const CLAUDE_READONLY_BUILTINS = "Read,Glob,Grep,Skill,Bash";
+const CLAUDE_READONLY_GIT = ["status", "log", "diff", "show", "cat-file", "rev-parse", "ls-files", "ls-tree",
+  "merge-base", "grep", "blame", "branch", "fetch"].map((sub) => `Bash(git ${sub}:*)`).join(",");
 const CLAUDE_READONLY_TOOLS = "Read,Glob,Grep,Skill";
 const CLAUDE_DECK_READ = ["bind_workspace", "get_playbook", "get_bound_deck", "list_service_tools", "get_session_context"]
   .map(tool => "mcp__agent-deck__" + tool).join(",");
@@ -1308,7 +1335,7 @@ function argsForClaude(n) {
     // pre-approved over MCP. Same policy as Dealer's local read-only Claude
     // session (agent-dealer coordinator/args.ts).
     args.push("--permission-mode", "dontAsk");
-    args.push("--tools", CLAUDE_READONLY_TOOLS, "--allowedTools", CLAUDE_READONLY_TOOLS + "," + CLAUDE_DECK_READ);
+    args.push("--tools", CLAUDE_READONLY_BUILTINS, "--allowedTools", CLAUDE_READONLY_TOOLS + "," + CLAUDE_READONLY_GIT + "," + CLAUDE_DECK_READ);
     args.push("--disallowedTools", "Edit,Write,NotebookEdit,mcp__agent-deck__call_service_tool");
   } else {
     args.push("--permission-mode", "acceptEdits");
