@@ -75,8 +75,10 @@ function baseSpec(overrides = {}) {
 const builtins = "Read,Write,Edit,Glob,Grep,Bash,Skill";
 const developerTools = [builtins, "mcp__agent-deck__bind_workspace", "mcp__agent-deck__get_playbook",
   "mcp__agent-deck__get_bound_deck", "mcp__agent-deck__list_service_tools", "mcp__agent-deck__get_session_context"].join(",");
-const readonlyBuiltins = "Read,Glob,Grep,Skill";
-const reviewerTools = [readonlyBuiltins, ...developerTools.split(",").slice(builtins.split(",").length)].join(",");
+const readonlyBuiltins = "Read,Glob,Grep,Skill,Bash";
+const readonlyGit = ["status", "log", "diff", "show", "cat-file", "rev-parse", "ls-files", "ls-tree",
+  "merge-base", "grep", "blame", "branch", "fetch"].map((sub) => `Bash(git ${sub}:*)`).join(",");
+const reviewerTools = ["Read,Glob,Grep,Skill", readonlyGit, ...developerTools.split(",").slice(builtins.split(",").length)].join(",");
 
 for (const model of ["muse-ember-1.1", "claude-sonnet-fixture"]) {
   test(model + " has explicit developer grants only in edit mode and Deck in both modes", () => {
@@ -239,7 +241,10 @@ test("snapshots argv, MCP and parsed events for claude, codex, cursor and muse",
   );
   assert.ok(claudeReadonly.argv.includes("dontAsk"));
   assert.ok(!claudeReadonly.argv.includes("plan"));
-  assert.equal(claudeReadonly.argv[claudeReadonly.argv.indexOf("--tools") + 1], "Read,Glob,Grep,Skill");
+  assert.equal(claudeReadonly.argv[claudeReadonly.argv.indexOf("--tools") + 1], "Read,Glob,Grep,Skill,Bash");
+  const allowed = claudeReadonly.argv[claudeReadonly.argv.indexOf("--allowedTools") + 1].split(",");
+  assert.ok(allowed.includes("Bash(git cat-file:*)") && allowed.includes("Bash(git diff:*)"));
+  assert.ok(!allowed.includes("Bash"), "readonly must not pre-approve unrestricted Bash");
   assert.ok(claudeReadonly.argv.includes("Edit,Write,NotebookEdit,mcp__agent-deck__call_service_tool"));
   assert.ok(!claudeReadonly.argv.some((a) => a.includes("acceptEdits") || a.includes("bypass")));
   const cursorReadonly = buildLaunchPlan(
