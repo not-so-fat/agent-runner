@@ -25,6 +25,7 @@ import {
   validateJobStatus,
 } from "../src/protocol.js";
 import { createJobDispatcher, JobError } from "../src/jobs.js";
+import { seedDeckKey } from "./seed-deck-key.mjs";
 import { discoverLocalCapabilities } from "../src/adapters.js";
 
 // Compatible node report: eligibility's first gate is unconditional,
@@ -52,6 +53,7 @@ function harness(path = ":memory:") {
     now: () => t,
     idGenerator: () => `id-${++n}`,
   });
+  seedDeckKey(dispatcher, GOLDEN_VECTORS.deckEditJob.deckId);
   return {
     dispatcher,
     tick(ms = 1_000) { t += ms; return t; },

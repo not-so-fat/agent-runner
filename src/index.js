@@ -207,6 +207,8 @@ export {
 export {
   JobDispatcher,
   JobError,
+  DECK_KEY_MISSING_CODE,
+  deckKeyMissingMessage,
   createJobDispatcher,
   createLoopbackDispatcher,
   principalOwnerId,

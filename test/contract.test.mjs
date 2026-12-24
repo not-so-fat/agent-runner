@@ -20,6 +20,7 @@ import {
 import { createLeaderGrant } from "../src/protocol.js";
 import { createGrantStore } from "../src/grants.js";
 import { createJobDispatcher } from "../src/jobs.js";
+import { seedDeckKey } from "./seed-deck-key.mjs";
 import { requiredCapabilitiesForJob } from "../src/adapters.js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -106,7 +107,9 @@ function leaderGrant(deckIds = [DECK], name = "personal") {
 
 function harness() {
   let n = 0;
-  return createJobDispatcher({ path: ":memory:", now: () => NOW, idGenerator: () => `id-${++n}` });
+  const dispatcher = createJobDispatcher({ path: ":memory:", now: () => NOW, idGenerator: () => `id-${++n}` });
+  seedDeckKey(dispatcher, DECK);
+  return dispatcher;
 }
 
 test("the v2 schema is closed and names the v2 fields", () => {

@@ -17,6 +17,7 @@ import assert from "node:assert/strict";
 
 import * as api from "../src/index.js";
 import { createJobDispatcher } from "../src/jobs.js";
+import { seedDeckKey } from "./seed-deck-key.mjs";
 import {
   QUOTA_FRESH_AFTER_MS,
   createAccountQuotaRegistry,
@@ -198,6 +199,7 @@ test("dispatcher: fleet account status follows the quota registry; a cap does no
     idGenerator: () => `id-${++n}`,
     quotaRegistry: registry,
   });
+  seedDeckKey(d, api.GOLDEN_VECTORS.deckEditJob.deckId);
   try {
     const enrol = async (nodeId) => {
       const token = await d.createEnrolmentToken({ nodeId });

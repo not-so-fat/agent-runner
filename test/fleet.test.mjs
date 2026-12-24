@@ -21,6 +21,7 @@ import { fileURLToPath } from "node:url";
 
 import * as api from "../src/index.js";
 import { createJobDispatcher, JobError } from "../src/jobs.js";
+import { seedDeckKey } from "./seed-deck-key.mjs";
 import {
   buildFleetSnapshot,
   encodeFleetCursor,
@@ -78,6 +79,7 @@ function harness({ initialStatus = "active" } = {}) {
     idGenerator: () => `id-${++n}`,
     quotaRegistry,
   });
+  seedDeckKey(dispatcher, api.GOLDEN_VECTORS.deckEditJob.deckId);
   return {
     dispatcher,
     tick(ms = 1_000) { t += ms; return t; },

@@ -106,6 +106,8 @@ function clientCode(code) {
       return "owner_conflict";
     case "unschedulable":
       return "unschedulable";
+    case "deck_key_missing":
+      return "deck_key_missing";
     default:
       return "service_error";
   }

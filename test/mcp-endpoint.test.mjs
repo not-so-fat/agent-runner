@@ -14,6 +14,7 @@ import { join } from "node:path";
 
 import { GOLDEN_VECTORS, PROTOCOL_VERSION } from "../src/protocol.js";
 import { createJobDispatcher } from "../src/jobs.js";
+import { seedDeckKey } from "./seed-deck-key.mjs";
 import { createPullNode } from "../src/leases.js";
 import { createLocalWorker } from "../src/node.js";
 import { buildLaunchPlan, createLaunchAdapter, discoverLocalCapabilities } from "../src/adapters.js";
@@ -513,6 +514,7 @@ test("production node service with a standing Deck grant: launch carries the bea
   const plans = [];
   const logs = [];
   const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir: join(root, "state"), log: () => {} });
+  seedDeckKey(service.dispatcher, DECK_ID);
   const controller = new AbortController();
   let nodePromise = null;
   try {
@@ -562,6 +564,10 @@ test("production node service with a standing Deck grant: launch carries the bea
     // A deck the node grant does not list: Deck's own refusal fails the
     // job deck_bind_failed and the CLI never starts.
     const otherDeck = "99999999-9999-4999-8999-999999999999";
+    // Seed Runner's standing key for the out-of-grant deck too, so the
+    // submit passes the dispatcher's deck_key_missing check and the job
+    // reaches the node, where Deck's own grant refusal fails it.
+    seedDeckKey(service.dispatcher, otherDeck);
     const job2 = { ...makeJob("job-node-grant-2", grant.id, workspace), deckId: otherDeck };
     await service.dispatcher.submit({ principal: { ownerId: "owner-deck-1" }, job: job2, grant });
     statuses = await waitForTerminalStatuses(service, [job2]);
@@ -620,6 +626,7 @@ test("wrong grant, redirect and unavailable endpoints fail deck_bind_failed with
   try {
     const runCase = async ({ label, endpoint, configure, expectReason }) => {
       const dispatcher = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
+      seedDeckKey(dispatcher, DECK_ID);
       let spawns = 0;
       const { pull, worker } = await setupGrantWorker({
         root, dispatcher, endpoint,
@@ -711,6 +718,7 @@ test("local mode preflights the Deck bind before launch and fails closed with De
     stateDir: join(root, "state"),
     log: () => {},
   });
+  seedDeckKey(service.dispatcher, DECK_ID);
   const controller = new AbortController();
   let nodePromise = null;
   const plans = [];
