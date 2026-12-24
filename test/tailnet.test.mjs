@@ -21,7 +21,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { GOLDEN_VECTORS } from "../src/protocol.js";
+import { GOLDEN_VECTORS, PROTOCOL_VERSION } from "../src/protocol.js";
 import { createJobDispatcher, JobError } from "../src/jobs.js";
 import { createPullNode } from "../src/leases.js";
 import {
@@ -33,6 +33,21 @@ import {
   resolveTailnetConfig,
   startTailnetListener,
 } from "../src/tailnet.js";
+import { discoverLocalCapabilities } from "../src/adapters.js";
+
+// Compatible node report (see jobs.test.mjs): fixture nodes enrol
+// with a capability report and the current runnerVersion.
+const ALL_RUNTIME_CAPABILITIES = discoverLocalCapabilities({
+  env: {
+    PATH: "/usr/bin:/bin",
+    HOME: "/home/fixture",
+    ANTHROPIC_API_KEY: "fixture-anthropic-key",
+    OPENAI_API_KEY: "fixture-openai-key",
+    CURSOR_API_KEY: "fixture-cursor-key",
+  },
+  binaryAvailable: () => true,
+  fileExists: () => false,
+});
 
 const NOW = 1_700_000_000_000;
 const OWNER = { ownerId: "owner-a", sessionId: "s1" };
@@ -112,6 +127,8 @@ async function enrolMacDirect(d, { nodeId = "node-mac-1", peerId = PEER_MAC, tok
     capacity: { totalWeight: 10, availableWeight: 10 },
     labels: { host: "mac" },
     ...MAC_SNAPSHOT,
+    runnerVersion: PROTOCOL_VERSION,
+    runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
   });
 }
 
@@ -131,6 +148,8 @@ async function enrolVpsDirect(d, nodeId = "node-vps-1") {
     load: 0.1,
     cliLogin: "runner",
     cliAccount: ACCOUNT,
+    runnerVersion: PROTOCOL_VERSION,
+    runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
   });
 }
 
@@ -179,6 +198,8 @@ function macPullNode(client, enrolmentToken, { credential, snapshot } = {}) {
       capacity: { totalWeight: 10, availableWeight: 10 },
       labels: { host: "mac" },
       ...MAC_SNAPSHOT,
+      runnerVersion: PROTOCOL_VERSION,
+      runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
     },
     snapshot: snapshot ?? (() => ({
       capacity: { totalWeight: 10, availableWeight: 10 },
@@ -281,6 +302,7 @@ test("replay, revoked node, wrong server and missing listener config fail closed
       enrolmentToken: unboundToken.enrolmentToken, nodeId: "node-mac-unbound", kind: "local-vps",
       capabilities: ["read", "write"], capacity: { totalWeight: 1, availableWeight: 1 },
       labels: { host: "vps" }, os: "linux/x64",
+      runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
     });
     assert.equal(localUnbound.peerId, null);
     assert.equal(localUnbound.peerBound, false);

@@ -29,6 +29,30 @@ import {
   validateFleetSnapshot,
 } from "../src/fleet.js";
 import { createFleetFixtureSnapshot } from "../src/fixture.js";
+import { discoverLocalCapabilities, sanitizeRuntimeCapabilities } from "../src/adapters.js";
+import { PROTOCOL_VERSION } from "../src/protocol.js";
+
+// Compatible node report (see jobs.test.mjs): the snapshot fixture
+// nodes enrol with a capability report and the current runnerVersion,
+// so compatibility is the first, unconditional eligibility gate.
+const ALL_RUNTIME_CAPABILITIES = discoverLocalCapabilities({
+  env: {
+    PATH: "/usr/bin:/bin",
+    HOME: "/home/fixture",
+    ANTHROPIC_API_KEY: "fleet-anthropic-key",
+    OPENAI_API_KEY: "fleet-openai-key",
+    CURSOR_API_KEY: "fleet-cursor-key",
+  },
+  binaryAvailable: () => true,
+  fileExists: () => false,
+});
+const FLEET_REPORT = sanitizeRuntimeCapabilities(ALL_RUNTIME_CAPABILITIES);
+const FLEET_CLIENTS = Object.fromEntries(
+  Object.entries(FLEET_REPORT.clients).map(([runtime, client]) => [runtime, {
+    state: client.state,
+    reason: client.reason,
+  }]),
+);
 
 const NOW = 1_700_000_000_000;
 const CLIENT = "client-deck-1";
@@ -96,6 +120,8 @@ async function enrolBoundNode(d, nodeId) {
     nodeId,
     capacity: { totalWeight: 10, availableWeight: 10 },
     ...NODE_SNAPSHOT,
+    runnerVersion: PROTOCOL_VERSION,
+    runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
   });
 }
 
@@ -111,6 +137,8 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
       nodeId: "node-vps-2",
       capacity: { totalWeight: 10, availableWeight: 10 },
       ...NODE_SNAPSHOT,
+      runnerVersion: PROTOCOL_VERSION,
+      runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
       freeCpu: 2,
       load: 0.1,
     });
@@ -147,9 +175,9 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
           kind: "local-vps",
           host: "vps",
           online: true,
-          runnerVersion: null,
-          compatible: false,
-          compatibility: "incompatible: capability report missing",
+          runnerVersion: PROTOCOL_VERSION,
+          compatible: true,
+          compatibility: "compatible",
           labels: { host: "vps", pool: "local-vps" },
           capabilities: ["read", "write"],
           os: "linux/x64",
@@ -163,8 +191,8 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
           enrolledAt: NOW,
           heartbeatAt: NOW,
           runningJobIds: ["job-fleet-1"],
-          runtimeCapabilities: null,
-          clients: null,
+          runtimeCapabilities: FLEET_REPORT,
+          clients: FLEET_CLIENTS,
           modelConstraints: [{
             constraint: "ember", model: "muse-ember-*", met: false,
             reason: "ember models need the Meta API key on this node (meta: no)",
@@ -179,9 +207,9 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
           kind: "local-vps",
           host: "vps",
           online: true,
-          runnerVersion: null,
-          compatible: false,
-          compatibility: "incompatible: capability report missing",
+          runnerVersion: PROTOCOL_VERSION,
+          compatible: true,
+          compatibility: "compatible",
           labels: { host: "vps", pool: "local-vps" },
           capabilities: ["read", "write"],
           os: "linux/x64",
@@ -195,8 +223,8 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
           enrolledAt: NOW,
           heartbeatAt: NOW,
           runningJobIds: [],
-          runtimeCapabilities: null,
-          clients: null,
+          runtimeCapabilities: FLEET_REPORT,
+          clients: FLEET_CLIENTS,
           modelConstraints: [{
             constraint: "ember", model: "muse-ember-*", met: false,
             reason: "ember models need the Meta API key on this node (meta: no)",

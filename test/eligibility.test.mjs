@@ -13,9 +13,13 @@ import test from "node:test";
 import {
   discoverLocalCapabilities,
 } from "../src/adapters.js";
-import { eligibility, nodeCompatibility } from "../src/eligibility.js";
 import { createJobDispatcher } from "../src/jobs.js";
-import { PROTOCOL_VERSION } from "../src/protocol.js";
+import { createPullNode } from "../src/leases.js";
+import { createLocalWorker } from "../src/node.js";
+import { createLaunchAdapter } from "../src/adapters.js";
+import { createLinuxBudget, unitNameForJobId } from "../src/linux-budget.js";
+import { GOLDEN_VECTORS, PROTOCOL_VERSION } from "../src/protocol.js";
+import { runNodeService, startDispatcherService } from "../src/service.js";
 
 const execFileAsync = promisify(execFile);
 const SENTINEL = "SENTINEL_SECRET_1410";
@@ -154,10 +158,16 @@ function job(overrides = {}) {
   };
 }
 
-test("eligibility table: one case per ordered reason, plus missing report and unknown state", () => {
+test("eligibility table: one case per ordered reason, plus missing report and unknown state", async () => {
+  const { eligibility } = await import("../src/eligibility.js");
+  const genericJob = () => job({ clientId: "client-deck-1", model: null, constraints: { capabilities: ["read"] } });
   const cases = [
     ["capability report missing", job(), node({ runtimeCapabilities: null }),
       { ok: false, kind: "never", match: /incompatible: capability report missing/ }],
+    ["capability report missing blocks generic work too", genericJob(), node({ runtimeCapabilities: null }),
+      { ok: false, kind: "never", match: /incompatible: capability report missing/ }],
+    ["runnerVersion below minimum blocks generic work too", genericJob(), node({ runnerVersion: "0.1.0" }),
+      { ok: false, kind: "never", match: /incompatible: runnerVersion 0\.1\.0 below/ }],
     ["runnerVersion below minimum", job(), node({ runnerVersion: "0.1.0" }),
       { ok: false, kind: "never", match: /incompatible: runnerVersion 0\.1\.0 below/ }],
     ["host mismatch", job({ placement: { host: "mac" }, constraints: { capabilities: ["read"] } }), node(),
@@ -220,7 +230,8 @@ test("eligibility table: one case per ordered reason, plus missing report and un
   assert.match(eligibility(job({ placement: { host: "mac" } }), node({ runtimeCapabilities: null })).reason, /incompatible/);
 });
 
-test("nodeCompatibility: no report or old version is incompatible", () => {
+test("nodeCompatibility: no report or old version is incompatible", async () => {
+  const { nodeCompatibility } = await import("../src/eligibility.js");
   assert.match(nodeCompatibility(node({ runtimeCapabilities: null })), /^incompatible: capability report missing/);
   assert.match(nodeCompatibility(node({ runnerVersion: "0.0.1" })), /^incompatible: runnerVersion/);
   assert.equal(nodeCompatibility(node()), "compatible");
@@ -307,6 +318,28 @@ test("submit rejected unschedulable when every node answers never; nothing store
       },
     );
     assert.deepEqual(await d.list({ principal: { ownerId: "owner-1" } }), []);
+  } finally { d.close(); }
+});
+
+test("a node with no capability report is incompatible for generic work too: submit rejected, nothing stored, nothing claimed", async () => {
+  const d = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
+  try {
+    await d.enrollNode({ nodeId: "node-legacy", capabilities: ["read", "write"], labels: { host: "vps" } });
+    // Generic work (a non-runtime clientId) is not an exception:
+    // compatibility is the first, unconditional gate.
+    await assert.rejects(
+      d.submit({
+        principal: { ownerId: "owner-1" },
+        job: submitJob({ clientId: "client-deck-1" }),
+      }),
+      (error) => {
+        assert.equal(error.code, "unschedulable");
+        assert.match(error.message, /incompatible: capability report missing/);
+        return true;
+      },
+    );
+    assert.deepEqual(await d.list({ principal: { ownerId: "owner-1" } }), []);
+    assert.equal(await d.claimNext({ nodeId: "node-legacy" }), null);
   } finally { d.close(); }
 });
 
@@ -408,33 +441,247 @@ test("heartbeat carries runnerVersion and capability report; no-report/old node 
   } finally { d.close(); }
 });
 
-test("a launch failing on sign-in ends failed: runtime_auth_failed and the runtime is no on that node until a probe passes", async () => {
+test("a real launch failing on sign-in ends failed: runtime_auth_failed, notifies the node, and the runtime is no until a probe passes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-authlaunch-"));
+  const workspace = join(root, "ws");
+  mkdirSync(workspace, { recursive: true });
+  const scratchRoot = join(root, "scratch");
+  // Stub Claude binary: the launch reaches the CLI and it exits 1
+  // reporting it is not logged in (the stale-yes probe case).
+  const stubBin = join(root, "stub-claude.mjs");
+  writeFileSync(stubBin, [
+    `#!${process.execPath}`,
+    'import { writeSync } from "node:fs";',
+    'writeSync(2, "Not logged in. Please run /login\\n");',
+    "process.exit(1);",
+    "",
+  ].join("\n"));
+  chmodSync(stubBin, 0o755);
+
   const d = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
   try {
-    await enroll(d);
-    const j = submitJob({ id: "job-1410-auth", idempotencyKey: "idem-auth" });
-    await d.submit({ principal: { ownerId: "owner-1" }, job: j });
-    const claim = await d.claimNext({ nodeId: "node-1" });
-    await d.complete({
-      jobId: j.id, nodeId: "node-1", attemptId: claim.attemptId,
-      fencingToken: claim.fencingToken, status: "failed",
-      reason: "runtime_auth_failed: claude auth status exited 1",
+    const allCapabilities = discoverLocalCapabilities({
+      env: {
+        PATH: "/usr/bin:/bin", HOME: root,
+        ANTHROPIC_API_KEY: "fixture-anthropic-key",
+        OPENAI_API_KEY: "fixture-openai-key",
+        CURSOR_API_KEY: "fixture-cursor-key",
+        META_API_KEY: "fixture-meta-key",
+      },
+      binaryAvailable: () => true,
+      fileExists: () => false,
     });
+    const token = await d.createEnrolmentToken({ nodeId: "node-1" });
+    const intervals = { setIntervalFn: () => ({ unref() {} }), clearIntervalFn: () => {} };
+    const pull = createPullNode({
+      dispatcher: d,
+      nodeId: "node-1",
+      enrolmentToken: token.enrolmentToken,
+      enrol: {
+        capabilities: ["read", "write"],
+        labels: { host: "vps" },
+        os: "linux/x64",
+        runnerVersion: PROTOCOL_VERSION,
+        runtimeCapabilities: allCapabilities,
+      },
+      snapshot: () => ({
+        runtimeCapabilities: allCapabilities,
+        runnerVersion: PROTOCOL_VERSION,
+      }),
+      setIntervalFn: intervals.setIntervalFn,
+      clearIntervalFn: intervals.clearIntervalFn,
+    });
+    await pull.enrol();
+    const launch = createLaunchAdapter("claude", {
+      parentEnv: { PATH: "/usr/bin:/bin", HOME: root, ANTHROPIC_API_KEY: "fixture-anthropic-key" },
+    });
+    const adapter = {
+      runtime: "claude",
+      buildLaunch: (spec) => launch.buildLaunch({ ...spec, binary: stubBin }),
+      run: (spec, options) => launch.run({ ...spec, binary: stubBin }, options),
+    };
+    const authFailures = [];
+    const worker = createLocalWorker({
+      pullNode: pull,
+      adapter,
+      dispatcher: d,
+      workspaces: [root],
+      scratchRoot,
+      grantReferences: { "grant-deck-edit-1": "grant-ref-deck-edit-1" },
+      onRuntimeAuthFailed: (runtime, reason) => authFailures.push([runtime, reason]),
+      setIntervalFn: intervals.setIntervalFn,
+      clearIntervalFn: intervals.clearIntervalFn,
+      cancelPollMs: 1_000,
+    });
+
+    const job = structuredClone(GOLDEN_VECTORS.deckEditJob);
+    job.id = "job-1410-launch-auth";
+    job.idempotencyKey = "idem-launch-auth";
+    job.workspace = { ...job.workspace, path: workspace };
+    job.clientId = "claude";
+    job.owner = { kind: "leader", id: "owner-1" };
+    await d.submit({ principal: { ownerId: "owner-1" }, job });
+
+    const outcome = await worker.runNext();
+    assert.equal(outcome.status, "failed");
+    assert.match(outcome.reason, /^runtime_auth_failed:.*Not logged in/);
+    assert.ok(!outcome.reason.startsWith("adapter exited"), "not a generic adapter failure");
+    assert.deepEqual(authFailures.map(([runtime]) => runtime), ["claude"]);
+    const stored = await d.status({ principal: { ownerId: "owner-1" }, jobId: job.id });
+    assert.equal(stored.status, "failed");
+    assert.match(stored.reason, /^runtime_auth_failed:/);
     const nodeAfter = await d.getNode({ nodeId: "node-1" });
     assert.equal(nodeAfter.runtimeCapabilities.clients.claude.state, "no");
     assert.match(nodeAfter.runtimeCapabilities.clients.claude.reason, /auth failed/);
-    // Not schedulable on this node any more...
+    // Not schedulable on this node any more, until a probe passes.
     await assert.rejects(
       d.submit({ principal: { ownerId: "owner-1" }, job: submitJob() }),
       (e) => e.code === "unschedulable",
     );
-    // ...until a heartbeat probe passes again.
-    await d.heartbeatNode({
-      nodeId: "node-1", runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: runtimeReport(),
-    });
+    // A passing probe (simulated by the pull node's heartbeat
+    // snapshot) makes the runtime schedulable again.
+    await pull.heartbeatNow();
     const ok = await d.submit({ principal: { ownerId: "owner-1" }, job: submitJob() });
     assert.equal(ok.status, "queued");
   } finally { d.close(); }
+});
+
+test("node service: launch auth failure stays no through a timed-out probe refresh, and lifts only when a probe passes", { timeout: 180_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-authrefresh-"));
+  const binDir = join(root, "bin");
+  const homeDir = join(root, "home");
+  const wsDir = join(root, "ws");
+  const stateDir = join(root, "node-state");
+  const dispatcherState = join(root, "dispatcher-state");
+  for (const dir of [binDir, homeDir, wsDir]) mkdirSync(dir, { recursive: true });
+  const probeState = join(root, "claude-probe-state");
+  const probeCount = join(root, "claude-probe-count");
+  writeFileSync(probeState, "yes");
+  writeFileSync(probeCount, "");
+  // Fake `claude`: `auth status` is the sign-in probe (exit 0 in
+  // `yes` mode, hangs past the probe timeout in `slow` mode); a real
+  // launch exits 1 reporting it is not logged in.
+  const fakeClaude = join(binDir, "claude");
+  writeFileSync(fakeClaude, [
+    "#!/bin/sh",
+    'if [ "$1" = "auth" ] && [ "$2" = "status" ]; then',
+    '  printf x >> "$FAKE_CLAUDE_COUNT"',
+    '  mode="$(cat "$FAKE_CLAUDE_STATE" 2>/dev/null)"',
+    '  if [ "$mode" = "slow" ]; then sleep 5; fi',
+    "  exit 0",
+    "fi",
+    'echo "Not logged in. Please run /login" >&2',
+    "exit 1",
+    "",
+  ].join("\n"));
+  chmodSync(fakeClaude, 0o755);
+  const probeCountNow = () => {
+    try { return readFileSync(probeCount, "utf8").length; } catch { return 0; }
+  };
+  const until = async (check, label, timeoutMs = 20_000) => {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const value = await check();
+      if (value) return value;
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  };
+
+  const service = await startDispatcherService({
+    bind: "127.0.0.1:0",
+    stateDir: dispatcherState,
+    log: () => {},
+    wakeHook: null,
+    sweepIntervalMs: 300_000,
+  });
+  const d = service.dispatcher;
+  const controller = new AbortController();
+  let nodePromise = null;
+  try {
+    const budget = createLinuxBudget();
+    const launcher = {
+      async launch({ jobId, weight, plan }) {
+        const reservation = budget.reserve({ jobId, weight });
+        const handle = {
+          jobId, weight, reservation, unitName: unitNameForJobId(jobId),
+          stopped: false,
+          async stop() {
+            this.stopped = true;
+            budget.release(jobId);
+            return true;
+          },
+        };
+        // The contained CLI exits 1 for missing sign-in.
+        handle.done = Promise.resolve({ exitCode: 1, stderrTail: "Not logged in. Please run /login\n" });
+        handle.done.catch(() => {});
+        return handle;
+      },
+    };
+    nodePromise = runNodeService({
+      name: "node-auth-refresh",
+      endpoint: `127.0.0.1:${service.address.port}`,
+      stateDir,
+      workspaces: [root],
+      pollMs: 25,
+      budget,
+      launcher,
+      capabilityProbeIntervalMs: 100,
+      capabilityProbeTimeoutMs: 150,
+      env: {
+        PATH: `${binDir}:/usr/bin:/bin`,
+        HOME: homeDir,
+        FAKE_CLAUDE_STATE: probeState,
+        FAKE_CLAUDE_COUNT: probeCount,
+        AGENT_RUNNER_ADMIN_TOKEN: readFileSync(join(dispatcherState, "admin-token"), "utf8").trim(),
+      },
+      signal: controller.signal,
+      log: () => {},
+    });
+    const nodeReport = async () => (await d.getNode({ nodeId: "node-auth-refresh" })).runtimeCapabilities;
+    await until(async () => {
+      const report = await nodeReport().catch(() => null);
+      return report?.clients?.claude?.state === "yes" ? report : null;
+    }, "node to enrol reporting claude yes");
+
+    const job = submitJob({
+      id: "job-1410-auth-refresh",
+      idempotencyKey: "idem-auth-refresh",
+      workspace: { path: wsDir, ref: "local" },
+      constraints: { capabilities: ["read"] },
+    });
+    await d.submit({ principal: { ownerId: "owner-1" }, job });
+    await until(async () => {
+      const status = await d.status({ principal: { ownerId: "owner-1" }, jobId: job.id }).catch(() => null);
+      return status?.status === "failed" ? status : null;
+    }, "launch-auth job to fail");
+    const failed = await d.status({ principal: { ownerId: "owner-1" }, jobId: job.id });
+    assert.match(failed.reason, /^runtime_auth_failed:/);
+
+    // The probe now times out (`unknown`) on refresh. The launch-auth
+    // suppression must survive the refresh: claude stays `no` until a
+    // probe actually passes. (Refreshes ride the pull node's 15s
+    // heartbeat, so this stage waits for the next one.)
+    writeFileSync(probeState, "slow");
+    const probesBefore = probeCountNow();
+    await until(async () => probeCountNow() >= probesBefore + 1, "a timed-out probe refresh", 45_000);
+    // Let that refresh's heartbeat land at the dispatcher.
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    const duringUnknown = await nodeReport();
+    assert.equal(duringUnknown.clients.claude.state, "no", "auth suppression survives an unknown refresh");
+    assert.match(duringUnknown.clients.claude.reason, /auth failed at launch/);
+
+    // A passing probe lifts the suppression.
+    writeFileSync(probeState, "yes");
+    await until(async () => {
+      const report = await nodeReport();
+      return report?.clients?.claude?.state === "yes" ? report : null;
+    }, "claude yes after a passing probe", 45_000);
+  } finally {
+    controller.abort();
+    if (nodePromise) await nodePromise.catch(() => {});
+    await service.close();
+  }
 });
 
 test("fleet output carries no sentinel secret smuggled into a capability report or reason", async () => {
