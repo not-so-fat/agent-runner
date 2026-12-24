@@ -177,18 +177,25 @@ test("dispatcher --bind service enforces host placement labels for HTTP-enrolled
     const vpsCredential = await enrol("vps", { host: "vps" }, "linux/x64");
     const macCredential = await enrol("macbook-pro-2021", { host: "mac" }, "darwin/arm64");
     const claim = (nodeId, credential) => proxy.claimNext({ nodeId, credential });
-    const submit = (id, labels, createdAt) => service.dispatcher.submit({
+    const submit = (id, labels, createdAt, extraConstraints = {}) => service.dispatcher.submit({
       principal,
       job: {
         ...makeJob(id),
         createdAt,
-        constraints: { capabilities: ["read", "write"], ...(labels ? { labels } : {}) },
+        constraints: { capabilities: ["read", "write"], ...(labels ? { labels } : {}), ...extraConstraints },
       },
     });
 
-    // A host:mac job (the portable opt-in) must never be claimed by the
-    // host:vps node; the matching Mac node claims it.
-    await submit("rrun-label-mac-1", { host: "mac" }, 1_700_000_000_000);
+    // A host:mac job (the portable opt-in: host label plus remote:true,
+    // exactly as portable Mac jobs are submitted) must never be claimed
+    // by the host:vps node; the matching Mac node claims it. Without
+    // the remote opt-in every node answers never and submit rejects
+    // unschedulable (the one eligibility rule).
+    await assert.rejects(
+      submit("rrun-label-mac-noopt", { host: "mac" }, 1_700_000_000_000),
+      (error) => error.code === "unschedulable" && /remote opt-in/.test(error.message),
+    );
+    await submit("rrun-label-mac-1", { host: "mac" }, 1_700_000_000_000, { remote: true });
     assert.equal(await claim("vps", vpsCredential), null, "host:vps node must not claim a host:mac job");
     assert.equal((await claim("macbook-pro-2021", macCredential)).jobId, "rrun-label-mac-1");
 

@@ -128,7 +128,8 @@ test("capability discovery agrees with launch setup: missing binary/auth removes
     const installed = new Set(["claude", "codex", "cursor-agent", "muse"]);
     const binaryAvailable = (name) => installed.has(name);
     const baseEnv = { PATH: "/usr/bin:/bin", HOME: tmp, XDG_CONFIG_HOME: join(tmp, "cfg") };
-    const discover = (env, extra = {}) => discoverLocalCapabilities({ env, binaryAvailable, fileExists: () => false, ...extra });
+    const failingProbe = () => { const e = new Error("probe exited 1"); e.status = 1; throw e; };
+    const discover = (env, extra = {}) => discoverLocalCapabilities({ env, binaryAvailable, fileExists: () => false, execFileSyncFn: failingProbe, ...extra });
 
     // Anthropic auth only: Claude runs Anthropic models, Ember still
     // fails setup — and discovery says exactly the same.
@@ -137,8 +138,8 @@ test("capability discovery agrees with launch setup: missing binary/auth removes
     assert.equal(anthropicOnly.clients.claude.provider, "anthropic");
     assert.equal(anthropicOnly.meta.available, false);
     assert.equal(anthropicOnly.ember, false);
-    assert.equal(checkLaunchCapability("claude", "claude-opus-5-5", { env: { ...baseEnv, ANTHROPIC_API_KEY: SENTINEL_ANTHROPIC }, binaryAvailable, fileExists: () => false }).ok, true);
-    const emberCheck = checkLaunchCapability("claude", MODEL, { env: { ...baseEnv, ANTHROPIC_API_KEY: SENTINEL_ANTHROPIC }, binaryAvailable, fileExists: () => false });
+    assert.equal(checkLaunchCapability("claude", "claude-opus-5-5", { env: { ...baseEnv, ANTHROPIC_API_KEY: SENTINEL_ANTHROPIC }, binaryAvailable, fileExists: () => false, execFileSyncFn: failingProbe }).ok, true);
+    const emberCheck = checkLaunchCapability("claude", MODEL, { env: { ...baseEnv, ANTHROPIC_API_KEY: SENTINEL_ANTHROPIC }, binaryAvailable, fileExists: () => false, execFileSyncFn: failingProbe });
     assert.equal(emberCheck.ok, false);
     assert.ok(emberCheck.missing.includes("model:muse-ember-*"));
     assert.ok(emberCheck.missing.includes("provider:meta"));
@@ -156,7 +157,7 @@ test("capability discovery agrees with launch setup: missing binary/auth removes
     );
     assert.equal(viaEnv.ember, true);
     assert.equal(viaEnv.clients.claude.providers.includes("meta"), true);
-    assert.equal(checkLaunchCapability("claude", MODEL, { env: envMeta, binaryAvailable, fileExists: () => false }).ok, true);
+    assert.equal(checkLaunchCapability("claude", MODEL, { env: envMeta, binaryAvailable, fileExists: () => false, execFileSyncFn: failingProbe }).ok, true);
     assert.equal(buildLaunchPlan(spec(), { parentEnv: envMeta }).env.ANTHROPIC_AUTH_TOKEN, SENTINEL_META);
 
     // A model-less Claude launch is an Anthropic launch (the client's
@@ -164,17 +165,17 @@ test("capability discovery agrees with launch setup: missing binary/auth removes
     // discovery offers runtime:claude + Ember, but setup must refuse
     // for lack of Anthropic auth — the Meta key is never routed into
     // a non-Ember launch. An Anthropic-only node runs it fine.
-    const metaOnlyDefault = checkLaunchCapability("claude", null, { env: envMeta, binaryAvailable, fileExists: () => false });
+    const metaOnlyDefault = checkLaunchCapability("claude", null, { env: envMeta, binaryAvailable, fileExists: () => false, execFileSyncFn: failingProbe });
     assert.equal(metaOnlyDefault.ok, false);
     assert.ok(metaOnlyDefault.missing.includes("provider:anthropic"));
     assert.ok(!metaOnlyDefault.missing.includes("runtime:claude"));
     assert.ok(!metaOnlyDefault.missing.includes("model:muse-ember-*"));
     assert.equal(
-      checkLaunchCapability("claude", null, { env: { ...baseEnv, ANTHROPIC_API_KEY: SENTINEL_ANTHROPIC }, binaryAvailable, fileExists: () => false }).ok,
+      checkLaunchCapability("claude", null, { env: { ...baseEnv, ANTHROPIC_API_KEY: SENTINEL_ANTHROPIC }, binaryAvailable, fileExists: () => false, execFileSyncFn: failingProbe }).ok,
       true,
     );
     assert.equal(
-      checkLaunchCapability("claude", "", { env: envMeta, binaryAvailable, fileExists: () => false }).missing.includes("provider:anthropic"),
+      checkLaunchCapability("claude", "", { env: envMeta, binaryAvailable, fileExists: () => false, execFileSyncFn: failingProbe }).missing.includes("provider:anthropic"),
       true,
     );
 
@@ -185,7 +186,7 @@ test("capability discovery agrees with launch setup: missing binary/auth removes
     assert.equal(viaLogin.meta.available, true);
     assert.equal(viaLogin.meta.source, "muse-auth");
     assert.equal(viaLogin.ember, true);
-    assert.equal(checkLaunchCapability("claude", MODEL, { env: baseEnv, binaryAvailable, fileExists: () => false }).ok, true);
+    assert.equal(checkLaunchCapability("claude", MODEL, { env: baseEnv, binaryAvailable, fileExists: () => false, execFileSyncFn: failingProbe }).ok, true);
     assert.equal(buildLaunchPlan(spec(), { parentEnv: resolveLaunchParentEnv("claude", { model: MODEL }, baseEnv) }).env.ANTHROPIC_AUTH_TOKEN, SENTINEL_META);
 
     // Missing binary removes availability even with usable auth; missing
@@ -195,7 +196,7 @@ test("capability discovery agrees with launch setup: missing binary/auth removes
     assert.equal(noBinary.clients.claude.binary, false);
     assert.equal(noBinary.clients.claude.available, false);
     assert.equal(noBinary.ember, false);
-    assert.ok(checkLaunchCapability("claude", MODEL, { env: envMeta, binaryAvailable, fileExists: () => false }).missing.includes("runtime:claude"));
+    assert.ok(checkLaunchCapability("claude", MODEL, { env: envMeta, binaryAvailable, fileExists: () => false, execFileSyncFn: failingProbe }).missing.includes("runtime:claude"));
     installed.add("claude");
     const noAuthEnv = { PATH: "/usr/bin:/bin", HOME: join(tmp, "empty-home"), XDG_CONFIG_HOME: join(tmp, "empty-cfg") };
     const noAuth = discover(noAuthEnv);
@@ -205,114 +206,69 @@ test("capability discovery agrees with launch setup: missing binary/auth removes
     assert.equal(noAuth.clients.codex.available, false);
     assert.equal(noAuth.clients.cursor.available, false);
     assert.equal(noAuth.clients.muse.available, false);
-    assert.ok(checkLaunchCapability("claude", "claude-opus-5-5", { env: noAuthEnv, binaryAvailable, fileExists: () => false }).missing.includes("provider:anthropic"));
+    assert.ok(checkLaunchCapability("claude", "claude-opus-5-5", { env: noAuthEnv, binaryAvailable, fileExists: () => false, execFileSyncFn: failingProbe }).missing.includes("provider:anthropic"));
 
-    // The Claude CLI's own subscription login (`claude login` writes
-    // <CLAUDE_CONFIG_DIR>/.credentials.json) is Anthropic auth even with no
-    // env token; unusable files are not, and contents never enter the view.
-    const SENTINEL_CLAUDE_FILE = "sentinel-claude-login-do-not-publish";
+    // Sign-in is the CLI's own word (NOT-1410): each runtime's status
+    // command decides. A passing probe signs in every probed client
+    // with no env key and no login files — the #73 (Claude login file)
+    // and #75 (Cursor login file) behaviours now come from the probe,
+    // not hand-written file checks — while old-style login/key files
+    // alone no longer count as auth.
+    const SENTINEL_PROBE = "sentinel-probe-output-do-not-publish";
+    const passingProbe = () => ({});
+    const viaProbe = discoverLocalCapabilities({ env: noAuthEnv, binaryAvailable, execFileSyncFn: passingProbe });
+    for (const runtime of ["claude", "codex", "cursor"]) {
+      assert.equal(viaProbe.clients[runtime].state, "yes", `${runtime} probe exit 0 must sign in`);
+      assert.equal(viaProbe.clients[runtime].available, true);
+    }
+    assert.deepEqual(viaProbe.clients.claude.providers, ["anthropic"]);
+    assert.deepEqual(viaProbe.clients.codex.providers, ["openai"]);
+    assert.deepEqual(viaProbe.clients.cursor.providers, ["cursor"]);
+    assert.equal(
+      checkLaunchCapability("claude", "claude-opus-5-5", { env: noAuthEnv, binaryAvailable, execFileSyncFn: passingProbe }).ok,
+      true,
+    );
+
+    // Old-style credential files (Claude login, Codex auth.json, Cursor
+    // login/key files) do not sign a client in when its probe fails.
     const claudeDir = join(tmp, "claude-config");
-    mkdirSync(claudeDir, { recursive: true });
-    const claudeFile = join(claudeDir, ".credentials.json");
-    const claudeEnv = { ...noAuthEnv, CLAUDE_CONFIG_DIR: claudeDir };
-    writeFileSync(claudeFile, JSON.stringify({ claudeAiOauth: { accessToken: SENTINEL_CLAUDE_FILE, refreshToken: SENTINEL_CLAUDE_FILE } }));
-    const viaClaudeLogin = discoverLocalCapabilities({ env: claudeEnv, binaryAvailable });
-    assert.equal(viaClaudeLogin.clients.claude.available, true);
-    assert.deepEqual(viaClaudeLogin.clients.claude.providers, ["anthropic"]);
-    assert.ok(!JSON.stringify(viaClaudeLogin).includes(SENTINEL_CLAUDE_FILE), "Claude login contents leaked into capability view");
-    assert.equal(checkLaunchCapability("claude", "claude-opus-5-5", { env: claudeEnv, binaryAvailable }).ok, true);
-    for (const bad of ["", "{not json", "{}", JSON.stringify({ claudeAiOauth: { accessToken: " ", refreshToken: null } })]) {
-      writeFileSync(claudeFile, bad);
-      assert.equal(discoverLocalCapabilities({ env: claudeEnv, binaryAvailable }).clients.claude.auth, false, `unusable Claude login (${JSON.stringify(bad.slice(0, 20))}) must not count as auth`);
-    }
-
-    // The Cursor CLI's own login (`cursor-agent login` writes
-    // <XDG_CONFIG_HOME>/cursor/auth.json) is Cursor auth with no API key.
-    const SENTINEL_CURSOR_LOGIN = "sentinel-cursor-login-do-not-publish";
-    const cursorCfg = join(tmp, "cursor-cfg");
-    mkdirSync(join(cursorCfg, "cursor"), { recursive: true });
-    const cursorLogin = join(cursorCfg, "cursor", "auth.json");
-    const cursorLoginEnv = { ...noAuthEnv, XDG_CONFIG_HOME: cursorCfg };
-    writeFileSync(cursorLogin, JSON.stringify({ accessToken: SENTINEL_CURSOR_LOGIN, refreshToken: SENTINEL_CURSOR_LOGIN }));
-    const viaCursorLogin = discoverLocalCapabilities({ env: cursorLoginEnv, binaryAvailable });
-    assert.equal(viaCursorLogin.clients.cursor.available, true);
-    assert.deepEqual(viaCursorLogin.clients.cursor.providers, ["cursor"]);
-    assert.ok(!JSON.stringify(viaCursorLogin).includes(SENTINEL_CURSOR_LOGIN), "Cursor login contents leaked into capability view");
-    for (const bad of ["", "{not json", "{}", JSON.stringify({ accessToken: " ", refreshToken: null })]) {
-      writeFileSync(cursorLogin, bad);
-      assert.equal(discoverLocalCapabilities({ env: cursorLoginEnv, binaryAvailable }).clients.cursor.auth, false, `unusable Cursor login (${JSON.stringify(bad.slice(0, 20))}) must not count as auth`);
-    }
-
-    // File-backed Codex/Cursor credentials must contain usable auth, not
-    // merely exist: empty, whitespace-only, malformed, credential-less or
-    // missing files leave the client unavailable in discovery and in the
-    // shared setup check alike, and file contents never enter the view.
-    // (No `fileExists` override here: the real filesystem is the fixture.)
-    const SENTINEL_CODEX_FILE = "sentinel-codex-file-do-not-publish";
-    const SENTINEL_CURSOR_FILE = "sentinel-cursor-file-do-not-publish";
     const codexHome = join(tmp, "codex-home");
+    const cursorCfg = join(tmp, "cursor-cfg");
+    mkdirSync(claudeDir, { recursive: true });
     mkdirSync(codexHome, { recursive: true });
-    const codexFile = join(codexHome, "auth.json");
-    const codexEnv = { ...baseEnv, CODEX_HOME: codexHome };
-    const discoverReal = (env) => discoverLocalCapabilities({ env, binaryAvailable });
-    for (const bad of ["", "  \n", `{not json ${SENTINEL_CODEX_FILE}`, "{}", JSON.stringify({ OPENAI_API_KEY: null, tokens: null }), JSON.stringify({ OPENAI_API_KEY: "  " })]) {
-      writeFileSync(codexFile, bad);
-      const view = discoverReal(codexEnv);
-      assert.equal(view.clients.codex.binary, true, "codex binary present in fixture");
-      assert.equal(view.clients.codex.auth, false, `unusable Codex auth.json (${JSON.stringify(bad.slice(0, 20))}) must not count as auth`);
-      assert.equal(view.clients.codex.available, false);
-      assert.equal(view.clients.codex.provider, null);
-      assert.ok(!JSON.stringify(view).includes(SENTINEL_CODEX_FILE), "Codex file contents leaked into capability view");
-      const check = checkLaunchCapability("codex", null, { env: codexEnv, binaryAvailable });
-      assert.equal(check.ok, false);
-      assert.ok(check.missing.includes("provider:openai"), "setup check names the missing Codex capability");
+    mkdirSync(join(cursorCfg, "cursor"), { recursive: true });
+    writeFileSync(join(claudeDir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: SENTINEL_PROBE } }));
+    writeFileSync(join(codexHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: SENTINEL_PROBE }));
+    writeFileSync(join(cursorCfg, "cursor", "auth.json"), JSON.stringify({ accessToken: SENTINEL_PROBE }));
+    writeFileSync(join(tmp, "cursor.key"), `${SENTINEL_PROBE}\n`);
+    const filesOnlyEnv = {
+      ...noAuthEnv,
+      CLAUDE_CONFIG_DIR: claudeDir,
+      CODEX_HOME: codexHome,
+      XDG_CONFIG_HOME: cursorCfg,
+      CURSOR_API_KEY_FILE: join(tmp, "cursor.key"),
+    };
+    const viaFilesOnly = discoverLocalCapabilities({ env: filesOnlyEnv, binaryAvailable, execFileSyncFn: failingProbe });
+    for (const runtime of ["claude", "codex", "cursor"]) {
+      assert.equal(viaFilesOnly.clients[runtime].auth, false, `${runtime} login files must not count without a passing probe`);
+      assert.equal(viaFilesOnly.clients[runtime].available, false);
+      assert.equal(viaFilesOnly.clients[runtime].state, "no");
     }
-    // Missing file is unavailable too.
-    rmSync(codexFile);
-    assert.equal(discoverReal(codexEnv).clients.codex.available, false);
+    assert.equal(
+      checkLaunchCapability("codex", null, { env: filesOnlyEnv, binaryAvailable, execFileSyncFn: failingProbe }).missing.includes("provider:openai"),
+      true,
+    );
+    assert.ok(!JSON.stringify(viaFilesOnly).includes(SENTINEL_PROBE), "login file contents leaked into capability view");
 
-    // A parseable Codex login — API-key entry or OAuth tokens — enables it.
-    for (const good of [
-      JSON.stringify({ OPENAI_API_KEY: SENTINEL_CODEX_FILE }),
-      JSON.stringify({ tokens: { access_token: SENTINEL_CODEX_FILE, refresh_token: "refresh-fixture" } }),
-    ]) {
-      writeFileSync(codexFile, good);
-      const view = discoverReal(codexEnv);
-      assert.equal(view.clients.codex.auth, true);
-      assert.equal(view.clients.codex.available, true);
-      assert.equal(view.clients.codex.provider, "openai");
-      assert.ok(!JSON.stringify(view).includes(SENTINEL_CODEX_FILE), "valid Codex credential leaked into capability view");
-      assert.equal(checkLaunchCapability("codex", null, { env: codexEnv, binaryAvailable }).ok, true);
-    }
-
-    const cursorFile = join(tmp, "cursor.key");
-    const cursorEnv = { ...baseEnv, CURSOR_API_KEY_FILE: cursorFile };
-    for (const bad of ["", "  \n", `{not json ${SENTINEL_CURSOR_FILE}`, "two words of garbage", "{}"]) {
-      writeFileSync(cursorFile, bad);
-      const view = discoverReal(cursorEnv);
-      assert.equal(view.clients.cursor.binary, true, "cursor binary present in fixture");
-      assert.equal(view.clients.cursor.auth, false, `unusable Cursor key file (${JSON.stringify(bad.slice(0, 20))}) must not count as auth`);
-      assert.equal(view.clients.cursor.available, false);
-      assert.equal(view.clients.cursor.provider, null);
-      assert.ok(!JSON.stringify(view).includes(SENTINEL_CURSOR_FILE), "Cursor file contents leaked into capability view");
-      const check = checkLaunchCapability("cursor", null, { env: cursorEnv, binaryAvailable });
-      assert.equal(check.ok, false);
-      assert.ok(check.missing.includes("provider:cursor"), "setup check names the missing Cursor capability");
-    }
-    rmSync(cursorFile);
-    assert.equal(discoverReal(cursorEnv).clients.cursor.available, false);
-
-    // A key file holding one credential token (plain, newline-terminated,
-    // or JSON-wrapped) enables Cursor.
-    for (const good of [`${SENTINEL_CURSOR_FILE}\n`, JSON.stringify({ CURSOR_API_KEY: SENTINEL_CURSOR_FILE })]) {
-      writeFileSync(cursorFile, good);
-      const view = discoverReal(cursorEnv);
-      assert.equal(view.clients.cursor.auth, true);
-      assert.equal(view.clients.cursor.available, true);
-      assert.equal(view.clients.cursor.provider, "cursor");
-      assert.ok(!JSON.stringify(view).includes(SENTINEL_CURSOR_FILE), "valid Cursor credential leaked into capability view");
-      assert.equal(checkLaunchCapability("cursor", null, { env: cursorEnv, binaryAvailable }).ok, true);
-    }
+    // Env keys still count as signed in without a probe.
+    const viaEnvKeys = discoverLocalCapabilities({
+      env: { ...noAuthEnv, OPENAI_API_KEY: SENTINEL_PROBE, CURSOR_API_KEY: SENTINEL_PROBE },
+      binaryAvailable,
+      execFileSyncFn: failingProbe,
+    });
+    assert.equal(viaEnvKeys.clients.codex.available, true);
+    assert.equal(viaEnvKeys.clients.cursor.available, true);
+    assert.ok(!JSON.stringify(viaEnvKeys).includes(SENTINEL_PROBE), "env key values leaked into capability view");
 
     // Sentinel credential values never appear in any published view.
     for (const view of [anthropicOnly, viaEnv, viaLogin, noBinary, noAuth]) {

@@ -15,7 +15,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { GOLDEN_VECTORS } from "../src/protocol.js";
+import { GOLDEN_VECTORS, PROTOCOL_VERSION } from "../src/protocol.js";
 import { createJobDispatcher, JobError } from "../src/jobs.js";
 import {
   HEARTBEAT_INTERVAL_MS,
@@ -23,6 +23,21 @@ import {
   STALE_AFTER_MS,
   createPullNode,
 } from "../src/leases.js";
+import { discoverLocalCapabilities } from "../src/adapters.js";
+
+// Compatible node report (see jobs.test.mjs): fixture nodes enrol
+// with a capability report and the current runnerVersion.
+const ALL_RUNTIME_CAPABILITIES = discoverLocalCapabilities({
+  env: {
+    PATH: "/usr/bin:/bin",
+    HOME: "/home/fixture",
+    ANTHROPIC_API_KEY: "fixture-anthropic-key",
+    OPENAI_API_KEY: "fixture-openai-key",
+    CURSOR_API_KEY: "fixture-cursor-key",
+  },
+  binaryAvailable: () => true,
+  fileExists: () => false,
+});
 
 const NOW = 1_700_000_000_000;
 const OWNER = { ownerId: "owner-a", sessionId: "s1" };
@@ -61,6 +76,8 @@ async function enrolBoundNode(d, nodeId) {
     capacity: { totalWeight: 10, availableWeight: 10 },
     labels: { pool: "local-vps" },
     os: "linux/x64",
+    runnerVersion: PROTOCOL_VERSION,
+    runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
   });
   return enrolled;
 }
@@ -98,6 +115,8 @@ test("single-use enrolment issues an identity-bound credential; reuse and remove
       capacity: { totalWeight: 10, availableWeight: 10 },
       labels: { pool: "local-vps" },
       os: "linux/x64",
+      runnerVersion: PROTOCOL_VERSION,
+      runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
     });
     const credential1 = enrolled1.credential;
     assert.equal(typeof credential1, "string");
@@ -215,6 +234,8 @@ test("drain stops claims and allows the current fence to finish; heartbeat snaps
       enrol: {
         capabilities: ["read", "write"],
         capacity: { totalWeight: 10, availableWeight: 10 },
+        runnerVersion: PROTOCOL_VERSION,
+        runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
       },
       snapshot: () => ({
         os: "linux/x64",

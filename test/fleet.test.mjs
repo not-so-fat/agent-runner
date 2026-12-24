@@ -29,6 +29,30 @@ import {
   validateFleetSnapshot,
 } from "../src/fleet.js";
 import { createFleetFixtureSnapshot } from "../src/fixture.js";
+import { discoverLocalCapabilities, sanitizeRuntimeCapabilities } from "../src/adapters.js";
+import { PROTOCOL_VERSION } from "../src/protocol.js";
+
+// Compatible node report (see jobs.test.mjs): the snapshot fixture
+// nodes enrol with a capability report and the current runnerVersion,
+// so compatibility is the first, unconditional eligibility gate.
+const ALL_RUNTIME_CAPABILITIES = discoverLocalCapabilities({
+  env: {
+    PATH: "/usr/bin:/bin",
+    HOME: "/home/fixture",
+    ANTHROPIC_API_KEY: "fleet-anthropic-key",
+    OPENAI_API_KEY: "fleet-openai-key",
+    CURSOR_API_KEY: "fleet-cursor-key",
+  },
+  binaryAvailable: () => true,
+  fileExists: () => false,
+});
+const FLEET_REPORT = sanitizeRuntimeCapabilities(ALL_RUNTIME_CAPABILITIES);
+const FLEET_CLIENTS = Object.fromEntries(
+  Object.entries(FLEET_REPORT.clients).map(([runtime, client]) => [runtime, {
+    state: client.state,
+    reason: client.reason,
+  }]),
+);
 
 const NOW = 1_700_000_000_000;
 const CLIENT = "client-deck-1";
@@ -39,18 +63,26 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const BIN = join(root, "bin", "agent-runner.js");
 const clone = (value) => structuredClone(value);
 
-function harness({ caps = { [`${CLIENT}:${ACCOUNT}`]: { status: "active" } } } = {}) {
+function harness({ initialStatus = "active" } = {}) {
   let t = NOW;
   let n = 0;
+  let accountStatus = initialStatus;
+  // Quota now feeds fleet account status through the dispatcher's
+  // quotaRegistry option (the Placement engine is gone, NOT-1410).
+  const quotaRegistry = {
+    accountProvider: () => ({ status: accountStatus }),
+    diagnostics: () => ({ accounts: [{ clientId: CLIENT, accountId: ACCOUNT }] }),
+  };
   const dispatcher = createJobDispatcher({
     now: () => t,
     idGenerator: () => `id-${++n}`,
-    placement: { manualCaps: caps },
+    quotaRegistry,
   });
   return {
     dispatcher,
     tick(ms = 1_000) { t += ms; return t; },
     now: () => t,
+    setAccountStatus(status) { accountStatus = status; },
   };
 }
 
@@ -88,6 +120,8 @@ async function enrolBoundNode(d, nodeId) {
     nodeId,
     capacity: { totalWeight: 10, availableWeight: 10 },
     ...NODE_SNAPSHOT,
+    runnerVersion: PROTOCOL_VERSION,
+    runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
   });
 }
 
@@ -103,6 +137,8 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
       nodeId: "node-vps-2",
       capacity: { totalWeight: 10, availableWeight: 10 },
       ...NODE_SNAPSHOT,
+      runnerVersion: PROTOCOL_VERSION,
+      runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
       freeCpu: 2,
       load: 0.1,
     });
@@ -137,6 +173,11 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
           draining: false,
           stale: false,
           kind: "local-vps",
+          host: "vps",
+          online: true,
+          runnerVersion: PROTOCOL_VERSION,
+          compatible: true,
+          compatibility: "compatible",
           labels: { host: "vps", pool: "local-vps" },
           capabilities: ["read", "write"],
           os: "linux/x64",
@@ -150,7 +191,12 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
           enrolledAt: NOW,
           heartbeatAt: NOW,
           runningJobIds: ["job-fleet-1"],
-          runtimeCapabilities: null,
+          runtimeCapabilities: FLEET_REPORT,
+          clients: FLEET_CLIENTS,
+          modelConstraints: [{
+            constraint: "ember", model: "muse-ember-*", met: false,
+            reason: "ember models need the Meta API key on this node (meta: no)",
+          }],
         },
         {
           nodeId: "node-vps-2",
@@ -159,6 +205,11 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
           draining: true,
           stale: false,
           kind: "local-vps",
+          host: "vps",
+          online: true,
+          runnerVersion: PROTOCOL_VERSION,
+          compatible: true,
+          compatibility: "compatible",
           labels: { host: "vps", pool: "local-vps" },
           capabilities: ["read", "write"],
           os: "linux/x64",
@@ -172,7 +223,12 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
           enrolledAt: NOW,
           heartbeatAt: NOW,
           runningJobIds: [],
-          runtimeCapabilities: null,
+          runtimeCapabilities: FLEET_REPORT,
+          clients: FLEET_CLIENTS,
+          modelConstraints: [{
+            constraint: "ember", model: "muse-ember-*", met: false,
+            reason: "ember models need the Meta API key on this node (meta: no)",
+          }],
         },
       ],
       runningJobs: [
@@ -184,14 +240,14 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
       queuedJobs: [
         {
           jobId: "job-fleet-2", status: "queued", nodeId: null,
-          clientId: CLIENT, accountId: ACCOUNT, reason: "awaiting-capacity",
+          clientId: CLIENT, accountId: ACCOUNT, reason: "waiting: eligible on node node-vps-1",
         },
         {
           jobId: "job-fleet-3", status: "queued", nodeId: null,
-          clientId: CLIENT, accountId: ACCOUNT, reason: "awaiting-capacity",
+          clientId: CLIENT, accountId: ACCOUNT, reason: "waiting: eligible on node node-vps-1",
         },
       ],
-      queuedByReason: { "awaiting-capacity": 2 },
+      queuedByReason: { "waiting: eligible on node node-vps-1": 2 },
       // One account across two nodes and three jobs: counted once, with
       // only the running weight (2) used — never per-node or queued sums.
       accounts: [
@@ -225,7 +281,7 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
 });
 
 test("repeated failed heartbeat emits one event per incident; recovery rearms; cursor reconnect loses nothing", async () => {
-  const { dispatcher: d, tick } = harness();
+  const { dispatcher: d, tick, setAccountStatus } = harness();
   try {
     await d.enrollNode({
       nodeId: "node-vps-1",
@@ -288,7 +344,7 @@ test("repeated failed heartbeat emits one event per incident; recovery rearms; c
 
     // Newly capped account: one event while capped, rearm on uncapping.
     await d.heartbeatNode({ nodeId: "node-vps-1", cliLogin: "runner", cliAccount: ACCOUNT });
-    d.placement.setAccountCap(CLIENT, ACCOUNT, { status: "capped" });
+    setAccountStatus("capped");
     await d.fleetSnapshot();
     await d.fleetSnapshot();
     all = await readAll();
@@ -302,9 +358,9 @@ test("repeated failed heartbeat emits one event per incident; recovery rearms; c
         [5, "account_capped", CLIENT, ACCOUNT],
       ],
     );
-    d.placement.setAccountCap(CLIENT, ACCOUNT, { status: "active" });
+    setAccountStatus("active");
     await d.fleetSnapshot();
-    d.placement.setAccountCap(CLIENT, ACCOUNT, { status: "capped" });
+    setAccountStatus("capped");
     await d.fleetSnapshot();
     all = await readAll();
     assert.deepEqual(all.events.map((e) => e.seq), [1, 2, 3, 4, 5, 6]);
@@ -353,7 +409,7 @@ test("client, MCP and fleet --json over the fixture return the same snapshot and
     (s) => { s.extraTopLevel = true; },
     (s) => { s.nodes[0].labels.ownerPrompt = "PROMPT-SECRET"; },
     (s) => { s.nodes[0].labels = { nested: { prompt: "PROMPT-SECRET" } }; },
-    (s) => { s.queuedByReason["awaiting-capacity"] = "two"; },
+    (s) => { s.queuedByReason["waiting: eligible on node node-dealer-1"] = "two"; },
     (s) => { s.nodes[0].freeCpu = "lots"; },
     (s) => { delete s.runningJobs[0].jobId; },
   ];

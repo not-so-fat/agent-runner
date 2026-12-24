@@ -19,11 +19,28 @@ import { join } from "node:path";
 
 import {
   GOLDEN_VECTORS,
+  PROTOCOL_VERSION,
   validateEvent,
   validateEventSequence,
   validateJobStatus,
 } from "../src/protocol.js";
 import { createJobDispatcher, JobError } from "../src/jobs.js";
+import { discoverLocalCapabilities } from "../src/adapters.js";
+
+// Compatible node report: eligibility's first gate is unconditional,
+// so fixture nodes enrol with a capability report and the current
+// runnerVersion (all runtimes signed in via env keys).
+const ALL_RUNTIME_CAPABILITIES = discoverLocalCapabilities({
+  env: {
+    PATH: "/usr/bin:/bin",
+    HOME: "/home/fixture",
+    ANTHROPIC_API_KEY: "fixture-anthropic-key",
+    OPENAI_API_KEY: "fixture-openai-key",
+    CURSOR_API_KEY: "fixture-cursor-key",
+  },
+  binaryAvailable: () => true,
+  fileExists: () => false,
+});
 
 const NOW = 1_700_000_000_000;
 
@@ -73,7 +90,7 @@ test("repeat submit across restart yields one queued ID; cursor wait delivers ju
     assert.equal(repeated.id, submitted.id);
     assert.equal(repeated.deduplicated, true);
     assert.equal((await first.dispatcher.list({ principal: owner })).length, 1);
-    await first.dispatcher.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"] });
+    await first.dispatcher.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"], runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES });
     first.dispatcher.close();
 
     // Restart on the same SQLite file: the same owner/key still resolves to
@@ -184,7 +201,7 @@ test("cancel commits one terminal record despite a late worker write", async () 
     const owner = { ownerId: "owner-a", sessionId: "s1" };
     const job = makeJob("job-cancel-1", "idem-cancel-1", "owner-a");
     await d.submit({ principal: owner, job });
-    await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"] });
+    await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"], runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES });
     tick();
     const claimed = await d.claimNext({ nodeId: "node-1" });
     const fence = {
@@ -259,8 +276,8 @@ test("another session of the owner can read/cancel, a different owner fails, res
     const stranger = { ownerId: "owner-b", sessionId: "s9" };
     const job = makeJob("job-owner-1", "idem-owner-1", "owner-a");
     await d.submit({ principal: session1, job });
-    await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"] });
-    await d.enrollNode({ nodeId: "node-2", capabilities: ["read", "write"] });
+    await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"], runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES });
+    await d.enrollNode({ nodeId: "node-2", capabilities: ["read", "write"], runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES });
 
     // Another session of the same owner reads fine; a different owner fails.
     assert.equal((await d.status({ principal: session2, jobId: job.id })).status, "queued");
@@ -321,7 +338,7 @@ test("resume does not resurrect a job canceled between its pre-check and transac
     const owner = { ownerId: "owner-a", sessionId: "s1" };
     const job = makeJob("job-resume-race-1", "idem-resume-race-1", "owner-a");
     await d.submit({ principal: owner, job });
-    await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"] });
+    await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"], runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES });
     tick();
     const claimed = await d.claimNext({ nodeId: "node-1" });
     assert.equal(claimed.status, "running");
@@ -369,7 +386,7 @@ test("releaseClaim returns a claimed job to queued with the wait reason, no term
   const reason = "awaiting memory: slice headroom 2000000000 bytes below the 2147483648-byte floor";
   try {
     await d.submit({ principal: owner, job: makeJob("job-rel-1", "idem-rel-1", "owner-a") });
-    await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"] });
+    await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"], runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES });
     const claimed = await d.claimNext({ nodeId: "node-1" });
     assert.equal(claimed.status, "running");
 
@@ -445,7 +462,7 @@ test("upgrade removes legacy node columns and job limits without losing queued w
   job.constraints.maxDurationMs = -1;
   try {
     const first = harness(path).dispatcher;
-    await first.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"] });
+    await first.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"], runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES });
     await first.submit({ principal, job });
     first.close();
     const db = new DatabaseSync(path);

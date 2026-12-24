@@ -59,6 +59,24 @@ const FIXTURE_NODE_ID = "node-dealer-1";
  * Built through the same `buildFleetSnapshot` projection the durable
  * dispatcher uses, so the fixture and the real snapshot agree in shape.
  */
+function fixtureReport() {
+  const client = (providers) => ({
+    binary: true, auth: true, available: true,
+    provider: providers[0], providers,
+    state: "yes", reason: "yes: signed in",
+  });
+  return {
+    clients: {
+      claude: client(["anthropic"]),
+      codex: client(["openai"]),
+      cursor: client(["cursor"]),
+      muse: client(["meta"]),
+    },
+    meta: { available: true, source: "env", provider: "meta" },
+    ember: true,
+  };
+}
+
 export function createFleetFixtureSnapshot({ now = () => 1_700_000_000_000 } = {}) {
   const base = typeof now === "function" ? now() : now;
   const account = { clientId: "client-deck-1", accountId: "acct-deck-1", status: "active" };
@@ -68,6 +86,7 @@ export function createFleetFixtureSnapshot({ now = () => 1_700_000_000_000 } = {
       {
         nodeId: "node-dealer-1", state: "active", draining: false, available: true,
         kind: "local-vps", labels: { host: "vps", pool: "local-vps" },
+        runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: fixtureReport(),
         capabilities: ["read", "write"],
         os: "linux/x64", freeCpu: 3, freeRamMb: 3072, freeSlots: 2, load: 0.4,
         cliLogin: "runner", cliAccount: "acct-deck-1",
@@ -76,6 +95,7 @@ export function createFleetFixtureSnapshot({ now = () => 1_700_000_000_000 } = {
       {
         nodeId: "node-vps-2", state: "draining", draining: true, available: false,
         kind: "local-vps", labels: { host: "vps", pool: "local-vps" },
+        runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: fixtureReport(),
         capabilities: ["read", "write"],
         os: "linux/x64", freeCpu: 4, freeRamMb: 4096, freeSlots: 3, load: 0.1,
         cliLogin: "runner", cliAccount: "acct-deck-1",
@@ -88,7 +108,7 @@ export function createFleetFixtureSnapshot({ now = () => 1_700_000_000_000 } = {
         nodeId: "node-dealer-1", clientId: "client-deck-1", accountId: "acct-deck-1",
       },
       {
-        jobId: "job-fleet-queued-1", status: "queued", reason: "awaiting-capacity",
+        jobId: "job-fleet-queued-1", status: "queued", reason: "waiting: eligible on node node-dealer-1",
         originalNodeId: "node-vps-2", clientId: "client-deck-1", accountId: "acct-deck-1",
       },
     ],
@@ -468,7 +488,7 @@ export class FixtureTransport {
               ts: this.#now(),
               fencingToken: 1,
               kind: "status",
-              payload: { status: "queued", reason: "awaiting-capacity" },
+              payload: { status: "queued", reason: "waiting: eligible on node node-dealer-1" },
             };
             record.events = [queued];
             this.#addRecord(record);
@@ -560,7 +580,7 @@ export class FixtureTransport {
         const authError = this.#authError(payload.auth);
         if (authError) return this.#fail(request, authError.code, authError.message, {});
         return ok({
-          nodes: [{ nodeId: FIXTURE_NODE_ID }],
+          nodes: this.#fleetSnapshot.nodes.map((n) => ({ nodeId: n.nodeId, ...n })),
         });
       }
       case SUBMIT_TYPES.DRAIN: {

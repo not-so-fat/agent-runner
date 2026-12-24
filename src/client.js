@@ -379,6 +379,11 @@ export class SubmitClient {
         throw new ResumeUnavailableError("resume node unavailable", { jobId, resumeAffinity });
       }
       if (code === "job_not_found") throw new JobNotFoundError("job not found", { jobId });
+      // Unschedulable rejections carry the per-node eligibility reasons
+      // (node ids + templated sign-in reasons only, never secrets).
+      if (code === "unschedulable") {
+        throw new SubmitError(String(error?.message ?? "unschedulable"), { code, jobId });
+      }
       const safeCode = ["invalid_job", "job_terminal", "unsupported_type"].includes(code) ? code : "service_error";
       throw new SubmitError("service request failed", { code: safeCode, jobId });
     }

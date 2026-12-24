@@ -21,7 +21,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { GOLDEN_VECTORS } from "../src/protocol.js";
+import { GOLDEN_VECTORS, PROTOCOL_VERSION } from "../src/protocol.js";
 import { createJobDispatcher, JobError } from "../src/jobs.js";
 import { createPullNode } from "../src/leases.js";
 import {
@@ -33,6 +33,21 @@ import {
   resolveTailnetConfig,
   startTailnetListener,
 } from "../src/tailnet.js";
+import { discoverLocalCapabilities } from "../src/adapters.js";
+
+// Compatible node report (see jobs.test.mjs): fixture nodes enrol
+// with a capability report and the current runnerVersion.
+const ALL_RUNTIME_CAPABILITIES = discoverLocalCapabilities({
+  env: {
+    PATH: "/usr/bin:/bin",
+    HOME: "/home/fixture",
+    ANTHROPIC_API_KEY: "fixture-anthropic-key",
+    OPENAI_API_KEY: "fixture-openai-key",
+    CURSOR_API_KEY: "fixture-cursor-key",
+  },
+  binaryAvailable: () => true,
+  fileExists: () => false,
+});
 
 const NOW = 1_700_000_000_000;
 const OWNER = { ownerId: "owner-a", sessionId: "s1" };
@@ -58,14 +73,13 @@ const MAC_SNAPSHOT = {
   cliAccount: ACCOUNT,
 };
 
-function harness({ placement = false } = {}) {
+function harness() {
   let t = NOW;
   let n = 0;
   const dispatcher = createJobDispatcher({
     now: () => t,
     idGenerator: () => `id-${++n}`,
     tailnet: { bind: BIND, serverId: SERVER_ID, allowRemote: true },
-    ...(placement ? { placement: { manualCaps: { [`${CLIENT}:${ACCOUNT}`]: 100 } } } : {}),
   });
   return {
     dispatcher,
@@ -113,6 +127,8 @@ async function enrolMacDirect(d, { nodeId = "node-mac-1", peerId = PEER_MAC, tok
     capacity: { totalWeight: 10, availableWeight: 10 },
     labels: { host: "mac" },
     ...MAC_SNAPSHOT,
+    runnerVersion: PROTOCOL_VERSION,
+    runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
   });
 }
 
@@ -132,6 +148,8 @@ async function enrolVpsDirect(d, nodeId = "node-vps-1") {
     load: 0.1,
     cliLogin: "runner",
     cliAccount: ACCOUNT,
+    runnerVersion: PROTOCOL_VERSION,
+    runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
   });
 }
 
@@ -180,6 +198,8 @@ function macPullNode(client, enrolmentToken, { credential, snapshot } = {}) {
       capacity: { totalWeight: 10, availableWeight: 10 },
       labels: { host: "mac" },
       ...MAC_SNAPSHOT,
+      runnerVersion: PROTOCOL_VERSION,
+      runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
     },
     snapshot: snapshot ?? (() => ({
       capacity: { totalWeight: 10, availableWeight: 10 },
@@ -280,15 +300,15 @@ test("replay, revoked node, wrong server and missing listener config fail closed
     await assert.rejects(d.getNode({ nodeId: "node-mac-unbound" }), isJobCode("not_found"));
     const localUnbound = await d.enrolNodeWithToken({
       enrolmentToken: unboundToken.enrolmentToken, nodeId: "node-mac-unbound", kind: "local-vps",
-      capabilities: ["read"], capacity: { totalWeight: 1, availableWeight: 1 },
+      capabilities: ["read", "write"], capacity: { totalWeight: 1, availableWeight: 1 },
       labels: { host: "vps" }, os: "linux/x64",
+      runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
     });
     assert.equal(localUnbound.peerId, null);
     assert.equal(localUnbound.peerBound, false);
 
-    // Queue order puts the host:vps remote job first: the legacy
-    // (placement-disabled) claim path must skip it on labels and take
-    // only the matching host:mac opt-in job.
+    // Queue order puts the host:vps remote job first: the claim must
+    // skip it on labels and take only the matching host:mac opt-in job.
     await d.submit({
       principal: OWNER,
       job: makeJob("job-tailnet-0-vps", { constraints: { remote: true, labels: { host: "vps" } } }),
@@ -355,7 +375,7 @@ test("replay, revoked node, wrong server and missing listener config fail closed
     // The bound peer claims normally through the outbound-only client,
     // which exposes no listener of its own and sends no peer identity
     // on the wire. The claim skips the queued host:vps remote job on
-    // labels (legacy path, placement disabled) and takes only the
+    // labels (eligibility host check) and takes only the
     // matching host:mac opt-in job; a second claim gets nothing.
     assert.equal(client.listen, undefined);
     const claimed = await client.claimNext({ nodeId: "node-mac-1", credential });
@@ -548,7 +568,7 @@ test("replay, revoked node, wrong server and missing listener config fail closed
 });
 
 test("a healthy labelled Mac gets only matching opt-in work; default and host:vps stay on the VPS", async () => {
-  const { dispatcher: d } = harness({ placement: true });
+  const { dispatcher: d } = harness();
   try {
     const vps = await enrolVpsDirect(d);
     const { client } = tailnetStack(d);
@@ -562,36 +582,44 @@ test("a healthy labelled Mac gets only matching opt-in work; default and host:vp
     const jobVps = makeJob("job-vps-1", { constraints: { labels: { host: "vps" } } });
     const jobMac = makeJob("job-mac-1", { constraints: { remote: true, labels: { host: "mac" } } });
     const jobMacNoOpt = makeJob("job-mac-noopt-1", { constraints: { labels: { host: "mac" } } });
-    for (const job of [jobDefault, jobVps, jobMac, jobMacNoOpt]) {
+    for (const job of [jobDefault, jobVps, jobMac]) {
       await d.submit({ principal: OWNER, job });
     }
+    // A host:mac job without the remote opt-in answers `never` on every
+    // node (Mac: remote opt-in required; VPS: host mismatch), so submit
+    // rejects it unschedulable and stores nothing.
+    await assert.rejects(
+      d.submit({ principal: OWNER, job: jobMacNoOpt }),
+      (error) => error.code === "unschedulable" && /remote opt-in/.test(error.message),
+    );
+    await assert.rejects(
+      d.status({ principal: OWNER, jobId: "job-mac-noopt-1" }),
+      isJobCode("not_found"),
+    );
 
-    // Default placement pins unlabelled work to the VPS.
+    // The one eligibility rule conceives default work as host:vps: the
+    // Mac is never eligible for it.
     const evalDefault = await d.capacity({ job: jobDefault });
-    assert.equal(evalDefault.remote, false);
-    assert.equal(evalDefault.pool, "legacy");
     assert.equal(evalDefault.chosenNodeId, "node-vps-1");
-    assert.ok(nodeEval(evalDefault, "node-mac-1").reasons.includes("remote_not_opted_in"));
-    assert.ok(nodeEval(evalDefault, "node-mac-1").reasons.includes("label_mismatch"));
+    assert.equal(nodeEval(evalDefault, "node-mac-1").eligible, false);
+    assert.match(nodeEval(evalDefault, "node-mac-1").reason, /host mismatch/);
 
     const evalVps = await d.capacity({ job: jobVps });
     assert.equal(evalVps.chosenNodeId, "node-vps-1");
     assert.equal(nodeEval(evalVps, "node-mac-1").eligible, false);
 
     const evalMac = await d.capacity({ job: jobMac });
-    assert.equal(evalMac.remote, true);
     assert.equal(evalMac.chosenNodeId, "node-mac-1");
-    assert.ok(nodeEval(evalMac, "node-vps-1").reasons.includes("label_mismatch"));
+    assert.match(nodeEval(evalMac, "node-vps-1").reason, /host mismatch/);
 
     const evalNoOpt = await d.capacity({ job: jobMacNoOpt });
     assert.equal(evalNoOpt.admissible, false);
-    assert.ok(nodeEval(evalNoOpt, "node-mac-1").reasons.includes("remote_not_opted_in"));
+    assert.match(nodeEval(evalNoOpt, "node-mac-1").reason, /remote opt-in/);
 
     // Claims through the real pull paths obey the same boundary.
     const macClaim = await macPull.claimNext();
     assert.equal(macClaim.jobId, "job-mac-1");
     assert.equal(await macPull.claimNext(), null);
-    assert.equal((await d.status({ principal: OWNER, jobId: "job-mac-noopt-1" })).status, "queued");
 
     assert.equal((await vpsPull.claimNext()).jobId, "job-default-1");
     assert.equal((await vpsPull.claimNext()).jobId, "job-vps-1");
@@ -600,14 +628,13 @@ test("a healthy labelled Mac gets only matching opt-in work; default and host:vp
     assert.equal((await d.status({ principal: OWNER, jobId: "job-mac-1" })).currentNodeId, "node-mac-1");
     assert.equal((await d.status({ principal: OWNER, jobId: "job-default-1" })).currentNodeId, "node-vps-1");
     assert.equal((await d.status({ principal: OWNER, jobId: "job-vps-1" })).currentNodeId, "node-vps-1");
-    assert.equal((await d.status({ principal: OWNER, jobId: "job-mac-noopt-1" })).status, "queued");
   } finally {
     d.close();
   }
 });
 
 test("lease renewal survives reconnect without a second claim", async () => {
-  const { dispatcher: d, tick } = harness({ placement: true });
+  const { dispatcher: d, tick } = harness();
   try {
     const { client, handler, sendFor } = tailnetStack(d);
     const macToken = await d.createEnrolmentToken({ nodeId: "node-mac-1", peerId: PEER_MAC });

@@ -24,7 +24,6 @@
     "./leases": "./src/leases.js",
     "./linux-budget": "./src/linux-budget.js",
     "./darwin": "./src/darwin.js",
-    "./placement": "./src/placement.js",
     "./fleet": "./src/fleet.js",
     "./quota": "./src/quota.js",
     "./outbox": "./src/outbox.js",
@@ -34,7 +33,8 @@
     "./http": "./src/http.js",
     "./grants": "./src/grants.js",
     "./service": "./src/service.js",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./eligibility": "./src/eligibility.js"
   },
   "bin": {
     "agent-runner": "./bin/agent-runner.js"
@@ -48,7 +48,7 @@
     "node": ">=22.5.0"
   },
   "scripts": {
-    "test": "node --import ./test/clear-env.mjs --test test/package.test.mjs test/protocol.test.mjs test/dealer-contract.test.mjs test/contract.test.mjs test/jobs.test.mjs test/leases.test.mjs test/adapters.test.mjs test/meta-route.test.mjs test/client.test.mjs test/linux-budget.test.mjs test/callback.test.mjs test/placement.test.mjs test/fleet.test.mjs test/quota.test.mjs test/node.test.mjs test/darwin.test.mjs test/outbox.test.mjs test/service-outbox.test.mjs test/tailnet.test.mjs test/workspace.test.mjs test/http.test.mjs test/worker-skills.test.mjs",
+    "test": "node --import ./test/clear-env.mjs --test test/package.test.mjs test/protocol.test.mjs test/dealer-contract.test.mjs test/contract.test.mjs test/jobs.test.mjs test/leases.test.mjs test/adapters.test.mjs test/meta-route.test.mjs test/client.test.mjs test/linux-budget.test.mjs test/callback.test.mjs test/eligibility.test.mjs test/fleet.test.mjs test/quota.test.mjs test/node.test.mjs test/darwin.test.mjs test/outbox.test.mjs test/service-outbox.test.mjs test/tailnet.test.mjs test/workspace.test.mjs test/http.test.mjs test/worker-skills.test.mjs",
     "lint": "git ls-files -z \"*.js\" \"*.mjs\" | xargs -0 -n1 node --check && node scripts/check-version.mjs && bash -n scripts/pack.sh",
     "release:smoke": "bash scripts/pack.sh",
     "release:prepare": "node scripts/release.mjs prepare",

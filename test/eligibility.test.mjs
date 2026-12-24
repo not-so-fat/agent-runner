@@ -1,0 +1,804 @@
+// NOT-1410: CLI sign-in probes, the one eligibility rule (submit / claim /
+// status), blocked expiry, heartbeat version+report, fleet feasibility read
+// and submit --dry-run eligibility.
+
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import test from "node:test";
+
+import {
+  discoverLocalCapabilities,
+} from "../src/adapters.js";
+import { createJobDispatcher } from "../src/jobs.js";
+import { createPullNode } from "../src/leases.js";
+import { createLocalWorker } from "../src/node.js";
+import { createLaunchAdapter } from "../src/adapters.js";
+import { createLinuxBudget, unitNameForJobId } from "../src/linux-budget.js";
+import { GOLDEN_VECTORS, PROTOCOL_VERSION } from "../src/protocol.js";
+import { runNodeService, startDispatcherService } from "../src/service.js";
+
+const execFileAsync = promisify(execFile);
+const SENTINEL = "SENTINEL_SECRET_1410";
+
+function fakeBinDir(scripts) {
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-fakebin-"));
+  for (const [name, body] of Object.entries(scripts)) {
+    const path = join(dir, name);
+    writeFileSync(path, `#!/bin/sh\n${body}\n`);
+    chmodSync(path, 0o755);
+  }
+  const home = mkdtempSync(join(tmpdir(), "agent-runner-home-"));
+  return { dir, home, env: { PATH: `${dir}:/usr/bin:/bin`, HOME: home } };
+}
+
+const OK = (extra = "") =>
+  `echo "probe output ${SENTINEL}"\n${extra}\nexit 0`;
+const FAIL = `echo "probe output ${SENTINEL}"\nexit 1`;
+const SLOW = `echo "probe output ${SENTINEL}"\nsleep 10\nexit 0`;
+
+test("fake cursor-agent status exit 0 with no CURSOR_API_KEY reports cursor yes (red on main)", () => {
+  const { env } = fakeBinDir({ "cursor-agent": OK() });
+  const view = discoverLocalCapabilities({ env });
+  assert.equal(view.clients.cursor.state, "yes");
+  assert.equal(view.clients.cursor.auth, true);
+  assert.ok(!JSON.stringify(view).includes(SENTINEL), "probe output is never stored");
+});
+
+for (const [runtime, binary, probeCmd, envKey] of [
+  ["claude", "claude", "claude auth status", "ANTHROPIC_API_KEY"],
+  ["codex", "codex", "codex login status", "OPENAI_API_KEY"],
+  ["cursor", "cursor-agent", "cursor-agent status", "CURSOR_API_KEY"],
+]) {
+  test(`${runtime}: status exit 0 gives yes, exit 1 gives no with reason, timeout gives unknown, no probe output stored`, () => {
+    const pass = discoverLocalCapabilities({ env: fakeBinDir({ [binary]: OK() }).env });
+    assert.equal(pass.clients[runtime].state, "yes", runtime);
+
+    const fail = discoverLocalCapabilities({ env: fakeBinDir({ [binary]: FAIL }).env });
+    assert.equal(fail.clients[runtime].state, "no", runtime);
+    assert.match(fail.clients[runtime].reason, new RegExp(`^no: ${probeCmd.replaceAll(" ", "\\s")} exited 1$`));
+    assert.ok(!JSON.stringify(fail).includes(SENTINEL));
+
+    const slow = discoverLocalCapabilities({
+      env: fakeBinDir({ [binary]: SLOW }).env,
+      probeTimeoutMs: 150,
+    });
+    assert.equal(slow.clients[runtime].state, "unknown", runtime);
+    assert.equal(slow.clients[runtime].reason, "unknown: probe timed out");
+    assert.ok(!JSON.stringify(slow).includes(SENTINEL));
+
+    const missing = discoverLocalCapabilities({ env: fakeBinDir({}).env });
+    assert.equal(missing.clients[runtime].state, "no", runtime);
+    assert.equal(missing.clients[runtime].reason, "no: binary not found");
+
+    // Env keys still count as yes without a probe (the fake fails).
+    const envYes = discoverLocalCapabilities({
+      env: { ...fakeBinDir({ [binary]: FAIL }).env, [envKey]: "key-from-env" },
+    });
+    assert.equal(envYes.clients[runtime].state, "yes", runtime);
+    assert.ok(!JSON.stringify(envYes).includes("key-from-env"));
+  });
+}
+
+test("muse keeps today's auth-file check and Meta env key counts for Ember", () => {
+  const { env, home } = fakeBinDir({ muse: "exit 0", claude: FAIL });
+  mkdirSync(join(home, ".config", "muse"), { recursive: true });
+  writeFileSync(join(home, ".config", "muse", "auth.json"), JSON.stringify({
+    providers: { muse: { api_key: "muse-key" }, meta: { api_key: "meta-key" } },
+  }));
+  const view = discoverLocalCapabilities({ env });
+  assert.equal(view.clients.muse.state, "yes");
+  assert.equal(view.meta.available, true);
+  assert.equal(view.ember, true);
+  // Claude itself is not signed in (probe fails, no Anthropic env key),
+  // but the Ember model constraint is met via the Meta key.
+  assert.equal(view.clients.claude.state, "no");
+});
+
+test("#73 behaviour: a Claude sign-in seen only by `claude auth status` is reported yes", () => {
+  const { env } = fakeBinDir({ claude: OK() });
+  const view = discoverLocalCapabilities({ env });
+  assert.equal(view.clients.claude.state, "yes");
+  assert.ok(view.clients.claude.providers.includes("anthropic"));
+});
+
+// -- eligibility table -------------------------------------------------------
+
+function report(overrides = {}) {
+  const client = (state, extra = {}) => ({
+    binary: true,
+    auth: state === "yes",
+    available: state === "yes",
+    provider: null,
+    providers: state === "yes" ? ["anthropic"] : [],
+    state,
+    reason: state === "yes" ? "yes: signed in" : state === "unknown" ? "unknown: probe timed out" : "no: claude auth status exited 1",
+    ...extra,
+  });
+  return {
+    clients: {
+      claude: client("yes"),
+      codex: client("yes", { providers: ["openai"] }),
+      cursor: client("yes", { providers: ["cursor"] }),
+      muse: client("yes", { providers: ["meta"] }),
+      ...(overrides.clients ?? {}),
+    },
+    meta: overrides.meta ?? { available: false, source: null, provider: null },
+    ember: overrides.ember ?? false,
+  };
+}
+
+function node(overrides = {}) {
+  return {
+    nodeId: "node-1",
+    labels: { host: "vps" },
+    kind: "local-vps",
+    state: "active",
+    available: true,
+    draining: false,
+    capabilities: ["read", "write"],
+    freeRamMb: 8192,
+    heartbeatAt: 1_000,
+    runnerVersion: PROTOCOL_VERSION,
+    runtimeCapabilities: report(),
+    ...overrides,
+  };
+}
+
+function job(overrides = {}) {
+  return {
+    id: "job-1",
+    clientId: "claude",
+    model: "claude-opus-4-1",
+    constraints: { capabilities: ["read"] },
+    ...overrides,
+  };
+}
+
+test("eligibility table: one case per ordered reason, plus missing report and unknown state", async () => {
+  const { eligibility } = await import("../src/eligibility.js");
+  const genericJob = () => job({ clientId: "client-deck-1", model: null, constraints: { capabilities: ["read"] } });
+  const cases = [
+    ["capability report missing", job(), node({ runtimeCapabilities: null }),
+      { ok: false, kind: "never", match: /incompatible: capability report missing/ }],
+    ["capability report missing blocks generic work too", genericJob(), node({ runtimeCapabilities: null }),
+      { ok: false, kind: "never", match: /incompatible: capability report missing/ }],
+    ["runnerVersion below minimum blocks generic work too", genericJob(), node({ runnerVersion: "0.1.0" }),
+      { ok: false, kind: "never", match: /incompatible: runnerVersion 0\.1\.0 below/ }],
+    ["runnerVersion below minimum", job(), node({ runnerVersion: "0.1.0" }),
+      { ok: false, kind: "never", match: /incompatible: runnerVersion 0\.1\.0 below/ }],
+    ["host mismatch", job({ placement: { host: "mac" }, constraints: { capabilities: ["read"] } }), node(),
+      { ok: false, kind: "never", match: /host mismatch: job requires host mac/ }],
+    ["remote opt-in for non-dispatcher host",
+      job({ placement: { host: "mac" }, constraints: { capabilities: ["read"] } }),
+      node({ labels: { host: "mac" } }),
+      { ok: false, kind: "never", match: /remote opt-in/ }],
+    ["runtime signed out", job(),
+      node({ runtimeCapabilities: report({ clients: { claude: { state: "no", reason: "no: claude auth status exited 1", providers: [], auth: false, available: false, binary: true } } }) }),
+      { ok: false, kind: "never", match: /claude: no: claude auth status exited 1/ }],
+    ["ember model needs Meta key",
+      job({ model: "muse-ember-1" }),
+      node({ runtimeCapabilities: report({ meta: { available: false, source: null, provider: null } }) }),
+      { ok: false, kind: "never", match: /Meta API key/ }],
+    ["resume only on its node", job({ originalNodeId: "node-other" }), node(),
+      { ok: false, kind: "never", match: /resume.*only on node node-other/ }],
+    ["node offline", job(), node({ state: "offline", available: false }),
+      { ok: false, kind: "not_now", match: /offline/ }],
+    ["node draining", job(), node({ draining: true, state: "draining", available: false }),
+      { ok: false, kind: "not_now", match: /draining/ }],
+    ["memory headroom", job({ constraints: { capabilities: ["read"], minRamMb: 99999 } }), node(),
+      { ok: false, kind: "not_now", match: /insufficient memory/ }],
+  ];
+  for (const [name, j, n, want] of cases) {
+    const verdict = eligibility(j, n);
+    assert.equal(verdict.ok, false, name);
+    assert.equal(verdict.kind, want.kind, `${name}: ${JSON.stringify(verdict)}`);
+    assert.match(verdict.reason, want.match, name);
+  }
+
+  // State unknown is schedulable.
+  const unknownNode = node({
+    runtimeCapabilities: report({
+      clients: { claude: { state: "unknown", reason: "unknown: probe timed out", providers: [], auth: false, available: false, binary: true } },
+    }),
+  });
+  assert.deepEqual(eligibility(job(), unknownNode), { ok: true });
+
+  // Happy paths: plain eligible, Ember with Meta key (even when the
+  // Anthropic probe says no), and remote opt-in on the Mac host.
+  assert.deepEqual(eligibility(job(), node()), { ok: true });
+  const emberNode = node({
+    runtimeCapabilities: report({
+      clients: { claude: { state: "no", reason: "no: claude auth status exited 1", providers: ["meta"], auth: false, available: false, binary: true } },
+      meta: { available: true, source: "env", provider: "meta" },
+      ember: true,
+    }),
+  });
+  assert.deepEqual(eligibility(job({ model: "muse-ember-1" }), emberNode), { ok: true });
+  assert.deepEqual(
+    eligibility(
+      job({ placement: { host: "mac", remote: true }, constraints: { capabilities: ["read"], remote: true } }),
+      node({ labels: { host: "mac" } }),
+    ),
+    { ok: true },
+  );
+
+  // Order: compatibility beats host; runtime beats meta.
+  assert.match(eligibility(job({ placement: { host: "mac" } }), node({ runtimeCapabilities: null })).reason, /incompatible/);
+});
+
+test("nodeCompatibility: no report or old version is incompatible", async () => {
+  const { nodeCompatibility } = await import("../src/eligibility.js");
+  assert.match(nodeCompatibility(node({ runtimeCapabilities: null })), /^incompatible: capability report missing/);
+  assert.match(nodeCompatibility(node({ runnerVersion: "0.0.1" })), /^incompatible: runnerVersion/);
+  assert.equal(nodeCompatibility(node()), "compatible");
+});
+
+// -- dispatcher integration (service as production constructs it) ------------
+
+function runtimeReport({ claude = "yes", codex = "yes", cursor = "yes", meta = false } = {}) {
+  return report({
+    clients: {
+      claude: {
+        binary: true, auth: claude === "yes", available: claude === "yes",
+        provider: null, providers: claude === "yes" ? ["anthropic"] : [],
+        state: claude, reason: claude === "yes" ? "yes: signed in" : `no: claude auth status exited 1`,
+      },
+      codex: {
+        binary: true, auth: codex === "yes", available: codex === "yes",
+        provider: null, providers: codex === "yes" ? ["openai"] : [],
+        state: codex, reason: codex === "yes" ? "yes: signed in" : "no: codex login status exited 1",
+      },
+      cursor: {
+        binary: true, auth: cursor === "yes", available: cursor === "yes",
+        provider: null, providers: cursor === "yes" ? ["cursor"] : [],
+        state: cursor, reason: cursor === "yes" ? "yes: signed in" : "no: cursor-agent status exited 1",
+      },
+    },
+    meta: meta
+      ? { available: true, source: "env", provider: "meta" }
+      : { available: false, source: null, provider: null },
+    ember: meta,
+  });
+}
+
+async function enroll(d, overrides = {}) {
+  return d.enrollNode({
+    nodeId: "node-1",
+    capabilities: ["read", "write"],
+    labels: { host: "vps" },
+    freeRamMb: 8192,
+    runnerVersion: PROTOCOL_VERSION,
+    runtimeCapabilities: runtimeReport(),
+    ...overrides,
+  });
+}
+
+let jobCounter = 0;
+function submitJob(overrides = {}) {
+  jobCounter += 1;
+  return {
+    contractVersion: "1.0.0",
+    accountId: "acct-1",
+    id: `job-1410-${jobCounter}`,
+    idempotencyKey: `idem-1410-${jobCounter}`,
+    owner: { id: "owner-1" },
+    clientId: "claude",
+    prompt: "do the thing",
+    mode: "readonly",
+    deckId: "deck-1",
+    profileId: "profile-readonly",
+    workspace: { path: "/tmp", ref: "local" },
+    constraints: { capabilities: ["read"] },
+    resumeAffinity: null,
+    outbox: ["job-events:x"],
+    callback: { ref: "wake-1" },
+    requiredScopes: ["job.readonly"],
+    grantId: "grant-1",
+    createdAt: 1_700_000_000_000 + jobCounter,
+    ...overrides,
+  };
+}
+
+test("submit rejected unschedulable when every node answers never; nothing stored; awaiting-capacity never returned", async () => {
+  const d = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
+  try {
+    await enroll(d, { runtimeCapabilities: runtimeReport({ claude: "no" }) });
+    await assert.rejects(
+      d.submit({ principal: { ownerId: "owner-1" }, job: submitJob() }),
+      (error) => {
+        assert.equal(error.code, "unschedulable");
+        assert.match(error.message, /node-1/);
+        assert.match(error.message, /claude: no: claude auth status exited 1/);
+        assert.ok(!error.message.includes("awaiting-capacity"));
+        return true;
+      },
+    );
+    assert.deepEqual(await d.list({ principal: { ownerId: "owner-1" } }), []);
+  } finally { d.close(); }
+});
+
+test("a node with no capability report is incompatible for generic work too: submit rejected, nothing stored, nothing claimed", async () => {
+  const d = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
+  try {
+    await d.enrollNode({ nodeId: "node-legacy", capabilities: ["read", "write"], labels: { host: "vps" } });
+    // Generic work (a non-runtime clientId) is not an exception:
+    // compatibility is the first, unconditional gate.
+    await assert.rejects(
+      d.submit({
+        principal: { ownerId: "owner-1" },
+        job: submitJob({ clientId: "client-deck-1" }),
+      }),
+      (error) => {
+        assert.equal(error.code, "unschedulable");
+        assert.match(error.message, /incompatible: capability report missing/);
+        return true;
+      },
+    );
+    assert.deepEqual(await d.list({ principal: { ownerId: "owner-1" } }), []);
+    assert.equal(await d.claimNext({ nodeId: "node-legacy" }), null);
+  } finally { d.close(); }
+});
+
+test("a job no node can run yet is queued waiting: <reason>; claim skips never jobs for the oldest ok job", async () => {
+  let now = 1_700_000_000_000;
+  const d = createJobDispatcher({ path: ":memory:", now: () => now });
+  try {
+    await enroll(d, { state: undefined });
+    // Node goes offline: submit is accepted as waiting (not_now).
+    await d.setNodeAvailable("node-1", false);
+    const waiting = submitJob({ id: "job-1410-wait", idempotencyKey: "idem-wait" });
+    const submitted = await d.submit({ principal: { ownerId: "owner-1" }, job: waiting });
+    assert.equal(submitted.status, "queued");
+    const st = await d.status({ principal: { ownerId: "owner-1" }, jobId: waiting.id });
+    assert.match(st.snapshot.reason, /^waiting: /);
+    assert.match(st.snapshot.reason, /offline/);
+    assert.ok(!JSON.stringify(st).includes("awaiting-capacity"));
+
+    // Node returns but Claude is signed out (never), then a Codex job it
+    // can run is submitted: claim takes the Codex job, skipping the first.
+    await d.heartbeatNode({
+      nodeId: "node-1", runtimeCapabilities: runtimeReport({ claude: "no", codex: "yes" }),
+      runnerVersion: PROTOCOL_VERSION,
+    });
+    const codexJob = submitJob({ id: "job-1410-codex", idempotencyKey: "idem-codex", clientId: "codex" });
+    await d.submit({ principal: { ownerId: "owner-1" }, job: codexJob });
+    // The first job now shows blocked (every node never for it).
+    const blocked = await d.status({ principal: { ownerId: "owner-1" }, jobId: waiting.id });
+    assert.match(blocked.snapshot.reason, /^blocked: /);
+    const claim = await d.claimNext({ nodeId: "node-1" });
+    assert.equal(claim.jobId, codexJob.id);
+  } finally { d.close(); }
+});
+
+test("blocked for 10 minutes (fake clock) ends failed: unschedulable with reasons and the terminal event/outbox row", async () => {
+  let now = 1_700_000_000_000;
+  const d = createJobDispatcher({ path: ":memory:", now: () => now });
+  try {
+    await enroll(d);
+    await d.setNodeAvailable("node-1", false);
+    const j = submitJob({ id: "job-1410-blocked", idempotencyKey: "idem-blocked" });
+    await d.submit({ principal: { ownerId: "owner-1" }, job: j });
+    // Node returns signed out: blocked from here.
+    await d.heartbeatNode({
+      nodeId: "node-1", runtimeCapabilities: runtimeReport({ claude: "no" }),
+      runnerVersion: PROTOCOL_VERSION,
+    });
+    const blocked = await d.status({ principal: { ownerId: "owner-1" }, jobId: j.id });
+    assert.match(blocked.snapshot.reason, /^blocked: /);
+
+    now += 11 * 60_000;
+    await d.expireStaleNodes();
+    const after = await d.status({ principal: { ownerId: "owner-1" }, jobId: j.id });
+    assert.equal(after.status, "failed");
+    assert.match(after.reason, /^unschedulable:/);
+    assert.match(after.reason, /claude: no:/);
+    const { events } = await d.readEvents({ principal: { ownerId: "owner-1" }, jobId: j.id });
+    const terminal = events.find((e) => e.kind === "terminal");
+    assert.ok(terminal, "terminal event emitted");
+    assert.equal(terminal.payload.status, "failed");
+    assert.match(terminal.payload.reason, /^unschedulable:/);
+    const callbacks = await d.listCallbacks({ principal: { ownerId: "owner-1" }, jobId: j.id });
+    assert.equal(callbacks.length, 1);
+    assert.equal(callbacks[0].status, "pending");
+  } finally { d.close(); }
+});
+
+test("blocked expiry is measured from the transition to blocked, not from submission (fake clock)", async () => {
+  let now = 1_700_000_000_000;
+  const d = createJobDispatcher({ path: ":memory:", now: () => now });
+  try {
+    await enroll(d);
+    await d.setNodeAvailable("node-1", false);
+    const j = submitJob({ id: "job-1410-blocked-late", idempotencyKey: "idem-blocked-late" });
+    await d.submit({ principal: { ownerId: "owner-1" }, job: j });
+    // More than 10 minutes pass while the job is merely waiting
+    // (node offline, not_now). No sweep-triggering read or heartbeat
+    // happens in between, so nothing observes the unblocked state.
+    now += 11 * 60_000;
+    // A heartbeat now flips the only node to a never verdict
+    // (signed out): this is the transition to blocked. The job has
+    // not been blocked for 10 minutes, so it must survive.
+    await d.heartbeatNode({
+      nodeId: "node-1", runtimeCapabilities: runtimeReport({ claude: "no" }),
+      runnerVersion: PROTOCOL_VERSION,
+    });
+    const justBlocked = await d.status({ principal: { ownerId: "owner-1" }, jobId: j.id });
+    assert.equal(justBlocked.status, "queued", "newly blocked job is not expired on submission age");
+    assert.match(justBlocked.snapshot.reason, /^blocked: /);
+
+    // Nine minutes after the transition: still queued.
+    now += 9 * 60_000;
+    const stillBlocked = await d.status({ principal: { ownerId: "owner-1" }, jobId: j.id });
+    assert.equal(stillBlocked.status, "queued");
+    assert.match(stillBlocked.snapshot.reason, /^blocked: /);
+
+    // Eleven minutes after the transition: blocked continuously for
+    // over 10 minutes, so it ends failed: unschedulable.
+    now += 2 * 60_000;
+    const after = await d.status({ principal: { ownerId: "owner-1" }, jobId: j.id });
+    assert.equal(after.status, "failed");
+    assert.match(after.reason, /^unschedulable:/);
+    assert.match(after.reason, /claude: no:/);
+    const { events } = await d.readEvents({ principal: { ownerId: "owner-1" }, jobId: j.id });
+    assert.ok(events.some((e) => e.kind === "terminal" && e.payload.status === "failed"), "terminal event emitted");
+  } finally { d.close(); }
+});
+
+test("heartbeat carries runnerVersion and capability report; no-report/old node is incompatible in fleet and claims nothing", async () => {
+  const d = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
+  try {
+    await d.enrollNode({ nodeId: "node-legacy", capabilities: ["read", "write"], labels: { host: "vps" } });
+    await enroll(d, { nodeId: "node-old", runnerVersion: "0.1.0" });
+    await enroll(d, { nodeId: "node-1" });
+    const hb = await d.heartbeatNode({
+      nodeId: "node-1", runnerVersion: PROTOCOL_VERSION,
+      runtimeCapabilities: runtimeReport({ cursor: "no" }),
+    });
+    assert.equal(hb.runnerVersion, PROTOCOL_VERSION);
+    assert.equal(hb.runtimeCapabilities.clients.cursor.state, "no");
+
+    const fleet = await d.fleetSnapshot({ principal: { ownerId: "owner-1" } });
+    const byId = Object.fromEntries(fleet.nodes.map((n) => [n.nodeId, n]));
+    assert.match(byId["node-legacy"].compatibility, /^incompatible: capability report missing/);
+    assert.match(byId["node-old"].compatibility, /^incompatible: runnerVersion 0\.1\.0/);
+    assert.equal(byId["node-1"].compatibility, "compatible");
+    assert.equal(byId["node-1"].runnerVersion, PROTOCOL_VERSION);
+    assert.equal(byId["node-1"].host, "vps");
+    assert.equal(byId["node-1"].clients.cursor.state, "no");
+    assert.deepEqual(byId["node-1"].modelConstraints.map((m) => m.constraint), ["ember"]);
+    assert.equal(byId["node-1"].modelConstraints[0].met, false);
+
+    // The legacy node claims nothing (a Claude job it has no report for).
+    const j = submitJob({ id: "job-1410-claim", idempotencyKey: "idem-claim" });
+    await d.submit({ principal: { ownerId: "owner-1" }, job: j });
+    assert.equal(await d.claimNext({ nodeId: "node-legacy" }), null);
+    assert.equal(await d.claimNext({ nodeId: "node-old" }), null);
+    const claim = await d.claimNext({ nodeId: "node-1" });
+    assert.equal(claim.jobId, j.id);
+  } finally { d.close(); }
+});
+
+test("a real launch failing on sign-in ends failed: runtime_auth_failed, notifies the node, and the runtime is no until a probe passes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-authlaunch-"));
+  const workspace = join(root, "ws");
+  mkdirSync(workspace, { recursive: true });
+  const scratchRoot = join(root, "scratch");
+  // Stub Claude binary: the launch reaches the CLI and it exits 1
+  // reporting it is not logged in (the stale-yes probe case).
+  const stubBin = join(root, "stub-claude.mjs");
+  writeFileSync(stubBin, [
+    `#!${process.execPath}`,
+    'import { writeSync } from "node:fs";',
+    'writeSync(2, "Not logged in. Please run /login\\n");',
+    "process.exit(1);",
+    "",
+  ].join("\n"));
+  chmodSync(stubBin, 0o755);
+
+  const d = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
+  try {
+    const allCapabilities = discoverLocalCapabilities({
+      env: {
+        PATH: "/usr/bin:/bin", HOME: root,
+        ANTHROPIC_API_KEY: "fixture-anthropic-key",
+        OPENAI_API_KEY: "fixture-openai-key",
+        CURSOR_API_KEY: "fixture-cursor-key",
+        META_API_KEY: "fixture-meta-key",
+      },
+      binaryAvailable: () => true,
+      fileExists: () => false,
+    });
+    const token = await d.createEnrolmentToken({ nodeId: "node-1" });
+    const intervals = { setIntervalFn: () => ({ unref() {} }), clearIntervalFn: () => {} };
+    const pull = createPullNode({
+      dispatcher: d,
+      nodeId: "node-1",
+      enrolmentToken: token.enrolmentToken,
+      enrol: {
+        capabilities: ["read", "write"],
+        labels: { host: "vps" },
+        os: "linux/x64",
+        runnerVersion: PROTOCOL_VERSION,
+        runtimeCapabilities: allCapabilities,
+      },
+      snapshot: () => ({
+        runtimeCapabilities: allCapabilities,
+        runnerVersion: PROTOCOL_VERSION,
+      }),
+      setIntervalFn: intervals.setIntervalFn,
+      clearIntervalFn: intervals.clearIntervalFn,
+    });
+    await pull.enrol();
+    const launch = createLaunchAdapter("claude", {
+      parentEnv: { PATH: "/usr/bin:/bin", HOME: root, ANTHROPIC_API_KEY: "fixture-anthropic-key" },
+    });
+    const adapter = {
+      runtime: "claude",
+      buildLaunch: (spec) => launch.buildLaunch({ ...spec, binary: stubBin }),
+      run: (spec, options) => launch.run({ ...spec, binary: stubBin }, options),
+    };
+    const authFailures = [];
+    const worker = createLocalWorker({
+      pullNode: pull,
+      adapter,
+      dispatcher: d,
+      workspaces: [root],
+      scratchRoot,
+      grantReferences: { "grant-deck-edit-1": "grant-ref-deck-edit-1" },
+      onRuntimeAuthFailed: (runtime, reason) => authFailures.push([runtime, reason]),
+      setIntervalFn: intervals.setIntervalFn,
+      clearIntervalFn: intervals.clearIntervalFn,
+      cancelPollMs: 1_000,
+    });
+
+    const job = structuredClone(GOLDEN_VECTORS.deckEditJob);
+    job.id = "job-1410-launch-auth";
+    job.idempotencyKey = "idem-launch-auth";
+    job.workspace = { ...job.workspace, path: workspace };
+    job.clientId = "claude";
+    job.owner = { kind: "leader", id: "owner-1" };
+    await d.submit({ principal: { ownerId: "owner-1" }, job });
+
+    const outcome = await worker.runNext();
+    assert.equal(outcome.status, "failed");
+    assert.match(outcome.reason, /^runtime_auth_failed:.*Not logged in/);
+    assert.ok(!outcome.reason.startsWith("adapter exited"), "not a generic adapter failure");
+    assert.deepEqual(authFailures.map(([runtime]) => runtime), ["claude"]);
+    const stored = await d.status({ principal: { ownerId: "owner-1" }, jobId: job.id });
+    assert.equal(stored.status, "failed");
+    assert.match(stored.reason, /^runtime_auth_failed:/);
+    const nodeAfter = await d.getNode({ nodeId: "node-1" });
+    assert.equal(nodeAfter.runtimeCapabilities.clients.claude.state, "no");
+    assert.match(nodeAfter.runtimeCapabilities.clients.claude.reason, /auth failed/);
+    // Not schedulable on this node any more, until a probe passes.
+    await assert.rejects(
+      d.submit({ principal: { ownerId: "owner-1" }, job: submitJob() }),
+      (e) => e.code === "unschedulable",
+    );
+    // A passing probe (simulated by the pull node's heartbeat
+    // snapshot) makes the runtime schedulable again.
+    await pull.heartbeatNow();
+    const ok = await d.submit({ principal: { ownerId: "owner-1" }, job: submitJob() });
+    assert.equal(ok.status, "queued");
+  } finally { d.close(); }
+});
+
+test("node service: launch auth failure stays no through a timed-out probe refresh, and lifts only when a probe passes", { timeout: 180_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-authrefresh-"));
+  const binDir = join(root, "bin");
+  const homeDir = join(root, "home");
+  const wsDir = join(root, "ws");
+  const stateDir = join(root, "node-state");
+  const dispatcherState = join(root, "dispatcher-state");
+  for (const dir of [binDir, homeDir, wsDir]) mkdirSync(dir, { recursive: true });
+  const probeState = join(root, "claude-probe-state");
+  const probeCount = join(root, "claude-probe-count");
+  writeFileSync(probeState, "yes");
+  writeFileSync(probeCount, "");
+  // Fake `claude`: `auth status` is the sign-in probe (exit 0 in
+  // `yes` mode, hangs past the probe timeout in `slow` mode); a real
+  // launch exits 1 reporting it is not logged in.
+  const fakeClaude = join(binDir, "claude");
+  writeFileSync(fakeClaude, [
+    "#!/bin/sh",
+    'if [ "$1" = "auth" ] && [ "$2" = "status" ]; then',
+    '  printf x >> "$FAKE_CLAUDE_COUNT"',
+    '  mode="$(cat "$FAKE_CLAUDE_STATE" 2>/dev/null)"',
+    '  if [ "$mode" = "slow" ]; then sleep 5; fi',
+    "  exit 0",
+    "fi",
+    'echo "Not logged in. Please run /login" >&2',
+    "exit 1",
+    "",
+  ].join("\n"));
+  chmodSync(fakeClaude, 0o755);
+  const probeCountNow = () => {
+    try { return readFileSync(probeCount, "utf8").length; } catch { return 0; }
+  };
+  const until = async (check, label, timeoutMs = 20_000) => {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const value = await check();
+      if (value) return value;
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  };
+
+  const service = await startDispatcherService({
+    bind: "127.0.0.1:0",
+    stateDir: dispatcherState,
+    log: () => {},
+    wakeHook: null,
+    sweepIntervalMs: 300_000,
+  });
+  const d = service.dispatcher;
+  const controller = new AbortController();
+  let nodePromise = null;
+  try {
+    const budget = createLinuxBudget();
+    const launcher = {
+      async launch({ jobId, weight, plan }) {
+        const reservation = budget.reserve({ jobId, weight });
+        const handle = {
+          jobId, weight, reservation, unitName: unitNameForJobId(jobId),
+          stopped: false,
+          async stop() {
+            this.stopped = true;
+            budget.release(jobId);
+            return true;
+          },
+        };
+        // The contained CLI exits 1 for missing sign-in.
+        handle.done = Promise.resolve({ exitCode: 1, stderrTail: "Not logged in. Please run /login\n" });
+        handle.done.catch(() => {});
+        return handle;
+      },
+    };
+    nodePromise = runNodeService({
+      name: "node-auth-refresh",
+      endpoint: `127.0.0.1:${service.address.port}`,
+      stateDir,
+      workspaces: [root],
+      pollMs: 25,
+      budget,
+      launcher,
+      capabilityProbeIntervalMs: 100,
+      capabilityProbeTimeoutMs: 150,
+      env: {
+        PATH: `${binDir}:/usr/bin:/bin`,
+        HOME: homeDir,
+        FAKE_CLAUDE_STATE: probeState,
+        FAKE_CLAUDE_COUNT: probeCount,
+        AGENT_RUNNER_ADMIN_TOKEN: readFileSync(join(dispatcherState, "admin-token"), "utf8").trim(),
+      },
+      signal: controller.signal,
+      log: () => {},
+    });
+    const nodeReport = async () => (await d.getNode({ nodeId: "node-auth-refresh" })).runtimeCapabilities;
+    await until(async () => {
+      const report = await nodeReport().catch(() => null);
+      return report?.clients?.claude?.state === "yes" ? report : null;
+    }, "node to enrol reporting claude yes");
+
+    const job = submitJob({
+      id: "job-1410-auth-refresh",
+      idempotencyKey: "idem-auth-refresh",
+      workspace: { path: wsDir, ref: "local" },
+      constraints: { capabilities: ["read"] },
+    });
+    await d.submit({ principal: { ownerId: "owner-1" }, job });
+    await until(async () => {
+      const status = await d.status({ principal: { ownerId: "owner-1" }, jobId: job.id }).catch(() => null);
+      return status?.status === "failed" ? status : null;
+    }, "launch-auth job to fail");
+    const failed = await d.status({ principal: { ownerId: "owner-1" }, jobId: job.id });
+    const failedReason = failed.reason;
+
+    // The probe now times out (`unknown`) on refresh. The launch-auth
+    // suppression must survive the refresh: claude stays `no` until a
+    // probe actually passes. (Refreshes ride the pull node's 15s
+    // heartbeat, so this stage waits for the next one.)
+    writeFileSync(probeState, "slow");
+    const probesBefore = probeCountNow();
+    await until(async () => probeCountNow() >= probesBefore + 1, "a timed-out probe refresh", 45_000);
+    // Let that refresh's heartbeat land at the dispatcher.
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    const duringUnknown = await nodeReport();
+    assert.equal(duringUnknown.clients.claude.state, "no", "auth suppression survives an unknown refresh");
+    assert.match(duringUnknown.clients.claude.reason, /auth failed at launch/);
+    assert.match(failedReason, /^runtime_auth_failed:/);
+
+    // A passing probe lifts the suppression.
+    writeFileSync(probeState, "yes");
+    await until(async () => {
+      const report = await nodeReport();
+      return report?.clients?.claude?.state === "yes" ? report : null;
+    }, "claude yes after a passing probe", 45_000);
+  } finally {
+    controller.abort();
+    if (nodePromise) await nodePromise.catch(() => {});
+    await service.close();
+  }
+});
+
+test("fleet output carries no sentinel secret smuggled into a capability report or reason", async () => {
+  const d = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
+  try {
+    await enroll(d, {
+      runtimeCapabilities: {
+        ...runtimeReport(),
+        token: SENTINEL,
+        clients: {
+          ...runtimeReport().clients,
+          claude: { ...runtimeReport().clients.claude, reason: `no: ${SENTINEL}`, secret: SENTINEL },
+        },
+      },
+    });
+    const fleet = await d.fleetSnapshot({ principal: { ownerId: "owner-1" } });
+    assert.ok(!JSON.stringify(fleet).includes(SENTINEL));
+  } finally { d.close(); }
+});
+
+test("submit --dry-run prints the eligibility verdict with per-node reasons (CLI, local db)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-dryrun-"));
+  const dbPath = join(dir, "dispatcher.db");
+  const d = createJobDispatcher({ path: dbPath, now: () => 1_700_000_000_000 });
+  await enroll(d, { runtimeCapabilities: runtimeReport({ claude: "no" }) });
+  const jobPath = join(dir, "job.json");
+  writeFileSync(jobPath, JSON.stringify(submitJob({ id: "job-1410-dry", idempotencyKey: "idem-dry" })));
+  d.close();
+
+  // Dispatcher-level verdict.
+  const d2 = createJobDispatcher({ path: dbPath, now: () => 1_700_000_000_000 });
+  const verdict = await d2.dryRunSubmit({ principal: { ownerId: "owner-1" }, job: JSON.parse(readFileSync(jobPath, "utf8")) });
+  d2.close();
+  assert.equal(verdict.accept, true);
+  assert.equal(verdict.eligibility.ok, false);
+  assert.match(verdict.eligibility.verdicts[0].reason, /claude: no:/);
+
+  const { stdout } = await execFileAsync(process.execPath, [
+    join(process.cwd(), "bin", "agent-runner.js"), "submit", "--dry-run", "--job", jobPath,
+    "--db", dbPath, "--owner", "owner-1",
+  ], { env: { ...process.env, PATH: process.env.PATH, HOME: dir } });
+  const out = JSON.parse(stdout);
+  assert.equal(out.accept, true);
+  assert.ok(out.eligibility, "CLI dry-run prints eligibility");
+  assert.equal(out.eligibility.verdicts[0].nodeId, "node-1");
+  assert.match(out.eligibility.verdicts[0].reason, /claude: no:/);
+});
+
+test("agent-runner fleet --json (CLI, local db) shows host, version, client states and the Ember constraint", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-fleet-"));
+  const dbPath = join(dir, "dispatcher.db");
+  const d = createJobDispatcher({ path: dbPath, now: () => 1_700_000_000_000 });
+  await enroll(d, { runtimeCapabilities: runtimeReport({ cursor: "no", meta: true }) });
+  d.close();
+  const { stdout } = await execFileAsync(process.execPath, [
+    join(process.cwd(), "bin", "agent-runner.js"), "fleet", "--json", "--db", dbPath,
+  ], { env: { ...process.env, HOME: dir } });
+  const fleet = JSON.parse(stdout);
+  const node1 = fleet.nodes.find((n) => n.nodeId === "node-1");
+  assert.equal(node1.host, "vps");
+  assert.equal(node1.runnerVersion, PROTOCOL_VERSION);
+  assert.equal(node1.compatibility, "compatible");
+  assert.equal(node1.clients.cursor.state, "no");
+  assert.match(node1.clients.cursor.reason, /cursor-agent status exited 1/);
+  assert.equal(node1.modelConstraints[0].met, true);
+});
+
+test("src/placement.js and #claimNextPlaced are gone", async () => {
+  const { existsSync, readFileSync, readdirSync } = await import("node:fs");
+  assert.equal(existsSync(join(process.cwd(), "src", "placement.js")), false);
+  const srcFiles = readdirSync(join(process.cwd(), "src")).filter((f) => f.endsWith(".js"));
+  for (const file of srcFiles) {
+    const text = readFileSync(join(process.cwd(), "src", file), "utf8");
+    assert.ok(!text.includes('from "./placement.js"'), `${file} must not import placement`);
+    assert.ok(!text.includes("#claimNextPlaced"), `${file} must not contain #claimNextPlaced`);
+    assert.ok(!text.includes("awaiting-capacity"), `${file} must not contain awaiting-capacity`);
+  }
+});

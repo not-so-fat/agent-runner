@@ -13,11 +13,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpath
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { GOLDEN_VECTORS } from "../src/protocol.js";
+import { GOLDEN_VECTORS, PROTOCOL_VERSION } from "../src/protocol.js";
 import { createJobDispatcher } from "../src/jobs.js";
 import { createPullNode } from "../src/leases.js";
 import { createLocalWorker } from "../src/node.js";
-import { createLaunchAdapter } from "../src/adapters.js";
+import { createLaunchAdapter, discoverLocalCapabilities } from "../src/adapters.js";
 import { createLinuxBudget } from "../src/linux-budget.js";
 import { resolveWorkerSkillBinding, normalizeWorkerMcpUrl, createWorkerSkillClient } from "../src/worker-skills.js";
 import { nodeSkillServers, runNodeService, startDispatcherService } from "../src/service.js";
@@ -26,6 +26,21 @@ const DECK_ID = GOLDEN_VECTORS.deckReadonlyJob.deckId;
 const TOKEN_A = "per-run-token-A-do-not-log";
 const TOKEN_B = "per-run-token-B-do-not-log";
 const TOKEN_EXPIRED = "expired-token-do-not-log";
+// Compatible node report (see jobs.test.mjs): fixture nodes enrol
+// with a capability report and the current runnerVersion — with a
+// spawnFn double the service reports no view unless a
+// capabilityDiscovery override supplies one, as production probes do.
+const ALL_RUNTIME_CAPABILITIES = discoverLocalCapabilities({
+  env: {
+    PATH: "/usr/bin:/bin",
+    HOME: "/home/fixture",
+    ANTHROPIC_API_KEY: "fixture-anthropic-key",
+    OPENAI_API_KEY: "fixture-openai-key",
+    CURSOR_API_KEY: "fixture-cursor-key",
+  },
+  binaryAvailable: () => true,
+  fileExists: () => false,
+});
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 test("local Deck MCP binds deck names and UUIDs for every runtime and yields to worker grants", () => {
@@ -281,6 +296,8 @@ async function setupHttpWorker({ root, dispatcher, spawnFn, binding, grantRefere
       capacity: { totalWeight: 10, availableWeight: 10 },
       labels: { host: "vps" },
       os: "linux/x64",
+      runnerVersion: PROTOCOL_VERSION,
+      runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
     },
     snapshot: () => ({ capacity: { totalWeight: 10, availableWeight: 10 } }),
   });
@@ -484,6 +501,7 @@ test("production node service without agent-deck on PATH reads a permitted skill
       runGrantCredentialFor: (claim) => (claim.jobId === job.id ? TOKEN_A : null),
       budget: createLinuxBudget(),
       spawnFn,
+      capabilityDiscovery: () => structuredClone(ALL_RUNTIME_CAPABILITIES),
       signal: controller.signal,
       log: (line) => logs.push(String(line)),
     });
@@ -612,6 +630,7 @@ test("production node service runs two concurrent same-grant jobs on distinct pe
       ),
       budget: createLinuxBudget(),
       spawnFn: wrapped,
+      capabilityDiscovery: () => structuredClone(ALL_RUNTIME_CAPABILITIES),
       signal: controller.signal,
       log: (line) => logs.push(String(line)),
     });
@@ -726,6 +745,7 @@ test("production HTTP mode rejects the shared node-wide and per-grant fallbacks 
       // credential: nothing run-scoped exists to authenticate with.
       budget: createLinuxBudget(),
       spawnFn: async () => { spawns += 1; return { exitCode: 0, lines: [] }; },
+      capabilityDiscovery: () => structuredClone(ALL_RUNTIME_CAPABILITIES),
       signal: controller.signal,
       log: () => {},
     });
@@ -795,6 +815,7 @@ test("production HTTP mode fails a concurrent run whose per-run credential dupli
         barrier: async () => { await sleep(300); },
         onPlan: (plan) => plans.push(plan),
       }),
+      capabilityDiscovery: () => structuredClone(ALL_RUNTIME_CAPABILITIES),
       signal: controller.signal,
       log: () => {},
     });

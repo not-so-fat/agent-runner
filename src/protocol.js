@@ -229,7 +229,7 @@ const KNOWN_JOB_FIELDS = new Set(JOB_FIELDS);
  * The declared `dealerJob` shape: the fields agent-dealer sends on every
  * attempt job (see agent-dealer `toRunnerWireJob`). The node acts on
  * `effort` and `permissionPolicy.worktreeWrite|outboundMutation`; the
- * placement capability check reads `runtime` and `model`; the rest is
+ * eligibility capability check reads `runtime` and `model`; the rest is
  * the Dealer attempt record (role, ids, its full role ceiling) kept on
  * the stored job for audit. Each field has a type; any other field is
  * refused by name. `effort` is omitted when unset — never null.
@@ -532,7 +532,7 @@ export function validateJob(job) {
   if (job.effort !== undefined) checkEffort(job.effort, "effort", job.clientId, errors);
   // Declared dealerJob is retained on the stored job (SCHEMAS.dealerJob):
   // the node reads its `effort` pin and `permissionPolicy` narrowing,
-  // placement reads `runtime`/`model`, and the rest is Dealer's attempt
+  // eligibility reads `runtime`/`model`, and the rest is Dealer's attempt
   // record. Its shape is closed and typed the same way, so a typo or a
   // wrong type inside it is rejected by name too.
   if (job.dealerJob !== undefined) checkDealerJob(job.dealerJob, job.clientId, errors);
@@ -971,10 +971,9 @@ export function createLeaderGrant(name, { reference, deckId, deckIds, expiresAt,
 /**
  * Node kinds supported by this build: local VPS pull nodes (the default)
  * and tailnet Mac pull nodes, which enrol and claim only through the
- * authenticated tailnet transport (see src/tailnet.js). Placement
- * admits Mac nodes for explicitly remote-opted-in work and, in the
- * fleet pool, for unlabelled work after a remote rehearsal is attested
- * (see src/placement.js). Any other kind fails validation.
+ * authenticated tailnet transport (see src/tailnet.js). Eligibility
+ * admits Mac nodes only for explicitly remote-opted-in work on their
+ * host. Any other kind fails validation.
  */
 export const NODE_KINDS = Object.freeze(["local-vps", "tailnet-mac"]);
 export const DEFAULT_NODE_KIND = "local-vps";
@@ -1024,6 +1023,9 @@ function checkNodeSnapshotFields(obj, errors) {
   if (obj.cliAccount !== undefined && !isNonEmptyString(obj.cliAccount)) {
     errors.push("cliAccount must be a non-empty string when present");
   }
+  if (obj.runnerVersion !== undefined && obj.runnerVersion !== null && !isNonEmptyString(obj.runnerVersion)) {
+    errors.push("runnerVersion must be a non-empty string or null when present");
+  }
   // Runtime capability view: booleans/provider names only (binary/auth/
   // available per client, meta source name). Shape-only here; the
   // allowlist sanitization happens before storage in jobs.js/adapters.js.
@@ -1045,6 +1047,12 @@ function checkNodeSnapshotFields(obj, errors) {
             if (client[field] !== undefined && typeof client[field] !== "boolean") {
               errors.push(`runtimeCapabilities.clients.${runtime}.${field} must be a boolean when present`);
             }
+          }
+          if (client.state !== undefined && !["yes", "no", "unknown"].includes(client.state)) {
+            errors.push(`runtimeCapabilities.clients.${runtime}.state must be one of yes, no, unknown when present`);
+          }
+          if (client.reason !== undefined && !(typeof client.reason === "string" && client.reason.length > 0)) {
+            errors.push(`runtimeCapabilities.clients.${runtime}.reason must be a non-empty string when present`);
           }
           if (client.provider !== undefined && client.provider !== null && !isNonEmptyString(client.provider)) {
             errors.push(`runtimeCapabilities.clients.${runtime}.provider must be a non-empty string or null when present`);
@@ -1810,7 +1818,7 @@ function goldenEvent(eventId, jobId, seq, offsetMs, kind, payload, fencingToken 
 const goldenEvents = [
   goldenEvent("evt-1", "job-deck-edit-1", 1, 3_000, "status", {
     status: "queued",
-    reason: "awaiting-capacity",
+    reason: "waiting: queued for an eligible node",
   }),
   goldenEvent("evt-2", "job-deck-edit-1", 2, 4_000, "status", { status: "running" }),
   goldenEvent("evt-3", "job-deck-edit-1", 3, 5_000, "log", {
@@ -1854,7 +1862,7 @@ const goldenTerminalEvents = [
 ];
 
 const goldenStatuses = [
-  { contractVersion: CONTRACT_VERSION, jobId: "job-deck-edit-1", status: "queued", reason: "awaiting-capacity", seq: 1, ts: GOLDEN_TS + 3_000 },
+  { contractVersion: CONTRACT_VERSION, jobId: "job-deck-edit-1", status: "queued", reason: "waiting: queued for an eligible node", seq: 1, ts: GOLDEN_TS + 3_000 },
   { contractVersion: CONTRACT_VERSION, jobId: "job-deck-edit-1", status: "running", reason: null, seq: 2, ts: GOLDEN_TS + 4_000 },
   { contractVersion: CONTRACT_VERSION, jobId: "job-deck-edit-1", status: "completed", reason: null, seq: 5, ts: GOLDEN_TS + 90_000 },
   { contractVersion: CONTRACT_VERSION, jobId: "job-dealer-failed-1", status: "failed", reason: "handler exited 1", seq: 3, ts: GOLDEN_TS + 10_000 },

@@ -26,12 +26,27 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { GOLDEN_VECTORS } from "../src/protocol.js";
+import { GOLDEN_VECTORS, PROTOCOL_VERSION } from "../src/protocol.js";
 import { createJobDispatcher, JobError } from "../src/jobs.js";
 import { createSubmitClient, OwnerAuthError, OwnerConflictError } from "../src/client.js";
 import { createFixtureTransport } from "../src/fixture.js";
 import { createMcpHandler } from "../src/mcp.js";
 import { callbackArgv, computeCallbackBackoffMs } from "../src/callback.js";
+import { discoverLocalCapabilities } from "../src/adapters.js";
+
+// Compatible node report (see jobs.test.mjs): fixture nodes enrol
+// with a capability report and the current runnerVersion.
+const ALL_RUNTIME_CAPABILITIES = discoverLocalCapabilities({
+  env: {
+    PATH: "/usr/bin:/bin",
+    HOME: "/home/fixture",
+    ANTHROPIC_API_KEY: "fixture-anthropic-key",
+    OPENAI_API_KEY: "fixture-openai-key",
+    CURSOR_API_KEY: "fixture-cursor-key",
+  },
+  binaryAvailable: () => true,
+  fileExists: () => false,
+});
 
 const NOW = 1_700_000_000_000;
 const clone = (value) => structuredClone(value);
@@ -121,7 +136,7 @@ const isCode = (code) => (error) => error instanceof JobError && error.code === 
 
 async function submitClaimComplete(d, r, { job, wakeTarget, owner }) {
   await d.submit({ principal: owner, job, wakeTarget });
-  await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"] });
+  await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"], runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES });
   r.tick();
   const claimed = await d.claimNext({ nodeId: "node-1" });
   r.tick();
@@ -151,7 +166,7 @@ test("hook exit 75 survives restart; retry acks at exit 0 and stays acked across
     const submitted = await d.submit({ principal: owner, job, wakeTarget: "wake-target-A" });
     assert.equal(submitted.status, "queued");
     assert.equal(submitted.wakeTarget, "wake-target-A");
-    await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"] });
+    await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"], runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES });
     r.tick();
     const claimed = await d.claimNext({ nodeId: "node-1" });
     r.tick();
@@ -439,7 +454,7 @@ test("transfer during pending delivery retargets the retry; old owner loses acce
   const jobWait = makeJob("job-cb-wait-transfer", "idem-cb-wait-transfer", "owner-a");
   try {
     await d3.submit({ principal: ownerA, job: jobWait, wakeTarget: "wake-wait" });
-    await d3.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"] });
+    await d3.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"], runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES });
     r3.tick();
     const claimedWait = await d3.claimNext({ nodeId: "node-1" });
     let waitOutcome = null;
@@ -555,7 +570,7 @@ test("completed, canceled and lost each commit exactly one delivery; no configur
   const spy = fakeHook([]);
   const d = r.open({ hook: spy, withHook: false });
   try {
-    await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"] });
+    await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"], runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES });
 
     // completed via the fenced worker terminal hook.
     const jobDone = makeJob("job-cb-complete", "idem-cb-complete", "owner-a");

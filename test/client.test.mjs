@@ -94,7 +94,7 @@ test("CLI and MCP submit the same fixture to one job; wait blocks without pollin
   assert.equal(submitted.runId, "job-deck-edit-1");
   assert.equal(submitted.jobId, "job-deck-edit-1");
   assert.equal(submitted.status, "queued");
-  assert.equal(submitted.reason, "awaiting-capacity");
+  assert.equal(submitted.reason, "waiting: queued for an eligible node");
   assert.equal(submitted.seq, 1);
   assert.equal(submitted.wakeTarget, "wake-leader-1");
   assert.deepEqual(parseCursor(submitted.cursor), {
@@ -137,7 +137,7 @@ test("CLI and MCP submit the same fixture to one job; wait blocks without pollin
   });
   assert.equal(mcpSubmit.result.isError, false);
   assert.equal(mcpSubmit.result.structuredContent.runId, submitted.runId);
-  assert.equal(mcpSubmit.result.structuredContent.reason, "awaiting-capacity");
+  assert.equal(mcpSubmit.result.structuredContent.reason, "waiting: queued for an eligible node");
   assert.match(mcpSubmit.result.content[0].text, /job-deck-edit-1/);
   // job_status with a cursor must describe one coherent post-resume
   // state: this is the first resume-triggering call on mcpFx (job still
@@ -201,7 +201,7 @@ test("CLI and MCP submit the same fixture to one job; wait blocks without pollin
   assert.equal(cliMcp.status, 0, cliMcp.stderr);
   const stdioResponse = JSON.parse(cliMcp.stdout.trim().split("\n")[0]);
   assert.equal(stdioResponse.result.structuredContent.runId, submitted.runId);
-  assert.equal(stdioResponse.result.structuredContent.reason, "awaiting-capacity");
+  assert.equal(stdioResponse.result.structuredContent.reason, "waiting: queued for an eligible node");
 
   // CLI: separate processes over the fixture transport print the same run.
   const cliSubmit = runCli(["submit", "--fixture"]);
@@ -209,7 +209,7 @@ test("CLI and MCP submit the same fixture to one job; wait blocks without pollin
   const cliAck = JSON.parse(cliSubmit.stdout.trim().split("\n")[0]);
   assert.equal(cliAck.runId, "job-deck-edit-1");
   assert.equal(cliAck.status, "queued");
-  assert.equal(cliAck.reason, "awaiting-capacity");
+  assert.equal(cliAck.reason, "waiting: queued for an eligible node");
 
   const cliResume = runCli(["resume", cliAck.runId, "--cursor", cliAck.cursor, "--fixture"]);
   assert.equal(cliResume.status, 0, cliResume.stderr);
@@ -237,7 +237,7 @@ test("CLI and MCP submit the same fixture to one job; wait blocks without pollin
 
   const cliWait = runCli(["wait", cliAck.runId, "--fixture"]);
   assert.equal(cliWait.status, 0, cliWait.stderr);
-  assert.match(cliWait.stdout, /"reason":"awaiting-capacity"/);
+  assert.match(cliWait.stdout, /"reason":"waiting: queued for an eligible node"/);
   assert.match(cliWait.stdout, /"terminal":true/);
   assert.match(cliWait.stdout, /"status":"completed"/);
 
@@ -443,7 +443,7 @@ test("status/list/capacity/drain and Dealer stream/completion share one transpor
   // Status of the preloaded fixture job starts queued with its reason.
   const status = await client.status(v.deckEditJob.id);
   assert.equal(status.status, "queued");
-  assert.equal(status.reason, "awaiting-capacity");
+  assert.equal(status.reason, "waiting: queued for an eligible node");
   assert.equal(parseCursor(status.cursor).afterSeq, 1);
   assert.deepEqual((await client.list()).map((s) => [s.jobId, s.status]), [
     [v.deckEditJob.id, "queued"],

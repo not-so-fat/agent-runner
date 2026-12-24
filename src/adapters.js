@@ -393,12 +393,14 @@ export function resolveLaunchParentEnv(runtime, spec, parentEnv = process.env, o
 
 // -- local capability discovery (shared by run setup and node reports) -------
 //
-// The same facts launch setup resolves here — installed binaries and usable
-// auth per runtime, with Meta resolved through `META_API_KEY` or the Muse
-// login fallback — are published as a safe capability view so node discovery
-// (registration, heartbeat, node listing) and placement agree with what a
-// launch on this node would actually do. The view carries booleans and
-// provider names only: no credential value, path or env content ever enters
+// The same facts launch setup resolves here — installed binaries, each
+// CLI's own sign-in verdict, and Meta resolved through `META_API_KEY`
+// or the Muse login fallback — are published as a safe capability view
+// so node discovery
+// (registration, heartbeat, node listing) and eligibility agree with what a
+// launch on this node would actually do. The view carries booleans,
+// provider names and sign-in state/reason strings only: no credential
+// value, path, probe output or env content ever enters
 // it, and `sanitizeRuntimeCapabilities` re-derives it from untrusted input
 // before anything is stored or reported.
 
@@ -424,134 +426,63 @@ export function binaryOnPath(binary, env = process.env) {
   return false;
 }
 
-const usableCredentialString = (value) => typeof value === "string" && value.trim().length > 0;
+/**
+ * The one sign-in probe table: one row per runtime, naming the binary
+ * and the CLI's own status command. Exit 0 means signed in; the probe's
+ * output is discarded (stdio ignored) and never stored or reported —
+ * only the resulting state (`yes` | `no` | `unknown`) and a short
+ * templated reason cross the wire. Muse has no status command (ticket
+ * non-goal): its sign-in stays the auth-file check below.
+ */
+export const RUNTIME_PROBES = Object.freeze({
+  claude: Object.freeze({ binary: "claude", args: Object.freeze(["auth", "status"]), envKeys: Object.freeze(["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"]) }),
+  codex: Object.freeze({ binary: "codex", args: Object.freeze(["login", "status"]), envKeys: Object.freeze(["OPENAI_API_KEY"]) }),
+  cursor: Object.freeze({ binary: "cursor-agent", args: Object.freeze(["status"]), envKeys: Object.freeze(["CURSOR_API_KEY"]) }),
+});
 
-/** Credential-file contents as text, or null when missing/unreadable. Never throws. */
-function readCredentialText(path, readFile) {
-  try {
-    const value = readFile(path, "utf8");
-    if (typeof value === "string") return value;
-    if (Buffer.isBuffer(value)) return value.toString("utf8");
-    return null;
-  } catch {
-    return null;
-  }
-}
+/** Default timeout for one CLI sign-in probe, in milliseconds. */
+export const PROBE_TIMEOUT_MS = 5_000;
 
 /**
- * Whether a Codex `auth.json` contains usable authentication: a parseable
- * JSON object carrying a non-empty API key (`OPENAI_API_KEY` /
- * `openai_api_key`) or OAuth tokens (`tokens.access_token` /
- * `refresh_token` / `id_token`, also under a `providers.openai` entry).
- * An empty, whitespace-only, malformed, credential-less (e.g. `{}` or
- * null-valued keys), missing or unreadable file is not auth — merely
- * existing on disk must never advertise a runnable Codex client. The
- * file contents themselves are never returned, logged or published.
+ * Probe one runtime's sign-in state: an env key counts as `yes` without
+ * probing; otherwise the CLI's own status command decides (exit 0 =
+ * signed in). Returns `{ state, reason }` with reason one of the short
+ * templated forms (`yes: signed in via claude auth status`,
+ * `no: claude auth status exited 1`, `no: binary not found`,
+ * `unknown: probe timed out`). Probe output is discarded, never returned.
  */
-function codexAuthFileHasUsableAuth(path, readFile) {
-  const text = readCredentialText(path, readFile);
-  if (!usableCredentialString(text)) return false;
-  let parsed;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return false;
-  }
-  if (!isObject(parsed)) return false;
-  const direct = [
-    parsed.OPENAI_API_KEY,
-    parsed.openai_api_key,
-    parsed.api_key,
-    parsed.access_token,
-    parsed.token,
-    parsed.providers?.openai?.api_key,
-    parsed.providers?.openai?.access_token,
-    parsed.openai?.api_key,
-  ];
-  if (direct.some(usableCredentialString)) return true;
-  const tokens = parsed.tokens;
-  if (usableCredentialString(tokens)) return true;
-  if (isObject(tokens)) {
-    return [tokens.access_token, tokens.refresh_token, tokens.id_token].some(usableCredentialString);
-  }
-  return false;
-}
-
-/**
- * Whether the Claude CLI's own login file (`<CLAUDE_CONFIG_DIR or
- * ~/.claude>/.credentials.json`, written by `claude login`) holds a
- * usable Anthropic subscription login: a non-empty `claudeAiOauth`
- * access or refresh token. Missing, empty or malformed files are not
- * auth. Contents are never returned.
- */
-function claudeLoginFileHasUsableAuth(path, readFile) {
-  const text = readCredentialText(path, readFile);
-  if (!usableCredentialString(text)) return false;
-  let parsed;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return false;
-  }
-  const oauth = isObject(parsed) ? parsed.claudeAiOauth : null;
-  if (!isObject(oauth)) return false;
-  return [oauth.accessToken, oauth.refreshToken].some(usableCredentialString);
-}
-
-/**
- * Whether the Cursor CLI's own login file (`<XDG_CONFIG_HOME or
- * ~/.config>/cursor/auth.json`, written by `cursor-agent login`) holds a
- * non-empty access or refresh token. Missing, empty or malformed files
- * are not auth. Contents are never returned.
- */
-function cursorLoginFileHasUsableAuth(path, readFile) {
-  const text = readCredentialText(path, readFile);
-  if (!usableCredentialString(text)) return false;
-  let parsed;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return false;
-  }
-  if (!isObject(parsed)) return false;
-  return [parsed.accessToken, parsed.refreshToken].some(usableCredentialString);
-}
-
-/**
- * Whether a `CURSOR_API_KEY_FILE` contains a usable Cursor credential:
- * either one non-empty credential token (the plain key-file form,
- * optionally newline-terminated) or a JSON object carrying a non-empty
- * key field. Empty, whitespace-only, multi-token/garbage, malformed,
- * missing or unreadable files are not auth. Contents are never returned.
- */
-function cursorKeyFileHasUsableAuth(path, readFile) {
-  if (!usableCredentialString(path)) return false;
-  const text = readCredentialText(path.trim(), readFile);
-  if (!usableCredentialString(text)) return false;
-  const trimmed = text.trim();
-  if (trimmed.startsWith("{")) {
-    let parsed;
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch {
-      return false;
+export function probeRuntimeSignIn(runtime, {
+  env = process.env,
+  binaryAvailable = (name) => binaryOnPath(name, env),
+  probeTimeoutMs = PROBE_TIMEOUT_MS,
+  execFileSyncFn = execFileSync,
+} = {}) {
+  const spec = RUNTIME_PROBES[runtime];
+  if (!spec) return { state: "unknown", reason: "unknown: state unknown" };
+  for (const key of spec.envKeys) {
+    if (isNonEmptyString(env?.[key]?.trim())) {
+      return { state: "yes", reason: `yes: ${key} present` };
     }
-    if (!isObject(parsed)) return false;
-    return [
-      parsed.CURSOR_API_KEY,
-      parsed.cursor_api_key,
-      parsed.api_key,
-      parsed.key,
-      parsed.access_token,
-      parsed.token,
-    ].some(usableCredentialString);
   }
-  // Plain key-file form: a single credential token. Internal whitespace
-  // or JSON punctuation means the file holds something else (a malformed
-  // document or prose), not a key.
-  if (/\s/.test(trimmed) || /["'{}[\],;`]/.test(trimmed)) return false;
-  if (trimmed === "null" || trimmed === "undefined") return false;
-  return true;
+  if (binaryAvailable(spec.binary) !== true) {
+    return { state: "no", reason: "no: binary not found" };
+  }
+  const command = `${spec.binary} ${spec.args.join(" ")}`;
+  try {
+    execFileSyncFn(spec.binary, spec.args, {
+      env, timeout: probeTimeoutMs, stdio: "ignore", windowHide: true,
+    });
+    return { state: "yes", reason: `yes: signed in via ${command}` };
+  } catch (error) {
+    if (error?.code === "ETIMEDOUT" || (error?.killed === true && (error?.signal === "SIGTERM" || error?.signal === "SIGKILL"))) {
+      return { state: "unknown", reason: "unknown: probe timed out" };
+    }
+    if (error?.code === "ENOENT") {
+      return { state: "no", reason: "no: binary not found" };
+    }
+    const code = Number.isInteger(error?.status) ? error.status : 1;
+    return { state: "no", reason: `no: ${command} exited ${code}` };
+  }
 }
 
 function museAuthProviderList(env, readFile) {
@@ -574,40 +505,52 @@ function museAuthProviderList(env, readFile) {
 /**
  * Discover this node's live client/model capabilities: for each launch
  * runtime (`claude`, `codex`, `cursor`, `muse`) whether its binary is
- * installed and usable auth is present, plus Meta availability for Ember
- * (`muse-ember-*` on the Claude runtime) via either supported source
- * (`META_API_KEY`, else the Muse login). Injectable seams
- * (`binaryAvailable`, `readFile`) keep tests on fixtures; `readFile` is
- * authoritative for file-backed credentials (Codex `auth.json`, the
- * Cursor key file, the Muse login) — a file merely existing never
- * counts as usable auth, its contents must validate. (`fileExists` is
- * still accepted for caller compatibility but no longer decides
- * anything.) The result is the safe published view only — booleans,
- * provider names and the Meta source name (`"env"` | `"muse-auth"` |
- * null), never a credential value.
+ * installed and whether the client is signed in, plus Meta availability
+ * for Ember (`muse-ember-*` on the Claude runtime) via either supported
+ * source (`META_API_KEY`, else the Muse login).
+ *
+ * Sign-in is the CLI's own word: claude/codex/cursor are probed with
+ * their status commands (see `RUNTIME_PROBES`; exit 0 = signed in, and
+ * an env key counts as `yes` without a probe). Muse keeps today's
+ * auth-file check. Probe output is discarded and never enters the
+ * result — only per-client `state` (`yes`|`no`|`unknown`) and a short
+ * templated `reason` are published. Injectable seams
+ * (`binaryAvailable`, `readFile`, `execFileSyncFn`, `probeTimeoutMs`)
+ * keep tests on fixtures; `readFile` is authoritative only for the
+ * Muse login file. The result is the safe published view only —
+ * booleans, provider names, states/reasons and the Meta source name
+ * (`"env"` | `"muse-auth"` | null), never a credential value.
  */
 export function discoverLocalCapabilities({
   env = process.env,
   binaryAvailable = (name) => binaryOnPath(name, env),
   readFile = readFileSync,
+  probeTimeoutMs,
+  execFileSyncFn = execFileSync,
   fileExists: _fileExists,
 } = {}) {
   const meta = readMetaCredential(env, { readFile });
   const metaAvailable = meta.key !== null;
   const museProviders = museAuthProviderList(env, readFile);
-  const home = env?.HOME || homedir();
-  const codexHome = usableCredentialString(env?.CODEX_HOME) ? env.CODEX_HOME.trim() : join(home, ".codex");
-  const cursorFile = usableCredentialString(env?.CURSOR_API_KEY_FILE) ? env.CURSOR_API_KEY_FILE : null;
-  const cursorConfigHome = usableCredentialString(env?.XDG_CONFIG_HOME) ? env.XDG_CONFIG_HOME.trim() : join(home, ".config");
-  const claudeConfigDir = usableCredentialString(env?.CLAUDE_CONFIG_DIR) ? env.CLAUDE_CONFIG_DIR.trim() : join(home, ".claude");
-  // Anthropic auth: an env key/token, or the CLI's own subscription login.
-  const anthropicAvailable = isNonEmptyString(env?.ANTHROPIC_API_KEY?.trim())
-    || isNonEmptyString(env?.CLAUDE_CODE_OAUTH_TOKEN?.trim())
-    || claudeLoginFileHasUsableAuth(join(claudeConfigDir, ".credentials.json"), readFile);
+  const probe = (runtime) => probeRuntimeSignIn(runtime, {
+    env, binaryAvailable, probeTimeoutMs, execFileSyncFn,
+  });
+  const claudeProbe = probe("claude");
+  const anthropicAvailable = claudeProbe.state === "yes";
+  const codexProbe = probe("codex");
+  const cursorProbe = probe("cursor");
+  const museBinary = binaryAvailable(RUNTIME_INFO.muse.binary) === true;
+  const museAuth = museProviders.length > 0 || metaAvailable;
+  const museState = !museBinary
+    ? { state: "no", reason: "no: binary not found" }
+    : museProviders.length > 0
+      ? { state: "yes", reason: "yes: muse auth file present" }
+      : metaAvailable
+        ? { state: "yes", reason: `yes: ${META_API_KEY_ENV} present` }
+        : { state: "no", reason: "no: muse auth file missing" };
   const authOf = {
     claude: {
-      // Usable Claude auth is Anthropic auth and/or Meta (Ember models
-      // route to Meta); the provider list says which, per model.
+      ...claudeProbe,
       auth: anthropicAvailable || metaAvailable,
       providers: [
         ...(anthropicAvailable ? ["anthropic"] : []),
@@ -615,32 +558,34 @@ export function discoverLocalCapabilities({
       ],
     },
     codex: {
-      auth: isNonEmptyString(env?.OPENAI_API_KEY?.trim())
-        || codexAuthFileHasUsableAuth(join(codexHome, "auth.json"), readFile),
-      providers: ["openai"],
+      ...codexProbe,
+      auth: codexProbe.state === "yes",
+      providers: codexProbe.state === "yes" ? ["openai"] : [],
     },
     cursor: {
-      auth: isNonEmptyString(env?.CURSOR_API_KEY?.trim())
-        || cursorKeyFileHasUsableAuth(cursorFile, readFile)
-        || cursorLoginFileHasUsableAuth(join(cursorConfigHome, "cursor", "auth.json"), readFile),
-      providers: ["cursor"],
+      ...cursorProbe,
+      auth: cursorProbe.state === "yes",
+      providers: cursorProbe.state === "yes" ? ["cursor"] : [],
     },
     muse: {
-      auth: museProviders.length > 0 || metaAvailable,
+      ...museState,
+      auth: museAuth,
       providers: [...new Set([...museProviders, ...(metaAvailable ? ["meta"] : [])])],
     },
   };
   const clients = {};
   for (const runtime of LAUNCH_RUNTIMES) {
     const binary = binaryAvailable(RUNTIME_INFO[runtime].binary) === true;
-    const { auth, providers } = authOf[runtime];
-    const usableProviders = auth ? providers : [];
+    const { auth, providers, state, reason } = authOf[runtime];
+    const usableProviders = auth ? providers : providers.filter((name) => name === "meta");
     clients[runtime] = {
       binary,
       auth: auth === true,
       available: binary && auth === true,
       provider: usableProviders[0] ?? null,
       providers: usableProviders,
+      state,
+      reason,
     };
   }
   return sanitizeRuntimeCapabilities({
@@ -649,12 +594,41 @@ export function discoverLocalCapabilities({
   });
 }
 
+// Reason templates a capability report may carry. Anything else is
+// re-derived generically by the sanitizer, so probe output or a secret
+// smuggled into a reason can never be stored or reported.
+const REASON_TEMPLATES = [
+  /^yes: [A-Z][A-Z0-9_]+ present$/,
+  /^yes: signed in( via [a-z][a-z0-9-]*( [a-z][a-z0-9-]*)+)?$/,
+  /^yes: muse auth file present$/,
+  /^no: binary not found$/,
+  /^no: [a-z][a-z0-9-]*( [a-z][a-z0-9-]*)* exited \d+$/,
+  /^no: not signed in$/,
+  /^no: muse auth file (missing|unusable)$/,
+  /^no: auth failed at launch$/,
+  /^unknown: probe timed out$/,
+  /^unknown: state unknown$/,
+];
+
+function sanitizeReason(state, rawReason, binary) {
+  if (typeof rawReason === "string" && rawReason.length <= 120
+    && rawReason.startsWith(`${state}:`)
+    && REASON_TEMPLATES.some((re) => re.test(rawReason))) {
+    return rawReason;
+  }
+  if (state === "yes") return "yes: signed in";
+  if (state === "unknown") return "unknown: state unknown";
+  return binary ? "no: not signed in" : "no: binary not found";
+}
+
 /**
  * Re-derive the safe published capability view from arbitrary input:
- * only booleans, known provider names and the Meta source name survive;
- * `available` is recomputed (`binary && auth`) and every other field is
- * dropped, so a credential value smuggled into a report can never be
- * stored, listed or logged. Returns null for a non-object view.
+ * only booleans, known provider names, allowlisted sign-in states with
+ * templated reasons and the Meta source name survive; `available` is
+ * recomputed (`binary && auth`) and every other field is dropped, so a
+ * credential value smuggled into a report can never be stored, listed
+ * or logged. A legacy view without `state` derives it from
+ * `available`/`auth`. Returns null for a non-object view.
  */
 export function sanitizeRuntimeCapabilities(view) {
   if (!isObject(view)) return null;
@@ -669,12 +643,19 @@ export function sanitizeRuntimeCapabilities(view) {
         providers.push(name);
       }
     }
+    let state = ["yes", "no", "unknown"].includes(raw.state) ? raw.state : null;
+    if (state === null) {
+      state = (raw.available === true || auth) && binary ? "yes" : "no";
+    }
+    if (!binary && state !== "unknown") state = "no";
     clients[runtime] = {
       binary,
       auth,
       available: binary && auth,
       provider: providers[0] ?? null,
-      providers: auth ? providers : [],
+      providers,
+      state,
+      reason: sanitizeReason(state, raw.reason, binary),
     };
   }
   const metaRaw = isObject(view.meta) ? view.meta : {};
@@ -697,7 +678,7 @@ export function sanitizeRuntimeCapabilities(view) {
  * an Anthropic Claude model, `provider:anthropic`; Codex/Cursor launches
  * need their own provider. These are the exact strings discovery
  * advertises back (see `capabilityStringsForView`), so setup, discovery
- * and placement cannot drift apart.
+ * and eligibility cannot drift apart.
  */
 export function requiredCapabilitiesForLaunch(runtime, model) {
   if (!RUNTIME_INFO[runtime]) return [];
@@ -725,11 +706,11 @@ export function requiredCapabilitiesForLaunch(runtime, model) {
  * is its clientId and its model is its model — the eight-place
  * runtime/model lookup across job/constraints/dealerJob/launch fields is
  * gone, so a Dealer runtime name or a constraints model can no longer
- * steer placement. An Ember model with no runtime implies the Claude
+ * steer eligibility. An Ember model with no runtime implies the Claude
  * runtime. Jobs naming no launch runtime and no Ember model need no
  * runtime capability, except any they state explicitly: `runtime:`/
  * `model:`/`provider:` entries in `constraints.capabilities` are merged
- * exactly as before (placement adds the same entries, and the admission
+ * exactly as before (eligibility adds the same entries, and the admission
  * check must not skip a job that carries only an explicit entry).
  */
 export function requiredCapabilitiesForJob(job) {
@@ -772,7 +753,7 @@ export function capabilityStringsForView(view) {
   }
   if (metaAvailable) offered.add("provider:meta");
   const claude = view.clients?.claude;
-  if (view.ember === true || (clientViewAvailable(claude) && metaAvailable)) {
+  if (view.ember === true || (claude?.binary === true && metaAvailable)) {
     offered.add("runtime:claude");
     offered.add("model:muse-ember-*");
     offered.add("provider:meta");

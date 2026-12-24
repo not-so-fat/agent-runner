@@ -99,6 +99,50 @@ export function scrubFailureSecrets(text, secretValues = []) {
   return out;
 }
 
+/**
+ * Sign-in failure shapes the runtime CLIs print when a launch reaches
+ * them with no (or a stale) login: each pattern is a phrase a human
+ * would read as "this CLI is not signed in", across claude / codex /
+ * cursor-agent / muse output. Deliberately textual and conservative —
+ * a generic adapter exit with none of these phrases stays a generic
+ * adapter failure.
+ */
+const RUNTIME_AUTH_FAILURE_PATTERNS = [
+  /\bnot logged in\b/i,
+  /\bplease (?:run|use|log in(?: via)?|sign in(?: via)?)\b[^.\n]*\blogin\b/i,
+  /\blog ?in required\b/i,
+  /\bauthentication (?:failed|required|error)\b/i,
+  /\bunauthori[sz]ed\b/i,
+  /\binvalid api key\b/i,
+  /\binvalid_api_key\b/i,
+  /\b401\b[^.\n]*(?:unauthori[sz]ed|auth|api[_ ]?key)/i,
+  /\bapi[_ ]key\b[^.\n]*(?:invalid|missing|not (?:set|found|provided|configured)|required|expired)/i,
+  /\bno api key\b/i,
+  /\bmissing (?:an? )?api key\b/i,
+  /\bcredentials? (?:not found|invalid|expired|missing)\b/i,
+  /\bsession (?:expired|invalid)\b[^.\n]*\blogin\b/i,
+  /\blogin (?:failed|expired)\b/i,
+];
+
+/**
+ * Return the last line of `text` that reads as a runtime sign-in
+ * failure, or null when no line matches. Used to classify a real launch
+ * that exited for missing authentication (stale `yes`/`unknown` probe
+ * report) as `runtime_auth_failed` instead of a generic adapter exit.
+ */
+export function runtimeAuthFailureLine(text) {
+  if (typeof text !== "string" || text.length === 0) return null;
+  let found = null;
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed.length === 0) continue;
+    if (RUNTIME_AUTH_FAILURE_PATTERNS.some((pattern) => pattern.test(trimmed))) {
+      found = trimmed;
+    }
+  }
+  return found;
+}
+
 /** Scrub then cap one stream tail. */
 export function sanitizeFailureTail(text, secretValues = []) {
   return capFailureTail(scrubFailureSecrets(text, secretValues));
