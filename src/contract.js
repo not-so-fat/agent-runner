@@ -15,6 +15,10 @@
 //   `convertV1JobToV2` and expands the result back to the internal stored
 //   job, retaining the v1-only fields Runner already knows (accountId,
 //   profileId, constraints, callback, and the retained dealerJob record).
+//   On this path the stored top-level `model`/`effort` are exactly the
+//   v1-submitted ones — a dealerJob-only model/effort is never promoted
+//   to the top level, so v1 launch behaviour is unchanged. (The pure
+//   converter does surface them in the converted v2 job it returns.)
 //
 // Everything after the door uses the expanded internal job: runtime and
 // model are read from `clientId` and `model` only, and the v2-only fields
@@ -407,10 +411,22 @@ export function expandJobV2(job, { ownerId, grant, grantId, now = Date.now, v1So
     grantId: grant?.id ?? grantId ?? v1Source?.grantId ?? ownerId,
     createdAt: Number.isFinite(v1Source?.createdAt) ? v1Source.createdAt : now(),
   };
-  const model = firstNonEmptyString(v1Source?.model, job.model);
-  if (model !== undefined) expanded.model = model;
-  const effort = firstNonEmptyString(v1Source?.effort, job.effort);
-  if (effort !== undefined) expanded.effort = effort;
+  // Model/effort are taken from the job itself only. On the legacy v1
+  // path they stay exactly as in v1Source: the converted job's
+  // dealerJob-derived model/effort must NOT be promoted to top-level, or
+  // a v1 Dealer job that carried only dealerJob.effort/model would gain
+  // a top-level pin and launch differently than it did on v1 (e.g. a
+  // Codex reviewer would newly get -c model_reasoning_effort=...,
+  // because node.js reads dealerJob.effort only on Claude nodes).
+  if (v1Source) {
+    if (v1Source.model !== undefined) expanded.model = v1Source.model;
+    if (v1Source.effort !== undefined) expanded.effort = v1Source.effort;
+  } else {
+    const model = firstNonEmptyString(job.model);
+    if (model !== undefined) expanded.model = model;
+    const effort = firstNonEmptyString(job.effort);
+    if (effort !== undefined) expanded.effort = effort;
+  }
   if (v1Source?.dealerJob !== undefined) expanded.dealerJob = structuredClone(v1Source.dealerJob);
   if (job.outboxReturn !== undefined) expanded.outboxReturn = structuredClone(job.outboxReturn);
   // v2-only fields are carried on the stored job (validated by validateJob):

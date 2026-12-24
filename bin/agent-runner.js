@@ -11,7 +11,7 @@
 // authentication comes from AGENT_RUNNER_GRANT_REFERENCE /
 // AGENT_RUNNER_OWNER_ID (or --owner) and is never printed.
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   GOLDEN_VECTORS,
@@ -407,10 +407,29 @@ function loadJob(spec) {
 // the grant check and the deck check) and print the verdict, storing
 // nothing. The grant is resolved from the same local configuration a
 // real submit uses — a configured leader grant
-// (AGENT_RUNNER_LEADERS), or the golden fixture grant under --fixture;
-// with only an opaque grant id the deck binding is not known locally, so
-// the door validates the job and the dispatcher applies the binding at
-// real submit. No eligibility/capability step runs (ticket 2 adds it).
+// (AGENT_RUNNER_LEADERS), the golden fixture grant under --fixture, or
+// the local grant registry (the dispatcher's database, when it exists
+// locally and AGENT_RUNNER_GRANT_ID + AGENT_RUNNER_GRANT_REFERENCE
+// authenticate against it — the opaque-credential path). When no grant
+// can be resolved locally the door validates the job alone and the
+// dispatcher applies the binding at real submit. No
+// eligibility/capability step runs (ticket 2 adds it).
+function registryGrantForDryRun(ownerId, flags, reference) {
+  if (!ownerId?.startsWith(LEADER_OWNER_PREFIX) || !reference) return undefined;
+  const grantId = process.env.AGENT_RUNNER_GRANT_ID
+    ?? leaderGrantId(ownerId.slice(LEADER_OWNER_PREFIX.length));
+  const dbPath = flags.db ?? dispatcherDbPath(stateDir());
+  if (!existsSync(dbPath)) return undefined;
+  const store = createGrantStore({ path: dbPath });
+  try {
+    return structuredClone(store.authenticate({ ownerId, grantId, reference }));
+  } catch {
+    return undefined;
+  } finally {
+    store.close();
+  }
+}
+
 function runSubmitDryRun(flags) {
   const job = loadJob(flags.job);
   const envReference = process.env.AGENT_RUNNER_GRANT_REFERENCE;
@@ -419,11 +438,15 @@ function runSubmitDryRun(flags) {
   if (ownerId !== undefined && ownerId.startsWith(LEADER_OWNER_PREFIX)) {
     const name = ownerId.slice(LEADER_OWNER_PREFIX.length);
     const configured = configuredLeaders().find((leader) => leader.name === name);
-    if (!configured) throw new CliError("owner authentication failed", "owner_unauthorized");
-    grant = structuredClone(createLeaderGrant(name, {
-      reference: envReference ?? "grant-ref-dry-run",
-      deckIds: configured.deckIds,
-    }));
+    if (configured) {
+      grant = structuredClone(createLeaderGrant(name, {
+        reference: envReference ?? "grant-ref-dry-run",
+        deckIds: configured.deckIds,
+      }));
+    } else {
+      grant = registryGrantForDryRun(ownerId, flags, envReference);
+      if (!grant) throw new CliError("owner authentication failed", "owner_unauthorized");
+    }
   } else if (flags.fixture || process.env.AGENT_RUNNER_TRANSPORT === "fixture") {
     grant = structuredClone(
       job?.mode === "readonly" ? GOLDEN_VECTORS.deckReadonlyGrant : GOLDEN_VECTORS.deckEditGrant,

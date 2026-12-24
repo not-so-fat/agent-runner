@@ -170,16 +170,24 @@ host/remote become `placement`, `resumeAffinity` becomes
 `audit.dealerJob`), and expands the result to the internal stored job,
 retaining the v1-only fields Runner already knows (`accountId`,
 `profileId`, `constraints`, `callback`, and the retained `dealerJob` the
-launcher reads). Everything after the door reads the expanded job:
+launcher reads). The stored v1 job's top-level `model`/`effort` stay
+exactly as submitted — a model/effort carried only in `dealerJob` is
+not promoted to the top level, so a v1 Dealer job launches exactly as
+it did before (no new effort/model pin on non-Claude nodes). Everything after the door reads the expanded job:
 runtime and model come from `clientId` and `model` only — the old
 eight-place runtime/model lookup across job/constraints/dealerJob/launch
-fields is gone.
+fields is gone (explicit `runtime:`/`model:`/`provider:` entries in
+`constraints.capabilities` are still merged, as before).
 
 **Dry run.** `agent-runner submit --dry-run --job <file>` runs the job
 through the same door — validation, the grant check and the deck check —
 prints `{ "accept": true, ... }` or the reject code, exits nonzero on
 reject, and stores nothing (also available in-process as
-`JobDispatcher.dryRunSubmit`). No eligibility/capability step runs yet.
+`JobDispatcher.dryRunSubmit`). The grant is resolved from a configured
+leader (`AGENT_RUNNER_LEADERS`), the fixture grant under `--fixture`, or
+— for an opaque grant id — the local grant registry when the dispatcher
+database is present locally; otherwise the door validates the job alone
+and the dispatcher applies the deck binding at real submit. No eligibility/capability step runs yet.
 
 Focused evidence: `node --test test/contract.test.mjs` — every golden
 vector validates against the schema and converts from its v1 input,

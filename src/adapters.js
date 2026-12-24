@@ -706,16 +706,22 @@ export function requiredCapabilitiesForLaunch(runtime, model) {
  * gone, so a Dealer runtime name or a constraints model can no longer
  * steer placement. An Ember model with no runtime implies the Claude
  * runtime. Jobs naming no launch runtime and no Ember model need no
- * runtime capability.
+ * runtime capability, except any they state explicitly: `runtime:`/
+ * `model:`/`provider:` entries in `constraints.capabilities` are merged
+ * exactly as before (placement adds the same entries, and the admission
+ * check must not skip a job that carries only an explicit entry).
  */
 export function requiredCapabilitiesForJob(job) {
   if (!isObject(job)) return [];
+  const explicit = (Array.isArray(job.constraints?.capabilities) ? job.constraints.capabilities : [])
+    .filter((cap) => typeof cap === "string" && /^(runtime|model|provider):/.test(cap));
   let runtime = typeof job.clientId === "string" && RUNTIME_INFO[job.clientId.toLowerCase()]
     ? job.clientId.toLowerCase()
     : null;
   const model = typeof job.model === "string" && job.model.length > 0 ? job.model : null;
   if (!runtime && model !== null && META_CLAUDE_MODEL_RE.test(model)) runtime = "claude";
-  return runtime ? requiredCapabilitiesForLaunch(runtime, model) : [];
+  const derived = runtime ? requiredCapabilitiesForLaunch(runtime, model) : [];
+  return [...new Set([...derived, ...explicit])];
 }
 
 function clientViewAvailable(client) {

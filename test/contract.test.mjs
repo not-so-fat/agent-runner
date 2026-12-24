@@ -18,7 +18,8 @@ import {
   validateJobV2,
   prepareJobSubmission,
 } from "../src/contract.js";
-import { createLeaderGrant } from "../src/protocol.js";
+import { cleanJob, createLeaderGrant } from "../src/protocol.js";
+import { createGrantStore } from "../src/grants.js";
 import { createJobDispatcher } from "../src/jobs.js";
 import { requiredCapabilitiesForJob } from "../src/adapters.js";
 
@@ -257,6 +258,13 @@ test("a v1 job in today's Dealer shape is claimed and runs unchanged", async () 
     assert.equal(claimed.job.clientId, "codex");
     assert.equal(claimed.job.model, "gpt-5.6-sol");
     assert.equal(claimed.job.dealerJob.effort, "medium", "the retained dealerJob survives the door");
+    // The v1 door must not promote dealerJob effort/model to top-level:
+    // the submitted v1 job had no top-level effort, so the stored/claimed
+    // job must not gain one (on a non-Claude node that would newly pin
+    // -c model_reasoning_effort=medium at launch).
+    assert.equal("effort" in claimed.job, false, "no top-level effort is injected from dealerJob.effort");
+    assert.equal(claimed.job.model, input.model, "top-level model is exactly the v1 submitted model");
+    assert.deepEqual(claimed.job, cleanJob(input), "the claimed job equals the cleaned v1 input, unchanged");
     const fence = {
       jobId: claimed.jobId, nodeId: "node-1",
       attemptId: claimed.attemptId, fencingToken: claimed.fencingToken,
@@ -295,6 +303,41 @@ test("the door applies the grant deck check to a v1 deck name job exactly as tod
   } finally {
     dispatcher.close();
   }
+});
+
+test("the v1 door keeps top-level model/effort exactly as submitted (dealerJob does not leak)", () => {
+  const grant = leaderGrant([DECK], "dealer");
+  const base = readVector("dealer-reviewer.json").input;
+  base.grantId = grant.id;
+  base.owner = { kind: "leader", id: "leader:dealer" };
+
+  // Only dealerJob carries model/effort: the stored job gains neither
+  // top-level field, so launch behaviour is exactly as on v1 (a Claude
+  // node still reads the retained dealerJob.effort; a Codex node gets
+  // no effort/model pin it did not have before).
+  const dealerOnly = structuredClone(base);
+  delete dealerOnly.model;
+  assert.equal("effort" in dealerOnly, false);
+  const dealerOnlyVerdict = prepareJobSubmission(dealerOnly, {
+    ownerId: "leader:dealer", grant, now: () => NOW,
+  });
+  assert.equal(dealerOnlyVerdict.ok, true, dealerOnlyVerdict.message);
+  assert.equal("model" in dealerOnlyVerdict.job, false, "dealerJob.model is not promoted to top-level model");
+  assert.equal("effort" in dealerOnlyVerdict.job, false, "dealerJob.effort is not promoted to top-level effort");
+  assert.equal(dealerOnlyVerdict.job.dealerJob.model, "gpt-5.6-sol");
+  assert.equal(dealerOnlyVerdict.job.dealerJob.effort, "medium");
+
+  // Top-level fields present in v1 are kept exactly, even when dealerJob
+  // disagrees.
+  const topLevel = structuredClone(base);
+  topLevel.model = "gpt-5.6-sol";
+  topLevel.effort = "high";
+  const topLevelVerdict = prepareJobSubmission(topLevel, {
+    ownerId: "leader:dealer", grant, now: () => NOW,
+  });
+  assert.equal(topLevelVerdict.ok, true, topLevelVerdict.message);
+  assert.equal(topLevelVerdict.job.model, "gpt-5.6-sol");
+  assert.equal(topLevelVerdict.job.effort, "high", "the v1 top-level effort wins exactly as submitted");
 });
 
 test("prepareJobSubmission rejects v2 labels and model:null by name with invalid_job", () => {
@@ -379,4 +422,49 @@ test("after the door, runtime/model come from clientId and model only", () => {
     requiredCapabilitiesForJob({ clientId: "claude", model: "muse-ember-1.1" }).includes("model:muse-ember-*"),
     "an Ember model still derives its model capability from job.model",
   );
+  assert.deepEqual(
+    requiredCapabilitiesForJob({
+      clientId: "client-deck-1",
+      constraints: { capabilities: ["runtime:codex", "provider:openai", "custom:cap"] },
+    }),
+    ["runtime:codex", "provider:openai"],
+    "explicit runtime:/model:/provider: entries in constraints.capabilities still merge (as on main)",
+  );
+});
+
+test("CLI submit --dry-run applies the grant deck check from the local grant registry (opaque credential)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-dry-run-registry-"));
+  try {
+    const dbPath = join(dir, "dispatcher.db");
+    const store = createGrantStore({ path: dbPath });
+    let issued;
+    try {
+      issued = store.issue({
+        ownerId: "leader:personal",
+        deckIds: ["11111111-2222-4333-8444-555555555555"],
+      });
+    } finally {
+      store.close();
+    }
+    const jobFile = join(dir, "job.json");
+    writeFileSync(jobFile, JSON.stringify(readVector("leader-edit.json").job));
+    const bin = join(root, "bin/agent-runner.js");
+    const result = spawnSync(process.execPath, [bin, "submit", "--dry-run", "--db", dbPath, "--job", jobFile], {
+      cwd: root,
+      encoding: "utf8",
+      timeout: 30_000,
+      env: {
+        PATH: process.env.PATH,
+        HOME: dir,
+        AGENT_RUNNER_STATE_DIR: dir,
+        AGENT_RUNNER_OWNER_ID: "leader:personal",
+        AGENT_RUNNER_GRANT_ID: issued.grantId,
+        AGENT_RUNNER_GRANT_REFERENCE: issued.reference,
+      },
+    });
+    assert.notEqual(result.status, 0, "a deck outside the registry grant is rejected by --dry-run");
+    assert.match(result.stderr, /job\.deckId must match the deck bound to the grant/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
