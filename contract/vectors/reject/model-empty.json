@@ -1,0 +1,18 @@
+{
+  "input": {
+    "contractVersion": "2.0.0",
+    "id": "leader-edit-1",
+    "clientId": "claude",
+    "mode": "edit",
+    "deckId": "7eb62206-f3a3-44d1-99e5-8f40b39be084",
+    "workspace": {
+      "path": "/workspaces/leader-edit"
+    },
+    "prompt": "Edit the README and run the focused tests.",
+    "model": "",
+    "effort": "high",
+    "wakeTarget": "leader:leader-edit-1"
+  },
+  "code": "invalid_job",
+  "error": "model must be a non-empty string when present"
+}

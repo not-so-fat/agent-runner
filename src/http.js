@@ -98,6 +98,8 @@ function clientCode(code) {
       return "job_not_found";
     case "validation":
       return "invalid_job";
+    case "invalid_job":
+      return "invalid_job";
     case "already_terminal":
       return "job_terminal";
     case "owner_conflict":
@@ -153,7 +155,10 @@ export function createOwnerRpcHandler({ dispatcher, grants }) {
       case SUBMIT_TYPES.SUBMIT: {
         const { job, wakeTarget } = payload;
         if (!isObject(job)) throw new RpcFailure("invalid_job", "job must be an object");
-        if (job.owner?.id !== principal.ownerId) {
+        // A v2 job carries no owner: the dispatcher's door takes the owner
+        // from the grant authenticated above. A v1 job must name the
+        // authenticated owner exactly as before.
+        if (job.contractVersion !== "2.0.0" && job.owner?.id !== principal.ownerId) {
           throw new RpcFailure("owner_unauthorized", "authenticated owner does not match job owner", { jobId: job.id });
         }
         const out = await dispatcher.submit({ principal, job, grant, wakeTarget });

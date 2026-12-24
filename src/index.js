@@ -144,6 +144,20 @@ export {
   OwnerConflictError,
   SUBMIT_TYPES,
 } from "./client.js";
+export {
+  JOB_CONTRACT_VERSION,
+  JOB_CONTRACT_MAJOR,
+  JOB_CLIENT_IDS,
+  JOB_V2_FIELDS,
+  INVALID_JOB_CODE,
+  DEFAULT_HOST,
+  isDeckUUID,
+  validateJobV2,
+  convertV1JobToV2,
+  expandJobV2,
+  prepareJobSubmission,
+  grantDeckErrorsForV2,
+} from "./contract.js";
 export { FixtureTransport, createFixtureTransport, createFleetFixtureSnapshot } from "./fixture.js";
 export {
   FLEET_STALE_AFTER_MS,

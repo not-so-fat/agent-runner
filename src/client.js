@@ -29,6 +29,11 @@ import {
   validateFleetHealthEvent,
   validateFleetSnapshot,
 } from "./fleet.js";
+import {
+  JOB_CONTRACT_VERSION,
+  grantDeckErrorsForV2,
+  validateJobV2,
+} from "./contract.js";
 
 export class Client {
   #send;
@@ -746,15 +751,44 @@ export class SubmitClient {
   }
 
   /**
-   * Submit a v1 job. Resolves with the queued acknowledgement:
+   * Submit a job — a v2 job (`contractVersion "2.0.0"`, validated against
+   * the published v2 contract; owner and grantId come from the grant, so
+   * the job carries neither) or a v1 job exactly as before. Resolves with
+   * the queued acknowledgement:
    * `{ jobId, runId, status: "queued", reason, seq, cursor, wakeTarget? }`.
-   * Re-submitting the same idempotency key for the same owner and grant
-   * returns the same run. Throws
+   * Re-submitting the same idempotency key (v1) or the same owner + job
+   * id (v2) for the same owner and grant returns the same run. Throws
    * TypeError for a malformed job and OwnerAuthError when the authenticated
    * owner/grant does not authorize the job.
    */
   async submit(job, { wakeTarget, timeoutMs = 0 } = {}) {
     const auth = this.#auth();
+    if (isObject(job) && job.contractVersion === JOB_CONTRACT_VERSION) {
+      const check = validateJobV2(job);
+      if (!check.ok) throw new TypeError(`invalid_job: ${check.errors.join("; ")}`);
+      if (isObject(this.#grant)) {
+        const forGrant = grantDeckErrorsForV2(job, this.#grant);
+        if (forGrant.length > 0) {
+          throw new OwnerAuthError(`owner grant does not authorize job: ${forGrant.join("; ")}`);
+        }
+      }
+      if (wakeTarget !== undefined && !(isNonEmptyString(wakeTarget) || isObject(wakeTarget) || Array.isArray(wakeTarget))) {
+        throw new TypeError("wakeTarget must be a non-empty string or an opaque object when present");
+      }
+      const payload = { job: structuredClone(job), auth };
+      const effectiveWake = wakeTarget ?? job.wakeTarget;
+      if (effectiveWake !== undefined) payload.wakeTarget = structuredClone(effectiveWake);
+      const p = await this.#request(SUBMIT_TYPES.SUBMIT, payload, { timeoutMs });
+      return this.#snapshotResult({
+        contractVersion: CONTRACT_VERSION,
+        jobId: p.jobId ?? job.id,
+        status: p.status ?? "queued",
+        reason: p.reason ?? null,
+        seq: p.seq ?? 1,
+        ts: p.ts ?? this.#now(),
+        wakeTarget: p.wakeTarget ?? effectiveWake,
+      });
+    }
     // Strip legacy fields before validation (as createJob and the
     // dispatcher do), so older submitters keep working while unknown
     // fields are rejected by name.

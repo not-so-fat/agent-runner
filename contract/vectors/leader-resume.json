@@ -1,0 +1,54 @@
+{
+  "input": {
+    "contractVersion": "1.0.0",
+    "owner": {
+      "kind": "leader",
+      "id": "leader:personal"
+    },
+    "clientId": "claude",
+    "accountId": "acct-leader-1",
+    "deckId": "7eb62206-f3a3-44d1-99e5-8f40b39be084",
+    "profileId": "profile-edit",
+    "constraints": {
+      "capabilities": [
+        "read",
+        "write"
+      ]
+    },
+    "resumeAffinity": "session-leader-1",
+    "requiredScopes": [
+      "job.edit"
+    ],
+    "grantId": "grant-leader-personal-edit-1",
+    "createdAt": 1700000000000,
+    "id": "leader-resume-1",
+    "prompt": "Continue the previous session and finish the edit.",
+    "mode": "edit",
+    "workspace": {
+      "path": "/workspaces/leader-resume",
+      "ref": "main"
+    },
+    "model": "claude-opus-5-5",
+    "outbox": [
+      "job-events:leader-resume-1"
+    ],
+    "callback": {
+      "ref": "leader:leader-resume-1"
+    },
+    "idempotencyKey": "leader-resume-1"
+  },
+  "job": {
+    "contractVersion": "2.0.0",
+    "id": "leader-resume-1",
+    "clientId": "claude",
+    "mode": "edit",
+    "deckId": "7eb62206-f3a3-44d1-99e5-8f40b39be084",
+    "workspace": {
+      "path": "/workspaces/leader-resume"
+    },
+    "prompt": "Continue the previous session and finish the edit.",
+    "model": "claude-opus-5-5",
+    "wakeTarget": "leader:leader-resume-1",
+    "resumeSessionId": "session-leader-1"
+  }
+}

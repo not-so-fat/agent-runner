@@ -719,39 +719,27 @@ export function requiredCapabilitiesForLaunch(runtime, model) {
   return required;
 }
 
-function runtimeOfJob(job) {
-  const candidates = [
-    job?.runtime, job?.client, job?.clientId,
-    job?.constraints?.runtime, job?.constraints?.clientId, job?.constraints?.client,
-    job?.dealerJob?.runtime, job?.launch?.runtime,
-  ];
-  for (const candidate of candidates) {
-    if (typeof candidate === "string" && RUNTIME_INFO[candidate.toLowerCase()]) {
-      return candidate.toLowerCase();
-    }
-  }
-  return null;
-}
-
-function modelOfJob(job) {
-  for (const candidate of [job?.model, job?.constraints?.model, job?.dealerJob?.model, job?.launch?.model]) {
-    if (typeof candidate === "string" && candidate.length > 0) return candidate;
-  }
-  return null;
-}
-
 /**
- * Capability strings a job needs, derived from its runtime/client and
- * model (an Ember model implies the Claude runtime), plus any explicit
- * `runtime:`/`model:`/`provider:` strings in `constraints.capabilities`.
- * Jobs naming no known runtime and no model need no runtime capability.
+ * Capability strings a job needs, derived from `clientId` and `model`
+ * only: after the submit door (src/contract.js) the stored job's runtime
+ * is its clientId and its model is its model — the eight-place
+ * runtime/model lookup across job/constraints/dealerJob/launch fields is
+ * gone, so a Dealer runtime name or a constraints model can no longer
+ * steer placement. An Ember model with no runtime implies the Claude
+ * runtime. Jobs naming no launch runtime and no Ember model need no
+ * runtime capability, except any they state explicitly: `runtime:`/
+ * `model:`/`provider:` entries in `constraints.capabilities` are merged
+ * exactly as before (placement adds the same entries, and the admission
+ * check must not skip a job that carries only an explicit entry).
  */
 export function requiredCapabilitiesForJob(job) {
   if (!isObject(job)) return [];
   const explicit = (Array.isArray(job.constraints?.capabilities) ? job.constraints.capabilities : [])
     .filter((cap) => typeof cap === "string" && /^(runtime|model|provider):/.test(cap));
-  let runtime = runtimeOfJob(job);
-  const model = modelOfJob(job);
+  let runtime = typeof job.clientId === "string" && RUNTIME_INFO[job.clientId.toLowerCase()]
+    ? job.clientId.toLowerCase()
+    : null;
+  const model = typeof job.model === "string" && job.model.length > 0 ? job.model : null;
   if (!runtime && model !== null && META_CLAUDE_MODEL_RE.test(model)) runtime = "claude";
   const derived = runtime ? requiredCapabilitiesForLaunch(runtime, model) : [];
   return [...new Set([...derived, ...explicit])];

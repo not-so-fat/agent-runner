@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agent-runner/job.schema.json",
+  "title": "agent-runner job contract v2",
+  "description": "The closed v2 job a caller submits to agent-runner. Runner-known facts (owner, grantId, accountId, createdAt, outbox, idempotencyKey) are not part of the job: the submit door takes them from the authenticated grant and derives them (see src/contract.js).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contractVersion",
+    "id",
+    "clientId",
+    "mode",
+    "deckId",
+    "workspace",
+    "prompt"
+  ],
+  "properties": {
+    "contractVersion": { "const": "2.0.0" },
+    "id": { "type": "string", "minLength": 1 },
+    "clientId": { "enum": ["claude", "codex", "cursor", "muse"] },
+    "mode": { "enum": ["readonly", "edit"] },
+    "deckId": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "workspace": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["path"],
+          "properties": {
+            "path": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["repository", "ref", "sha"],
+          "properties": {
+            "repository": { "type": "string", "minLength": 1 },
+            "ref": { "type": "string", "minLength": 1 },
+            "sha": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    },
+    "prompt": { "type": "string", "minLength": 1 },
+    "model": { "type": "string", "minLength": 1 },
+    "effort": { "type": "string", "minLength": 1 },
+    "wakeTarget": {
+      "anyOf": [
+        { "type": "string", "minLength": 1 },
+        { "type": "object" }
+      ]
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {
+        "path": { "type": "string", "minLength": 1 }
+      }
+    },
+    "placement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["host"],
+      "properties": {
+        "host": { "enum": ["vps", "mac"] },
+        "remote": { "type": "boolean" }
+      }
+    },
+    "outboxReturn": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "destination": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+        },
+        "resultFileName": { "type": "string", "minLength": 1 }
+      }
+    },
+    "resumeSessionId": { "type": "string", "minLength": 1 },
+    "audit": { "type": "object" }
+  }
+}

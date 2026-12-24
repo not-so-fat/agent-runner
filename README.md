@@ -17,6 +17,7 @@ requires SQLite).
 | `@not-so-fat/agent-runner/node` | Worker node descriptor, hello/heartbeat messages, explicit start/stop, and `LocalWorker`: one local pull worker from claim through cleanup. |
 | `@not-so-fat/agent-runner/adapters` | Adapter registry, an in-memory adapter double, and the unified Claude/Codex/Cursor/Muse launch adapters. |
 | `@not-so-fat/agent-runner/client` | Generic request/response client plus the typed submit client (`createSubmitClient`) over an injected transport. |
+| `@not-so-fat/agent-runner/contract` | Job contract v2: `validateJobV2`, the v1 -> v2 converter (`convertV1JobToV2`), and the submit door (`prepareJobSubmission`) both versions pass through. |
 | `@not-so-fat/agent-runner/fixture` | Deterministic in-memory v1 fixture transport built from the golden vectors. |
 | `@not-so-fat/agent-runner/mcp` | Leader MCP tools (including Dealer stream/completion) over a typed submit client. |
 | `@not-so-fat/agent-runner/jobs` | Durable SQLite job queue / loopback dispatcher: authenticated submit/status/list/wait/cancel/resume/transfer, idempotent by owner/key, fenced claim/terminal hooks, transactional callback outbox. |
@@ -122,6 +123,78 @@ accepted, any other major fails validation):
 Golden Deck (readonly/edit) and Dealer (submit/completion, enrol, heartbeat,
 claim, sequenced events) vectors ship as `GOLDEN_VECTORS` from the protocol
 entry point and round-trip in `test/protocol.test.mjs`.
+
+## Job contract v2
+
+Runner publishes one job contract a caller (the box, Dealer) can test
+against: `contract/job.schema.json` (a closed JSON Schema, shipped in the
+npm package), its executable twin in `@not-so-fat/agent-runner/contract`
+(`validateJobV2`), and golden examples in `contract/vectors/` — each file
+`{ "input": <what the caller knows today, a v1 job>, "job": <the exact v2
+job to send> }` for leader edit, leader read-only, leader portable (Mac),
+leader resume, Dealer developer (VPS), Dealer developer (Mac) and Dealer
+reviewer. `contract/vectors/reject/*.json` carry the expected error code
+for jobs the door refuses (a top-level `labels`, a deck-name `deckId`,
+`model: null`, `model: ""`).
+
+A v2 job carries only what the caller decides:
+
+- **Required:** `contractVersion` (`"2.0.0"`), `id` (the submitter's job
+  id and the per-owner dedupe key), `clientId`
+  (`claude|codex|cursor|muse`), `mode` (`readonly|edit`), `deckId` (a deck
+  **UUID** — a deck name fails `invalid_job: deckId must be a deck UUID`),
+  `workspace` (`{path}` for a local folder or `{repository, ref, sha}` for
+  a checkout) and `prompt`.
+- **Optional:** `model` and `effort` (omitted when unset — `null` or `""`
+  is rejected at submit; effort is checked against the named runtime),
+  `wakeTarget`, `result` (`{path}`; stored only), `placement`
+  (`{host, remote}`; absent means Runner's default host, and a non-default
+  host requires `outboxReturn`), `outboxReturn` (unchanged from v1),
+  `resumeSessionId` (pins the job to the node that ran the session) and
+  `audit` (a free object, stored and never read).
+
+Runner-known facts are **not** in a v2 job: `owner` and `grantId` come
+from the authenticated grant, `accountId`/`createdAt` are Runner's, `outbox`
+is always `job-events:<id>`, and there is no `idempotencyKey` — a repeat
+submit with the same owner and `id` returns the first job. An unknown
+top-level field is rejected by name with `invalid_job` (so a box sending
+`labels` fails naming `labels`, never queues silently).
+
+**One converter at the submit door.** Today's v1 jobs are accepted
+unchanged: the door validates them exactly as before (including
+name-or-UUID `deckId`, because leader grants hold names until a later
+ticket), converts with `convertV1JobToV2` (Dealer runtime names map to
+launch runtimes, a null dealer effort/model is omitted, `constraints.labels`
+host/remote become `placement`, `resumeAffinity` becomes
+`resumeSessionId`, and the retained `dealerJob` record travels under
+`audit.dealerJob`), and expands the result to the internal stored job,
+retaining the v1-only fields Runner already knows (`accountId`,
+`profileId`, `constraints`, `callback`, and the retained `dealerJob` the
+launcher reads). The stored v1 job's top-level `model`/`effort` stay
+exactly as submitted — a model/effort carried only in `dealerJob` is
+not promoted to the top level, so a v1 Dealer job launches exactly as
+it did before (no new effort/model pin on non-Claude nodes). Everything after the door reads the expanded job:
+runtime and model come from `clientId` and `model` only — the old
+eight-place runtime/model lookup across job/constraints/dealerJob/launch
+fields is gone (explicit `runtime:`/`model:`/`provider:` entries in
+`constraints.capabilities` are still merged, as before).
+
+**Dry run.** `agent-runner submit --dry-run --job <file>` runs the job
+through the same door — validation, the grant check and the deck check —
+prints `{ "accept": true, ... }` or the reject code, exits nonzero on
+reject, and stores nothing (also available in-process as
+`JobDispatcher.dryRunSubmit`). The grant is resolved from a configured
+leader (`AGENT_RUNNER_LEADERS`), the fixture grant under `--fixture`, or
+— for an opaque grant id — the local grant registry when the dispatcher
+database is present locally; otherwise the door validates the job alone
+and the dispatcher applies the deck binding at real submit. No eligibility/capability step runs yet.
+
+Focused evidence: `node --test test/contract.test.mjs` — every golden
+vector validates against the schema and converts from its v1 input,
+every reject vector fails with its named code, a v2 submit takes its
+owner from the grant and dedupes by owner+id with no second row, a v1
+Dealer job is claimed and runs unchanged, and the CLI dry-run prints
+accept/reject without storing.
 
 ## Typed submit client, CLI and MCP tools
 

@@ -169,9 +169,6 @@ import {
   createTerminalEvent,
   encodeCursor,
   parseCursor,
-  cleanJob,
-  validateJob,
-  validateJobForGrant,
   validateNodeEnrol,
 } from "./protocol.js";
 import { computeCallbackBackoffMs, invokeCallbackHook } from "./callback.js";
@@ -205,6 +202,7 @@ import {
   createOutboxPublicationRecoverer,
   sha256Hex,
 } from "./outbox.js";
+import { prepareJobSubmission } from "./contract.js";
 
 /** Pull-node heartbeat cadence in milliseconds (15s). */
 export const HEARTBEAT_INTERVAL_MS = 15_000;
@@ -1687,12 +1685,16 @@ export class JobDispatcher {
   // -- submit / status / list --------------------------------------------------
 
   /**
-   * Submit a v1 job. Idempotent by (owner, idempotencyKey): a repeat submit,
-   * including after a restart on the same file, returns the one existing job
-   * with `deduplicated: true` instead of inserting a second row. An optional
+   * Submit a job through the one submit door (src/contract.js): a v2 job
+   * (`contractVersion "2.0.0"`) is validated against the published v2
+   * contract and expanded with owner/grantId taken from the grant, while
+   * a v1 job keeps today's validation and name-or-UUID deck handling and
+   * is converted at the door. Idempotent by (owner, idempotencyKey) —
+   * for v2 jobs the key is the job `id`, so a repeat submit with the same
+   * owner and id returns the first job with no second row. An optional
    * opaque `wakeTarget` is persisted as the job's callback target (default:
-   * the job's `callback.ref`); supplying one on a deduplicated submit
-   * retargets the job and any still-pending terminal delivery.
+   * the job's wake target / `callback.ref`); supplying one on a
+   * deduplicated submit retargets the job and any still-pending delivery.
    */
   async submit({ principal, job, grant, wakeTarget } = {}) {
     const ownerId = requirePrincipal(principal);
@@ -1703,14 +1705,18 @@ export class JobDispatcher {
     if (ownerFromJob && ownerFromJob !== ownerId) {
       fail("forbidden", `principal owner ${ownerId} may not submit a job owned by ${ownerFromJob}`);
     }
-    // Strip legacy fields (weight, constraints.maxDurationMs) before
-    // validation, as createJob does: older submitters keep working,
-    // while the closed schema then rejects unknown fields by name.
-    job = cleanJob(job);
-    const check = effectiveGrant
-      ? validateJobForGrant(job, effectiveGrant, { now: this.#now })
-      : validateJob(job);
-    if (!check.ok) fail("validation", `invalid job: ${check.errors.join("; ")}`);
+    // The submit door: v2 validation/expansion or the v1 converter, then
+    // the grant/deck check with today's messages. Everything after this
+    // point reads the expanded internal job only.
+    const door = prepareJobSubmission(job, {
+      ownerId,
+      grant: effectiveGrant ?? undefined,
+      wakeTarget,
+      now: this.#now,
+    });
+    if (!door.ok) fail(door.code, door.message);
+    job = door.job;
+    wakeTarget = door.wakeTarget;
     let createdEvent = null;
     const record = this.#tx(() => {
       const existing = this.#db.prepare(
@@ -1778,6 +1784,43 @@ export class JobDispatcher {
     if (createdEvent) this.#notify(record.jobId);
     record.snapshot = this.#statusSnapshot(this.#requireJob(record.jobId));
     return record;
+  }
+
+  /**
+   * Dry-run a submit through the same door as `submit` — validation, the
+   * grant check and the deck check — without storing anything. Resolves
+   * with `{ accept: true, jobId, contractVersion }` or
+   * `{ accept: false, code, message }` (the rejection `submit` would
+   * throw with). No eligibility/capability step runs yet (ticket 2).
+   */
+  async dryRunSubmit({ principal, job, grant, wakeTarget } = {}) {
+    const ownerId = requirePrincipal(principal);
+    const effectiveGrant = grant ?? principal?.grant;
+    if (job === null || typeof job !== "object") {
+      return { accept: false, code: "validation", message: "invalid job: job must be an object" };
+    }
+    const ownerFromJob = job.owner?.id;
+    if (ownerFromJob && ownerFromJob !== ownerId) {
+      return {
+        accept: false,
+        code: "forbidden",
+        message: `principal owner ${ownerId} may not submit a job owned by ${ownerFromJob}`,
+      };
+    }
+    const door = prepareJobSubmission(job, {
+      ownerId,
+      grant: effectiveGrant ?? undefined,
+      wakeTarget,
+      now: this.#now,
+    });
+    if (!door.ok) return { accept: false, code: door.code, message: door.message };
+    return {
+      accept: true,
+      jobId: door.job.id,
+      contractVersion: job.contractVersion ?? CONTRACT_VERSION,
+      ownerId,
+      grantId: door.job.grantId ?? null,
+    };
   }
 
   /** Job + status snapshot for the owner; a different owner fails `forbidden`. */

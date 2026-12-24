@@ -1,0 +1,21 @@
+{
+  "input": {
+    "contractVersion": "2.0.0",
+    "id": "leader-edit-1",
+    "clientId": "claude",
+    "mode": "edit",
+    "deckId": "7eb62206-f3a3-44d1-99e5-8f40b39be084",
+    "workspace": {
+      "path": "/workspaces/leader-edit"
+    },
+    "prompt": "Edit the README and run the focused tests.",
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "wakeTarget": "leader:leader-edit-1",
+    "labels": {
+      "host": "vps"
+    }
+  },
+  "code": "invalid_job",
+  "error": "unknown top-level job field: labels"
+}

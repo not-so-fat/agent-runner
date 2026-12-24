@@ -25,6 +25,7 @@ import {
   validateJob,
 } from "./protocol.js";
 import { SUBMIT_TYPES } from "./client.js";
+import { JOB_CONTRACT_VERSION, expandJobV2, validateJobV2 } from "./contract.js";
 import {
   FleetHealthLog,
   buildFleetSnapshot,
@@ -393,11 +394,26 @@ export class FixtureTransport {
     switch (request.type) {
       case SUBMIT_TYPES.SUBMIT: {
         const { auth, wakeTarget } = payload;
-        // Strip legacy fields before validation, as createJob, the
-        // typed client and the dispatcher do at admission.
-        const job = isObject(payload.job) ? cleanJob(payload.job) : payload.job;
-        const check = validateJob(job);
-        if (!check.ok) return this.#fail(request, "invalid_job", check.errors.join("; "));
+        // v2 jobs pass the same door as the durable dispatcher (owner and
+        // grantId from the authenticated grant); v1 jobs keep the legacy
+        // strip-then-validate path below.
+        let job = payload.job;
+        if (isObject(job) && job.contractVersion === JOB_CONTRACT_VERSION) {
+          const v2check = validateJobV2(job);
+          if (!v2check.ok) return this.#fail(request, "invalid_job", `invalid_job: ${v2check.errors.join("; ")}`);
+          job = expandJobV2(job, {
+            ownerId: auth?.ownerId,
+            grant: this.#grants.get(auth?.grantId),
+            grantId: auth?.grantId,
+            now: this.#now,
+          });
+        } else {
+          // Strip legacy fields before validation, as createJob, the
+          // typed client and the dispatcher do at admission.
+          job = isObject(job) ? cleanJob(job) : job;
+          const check = validateJob(job);
+          if (!check.ok) return this.#fail(request, "invalid_job", check.errors.join("; "));
+        }
         const authError = this.#authError(auth, job);
         if (authError) return this.#fail(request, authError.code, authError.message, { jobId: job.id });
         // The job must be bound to the authenticated grant (the v1
