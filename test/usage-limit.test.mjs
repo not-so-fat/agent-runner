@@ -137,27 +137,24 @@ test("eligibility: a capped client waits (not_now) until its reset, then is elig
 });
 
 function submitJob(overrides = {}) {
-  return {
-    contractVersion: "1.0.0",
-    accountId: "acct-1",
+  const job = {
+    contractVersion: "2.0.0",
     id: "job-usage-1",
-    idempotencyKey: "idem-usage-1",
-    owner: { id: "owner-1" },
     clientId: "codex",
     prompt: "do the thing",
     mode: "readonly",
-    deckId: "deck-1",
-    profileId: "profile-readonly",
-    workspace: { path: "/tmp", ref: "local" },
-    constraints: { capabilities: ["read"] },
-    resumeAffinity: null,
-    outbox: ["job-events:x"],
-    callback: { ref: "wake-1" },
-    requiredScopes: ["job.readonly"],
-    grantId: "grant-1",
-    createdAt: 1_700_000_000_000,
+    deckId: "7eb62206-f3a3-44d1-99e5-8f40b39be084",
+    workspace: { path: "/tmp" },
+    wakeTarget: "wake-1",
     ...overrides,
   };
+  for (const field of ["idempotencyKey", "owner", "accountId", "profileId", "constraints", "resumeAffinity", "outbox", "callback", "requiredScopes", "grantId", "createdAt", "weight"]) {
+    delete job[field];
+  }
+  if (job.workspace && job.workspace.repository === undefined && job.workspace.path !== undefined) {
+    job.workspace = { path: job.workspace.path };
+  }
+  return job;
 }
 
 async function rig({ adapter, runtime = "codex", nowHolder }) {

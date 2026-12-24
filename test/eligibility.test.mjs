@@ -279,28 +279,24 @@ async function enroll(d, overrides = {}) {
 
 let jobCounter = 0;
 function submitJob(overrides = {}) {
-  jobCounter += 1;
-  return {
-    contractVersion: "1.0.0",
-    accountId: "acct-1",
-    id: `job-1410-${jobCounter}`,
-    idempotencyKey: `idem-1410-${jobCounter}`,
-    owner: { id: "owner-1" },
+  const job = {
+    contractVersion: "2.0.0",
+    id: `job-1410-${++jobCounter}`,
     clientId: "claude",
     prompt: "do the thing",
     mode: "readonly",
-    deckId: "deck-1",
-    profileId: "profile-readonly",
-    workspace: { path: "/tmp", ref: "local" },
-    constraints: { capabilities: ["read"] },
-    resumeAffinity: null,
-    outbox: ["job-events:x"],
-    callback: { ref: "wake-1" },
-    requiredScopes: ["job.readonly"],
-    grantId: "grant-1",
-    createdAt: 1_700_000_000_000 + jobCounter,
+    deckId: "7eb62206-f3a3-44d1-99e5-8f40b39be084",
+    workspace: { path: "/tmp" },
+    wakeTarget: "wake-1",
     ...overrides,
   };
+  for (const field of ["idempotencyKey", "owner", "accountId", "profileId", "constraints", "resumeAffinity", "outbox", "callback", "requiredScopes", "grantId", "createdAt", "weight"]) {
+    delete job[field];
+  }
+  if (job.workspace && job.workspace.repository === undefined && job.workspace.path !== undefined) {
+    job.workspace = { path: job.workspace.path };
+  }
+  return job;
 }
 
 test("submit rejected unschedulable when every node answers never; nothing stored; awaiting-capacity never returned", async () => {
@@ -321,16 +317,15 @@ test("submit rejected unschedulable when every node answers never; nothing store
   } finally { d.close(); }
 });
 
-test("a node with no capability report is incompatible for generic work too: submit rejected, nothing stored, nothing claimed", async () => {
+test("a node with no capability report is incompatible for every job: submit rejected, nothing stored, nothing claimed", async () => {
   const d = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
   try {
     await d.enrollNode({ nodeId: "node-legacy", capabilities: ["read", "write"], labels: { host: "vps" } });
-    // Generic work (a non-runtime clientId) is not an exception:
-    // compatibility is the first, unconditional gate.
+    // Compatibility is the first, unconditional gate, for every job.
     await assert.rejects(
       d.submit({
         principal: { ownerId: "owner-1" },
-        job: submitJob({ clientId: "client-deck-1" }),
+        job: submitJob(),
       }),
       (error) => {
         assert.equal(error.code, "unschedulable");
@@ -555,12 +550,7 @@ test("a real launch failing on sign-in ends failed: runtime_auth_failed, notifie
       cancelPollMs: 1_000,
     });
 
-    const job = structuredClone(GOLDEN_VECTORS.deckEditJob);
-    job.id = "job-1410-launch-auth";
-    job.idempotencyKey = "idem-launch-auth";
-    job.workspace = { ...job.workspace, path: workspace };
-    job.clientId = "claude";
-    job.owner = { kind: "leader", id: "owner-1" };
+    const job = submitJob({ id: "job-1410-launch-auth", workspace: { path: workspace }, clientId: "claude" });
     await d.submit({ principal: { ownerId: "owner-1" }, job });
 
     const outcome = await worker.runNext();
