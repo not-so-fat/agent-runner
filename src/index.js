@@ -89,6 +89,9 @@ export {
   WorkerError,
   LEXICON_ACTOR_ENV,
   actorForJob,
+  AGENT_RESULT_OUTCOMES,
+  parseAgentResult,
+  readWorkerResult,
 } from "./node.js";
 export {
   AdapterRegistry,
@@ -320,4 +323,5 @@ export {
   resolveWorkerSkillToken,
   resolveWorkerSkillBinding,
   createWorkerSkillClient,
+  createLocalDeckPreflightClient,
 } from "./worker-skills.js";

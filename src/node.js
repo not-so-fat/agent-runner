@@ -8,7 +8,7 @@
 // CPU/RAM/slots, load, CLI login/account, running jobs) for
 // whichever fields were configured; unset fields are omitted.
 
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 
@@ -217,6 +217,64 @@ export function actorForJob(job, claim = {}) {
   return `${owner}:${claim.jobId ?? job?.id ?? "unknown"}`;
 }
 
+// Worker result outcomes (contract/agent-result.md): the `outcome`
+// field of the fenced `agent-result` JSON block (schema
+// `agent-result/1`) the worker writes at the job's `result.path`.
+// Completion for a job carrying `result` is decided by this outcome
+// read on the node that ran it — never by the CLI exit code alone.
+export const AGENT_RESULT_OUTCOMES = Object.freeze(["done", "partial", "blocked", "failed"]);
+const AGENT_RESULT_OUTCOME_SET = new Set(AGENT_RESULT_OUTCOMES);
+
+/**
+ * Parse the outcome/summary pair from result-file text. Runner reads
+ * `outcome` and `summary` and nothing else from the file. Returns
+ * `{ outcome, summary }` when a fenced ```agent-result block carries a
+ * readable outcome (`done|partial|blocked|failed`), else null.
+ */
+export function parseAgentResult(text) {
+  if (typeof text !== "string") return null;
+  const match = /```agent-result[^\S\r\n]*\r?\n([\s\S]*?)```/.exec(text);
+  if (!match) return null;
+  let parsed;
+  try { parsed = JSON.parse(match[1].trim()); } catch { return null; }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  if (!AGENT_RESULT_OUTCOME_SET.has(parsed.outcome)) return null;
+  return {
+    outcome: parsed.outcome,
+    summary: typeof parsed.summary === "string" && parsed.summary.length > 0 ? parsed.summary : null,
+  };
+}
+
+/**
+ * Read the worker result at `join(workspaceRoot, resultPath)`:
+ * `{ state: "missing" }` when no file is there, `{ state: "invalid" }`
+ * when it exists but carries no readable outcome (or escapes the
+ * workspace), else `{ state: "ok", outcome, summary }`.
+ */
+export function readWorkerResult(workspaceRoot, resultPath) {
+  const candidate = join(workspaceRoot, resultPath);
+  const canonicalWorkspace = canonicalPath(workspaceRoot);
+  const canonicalResult = canonicalPath(candidate);
+  if (
+    canonicalWorkspace === null || canonicalResult === null
+    || !(canonicalResult === canonicalWorkspace || canonicalResult.startsWith(canonicalWorkspace + sep))
+  ) {
+    return { state: "invalid", outcome: null, summary: null };
+  }
+  let text;
+  try {
+    text = readFileSync(candidate, "utf8");
+  } catch (error) {
+    return error?.code === "ENOENT"
+      ? { state: "missing", outcome: null, summary: null }
+      : { state: "invalid", outcome: null, summary: null };
+  }
+  const parsed = parseAgentResult(text);
+  return parsed
+    ? { state: "ok", outcome: parsed.outcome, summary: parsed.summary }
+    : { state: "invalid", outcome: null, summary: null };
+}
+
 const isNonEmptyStringValue = (v) => typeof v === "string" && v.length > 0;
 
 const TERMINAL_STATUSES = new Set(TERMINAL_JOB_STATUSES);
@@ -362,6 +420,7 @@ export class LocalWorker {
   #skillServers;
   #deckRunToken;
   #skillPreflightFor;
+  #deckPreflightFor;
   #grantReferences;
   #grantRefOption;
   #actorForJob;
@@ -384,7 +443,7 @@ export class LocalWorker {
   constructor({
     pullNode, adapter, dispatcher = null, budget = null, launcher = null,
     workspaces = [], workspacePreparer = null, scratchRoot = tmpdir(), deck, skillServers = [],
-    deckRunToken = null, skillPreflightFor = null,
+    deckRunToken = null, skillPreflightFor = null, deckPreflightFor = null,
     grantReferences = {}, grantRef, actorForJob: actorFn,
     capabilityCheck = null, onRuntimeAuthFailed = null,
     setIntervalFn = setInterval, clearIntervalFn = clearInterval,
@@ -439,6 +498,7 @@ export class LocalWorker {
     this.#skillServers = [...skillServers];
     this.#deckRunToken = deckRunToken;
     this.#skillPreflightFor = skillPreflightFor;
+    this.#deckPreflightFor = deckPreflightFor;
     this.#grantReferences = { ...grantReferences };
     this.#grantRefOption = grantRef;
     this.#actorForJob = typeof actorFn === "function" ? actorFn : actorForJob;
@@ -631,6 +691,7 @@ export class LocalWorker {
       completionError: null,
       heartbeatError: null,
       skillPreflight: null,
+      deckPreflight: null,
       memoryWait: null,
     };
 
@@ -665,6 +726,7 @@ export class LocalWorker {
     let runDir = null;
     let grantFile = null;
     let adapterFailure = null;
+    let failureCode = null;
     let failureSecrets = [];
     let workspaceRoot = null;
     let authorized = false;
@@ -1021,35 +1083,56 @@ export class LocalWorker {
 
       let runError = null;
       let adapterAttempted = false;
-      // Worker skill preflight (opt-in Deck worker HTTP mode): initialize
-      // the endpoint with this run's scoped bearer and confirm the
-      // permitted skill is advertised BEFORE any spawn; the session is
-      // closed on every path (success, failure, cancellation). A failed
-      // preflight fails the run closed — never a fallback to a local
-      // Deck CLI or broader access.
+      // Worker skill / Deck preflight (opt-in HTTP mode, and local-mode
+      // Deck bind): initialize the endpoint with this run's scoped
+      // headers BEFORE any spawn; the session is closed on every path
+      // (success, failure, cancellation). A failed preflight fails the
+      // run closed — never a fallback to a local Deck CLI or broader
+      // access. In local mode a failed bind ends the job
+      // `deck_bind_failed` with Deck's own message as the reason.
       let skillClient = null;
+      let preflightIsDeck = false;
       try {
-        if (this.#skillPreflightFor && skillCtx) {
+        if (this.#deckPreflightFor && skillCtx) {
+          preflightIsDeck = true;
+          skillClient = await this.#deckPreflightFor(skillCtx);
+        } else if (this.#skillPreflightFor && skillCtx) {
           skillClient = await this.#skillPreflightFor(skillCtx);
-          if (skillClient) {
-            const verified = await skillClient.verify({ signal: controller.signal });
-            outcome.skillPreflight = {
-              status: "ok",
-              tools: Array.isArray(verified?.tools) ? verified.tools : [],
-            };
-          }
+          if (skillClient?.deckPreflight) preflightIsDeck = true;
+        }
+        if (skillClient) {
+          const verified = await skillClient.verify({ signal: controller.signal });
+          const record = {
+            status: "ok",
+            tools: Array.isArray(verified?.tools) ? verified.tools : [],
+          };
+          if (preflightIsDeck) outcome.deckPreflight = record;
+          else outcome.skillPreflight = record;
         }
       } catch (error) {
         runError = error;
-        let message = error?.message ?? String(error);
+        let message = error?.deckMessage ?? error?.message ?? String(error);
         for (const secret of failureSecrets) {
           if (isNonEmptyStringValue(secret)) message = message.split(secret).join("[REDACTED]");
         }
-        outcome.skillPreflight = {
-          status: "failed",
-          code: error?.code ?? "worker_skill_failed",
-          message: message.slice(0, 500),
-        };
+        message = message.slice(0, 500);
+        if (preflightIsDeck) {
+          try { error.message = message; } catch { /* reason carries it below */ }
+          runError = error;
+          failureCode = "deck_bind_failed";
+          outcome.deckPreflight = {
+            status: "failed",
+            code: "deck_bind_failed",
+            message,
+          };
+        } else {
+          failureCode = error?.code ?? "worker_skill_failed";
+          outcome.skillPreflight = {
+            status: "failed",
+            code: error?.code ?? "worker_skill_failed",
+            message,
+          };
+        }
       } finally {
         if (skillClient) {
           try { await skillClient.close(); } catch { /* session cleanup is best-effort */ }
@@ -1152,6 +1235,9 @@ export class LocalWorker {
             noteRuntimeAuthFailed(spec?.runtime, reason);
           }
         }
+        if (!failureCode) {
+          failureCode = String(reason).includes("runtime_auth_failed") ? "runtime_auth_failed" : "adapter_exit";
+        }
         // A contained launch refused only for insufficient memory never
         // started a unit (no handle): that is a memory wait, not an
         // adapter failure — the job is requeued below.
@@ -1184,7 +1270,55 @@ export class LocalWorker {
         );
         if (authLine !== null) {
           reason = `runtime_auth_failed: ${authLine}`.slice(0, 500);
+          failureCode = "runtime_auth_failed";
           noteRuntimeAuthFailed(spec?.runtime, reason);
+        } else {
+          failureCode = "adapter_exit";
+        }
+      }
+
+      // Result-based completion: a job carrying `result.path` completes
+      // by the worker's own outcome in the fenced `agent-result` block
+      // at that path (read here, on the node that ran it), not by exit
+      // code alone. Exit 0 with outcome done|partial completes; blocked
+      // and failed outcomes fail with the result summary as the reason;
+      // a missing or unreadable result fails result_missing /
+      // result_invalid. A nonzero exit was already classified
+      // adapter_exit above and never reads the result. Jobs with no
+      // `result` keep the exit-code rule unchanged.
+      const declaredResultPath = isNonEmptyStringValue(job?.result?.path) ? job.result.path : null;
+      if (status === "completed" && declaredResultPath !== null) {
+        const workerResult = readWorkerResult(workspaceRoot, declaredResultPath);
+        if (workerResult.state === "missing") {
+          status = "failed";
+          failureCode = "result_missing";
+          reason = `result_missing: required result not found at ${declaredResultPath}`.slice(0, 500);
+        } else if (workerResult.state === "invalid" || workerResult.outcome === null) {
+          status = "failed";
+          failureCode = "result_invalid";
+          reason = `result_invalid: no readable agent-result outcome at ${declaredResultPath}`.slice(0, 500);
+        } else if (workerResult.outcome === "blocked") {
+          status = "failed";
+          failureCode = "worker_blocked";
+          reason = (typeof workerResult.summary === "string" && workerResult.summary.length > 0
+            ? workerResult.summary
+            : "blocked").slice(0, 500);
+        } else if (workerResult.outcome === "failed") {
+          status = "failed";
+          failureCode = "worker_failed";
+          reason = (typeof workerResult.summary === "string" && workerResult.summary.length > 0
+            ? workerResult.summary
+            : "failed").slice(0, 500);
+        }
+        if (status === "failed") {
+          adapterFailure = buildFailure({
+            exitCode,
+            signal: null,
+            stderrTail: "",
+            stdoutTail: eventStdout.join("\n"),
+            code: failureCode,
+            reason,
+          }, failureSecrets);
         }
       }
 
@@ -1459,6 +1593,28 @@ export class LocalWorker {
     }
     outcome.memoryWait = memoryWait;
     outcome.intendedStatus = status;
+    // One shape on every terminal job: a failed job carries
+    // `failure: { code, reason, … }` (adapter tails/exit kept alongside)
+    // in the outcome, the dispatcher's status snapshot and the terminal
+    // event. Completed/canceled jobs carry no failure.
+    if (status === "failed" && memoryWait === null) {
+      if (typeof reason !== "string" || reason.length === 0) {
+        reason = failureCode ?? "worker_failed";
+      }
+      const derivedCode = failureCode
+        ?? adapterFailure?.code
+        ?? (reason.startsWith("run setup failed")
+          ? "run_setup_failed"
+          : (/^([a-z][a-z0-9_]*):\s*/.exec(reason)?.[1] ?? "worker_failed"));
+      adapterFailure = {
+        ...(adapterFailure ?? buildFailure({ exitCode, signal: null }, failureSecrets)),
+        code: derivedCode,
+        reason,
+      };
+      failureCode = derivedCode;
+    } else if (status !== "failed") {
+      adapterFailure = null;
+    }
     outcome.reason = reason;
     outcome.exitCode = exitCode;
     outcome.failure = adapterFailure;

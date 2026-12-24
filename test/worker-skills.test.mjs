@@ -1009,3 +1009,140 @@ test("concurrent runs use distinct scoped credentials; sessions cleaned up after
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+/**
+ * Fake local-mode Deck MCP endpoint: initialize either rejects the job's
+ * deck header (404, Deck's own message) or accepts it and issues a
+ * session that the preflight must DELETE on close. No bearer is involved
+ * in local mode.
+ */
+async function startLocalDeckFixture() {
+  const records = [];
+  const fixture = { mode: "reject", records, port: null, url: null, close: null };
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url, "http://fixture.invalid");
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    let body = null;
+    try { body = raw ? JSON.parse(raw) : null; } catch { body = null; }
+    const record = {
+      method: req.method,
+      path: url.pathname,
+      rpc: body?.method ?? null,
+      deckHeader: req.headers["x-agent-deck-deck-id"] ?? null,
+      workspaceHeader: req.headers["x-agent-deck-workspace"] ?? null,
+      sessionId: req.headers["mcp-session-id"] ?? null,
+      authorization: req.headers.authorization ?? null,
+    };
+    records.push(record);
+    if (url.pathname !== "/mcp") return envelope(res, 404, "NOT_FOUND");
+    if (req.method === "DELETE") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end("{}");
+    }
+    if (record.rpc === "initialize") {
+      if (fixture.mode === "reject") return envelope(res, 404, "LAUNCH_DECK_INVALID: Deck not found");
+      res.writeHead(200, { "Content-Type": "application/json", "mcp-session-id": "sess-local-1" });
+      return res.end(JSON.stringify({
+        jsonrpc: "2.0", id: body.id,
+        result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "agent-deck-local-fixture", version: "1.0.0" } },
+      }));
+    }
+    if (record.rpc === "notifications/initialized") { res.writeHead(202); return res.end(); }
+    return envelope(res, 400, "BAD_REQUEST");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  fixture.port = server.address().port;
+  fixture.url = `http://127.0.0.1:${fixture.port}/mcp`;
+  fixture.close = () => new Promise((resolve) => server.close(resolve));
+  return fixture;
+}
+
+test("local mode preflights the Deck bind before launch and fails closed with Deck's message", async () => {
+  const root = tempRoot("local-preflight");
+  const workspace = join(root, "ws");
+  mkdirSync(workspace, { recursive: true });
+  const canonicalWorkspace = realpathSync(workspace);
+  const fakeDeck = await startLocalDeckFixture();
+  const service = await startDispatcherService({
+    bind: "127.0.0.1:0",
+    stateDir: join(root, "state"),
+    log: () => {},
+  });
+  const controller = new AbortController();
+  let nodePromise = null;
+  const plans = [];
+  try {
+    const now = Date.now();
+    const job = { ...makeJob("job-local-preflight-1", GOLDEN_VECTORS.deckReadonlyGrant.id, workspace), createdAt: now };
+    const grant = { ...structuredClone(GOLDEN_VECTORS.deckReadonlyGrant), issuedAt: now, expiresAt: now + 3_600_000 };
+    await service.dispatcher.submit({ principal: { ownerId: job.owner.id }, job, grant });
+    nodePromise = runNodeService({
+      name: "node-vps-1",
+      endpoint: `127.0.0.1:${service.address.port}`,
+      stateDir: join(root, "state"),
+      workspaces: [root],
+      pollMs: 25,
+      env: {
+        HOME: root,
+        PATH: "/usr/bin:/bin",
+        AGENT_RUNNER_DECK_MCP_URL: fakeDeck.url,
+      },
+      budget: createLinuxBudget(),
+      spawnFn: async (plan) => {
+        plans.push(plan);
+        return { exitCode: 0, lines: [`{"type":"system","subtype":"init","session_id":"session-local-1"}\n{"type":"result","subtype":"success","result":"Done.","session_id":"session-local-1"}\n`] };
+      },
+      capabilityDiscovery: () => structuredClone(ALL_RUNTIME_CAPABILITIES),
+      signal: controller.signal,
+      log: () => {},
+    });
+    nodePromise.catch(() => {});
+
+    // Rejecting Deck: the job fails deck_bind_failed with Deck's message
+    // and the CLI is never invoked.
+    let statuses = await waitForTerminalStatuses(service, [job]);
+    assert.equal(statuses[job.id], "failed");
+    const failedStatus = await service.dispatcher.status({ principal: { ownerId: job.owner.id }, jobId: job.id });
+    assert.equal(failedStatus.failure?.code, "deck_bind_failed");
+    assert.equal(failedStatus.failure?.reason, "LAUNCH_DECK_INVALID: Deck not found");
+    assert.equal(failedStatus.snapshot.failure?.code, "deck_bind_failed");
+    assert.equal(plans.length, 0, "fake CLI records no invocation when the Deck bind fails");
+    const rejectedInit = fakeDeck.records.find((r) => r.rpc === "initialize");
+    assert.equal(rejectedInit.deckHeader, DECK_ID);
+    assert.equal(rejectedInit.workspaceHeader, canonicalWorkspace);
+    assert.equal(rejectedInit.authorization, null, "local mode carries no bearer");
+
+    // Accepting Deck: preflight passes, the CLI starts with the same
+    // Deck headers as before, and the preflight session is closed.
+    fakeDeck.mode = "ok";
+    const job2 = { ...makeJob("job-local-preflight-2", GOLDEN_VECTORS.deckReadonlyGrant.id, workspace), createdAt: now };
+    await service.dispatcher.submit({ principal: { ownerId: job2.owner.id }, job: job2, grant });
+    statuses = await waitForTerminalStatuses(service, [job2]);
+    controller.abort();
+    await nodePromise;
+    nodePromise = null;
+    assert.equal(statuses[job2.id], "completed");
+    assert.equal(plans.length, 1, "CLI starts after a passing preflight");
+    const server = plans[0].mcpConfig.mcpServers["agent-deck"];
+    assert.equal(server.url, fakeDeck.url);
+    assert.deepEqual(server.headers, {
+      "x-agent-deck-deck-id": "${AGENT_DECK_ID}",
+      "x-agent-deck-workspace": "${AGENT_DECK_WORKSPACE_ROOT}",
+    });
+    assert.equal(plans[0].env.AGENT_DECK_ID, DECK_ID);
+    const acceptedInit = fakeDeck.records.filter((r) => r.rpc === "initialize").at(-1);
+    assert.equal(acceptedInit.deckHeader, DECK_ID);
+    assert.equal(acceptedInit.workspaceHeader, canonicalWorkspace);
+    assert.ok(
+      fakeDeck.records.some((r) => r.method === "DELETE" && r.sessionId === "sess-local-1"),
+      "preflight session is closed (DELETE) after a passing initialize",
+    );
+  } finally {
+    controller.abort();
+    if (nodePromise) await nodePromise.catch(() => {});
+    await service.close();
+    await fakeDeck.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -1197,10 +1197,9 @@ const tomlString = (value) => JSON.stringify(value);
 
 /**
  * The single normal local Deck MCP server for every runtime. The
- * listener accepts the job's assigned deck by name (e.g. "planner") or
- * by UUID, so the scope headers are sent whenever the job names a deck
- * or a workspace — omitting them would silently bind the client to the
- * node's inherited default deck. Values are child-env templates
+ * scope headers are sent whenever the job names a deck or a workspace
+ * — omitting them would silently bind the client to the node's
+ * inherited default deck. Values are child-env templates
  * (`${AGENT_DECK_ID}` / `${AGENT_DECK_WORKSPACE_ROOT}`, expanded from
  * the job binding env), never literals, and the local endpoint carries
  * no Authorization/admin header and no per-run token. Accepts either
@@ -1266,9 +1265,9 @@ function codexMcpArgs(n) {
   // Inherited-config case: no Deck server entry in the launch config (or
   // one without scope headers) but Codex still resolves `agent-deck` from
   // its own config. Bind it to this job exactly as an explicit entry
-  // would — for a deck named or UUID alike, workspace header included —
-  // instead of inheriting the node's default deck. Stdio Deck servers
-  // already receive the binding env, so they need no headers.
+  // would — deck header and workspace header included — instead of
+  // inheriting the node's default deck. Stdio Deck servers already
+  // receive the binding env, so they need no headers.
   if (isNonEmptyString(deck.deckId) && !deckServer?.command) {
     if (!emittedDeckHeaders.has("x-agent-deck-deck-id")) {
       args.push("-c", `mcp_servers.${deck.mcpServerName}.env_http_headers.x-agent-deck-deck-id="AGENT_DECK_ID"`);
@@ -1292,13 +1291,17 @@ function claudeMcpConfig(servers) {
 }
 
 const CLAUDE_EDIT_TOOLS = "Read,Write,Edit,Glob,Grep,Bash,Skill";
-// Readonly Claude gets Bash for read-only git only: reviewers must run
-// `git cat-file`, `git diff --shortstat` and similar checks. dontAsk denies
-// every Bash command not pre-approved below.
-const CLAUDE_READONLY_BUILTINS = "Read,Glob,Grep,Skill,Bash";
-const CLAUDE_READONLY_GIT = ["status", "log", "diff", "show", "cat-file", "rev-parse", "ls-files", "ls-tree",
-  "merge-base", "grep", "blame", "branch", "fetch"].map((sub) => `Bash(git ${sub}:*)`).join(",");
 const CLAUDE_READONLY_TOOLS = "Read,Glob,Grep,Skill";
+// Readonly Claude gets Bash for read-only git only: reviewers must run
+// `git diff --no-ext-diff --no-textconv -M <base> <head>` and similar
+// checks. dontAsk denies every Bash command not pre-approved below, and
+// the pre-approval is exactly these nine read-only git prefixes — no
+// `git commit`, push, checkout, or any other mutating command.
+const CLAUDE_READONLY_GIT_PREFIXES = Object.freeze([
+  "status", "rev-parse", "merge-base", "diff", "show", "log", "cat-file", "ls-files", "blame",
+]);
+const CLAUDE_READONLY_BUILTINS = "Read,Glob,Grep,Skill,Bash";
+const CLAUDE_READONLY_GIT = CLAUDE_READONLY_GIT_PREFIXES.map((sub) => `Bash(git ${sub}:*)`).join(",");
 const CLAUDE_DECK_READ = ["bind_workspace", "get_playbook", "get_bound_deck", "list_service_tools", "get_session_context"]
   .map(tool => "mcp__agent-deck__" + tool).join(",");
 

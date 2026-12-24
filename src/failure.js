@@ -172,6 +172,22 @@ export function normalizeFailure(input, secretValues = []) {
     input.stdoutTail ?? input.stdout ?? "",
     secretValues,
   );
+  // The one terminal shape every failed job carries in status and in its
+  // terminal event: `failure: { code, reason, … }`. A code/reason pair is
+  // a real failure even when the CLI exited 0 (e.g. the worker's result
+  // outcome was blocked), so it is never dropped as a success capture.
+  const code = typeof input.code === "string" && input.code.length > 0
+    ? scrubFailureSecrets(input.code, secretValues)
+    : null;
+  const reason = typeof input.reason === "string" && input.reason.length > 0
+    ? capFailureTail(scrubFailureSecrets(input.reason, secretValues))
+    : null;
+  const shaped = {
+    ...(code ? { code } : {}),
+    ...(reason ? { reason } : {}),
+    exitCode, signal, stderrTail, stdoutTail,
+  };
+  if (code || reason) return shaped;
   if (exitCode === 0 && signal === null && stderrTail.length === 0 && stdoutTail.length === 0) {
     return null;
   }
@@ -180,7 +196,7 @@ export function normalizeFailure(input, secretValues = []) {
     // failure; tails are only stored for a failing run.
     return null;
   }
-  return { exitCode, signal, stderrTail, stdoutTail };
+  return shaped;
 }
 
 /**
@@ -189,11 +205,18 @@ export function normalizeFailure(input, secretValues = []) {
  * caller has already classified the run as failed, so a failure is
  * always returned (possibly with empty tails).
  */
-export function buildFailure({ exitCode = null, signal = null, stderrTail = "", stdoutTail = "" } = {}, secretValues = []) {
-  return {
+export function buildFailure({ exitCode = null, signal = null, stderrTail = "", stdoutTail = "", code = null, reason = null } = {}, secretValues = []) {
+  const shaped = {
     exitCode: Number.isInteger(exitCode) ? exitCode : null,
     signal: typeof signal === "string" && signal.length > 0 ? signal : null,
     stderrTail: sanitizeFailureTail(stderrTail, secretValues),
     stdoutTail: sanitizeFailureTail(stdoutTail, secretValues),
   };
+  if (typeof code === "string" && code.length > 0) {
+    shaped.code = scrubFailureSecrets(code, secretValues);
+  }
+  if (typeof reason === "string" && reason.length > 0) {
+    shaped.reason = capFailureTail(scrubFailureSecrets(reason, secretValues));
+  }
+  return shaped;
 }

@@ -927,6 +927,97 @@ process.exit(1);
   }
 });
 
+test("job with result.path completes by the worker result outcome, with failure.code/reason in status and terminal event", async () => {
+  const root = tempRoot("result-outcome");
+  const scratchRoot = join(root, "scratch");
+  const { dispatcher: d } = harness();
+  const intervals = intervalCapture();
+  const budget = createLinuxBudget();
+  const fenced = (outcome, summary) =>
+    "# Worker result\n\n```agent-result\n"
+    + `${JSON.stringify({ schema: "agent-result/1", outcome, summary })}\n`
+    + "```\n";
+  const behaviours = {
+    "job-result-blocked": { exitCode: 0, body: fenced("blocked", "needs the missing credential") },
+    "job-result-missing": { exitCode: 0, body: null },
+    "job-result-invalid": { exitCode: 0, body: "no agent-result block here\n" },
+    "job-result-failed": { exitCode: 0, body: fenced("failed", "tests failed in parser") },
+    "job-result-done": { exitCode: 0, body: fenced("done", "all done") },
+    "job-result-partial": { exitCode: 0, body: fenced("partial", "core done, docs pending") },
+    "job-result-nonzero": { exitCode: 3, body: fenced("done", "all done") },
+    "job-no-result": { exitCode: 0, body: null },
+  };
+  const cli = async (plan) => {
+    const behaviour = behaviours[plan.env.AGENT_RUNNER_JOB_ID];
+    assert.ok(behaviour, `unexpected job ${plan.env.AGENT_RUNNER_JOB_ID}`);
+    if (behaviour.body !== null) writeFileSync(join(plan.cwd, "worker-result.md"), behaviour.body);
+    return {
+      exitCode: behaviour.exitCode,
+      lines: [`{"type":"system","subtype":"init","session_id":"session-result-1"}\n{"type":"result","subtype":"success","result":"Done.","session_id":"session-result-1"}\n`],
+    };
+  };
+  const adapter = createLaunchAdapter("claude", { parentEnv: PARENT_ENV, spawnFn: cli });
+  try {
+    const { worker } = await setupWorker({
+      dispatcher: d, intervals, adapter, budget, workspaces: [root], scratchRoot,
+    });
+    const runJob = async (id) => {
+      const workspace = join(root, `ws-${id}`);
+      mkdirSync(workspace, { recursive: true });
+      const job = makeJob(id, `idem-${id}`, workspace);
+      if (id !== "job-no-result") job.result = { path: "worker-result.md" };
+      await d.submit({ principal: OWNER, job });
+      return worker.runNext();
+    };
+
+    const blocked = await runJob("job-result-blocked");
+    assert.equal(blocked.status, "failed", "exit 0 with outcome blocked must not complete");
+    assert.equal(blocked.failure?.code, "worker_blocked");
+    assert.equal(blocked.failure?.reason, "needs the missing credential");
+    assert.equal(blocked.reason, "needs the missing credential");
+    const blockedStatus = await d.status({ principal: OWNER, jobId: "job-result-blocked" });
+    assert.equal(blockedStatus.status, "failed");
+    assert.equal(blockedStatus.failure?.code, "worker_blocked");
+    assert.equal(blockedStatus.snapshot.failure?.code, "worker_blocked");
+    assert.equal(blockedStatus.snapshot.failure?.reason, "needs the missing credential");
+    const blockedEvents = await d.readEvents({ principal: OWNER, jobId: "job-result-blocked" });
+    const blockedTerminal = blockedEvents.events.find((e) => e.kind === "terminal");
+    assert.equal(blockedTerminal?.payload?.status, "failed");
+    assert.equal(blockedTerminal?.payload?.failure?.code, "worker_blocked");
+    assert.equal(blockedTerminal?.payload?.failure?.reason, "needs the missing credential");
+
+    const missing = await runJob("job-result-missing");
+    assert.equal(missing.status, "failed");
+    assert.equal(missing.failure?.code, "result_missing");
+
+    const invalid = await runJob("job-result-invalid");
+    assert.equal(invalid.status, "failed");
+    assert.equal(invalid.failure?.code, "result_invalid");
+
+    const failedOutcome = await runJob("job-result-failed");
+    assert.equal(failedOutcome.status, "failed");
+    assert.equal(failedOutcome.failure?.code, "worker_failed");
+    assert.equal(failedOutcome.failure?.reason, "tests failed in parser");
+
+    const done = await runJob("job-result-done");
+    assert.equal(done.status, "completed");
+    assert.equal(done.failure ?? null, null);
+
+    const partial = await runJob("job-result-partial");
+    assert.equal(partial.status, "completed");
+
+    const nonzero = await runJob("job-result-nonzero");
+    assert.equal(nonzero.status, "failed");
+    assert.equal(nonzero.failure?.code, "adapter_exit");
+
+    const noResult = await runJob("job-no-result");
+    assert.equal(noResult.status, "completed", "a job with no result completes on exit 0 as before");
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("failed adapter keeps a capped, redacted stdout/stderr tail in the job failure status", async () => {
   // Fixture: a stub adapter binary that floods stderr past the tail cap,
   // echoes secret values from its (credential-bearing) environment, writes
