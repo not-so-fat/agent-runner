@@ -23,7 +23,7 @@ import {
 import { unitNameForJobId } from "./linux-budget.js";
 import { sanitizeRuntimeCapabilities } from "./adapters.js";
 import { RESULT_KIND, TRANSCRIPT_KIND } from "./outbox.js";
-import { USAGE_LIMIT_DEFAULT_BACKOFF_MS, USAGE_LIMIT_FAILURE_CODE, buildFailure, lastFailureLine, lastStructuredErrorText, parseUsageLimitReset, runtimeAuthFailureLine, usageLimitFromText } from "./failure.js";
+import { USAGE_LIMIT_DEFAULT_BACKOFF_MS, USAGE_LIMIT_FAILURE_CODE, buildFailure, lastFailureLine, lastStructuredErrorText, parseUsageLimitReset, runtimeAuthFailureLine, usageLimitFromStructuredText, usageLimitFromText } from "./failure.js";
 import { WorkspaceError } from "./workspace.js";
 
 /** Default heartbeat cadence for worker nodes (15s). */
@@ -770,8 +770,12 @@ export class LocalWorker {
       try { this.#onRuntimeUsageLimited?.(runtime, at, failureReason); } catch { /* observer errors never fail the run */ }
       return at;
     };
-    // First usage-limit hit across candidate texts, in the given
-    // priority order (parsed error events, raw stdout, raw stderr).
+    // First usage-limit hit across error sources, in priority order:
+    // parsed `kind: "error"` event texts, structured error events in
+    // the raw stdout tail, then stderr / explicit error messages.
+    // Raw stdout tool/agent output is never scanned as plain text —
+    // a tool line mentioning a limit must not cap the client or
+    // replace the real failure reason.
     const usageLimitFrom = (...texts) => {
       for (const text of texts) {
         const hit = usageLimitFromText(typeof text === "string" ? text : "", { now: () => this.#now() });
@@ -779,6 +783,10 @@ export class LocalWorker {
       }
       return null;
     };
+    const usageLimitHit = (errorEventText, stdoutText, ...stderrTexts) =>
+      usageLimitFrom(errorEventText)
+      ?? usageLimitFromStructuredText(typeof stdoutText === "string" ? stdoutText : "", { now: () => this.#now() })
+      ?? usageLimitFrom(...stderrTexts);
 
     let handle = null;
     let reservation = null;
@@ -1305,7 +1313,7 @@ export class LocalWorker {
         // footer that followed it), and caps the runtime on this
         // node until the parsed reset.
         const limit = adapterAttempted
-          ? (usageLimitFrom(
+          ? (usageLimitHit(
             eventStderr.join("\n"),
             adapterFailure?.stdoutTail,
             adapterFailure?.stderrTail,
@@ -1360,7 +1368,7 @@ export class LocalWorker {
         // structured error event, which raw stderr may have buried
         // under a systemd footer): classify `usage_limited` with the
         // client's own text and cap the runtime until the reset.
-        const limit = usageLimitFrom(
+        const limit = usageLimitHit(
           eventStderr.join("\n"),
           adapterFailure.stdoutTail,
           adapterFailure.stderrTail,

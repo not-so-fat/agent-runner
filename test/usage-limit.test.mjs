@@ -54,6 +54,45 @@ test("parseUsageLimitReset handles ISO, relative and epoch forms, and returns nu
   assert.equal(past, new Date(2026, 11, 24, 9, 0, 0).getTime());
 });
 
+test("non-error stdout (tool output, agent messages, bare limit wording) never classifies as usage_limited", () => {
+  assert.equal(typeof failure.usageLimitFromStructuredText, "function");
+  assert.equal(typeof failure.structuredErrorEventText, "function");
+  const probes = [
+    // Codex command_execution output mentioning a rate limit (with a
+    // retry clock another parser might mistake for a reset time).
+    JSON.stringify({ type: "item.completed", item: { type: "command_execution", command: "apply rate limit per client", aggregated_output: "apply rate limit per client, retry at 10:00", exit_code: 1 } }),
+    // Agent message text, not an error event.
+    JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "memory limit exceeded; please try again at 10:43 PM" } }),
+    JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "context window limit reached" } }),
+    // A non-error JSON line carrying a message field.
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "You've hit your usage limit. Please try again at 10:43 PM." }] } }),
+    // Plain tool-output / bare-wording lines.
+    "grep: too many requests handler",
+    "memory limit exceeded",
+    "context window limit reached",
+    "apply rate limit per client, retry at 10:00",
+  ];
+  for (const line of probes) {
+    assert.equal(failure.usageLimitFromStructuredText(line, { now: HIT_AT }), null, `structured scan ignores: ${line}`);
+    assert.equal(failure.usageLimitFromText(line, { now: HIT_AT }), null, `stderr scan ignores: ${line}`);
+    assert.equal(failure.structuredErrorEventText(line), null, `not a structured error event: ${line}`);
+  }
+});
+
+test("structured error events and plain stderr still classify as usage_limited", () => {
+  assert.equal(typeof failure.usageLimitFromStructuredText, "function");
+  const fromFixture = failure.usageLimitFromStructuredText(fixtureText, { now: HIT_AT });
+  assert.ok(fromFixture, "fixture error events classify from the structured scan");
+  assert.equal(fromFixture.text, "You've hit your usage limit. Please try again at 10:43 PM.");
+  assert.equal(fromFixture.resetAt, RESET_AT);
+  const fromStderr = failure.usageLimitFromText("Error: Rate limit exceeded. Please retry in 2 hours.", { now: HIT_AT });
+  assert.ok(fromStderr, "plain stderr rate-limit error classifies");
+  assert.equal(fromStderr.resetAt, HIT_AT + 2 * 3_600_000);
+  // A structured error event nested as error.message (turn.failed shape).
+  const turnFailed = JSON.stringify({ type: "turn.failed", error: { message: "You've hit your usage limit. Please try again at 10:43 PM." } });
+  assert.equal(failure.structuredErrorEventText(turnFailed), "You've hit your usage limit. Please try again at 10:43 PM.");
+});
+
 test("lastFailureLine ignores systemd footer lines", () => {
   const line = failure.lastFailureLine("real error\nMemory swap peak: 0B\n");
   assert.equal(line, "real error");
@@ -259,6 +298,39 @@ test("a usage-limit error without a reset time caps the client for the default b
     assert.deepEqual(usageLimited.map(([runtime_, resetAt]) => [runtime_, resetAt]), [["claude", expectedReset]]);
     const nodeAfter = await d.getNode({ nodeId: "node-1" });
     assert.equal(nodeAfter.runtimeCapabilities.clients.claude.cappedUntil, expectedReset);
+  } finally { d.close(); }
+});
+
+test("a failed codex run whose stdout only mentions limits in tool/agent output stays adapter_exit and does not cap codex", async () => {
+  const nowHolder = { now: HIT_AT };
+  const probeStdout = [
+    JSON.stringify({ type: "item.completed", item: { type: "command_execution", command: "apply rate limit per client", aggregated_output: "apply rate limit per client, retry at 10:00", exit_code: 1 } }),
+    JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "memory limit exceeded" } }),
+    "grep: too many requests handler",
+  ].join("\n") + "\n";
+  const adapter = {
+    runtime: "codex",
+    async run(spec, { onEvent }) {
+      onEvent({ runtime: "codex", kind: "tool", text: "apply rate limit per client, retry at 10:00" });
+      onEvent({ runtime: "codex", kind: "message", text: "context window limit reached" });
+      return { exitCode: 1, stderrTail: "real cli exploded\nMemory swap peak: 0B\n", stdoutTail: probeStdout };
+    },
+  };
+  const { workspace, d, worker, usageLimited } = await rig({ adapter, nowHolder });
+  try {
+    const job = submitJob({
+      id: "job-usage-neg-1", idempotencyKey: "idem-usage-neg-1",
+      workspace: { path: workspace, ref: "local" },
+    });
+    await d.submit({ principal: { ownerId: "owner-1" }, job });
+    const outcome = await worker.runNext();
+    assert.equal(outcome.status, "failed");
+    assert.equal(outcome.failure?.code, "adapter_exit", "tool/message mentions do not become usage_limited");
+    assert.match(outcome.reason, /real cli exploded/, "the real error is the reason");
+    assert.ok(!outcome.reason.includes("usage limit"), "no irrelevant limit wording in the reason");
+    assert.deepEqual(usageLimited, [], "the client is not capped");
+    const nodeAfter = await d.getNode({ nodeId: "node-1" });
+    assert.equal(nodeAfter.runtimeCapabilities.clients.codex.cappedUntil ?? null, null);
   } finally { d.close(); }
 });
 

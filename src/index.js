@@ -142,6 +142,8 @@ export {
   runtimeAuthFailureLine,
   parseUsageLimitReset,
   usageLimitFromText,
+  usageLimitFromStructuredText,
+  structuredErrorEventText,
   structuredErrorText,
   lastFailureLine,
   lastStructuredErrorText,

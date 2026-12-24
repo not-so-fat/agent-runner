@@ -153,17 +153,28 @@ export const USAGE_LIMIT_DEFAULT_BACKOFF_MS = 3_600_000;
  * exhausted ("You've hit your usage limit…", `rate_limit_exceeded`,
  * HTTP 429 quota errors). Matched only on already-failed runs, so a
  * passing mention in successful output never classifies anything.
+ *
+ * Deliberately tight: every pattern names the usage/rate/quota limit
+ * itself. A bare "limit reached/exceeded" (a memory limit, a context
+ * window), a bare "rate limit" mention ("apply rate limit per
+ * client"), or a bare "too many requests" handler name does NOT
+ * match — those phrases in tool/agent output must never cap a client
+ * or replace the real failure reason. Source restriction (structured
+ * error events and stderr only, see below) does the rest.
  */
 const USAGE_LIMIT_PATTERNS = [
   /\bhit (?:your|the) usage limit\b/i,
   /\breached (?:your|the) usage limit\b/i,
-  /\busage limit\b[^.\n]*(?:reached|exceeded|exhausted|hit|reset)/i,
+  /\busage limit\b[^.\n]*(?:reached|exceeded|exhausted|reset)/i,
   /\busage[_ -]?(?:limit|quota)[_ -]?(?:reached|exceeded|exhausted)\b/i,
-  /\brate[_ -]?limit(?:ed|_exceeded| exceeded)?\b/i,
-  /\btoo many requests\b/i,
-  /\b429\b[^.\n]*(?:rate|limit|quota|too many)/i,
+  /\bexceeded your\b[^.\n]*(?:quota|usage limit)/i,
+  /\binsufficient[_ -]?quota\b/i,
+  /\brate[_ -]?limit[_ -]?(?:exceeded|reached|exhausted)\b/i,
+  /\brate[_ -]?limited\b/i,
+  /\b429\b[^.\n]*(?:rate[_ -]?limit|quota|usage limit|too many requests)/i,
+  /\bhttp[ /-]?429\b/i,
   /\bquota (?:exceeded|exhausted|reached)\b/i,
-  /\blimit (?:reached|exceeded)\b[^.\n]*(?:usage|quota|rate)?/i,
+  /\btoo many requests\b[^.\n]*(?:\b429\b|rate[_ -]?limit|quota)/i,
 ];
 
 /**
@@ -196,6 +207,76 @@ export function structuredErrorText(line) {
     }
   }
   return trimmed;
+}
+
+/**
+ * Whether a parsed JSON object is a structured *error* event (as
+ * opposed to tool/agent/result output): a `kind: "error"` parsed
+ * event, a `type`/`event` naming an error or failure (`error`,
+ * `turn.failed`, `response.failed`, …), an error `subtype`
+ * (`error_*`, `api_error`), a truthy `is_error` result, or a present
+ * `error` field/string carrying the failure.
+ */
+function isStructuredErrorObject(obj) {
+  if (obj.kind === "error") return true;
+  const type = typeof obj.type === "string" ? obj.type : "";
+  if (/error|failed/i.test(type)) return true;
+  const event = typeof obj.event === "string" ? obj.event : "";
+  if (/error|failed/i.test(event)) return true;
+  const subtype = typeof obj.subtype === "string" ? obj.subtype : "";
+  if (/error/i.test(subtype)) return true;
+  if (obj.is_error === true || obj.isError === true) return true;
+  if ("error" in obj && obj.error != null && obj.error !== false) {
+    if (typeof obj.error === "string") return obj.error.trim().length > 0;
+    if (typeof obj.error === "object") return true;
+  }
+  return false;
+}
+
+/** Message text carried by a nested message/error value, if any. */
+function nestedMessageText(value) {
+  if (typeof value === "string") return value;
+  if (value !== null && typeof value === "object") {
+    if (typeof value.message === "string") return value.message;
+    if (typeof value.text === "string") return value.text;
+    const content = value.content;
+    if (typeof content === "string") return content;
+    if (Array.isArray(content)) {
+      const parts = content
+        .map((block) => (typeof block?.text === "string" ? block.text : null))
+        .filter((part) => part !== null);
+      if (parts.length > 0) return parts.join("");
+    }
+  }
+  return null;
+}
+
+/**
+ * The error message of a JSON line ONLY when that line is a structured
+ * error event (see `isStructuredErrorObject`), else null. Non-error
+ * JSON (Codex `item.completed` tool/agent output, assistant messages,
+ * successful results) never matches here, and its raw line is never
+ * scanned as a candidate — that is what kept a tool line mentioning
+ * "rate limit" from classifying a run as usage-limited.
+ */
+export function structuredErrorEventText(line) {
+  if (typeof line !== "string") return null;
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("{")) return null;
+  let obj;
+  try { obj = JSON.parse(trimmed); } catch { return null; }
+  if (obj === null || typeof obj !== "object" || Array.isArray(obj)) return null;
+  if (!isStructuredErrorObject(obj)) return null;
+  const candidates = [
+    nestedMessageText(obj.error),
+    nestedMessageText(obj.message),
+    typeof obj.result === "string" ? obj.result : null,
+    typeof obj.text === "string" ? obj.text : null,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim().length > 0) return candidate.trim();
+  }
+  return null;
 }
 
 const CLOCK_TIME_RE = /(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AaPp]\.?[Mm]\.?)?\b/;
@@ -276,16 +357,49 @@ export function parseUsageLimitReset(text, now = Date.now()) {
 }
 
 /**
- * Find the last usage/rate-limit error in `text` (raw stdout/stderr or
- * parsed event texts), returning `{ text, resetAt }` with the client's
- * own wording (structured message extracted from JSON lines) and the
- * parsed reset time or null. Null when no line matches.
+ * Find the last usage/rate-limit error in `text`, returning
+ * `{ text, resetAt }` with the client's own wording and the parsed
+ * reset time or null. Null when no line matches.
+ *
+ * Source-restricted to an *error* source — the CLI's stderr, the
+ * texts of parsed `kind: "error"` events, or an explicit error
+ * message: plain lines are candidates, and JSON lines are candidates
+ * only through their structured-error message (non-error JSON lines
+ * are skipped whole, never scanned raw). Do NOT pass raw stdout
+ * (tool/agent output) here; use `usageLimitFromStructuredText` for
+ * stdout tails.
  */
 export function usageLimitFromText(text, { now = Date.now() } = {}) {
   if (typeof text !== "string" || text.length === 0) return null;
   let found = null;
   for (const line of text.split("\n")) {
-    const candidate = structuredErrorText(line);
+    const trimmed = line.trim();
+    if (trimmed.length === 0) continue;
+    // JSON lines count only as structured error events; a non-error
+    // JSON line (tool/agent output) is skipped, never matched raw.
+    const candidate = trimmed.startsWith("{") ? structuredErrorEventText(line) : trimmed;
+    if (candidate === null) continue;
+    if (USAGE_LIMIT_PATTERNS.some((pattern) => pattern.test(candidate))) {
+      found = { text: candidate, resetAt: parseUsageLimitReset(candidate, now) };
+    }
+  }
+  return found;
+}
+
+/**
+ * Find the last usage/rate-limit error among the *structured error
+ * events* in `text` (typically a raw stdout tail): only JSON lines
+ * that are error events (`type` error/failed, an `error` field, an
+ * error subtype, or an `is_error` result) contribute their message.
+ * Plain lines and non-error JSON (tool output, agent messages) never
+ * match, so stdout can confirm a usage limit only when the CLI
+ * itself reported it as an error event.
+ */
+export function usageLimitFromStructuredText(text, { now = Date.now() } = {}) {
+  if (typeof text !== "string" || text.length === 0) return null;
+  let found = null;
+  for (const line of text.split("\n")) {
+    const candidate = structuredErrorEventText(line);
     if (candidate === null) continue;
     if (USAGE_LIMIT_PATTERNS.some((pattern) => pattern.test(candidate))) {
       found = { text: candidate, resetAt: parseUsageLimitReset(candidate, now) };

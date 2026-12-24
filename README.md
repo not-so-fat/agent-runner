@@ -696,6 +696,15 @@ the job waits (not `blocked`) or is claimed elsewhere. The cap lifts
 on its own at the reset; the worker also refuses to spawn into a
 window it learned from its own earlier launch. The structured failure
 carries the reset as `failure.resetAt` alongside `code`/`reason`.
+Classification looks only at error sources — parsed `kind: "error"`
+events, structured error events in the stdout tail (`type` naming an
+error/failure such as Codex `error`/`turn.failed`, or an `error`
+field), and stderr — and every pattern names the usage/rate/quota
+limit itself. Tool or agent-message output that merely mentions a
+limit (a command printing "rate limit", "memory limit exceeded", a
+"context window limit reached" note) never classifies as
+`usage_limited`, never caps the client, and never replaces the real
+failure reason; a bare "limit reached/exceeded" is not enough.
 
 `agent-runner fleet --json` is the feasibility read a leader uses
 before choosing a client: per node its host, online/draining state,
