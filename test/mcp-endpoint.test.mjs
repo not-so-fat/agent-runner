@@ -885,7 +885,8 @@ test("claim key: decks A and B each bind with their own dispatcher key and no no
     [CLAIM_KEY_B, { label: "claim-B", deckId: DECK_B_CLAIM, workspaceRoot: canonicalWorkspace, playbookId: "pb-b", body: "SKILL-B-BODY" }],
   ]);
   const fixture = await startGrantDeckFixture(tokens);
-  const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir: join(root, "state"), log: () => {}, dispatcherHost: CLAIM_DISPATCHER_HOST });
+  const dispatcherLogs = [];
+  const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir: join(root, "state"), log: (line) => dispatcherLogs.push(String(line)), dispatcherHost: CLAIM_DISPATCHER_HOST });
   const plans = [];
   const logs = [];
   const grant = claimTestGrant();
@@ -936,13 +937,14 @@ test("claim key: decks A and B each bind with their own dispatcher key and no no
 
     await assertKeyAbsentEverywhere({
       service, root, jobId: jobA.id, key: CLAIM_KEY_A,
-      extra: [["node logs", logs.join("\n")]],
+      extra: [["node logs", logs.join("\n")], ["dispatcher logs", dispatcherLogs.join("\n")]],
     });
     await assertKeyAbsentEverywhere({
       service, root, jobId: jobB.id, key: CLAIM_KEY_B,
-      extra: [["node logs", logs.join("\n")]],
+      extra: [["node logs", logs.join("\n")], ["dispatcher logs", dispatcherLogs.join("\n")]],
     });
     assert.ok(!logs.join("\n").includes(CLAIM_KEY_A) && !logs.join("\n").includes(CLAIM_KEY_B), "no claim key in node logs");
+    assert.ok(!dispatcherLogs.join("\n").includes(CLAIM_KEY_A) && !dispatcherLogs.join("\n").includes(CLAIM_KEY_B), "no claim key in dispatcher logs");
     assert.deepEqual(scanTreeForToken(workspace, CLAIM_KEY_A), [], "no claim key in workspace files");
     assert.deepEqual(scanTreeForToken(workspace, CLAIM_KEY_B), [], "no claim key in workspace files");
     assert.equal(fixture.sessions.size, 0, "every session cleaned up");
@@ -967,7 +969,9 @@ test("claim key fallback: no claim key uses the key file, then bearer-free; a cl
   ]);
   const fixture = await startGrantDeckFixture(tokens);
   const localDeck = await startLocalDeckFixture();
-  const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir: join(root, "state"), log: () => {}, dispatcherHost: CLAIM_DISPATCHER_HOST });
+  const dispatcherLogs = [];
+  const logs = [];
+  const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir: join(root, "state"), log: (line) => dispatcherLogs.push(String(line)), dispatcherHost: CLAIM_DISPATCHER_HOST });
   const grant = claimTestGrant();
   const plans = [];
   const spawnFn = httpRuntimeDouble({
@@ -978,7 +982,7 @@ test("claim key fallback: no claim key uses the key file, then bearer-free; a cl
     // No stored key, key file configured: the file key binds.
     const jobFile = claimJob("job-fallback-file", grant.id, workspace);
     let status = await runJobThroughNodeService({
-      root, service, job: jobFile, grant, spawnFn,
+      root, service, job: jobFile, grant, logs, spawnFn,
       deckEnv: { AGENT_RUNNER_DECK_MCP_URL: fixture.url, AGENT_RUNNER_DECK_MCP_TOKEN_FILE: tokenFile },
     });
     assert.equal(status.status, "completed", JSON.stringify(status.failure ?? {}));
@@ -993,7 +997,7 @@ test("claim key fallback: no claim key uses the key file, then bearer-free; a cl
       onPlan: (plan) => plans.push(plan),
     });
     status = await runJobThroughNodeService({
-      root, service, job: jobWins, grant, spawnFn: winsSpawn,
+      root, service, job: jobWins, grant, logs, spawnFn: winsSpawn,
       deckEnv: { AGENT_RUNNER_DECK_MCP_URL: fixture.url, AGENT_RUNNER_DECK_MCP_TOKEN_FILE: tokenFile },
     });
     assert.equal(status.status, "completed", JSON.stringify(status.failure ?? {}));
@@ -1003,7 +1007,12 @@ test("claim key fallback: no claim key uses the key file, then bearer-free; a cl
     const winsInits = fixture.records.slice(beforeWins).filter((r) => r.rpc === "initialize");
     assert.ok(winsInits.length >= 2 && winsInits.every((r) => r.tokenLabel === "claim-wins"),
       "preflight and launched entry present the claim key, not the file key");
-    await assertKeyAbsentEverywhere({ service, root, jobId: jobWins.id, key: CLAIM_KEY_WINS });
+    await assertKeyAbsentEverywhere({
+      service, root, jobId: jobWins.id, key: CLAIM_KEY_WINS,
+      extra: [["node logs", logs.join("\n")], ["dispatcher logs", dispatcherLogs.join("\n")]],
+    });
+    assert.ok(!dispatcherLogs.join("\n").includes(CLAIM_KEY_WINS)
+      && !dispatcherLogs.join("\n").includes(TOKEN_A), "no claim or file key in dispatcher logs");
 
     // No stored key and no key file: bearer-free, exactly as today.
     removeDispatcherDeckKey(root, DECK_ID);
@@ -1011,7 +1020,7 @@ test("claim key fallback: no claim key uses the key file, then bearer-free; a cl
     const jobBare = claimJob("job-bearer-free", grant.id, workspace);
     const barePlans = [];
     status = await runJobThroughNodeService({
-      root, service, job: jobBare, grant,
+      root, service, job: jobBare, grant, logs,
       spawnFn: async (plan) => {
         barePlans.push(plan);
         return { exitCode: 0, lines: [`{"type":"system","subtype":"init","session_id":"session-bare-1"}\n{"type":"result","subtype":"success","result":"Done.","session_id":"session-bare-1"}\n`] };
@@ -1025,6 +1034,8 @@ test("claim key fallback: no claim key uses the key file, then bearer-free; a cl
       "bearer-free entry carries no Authorization header");
     const bareInit = localDeck.records.find((r) => r.rpc === "initialize");
     assert.equal(bareInit.authorization, null, "bearer-free preflight carries no bearer");
+    assert.ok(!dispatcherLogs.join("\n").includes(CLAIM_KEY_WINS)
+      && !logs.join("\n").includes(CLAIM_KEY_WINS), "no claim key in dispatcher or node logs");
   } finally {
     await service.close();
     await fixture.close();
@@ -1043,7 +1054,8 @@ test("claim key rotation: deck-key set replacing a key applies to the next job w
     [CLAIM_KEY_ROT_NEW, { label: "rot-new", deckId: DECK_ID, workspaceRoot: canonicalWorkspace, playbookId: "pb-rot", body: "ROT-SKILL-BODY" }],
   ]);
   const fixture = await startGrantDeckFixture(tokens);
-  const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir: join(root, "state"), log: () => {}, dispatcherHost: CLAIM_DISPATCHER_HOST });
+  const dispatcherLogs = [];
+  const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir: join(root, "state"), log: (line) => dispatcherLogs.push(String(line)), dispatcherHost: CLAIM_DISPATCHER_HOST });
   const grant = claimTestGrant();
   const plans = [];
   const logs = [];
@@ -1088,8 +1100,10 @@ test("claim key rotation: deck-key set replacing a key applies to the next job w
     assert.equal(result.skillText, "ROT-SKILL-BODY");
     await assertKeyAbsentEverywhere({
       service, root, jobId: jobNew.id, key: CLAIM_KEY_ROT_NEW,
-      extra: [["node logs", logs.join("\n")]],
+      extra: [["node logs", logs.join("\n")], ["dispatcher logs", dispatcherLogs.join("\n")]],
     });
+    assert.ok(!dispatcherLogs.join("\n").includes(CLAIM_KEY_ROT_OLD)
+      && !dispatcherLogs.join("\n").includes(CLAIM_KEY_ROT_NEW), "no rotated claim key in dispatcher logs");
     assert.deepEqual(scanTreeForToken(workspace, CLAIM_KEY_ROT_NEW), [], "no claim key in workspace files");
   } finally {
     controller.abort();
@@ -1109,7 +1123,8 @@ test("claim key over plain http to a public host fails deck_bind_failed before t
     [CLAIM_KEY_A, { label: "claim-A", deckId: DECK_ID, workspaceRoot: canonicalWorkspace, playbookId: "pb-a", body: "SKILL-A-BODY" }],
   ]);
   const fixture = await startGrantDeckFixture(tokens);
-  const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir: join(root, "state"), log: () => {}, dispatcherHost: CLAIM_DISPATCHER_HOST });
+  const dispatcherLogs = [];
+  const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir: join(root, "state"), log: (line) => dispatcherLogs.push(String(line)), dispatcherHost: CLAIM_DISPATCHER_HOST });
   const grant = claimTestGrant();
   const plans = [];
   const logs = [];
@@ -1126,25 +1141,67 @@ test("claim key over plain http to a public host fails deck_bind_failed before t
     assert.equal(plans.length, 1);
 
     // …then the same key with a plain-http public Deck endpoint fails
-    // closed before any CLI starts, and the fake Deck sees no request
-    // carrying the key (the endpoint host is not the fixture's loopback).
+    // closed before any CLI starts. A recording fetch (injected by
+    // replacing globalThis.fetch for this leg only, delegating to the
+    // real one) proves no request leaves for the public host and no
+    // request anywhere carries the key — the loopback fixture alone
+    // could never observe a request to deck.example.test.
     const recordsBefore = fixture.records.length;
     const jobBad = claimJob("job-cleartext-bad", grant.id, workspace);
-    status = await runJobThroughNodeService({
-      root, service, job: jobBad, grant, logs,
-      spawnFn: httpRuntimeDouble({ playbookByDeck: { [DECK_ID]: "pb-a" }, onPlan: (plan) => plans.push(plan) }),
-      deckEnv: { AGENT_RUNNER_DECK_MCP_URL: "http://deck.example.test:1110/mcp" },
-    });
+    const sentRequests = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init = {}) => {
+      const headerLines = [];
+      const hdrs = init?.headers;
+      if (hdrs?.forEach) hdrs.forEach((value, name) => headerLines.push(`${String(name)}: ${String(value)}`));
+      else if (hdrs && typeof hdrs === "object") {
+        for (const [name, value] of Object.entries(hdrs)) headerLines.push(`${name}: ${String(value)}`);
+      }
+      sentRequests.push({
+        url: String(url),
+        headers: headerLines.join("\n"),
+        body: typeof init?.body === "string" ? init.body : null,
+      });
+      return realFetch(url, init);
+    };
+    try {
+      status = await runJobThroughNodeService({
+        root, service, job: jobBad, grant, logs,
+        spawnFn: httpRuntimeDouble({ playbookByDeck: { [DECK_ID]: "pb-a" }, onPlan: (plan) => plans.push(plan) }),
+        deckEnv: { AGENT_RUNNER_DECK_MCP_URL: "http://deck.example.test:1110/mcp" },
+      });
+    } finally {
+      globalThis.fetch = realFetch;
+    }
     assert.equal(status.status, "failed");
     assert.equal(status.failure?.code, "deck_bind_failed");
     assert.match(status.failure?.reason ?? "", /neither loopback nor a tailnet/);
     assert.equal(plans.length, 1, "no CLI started for the clear-text claim key");
     const newRecords = fixture.records.slice(recordsBefore);
     assert.deepEqual(newRecords, [], "fake Deck receives no request carrying the key");
+    assert.deepEqual(sentRequests.filter((r) => r.url.includes("deck.example.test")), [],
+      "no request leaves for the plain-http public Deck endpoint");
+    assert.ok(!JSON.stringify(sentRequests).includes(CLAIM_KEY_A),
+      "no outgoing request (url, headers or body) carries the claim key");
+    // The production preflight factory itself refuses before any fetch:
+    // with a counting fetch stub it must throw without calling it.
+    let preflightFetches = 0;
+    globalThis.fetch = async () => { preflightFetches += 1; throw new Error("fetch must not be called"); };
+    try {
+      const opts = nodeDeckOptions("claude", { url: "http://deck.example.test:1110/mcp", token: null });
+      assert.throws(
+        () => opts.deckPreflightFor({ claim: { deckKey: CLAIM_KEY_A }, deckId: DECK_ID, workspaceRoot: canonicalWorkspace }),
+        /neither loopback nor a tailnet/,
+      );
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    assert.equal(preflightFetches, 0, "preflight factory sends nothing over clear text");
     await assertKeyAbsentEverywhere({
       service, root, jobId: jobBad.id, key: CLAIM_KEY_A,
-      extra: [["node logs", logs.join("\n")]],
+      extra: [["node logs", logs.join("\n")], ["dispatcher logs", dispatcherLogs.join("\n")]],
     });
+    assert.ok(!dispatcherLogs.join("\n").includes(CLAIM_KEY_A), "no claim key in dispatcher logs");
     assert.deepEqual(scanTreeForToken(workspace, CLAIM_KEY_A), [], "no claim key in workspace files");
   } finally {
     await service.close();

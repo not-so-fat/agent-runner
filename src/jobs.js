@@ -198,6 +198,7 @@ import {
   sha256Hex,
 } from "./outbox.js";
 import { prepareJobSubmission } from "./contract.js";
+import { DECK_UUID_PATTERN, DeckKeyStore } from "./standing-keys.js";
 
 /** Pull-node heartbeat cadence in milliseconds (15s). */
 export const HEARTBEAT_INTERVAL_MS = 15_000;
@@ -337,11 +338,6 @@ CREATE TABLE IF NOT EXISTS deferred_publications (
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS deck_keys (
-  deck_id TEXT PRIMARY KEY,
-  deck_key TEXT NOT NULL,
-  set_at INTEGER NOT NULL
-);
 CREATE TABLE IF NOT EXISTS events (
   job_id TEXT NOT NULL,
   seq INTEGER NOT NULL,
@@ -443,6 +439,7 @@ export class JobDispatcher {
   #outbox = null;
   #outboxDestination = "briefs";
   #deckKeyStore = null;
+  #log = null;
 
   constructor({
     path = ":memory:",
@@ -463,6 +460,7 @@ export class JobDispatcher {
     outbox = null,
     outboxDestination = "briefs",
     deckKeyStore = null,
+    log = null,
   } = {}) {
     if (typeof now !== "function") throw new TypeError("now must be a function");
     if (!Number.isFinite(leaseMs) || leaseMs <= 0) throw new TypeError("leaseMs must be a positive finite number");
@@ -562,9 +560,14 @@ export class JobDispatcher {
     }
     this.#dispatcherHost = dispatcherHost;
     this.#minRunnerVersion = minRunnerVersion;
-    // Standing Deck keys (src/standing-keys.js): by default the claim
-    // path reads the `deck_keys` table in this dispatcher's own
-    // database (the same file `deck-key set` writes), so a replacement
+    if (log !== null && log !== undefined && typeof log !== "function") {
+      throw new TypeError("log must be a function or null (disabled)");
+    }
+    this.#log = typeof log === "function" ? log : null;
+    // Standing Deck keys (src/standing-keys.js, DeckKeyStore): by
+    // default the claim path reads through a DeckKeyStore over this
+    // dispatcher's own database (the same file `deck-key set` writes,
+    // the store's own schema and normalization), so a replacement
     // applies to the next claim with no restart. An injected store
     // with `get({ deckId })` may supply keys instead.
     if (deckKeyStore !== null && deckKeyStore !== undefined) {
@@ -572,6 +575,8 @@ export class JobDispatcher {
         throw new TypeError("deckKeyStore must provide get({ deckId }) (see DeckKeyStore)");
       }
       this.#deckKeyStore = deckKeyStore;
+    } else {
+      this.#deckKeyStore = new DeckKeyStore({ db: this.#db });
     }
   }
 
@@ -596,25 +601,29 @@ export class JobDispatcher {
   /** Resolved tailnet listener config, or null when remote access is off. */
   get tailnet() { return this.#tailnet; }
 
-  /** Injected standing-Deck-key store, or null (the `deck_keys` table). */
+  /** Standing Deck-key store used at claim time (never null). */
   get deckKeyStore() { return this.#deckKeyStore; }
 
   /**
    * The standing Deck key stored for `deckId`, read fresh on every
    * claim (so `deck-key set` replacements apply to the next job), or
-   * null when none is stored. Deck UUIDs are case-insensitive: the
-   * store normalizes to lowercase. A lookup failure yields null — the
-   * claim simply carries no key and the node falls back.
+   * null when none is stored. Reads go through DeckKeyStore, which
+   * normalizes deck UUIDs to lowercase. A non-UUID deck id simply has
+   * no stored key. A lookup failure also yields null — the claim
+   * carries no key and the node falls back — but leaves one sanitized
+   * log line (error code only; never the deck id, key or error message,
+   * which an injected store could have polluted).
    */
   #deckKeyFor(deckId) {
-    if (typeof deckId !== "string" || deckId.length === 0) return null;
+    if (typeof deckId !== "string" || !DECK_UUID_PATTERN.test(deckId)) return null;
     try {
-      const key = this.#deckKeyStore
-        ? this.#deckKeyStore.get({ deckId })
-        : this.#db.prepare("SELECT deck_key FROM deck_keys WHERE deck_id = ?")
-          .get(deckId.toLowerCase())?.deck_key;
+      const key = this.#deckKeyStore.get({ deckId });
       return typeof key === "string" && key.length > 0 ? key : null;
-    } catch {
+    } catch (error) {
+      const code = typeof error?.code === "string" && /^[a-z_]+$/.test(error.code) ? error.code : "error";
+      try {
+        this.#log?.(`agent-runner dispatcher: deck key lookup failed (${code}); claim carries no key`);
+      } catch { /* logging must never fail a claim */ }
       return null;
     }
   }

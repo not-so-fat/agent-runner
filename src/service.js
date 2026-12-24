@@ -279,6 +279,7 @@ export async function startDispatcherService({
   const dispatcher = createJobDispatcher({
     path, callbackHook, outbox: resolvedOutbox, outboxDestination,
     ...(dispatcherHost !== undefined ? { dispatcherHost } : {}),
+    ...(typeof log === "function" ? { log } : {}),
     ...(typeof now === "function" ? { now } : {}),
   });
   const grants = createGrantStore({ path });
