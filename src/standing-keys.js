@@ -7,11 +7,13 @@
 // node with the job later — so this table's file keeps the dispatcher
 // database's existing mode; nothing here tightens or loosens it.
 //
-// Setting a key for a deck that already has one replaces it. `list`
-// never returns key material. Error messages never echo the deck or the
-// key: both are operator-supplied and the key is a secret. A Runner grant
-// (`rgr_...`, src/grants.js) is a different credential and never belongs
-// in this table.
+// Setting a key for a deck that already has one replaces it. Deck UUIDs
+// are normalized to lowercase before every database operation, so the
+// uppercase and lowercase spellings of a UUID are the same deck and never
+// two rows. `list` never returns key material. Error messages never echo
+// the deck or the key: both are operator-supplied and the key is a secret.
+// A Runner grant (`rgr_...`, src/grants.js) is a different credential and
+// never belongs in this table.
 
 import { createRequire } from "node:module";
 
@@ -38,7 +40,27 @@ function requireDeckId(deckId) {
   if (typeof deckId !== "string" || !DECK_UUID_PATTERN.test(deckId)) {
     throw new DeckKeyError("validation", "deck-key requires --deck <deck UUID>");
   }
-  return deckId;
+  return deckId.toLowerCase();
+}
+
+// Rows written before this normalization may carry an uppercase or mixed
+// spelling. Fold each onto its lowercase deck_id on open, keeping the
+// most recently set key when two spellings of one deck both exist.
+function normalizeExistingRows(db) {
+  const rows = db.prepare("SELECT deck_id, deck_key, set_at FROM deck_keys WHERE deck_id != lower(deck_id)").all();
+  for (const row of rows) {
+    const normalized = row.deck_id.toLowerCase();
+    const existing = db.prepare("SELECT deck_key, set_at FROM deck_keys WHERE deck_id = ?").get(normalized);
+    if (!existing) {
+      db.prepare("UPDATE deck_keys SET deck_id = ? WHERE deck_id = ?").run(normalized, row.deck_id);
+    } else if (row.set_at > existing.set_at) {
+      db.prepare("UPDATE deck_keys SET deck_key = ?, set_at = ? WHERE deck_id = ?")
+        .run(row.deck_key, row.set_at, normalized);
+      db.prepare("DELETE FROM deck_keys WHERE deck_id = ?").run(row.deck_id);
+    } else {
+      db.prepare("DELETE FROM deck_keys WHERE deck_id = ?").run(row.deck_id);
+    }
+  }
 }
 
 function requireKey(key) {
@@ -64,6 +86,7 @@ export class DeckKeyStore {
     }
     this.#now = now;
     this.#db.exec(SCHEMA);
+    normalizeExistingRows(this.#db);
   }
 
   /**
@@ -72,7 +95,7 @@ export class DeckKeyStore {
    * the key).
    */
   set({ deckId, key } = {}) {
-    requireDeckId(deckId);
+    const normalizedDeckId = requireDeckId(deckId);
     requireKey(key);
     const setAt = this.#now();
     this.#db.prepare(
@@ -80,14 +103,14 @@ export class DeckKeyStore {
        VALUES (?, ?, ?)
        ON CONFLICT(deck_id) DO UPDATE SET deck_key = excluded.deck_key,
          set_at = excluded.set_at`,
-    ).run(deckId, key, setAt);
-    return { deckId, setAt };
+    ).run(normalizedDeckId, key, setAt);
+    return { deckId: normalizedDeckId, setAt };
   }
 
   /** The raw stored key for `deckId`, or null when none is stored. */
   get({ deckId } = {}) {
-    requireDeckId(deckId);
-    const row = this.#db.prepare("SELECT deck_key FROM deck_keys WHERE deck_id = ?").get(deckId);
+    const normalizedDeckId = requireDeckId(deckId);
+    const row = this.#db.prepare("SELECT deck_key FROM deck_keys WHERE deck_id = ?").get(normalizedDeckId);
     return row ? row.deck_key : null;
   }
 
@@ -100,8 +123,8 @@ export class DeckKeyStore {
 
   /** Remove the stored key for `deckId`. Returns true when one existed. */
   remove({ deckId } = {}) {
-    requireDeckId(deckId);
-    return this.#db.prepare("DELETE FROM deck_keys WHERE deck_id = ?").run(deckId).changes > 0;
+    const normalizedDeckId = requireDeckId(deckId);
+    return this.#db.prepare("DELETE FROM deck_keys WHERE deck_id = ?").run(normalizedDeckId).changes > 0;
   }
 
   close() {

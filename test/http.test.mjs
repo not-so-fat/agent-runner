@@ -346,6 +346,8 @@ test("deck-key set/list/remove round-trips one key per deck UUID without printin
   };
   const deckKey = "adg_testkey-first-1234567890";
   const replacementKey = "adg_testkey-second-0987654321";
+  const upperReplacementKey = "adg_testkey-third-1357924680";
+  const upperDeck = LEADER_DECK.toUpperCase();
   try {
     const set = await cli(["deck-key", "set", "--deck", LEADER_DECK, "--db", dbPath], `${deckKey}\n`);
     assert.equal(set.status, 0, set.stderr);
@@ -381,8 +383,26 @@ test("deck-key set/list/remove round-trips one key per deck UUID without printin
       store.close();
     }
 
-    const removed = await cli(["deck-key", "remove", "--deck", LEADER_DECK, "--db", dbPath]);
+    // Alternate UUID casing is the same deck: it replaces the one row
+    // rather than creating a second, and lookup works in either casing.
+    const upperReset = await cli(["deck-key", "set", "--deck", upperDeck, "--db", dbPath], upperReplacementKey);
+    assert.equal(upperReset.status, 0, upperReset.stderr);
+    assert.equal(lastJson(upperReset.stdout).deckId, LEADER_DECK);
+    listed = await cli(["deck-key", "list", "--db", dbPath]);
+    assert.equal(listed.status, 0, listed.stderr);
+    assert.equal(lastJson(listed.stdout).deckKeys.length, 1, "alternate casing must not create a second row");
+    assert.equal(lastJson(listed.stdout).deckKeys[0].deckId, LEADER_DECK);
+    store = createDeckKeyStore({ path: dbPath });
+    try {
+      assert.equal(store.get({ deckId: LEADER_DECK }), upperReplacementKey);
+      assert.equal(store.get({ deckId: upperDeck }), upperReplacementKey);
+    } finally {
+      store.close();
+    }
+
+    const removed = await cli(["deck-key", "remove", "--deck", upperDeck, "--db", dbPath]);
     assert.equal(removed.status, 0, removed.stderr);
+    assert.equal(lastJson(removed.stdout).deckId, LEADER_DECK);
     assert.equal(lastJson(removed.stdout).removed, true);
 
     listed = await cli(["deck-key", "list", "--db", dbPath]);
@@ -399,6 +419,7 @@ test("deck-key set/list/remove round-trips one key per deck UUID without printin
     for (const output of outputs) {
       assert.equal(output.includes(deckKey), false, "the first key must never be printed");
       assert.equal(output.includes(replacementKey), false, "the replacement key must never be printed");
+      assert.equal(output.includes(upperReplacementKey), false, "the uppercase-casing replacement key must never be printed");
     }
   } finally {
     rmSync(root, { recursive: true, force: true });

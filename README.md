@@ -900,7 +900,10 @@ agent-runner deck-key remove --deck 7eb62206-f3a3-44d1-99e5-8f40b39be084
 ```
 
 `--deck` must be a deck UUID (the pattern `grant issue` already uses);
-setting a key for a deck that already has one replaces it.
+setting a key for a deck that already has one replaces it. Deck UUIDs are
+stored in lowercase, so the uppercase and lowercase spellings of a UUID
+are the same deck — setting, listing and removing under either spelling
+acts on the one stored key.
 
 The port-2211 Deck worker mode (`AGENT_DECK_WORKER_MCP_URL`, per-run Deck
 bearers) is removed: Deck 4.0.0 retired that listener and per-run grants.

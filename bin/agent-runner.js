@@ -416,7 +416,9 @@ function runDeckKeyCommand(rest, flags) {
     if (decks.length !== 1 || !DECK_UUID_PATTERN.test(decks[0])) {
       throw new CliError(`deck-key ${verb} requires --deck <deck UUID>`);
     }
-    return decks[0];
+    // Deck UUIDs are stored lowercase; normalize here too so printed
+    // output matches the stored spelling whatever case was typed.
+    return decks[0].toLowerCase();
   };
   const store = createDeckKeyStore({ path: flags.db ?? dispatcherDbPath(stateDir()) });
   try {
