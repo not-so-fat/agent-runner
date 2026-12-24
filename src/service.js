@@ -39,7 +39,7 @@ import { createPullNode } from "./leases.js";
 import { createLocalWorker } from "./node.js";
 import { LAUNCH_RUNTIMES, capabilityStringsForView, createLaunchAdapter, discoverLocalCapabilities, localDeckMcpServer, missingCapabilities, requiredCapabilitiesForLaunch, sanitizeRuntimeCapabilities } from "./adapters.js";
 import { PROTOCOL_VERSION } from "./protocol.js";
-import { resolveWorkerSkillBinding } from "./worker-skills.js";
+import { createLocalDeckPreflightClient, resolveWorkerSkillBinding } from "./worker-skills.js";
 import { createFencedOutbox, sha256Hex, stagedArtifactRef } from "./outbox.js";
 
 /**
@@ -56,8 +56,11 @@ export function resolveLocalDeckMcpUrl(env = process.env) {
 }
 
 // Every runtime launches against the same local Deck endpoint with the
-// job's deck (name or UUID) and workspace as scope headers; the local
-// binding carries no Authorization/admin header and no per-run token.
+// job's deck and workspace as scope headers; the local binding carries
+// no Authorization/admin header and no per-run token. Before launch the
+// node preflights that bind (initialize with the scope headers, session
+// closed) so an unbindable deck fails the job instead of stranding the
+// worker at its Deck gate.
 // An explicit worker-skill binding (AGENT_DECK_WORKER_MCP_URL) still
 // supersedes local configuration for remote nodes that opt into it.
 export function nodeSkillServers(runtime, env, skillBinding) {
@@ -1207,6 +1210,17 @@ export async function runNodeService({
       : undefined,
     skillServers: nodeSkillServers(runtime, env, skillBinding),
     skillPreflightFor: skillBinding ? (ctx) => skillBinding.clientFor(ctx) : undefined,
+    // Local mode: preflight the Deck bind with this job's scope headers
+    // (initialize only, session closed) before any CLI starts. HTTP
+    // worker-skill mode above supersedes it; with no local endpoint
+    // configured there is no Deck server to preflight.
+    deckPreflightFor: !skillBinding && deckUrl
+      ? (ctx) => createLocalDeckPreflightClient({
+        url: deckUrl,
+        deckId: ctx.deckId ?? ctx.job?.deckId,
+        workspaceRoot: ctx.workspaceRoot,
+      })
+      : undefined,
     outbox: remoteOutbox,
     // Setup capability re-check through the shared discovery resolver
     // (only when this node reports a live view; see above).

@@ -1141,13 +1141,37 @@ export class JobDispatcher {
     // here (pattern scrub + cap) before anything is persisted, and a
     // failure is only ever stored on a failed terminal record.
     let storedFailure = null;
-    if (status === "failed" && failure) {
+    if (status === "failed") {
       storedFailure = normalizeFailure(failure);
       if (storedFailure && storedFailure.exitCode === null && Number.isInteger(exitCode)) {
         storedFailure = { ...storedFailure, exitCode };
       }
-      if (storedFailure && storedFailure.exitCode === 0 && storedFailure.signal === null) {
+      if (storedFailure && storedFailure.exitCode === 0 && storedFailure.signal === null && !storedFailure.code && !storedFailure.reason) {
         storedFailure = null;
+      }
+      if (storedFailure && (!storedFailure.code || !storedFailure.reason)) {
+        const reasonText = typeof reason === "string" && reason.length > 0 ? reason : "failed";
+        const prefix = /^([a-z][a-z0-9_]*):\s*/.exec(reasonText)?.[1];
+        storedFailure = {
+          ...storedFailure,
+          code: storedFailure.code ?? prefix ?? "worker_failed",
+          reason: storedFailure.reason ?? reasonText,
+        };
+      }
+      // Every failed terminal job carries the one shape
+      // `{ status, failure: { code, reason } }` in status and in the
+      // terminal event, even when the completion arrived without a
+      // structured failure (setup/workspace refusals, direct completes).
+      if (!storedFailure) {
+        const reasonText = typeof reason === "string" && reason.length > 0 ? reason : "failed";
+        const prefix = /^([a-z][a-z0-9_]*):\s*/.exec(reasonText)?.[1];
+        storedFailure = normalizeFailure({
+          code: prefix ?? "worker_failed",
+          reason: reasonText,
+          exitCode: Number.isInteger(exitCode) ? exitCode : null,
+          stderrTail: "",
+          stdoutTail: "",
+        });
       }
     }
     const event = this.#insertEvent(row, {

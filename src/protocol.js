@@ -1268,8 +1268,8 @@ function validateFailure(failure, errors, path = "failure") {
   if (failure.signal !== undefined && failure.signal !== null && typeof failure.signal !== "string") {
     errors.push(`${path}.signal must be a string or null when present`);
   }
-  for (const field of ["stderrTail", "stdoutTail"]) {
-    if (failure[field] !== undefined && typeof failure[field] !== "string") {
+  for (const field of ["stderrTail", "stdoutTail", "code", "reason"]) {
+    if (failure[field] !== undefined && failure[field] !== null && typeof failure[field] !== "string") {
       errors.push(`${path}.${field} must be a string when present`);
     }
   }

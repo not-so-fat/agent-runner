@@ -19,6 +19,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { createServer } from "node:http";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -878,20 +879,49 @@ if (args.includes("stop")) process.exit(0);
 process.exit(1);
 `);
     chmodSync(fakeSystemdPath, 0o755);
-    const prodBin = spawnSync(
-      process.execPath,
-      [BIN, "node", "run-one", "--db", dbFile, "--node", "node-cli-1", "--credential", enrolled.credential, "--workspace", cliWorkspace, "--systemd-runner", fakeSystemdPath],
-      {
-        encoding: "utf8",
-        timeout: 10_000,
-        env: {
-          ...process.env,
-          AGENT_RUNNER_DECK_MCP_URL: "http://127.0.0.1:1110/mcp",
-          AGENT_RUNNER_GRANT_REFERENCE: "grant-ref-deck-edit-1",
-          AGENT_RUNNER_FAKE_SYSTEMD_LOG: fakeSystemdLog,
+    // Local-mode Deck endpoint double for the run-one preflight bind.
+    const deckServer = createServer(async (req, res) => {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      let body = null;
+      try { body = raw ? JSON.parse(raw) : null; } catch { body = null; }
+      if (req.method === "DELETE") { res.writeHead(200, { "Content-Type": "application/json" }); return res.end("{}"); }
+      if (body?.method === "initialize") {
+        res.writeHead(200, { "Content-Type": "application/json", "mcp-session-id": "sess-bin-local" });
+        return res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} } } }));
+      }
+      if (body?.method === "notifications/initialized") { res.writeHead(202); return res.end(); }
+      res.writeHead(400, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ jsonrpc: "2.0", id: body?.id ?? null, error: { code: -32000, message: "BAD_REQUEST" } }));
+    });
+    await new Promise((resolve) => deckServer.listen(0, "127.0.0.1", resolve));
+    const deckUrl = `http://127.0.0.1:${deckServer.address().port}/mcp`;
+    // Async spawn (not spawnSync): the event loop must stay free to
+    // answer the run-one preflight's Deck initialize requests.
+    const prodBin = await new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [BIN, "node", "run-one", "--db", dbFile, "--node", "node-cli-1", "--credential", enrolled.credential, "--workspace", cliWorkspace, "--systemd-runner", fakeSystemdPath],
+        {
+          timeout: 10_000,
+          env: {
+            ...process.env,
+            AGENT_RUNNER_DECK_MCP_URL: deckUrl,
+            AGENT_RUNNER_GRANT_REFERENCE: "grant-ref-deck-edit-1",
+            AGENT_RUNNER_FAKE_SYSTEMD_LOG: fakeSystemdLog,
+          },
         },
-      },
-    );
+      );
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => { stdout += chunk; });
+      child.stderr.on("data", (chunk) => { stderr += chunk; });
+      child.on("error", reject);
+      child.on("close", (status) => resolve({ status, stdout, stderr }));
+    });
+    await new Promise((resolve) => deckServer.close(resolve));
     assert.equal(prodBin.status, 0, prodBin.stderr);
     const prodBinOutcome = JSON.parse(prodBin.stdout.trim().split("\n")[0]);
     assert.equal(prodBinOutcome.jobId, "job-prod-bin-1", "production run-one claimed the queued production job");
@@ -904,7 +934,7 @@ process.exit(1);
       // The single local HTTP endpoint carries header templates only: no
       // stdio env (hence no skill grant ref) and no credential material.
       skillGrantRef: null,
-      skillUrl: "http://127.0.0.1:1110/mcp",
+      skillUrl: deckUrl,
       skillDeckHeader: "${AGENT_DECK_ID}",
       workingDirectory: cliWorkspace,
     });
@@ -921,6 +951,97 @@ process.exit(1);
         verify.close();
       }
     }
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("job with result.path completes by the worker result outcome, with failure.code/reason in status and terminal event", async () => {
+  const root = tempRoot("result-outcome");
+  const scratchRoot = join(root, "scratch");
+  const { dispatcher: d } = harness();
+  const intervals = intervalCapture();
+  const budget = createLinuxBudget();
+  const fenced = (outcome, summary) =>
+    "# Worker result\n\n```agent-result\n"
+    + `${JSON.stringify({ schema: "agent-result/1", outcome, summary })}\n`
+    + "```\n";
+  const behaviours = {
+    "job-result-blocked": { exitCode: 0, body: fenced("blocked", "needs the missing credential") },
+    "job-result-missing": { exitCode: 0, body: null },
+    "job-result-invalid": { exitCode: 0, body: "no agent-result block here\n" },
+    "job-result-failed": { exitCode: 0, body: fenced("failed", "tests failed in parser") },
+    "job-result-done": { exitCode: 0, body: fenced("done", "all done") },
+    "job-result-partial": { exitCode: 0, body: fenced("partial", "core done, docs pending") },
+    "job-result-nonzero": { exitCode: 3, body: fenced("done", "all done") },
+    "job-no-result": { exitCode: 0, body: null },
+  };
+  const cli = async (plan) => {
+    const behaviour = behaviours[plan.env.AGENT_RUNNER_JOB_ID];
+    assert.ok(behaviour, `unexpected job ${plan.env.AGENT_RUNNER_JOB_ID}`);
+    if (behaviour.body !== null) writeFileSync(join(plan.cwd, "worker-result.md"), behaviour.body);
+    return {
+      exitCode: behaviour.exitCode,
+      lines: [`{"type":"system","subtype":"init","session_id":"session-result-1"}\n{"type":"result","subtype":"success","result":"Done.","session_id":"session-result-1"}\n`],
+    };
+  };
+  const adapter = createLaunchAdapter("claude", { parentEnv: PARENT_ENV, spawnFn: cli });
+  try {
+    const { worker } = await setupWorker({
+      dispatcher: d, intervals, adapter, budget, workspaces: [root], scratchRoot,
+    });
+    const runJob = async (id) => {
+      const workspace = join(root, `ws-${id}`);
+      mkdirSync(workspace, { recursive: true });
+      const job = makeJob(id, `idem-${id}`, workspace);
+      if (id !== "job-no-result") job.result = { path: "worker-result.md" };
+      await d.submit({ principal: OWNER, job });
+      return worker.runNext();
+    };
+
+    const blocked = await runJob("job-result-blocked");
+    assert.equal(blocked.status, "failed", "exit 0 with outcome blocked must not complete");
+    assert.equal(blocked.failure?.code, "worker_blocked");
+    assert.equal(blocked.failure?.reason, "needs the missing credential");
+    assert.equal(blocked.reason, "needs the missing credential");
+    const blockedStatus = await d.status({ principal: OWNER, jobId: "job-result-blocked" });
+    assert.equal(blockedStatus.status, "failed");
+    assert.equal(blockedStatus.failure?.code, "worker_blocked");
+    assert.equal(blockedStatus.snapshot.failure?.code, "worker_blocked");
+    assert.equal(blockedStatus.snapshot.failure?.reason, "needs the missing credential");
+    const blockedEvents = await d.readEvents({ principal: OWNER, jobId: "job-result-blocked" });
+    const blockedTerminal = blockedEvents.events.find((e) => e.kind === "terminal");
+    assert.equal(blockedTerminal?.payload?.status, "failed");
+    assert.equal(blockedTerminal?.payload?.failure?.code, "worker_blocked");
+    assert.equal(blockedTerminal?.payload?.failure?.reason, "needs the missing credential");
+
+    const missing = await runJob("job-result-missing");
+    assert.equal(missing.status, "failed");
+    assert.equal(missing.failure?.code, "result_missing");
+
+    const invalid = await runJob("job-result-invalid");
+    assert.equal(invalid.status, "failed");
+    assert.equal(invalid.failure?.code, "result_invalid");
+
+    const failedOutcome = await runJob("job-result-failed");
+    assert.equal(failedOutcome.status, "failed");
+    assert.equal(failedOutcome.failure?.code, "worker_failed");
+    assert.equal(failedOutcome.failure?.reason, "tests failed in parser");
+
+    const done = await runJob("job-result-done");
+    assert.equal(done.status, "completed");
+    assert.equal(done.failure ?? null, null);
+
+    const partial = await runJob("job-result-partial");
+    assert.equal(partial.status, "completed");
+
+    const nonzero = await runJob("job-result-nonzero");
+    assert.equal(nonzero.status, "failed");
+    assert.equal(nonzero.failure?.code, "adapter_exit");
+
+    const noResult = await runJob("job-no-result");
+    assert.equal(noResult.status, "completed", "a job with no result completes on exit 0 as before");
   } finally {
     d.close();
     rmSync(root, { recursive: true, force: true });

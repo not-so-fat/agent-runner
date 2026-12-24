@@ -211,6 +211,8 @@ export function createWorkerSkillClient({
   workspaceRoot,
   fetchFn = fetch,
   timeoutMs = 5_000,
+  requireToken = true,
+  initializeOnly = false,
 } = {}) {
   const endpoint = normalizeWorkerMcpUrl(url);
   let bearer = isNonEmptyString(token) ? token : null;
@@ -219,6 +221,30 @@ export function createWorkerSkillClient({
   let nextId = 1;
 
   const fail = (code, message) => new WorkerSkillError(code, redactToken(message, bearer));
+
+  // Deck's own message from an error envelope (`error.message`, a string
+  // `error`, or a top-level `message`), else the plain trimmed body.
+  // Surfaced verbatim on the thrown error (`deckMessage`) so a local-mode
+  // preflight can report it as the job's `deck_bind_failed` reason.
+  function deckMessageFrom(text) {
+    const raw = String(text ?? "").trim();
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      const message = typeof parsed?.error === "string" ? parsed.error
+        : parsed?.error?.message ?? parsed?.message ?? null;
+      if (typeof message === "string" && message.trim().length > 0) {
+        return redactToken(message.trim().slice(0, 500), bearer);
+      }
+    } catch { /* plain-text body below */ }
+    return redactToken(raw.slice(0, 500), bearer);
+  }
+
+  function failWithDeckMessage(code, message) {
+    const error = fail(code, message);
+    error.deckMessage = message;
+    return error;
+  }
 
   function headersFor(session) {
     return {
@@ -232,7 +258,7 @@ export function createWorkerSkillClient({
   }
 
   async function request(body, { session = false, signal: callerSignal, timeout = timeoutMs } = {}) {
-    if (!bearer) {
+    if (requireToken && !bearer) {
       throw fail(
         "worker_skill_auth_missing",
         "no per-run credential configured for the worker skill endpoint; refusing unauthenticated access with no fallback to broad Deck access",
@@ -352,22 +378,28 @@ export function createWorkerSkillClient({
         { signal },
       );
       const text = await res.text().catch(() => "");
+      const deckMessage = deckMessageFrom(text);
       if (res.status === 401) {
-        let message = null;
-        try { message = JSON.parse(text)?.error?.message ?? null; } catch { /* generic below */ }
         throw fail(
           "worker_skill_auth_rejected",
-          `worker MCP endpoint rejected the per-run credential (401${message ? ` ${message}` : ""}); the token may be missing, expired or revoked`,
+          `worker MCP endpoint rejected the per-run credential (401${deckMessage ? ` ${deckMessage}` : ""}); the token may be missing, expired or revoked`,
         );
       }
       if (res.status === 403) {
-        throw fail("worker_skill_out_of_scope", "worker MCP endpoint refused initialize as outside the run grant scope (403 RESOURCE_OUT_OF_SCOPE)");
+        const message = deckMessage ?? "worker MCP endpoint refused initialize as outside the run grant scope (403 RESOURCE_OUT_OF_SCOPE)";
+        throw failWithDeckMessage("worker_skill_out_of_scope", message);
       }
       if (res.status === 404) {
-        throw fail("worker_skill_unavailable", `worker MCP endpoint not found (404) at ${endpoint.origin}${WORKER_MCP_PATH}`);
+        throw failWithDeckMessage(
+          "worker_skill_unavailable",
+          deckMessage ?? `worker MCP endpoint not found (404) at ${endpoint.origin}${WORKER_MCP_PATH}`,
+        );
       }
       if (!res.ok) {
-        throw fail("worker_skill_unavailable", `worker MCP endpoint returned HTTP ${res.status} at ${endpoint.origin}${WORKER_MCP_PATH}`);
+        throw failWithDeckMessage(
+          "worker_skill_unavailable",
+          deckMessage ?? `worker MCP endpoint returned HTTP ${res.status} at ${endpoint.origin}${WORKER_MCP_PATH}`,
+        );
       }
       sessionId = res.headers?.get?.("mcp-session-id") ?? null;
       if (!isNonEmptyString(sessionId)) {
@@ -396,6 +428,7 @@ export function createWorkerSkillClient({
     /** Initialize and confirm the permitted skill tool is advertised. */
     async verify({ signal } = {}) {
       await client.initialize({ signal });
+      if (initializeOnly) return { tools: [] };
       const tools = await client.listTools({ signal });
       if (!tools.includes(WORKER_SKILL_TOOL)) {
         throw fail(
@@ -417,5 +450,36 @@ export function createWorkerSkillClient({
       bearer = null;
     },
   };
+  return client;
+}
+
+/**
+ * Local-mode Deck preflight client: the same streamable-HTTP client with
+ * no bearer (the local endpoint carries no Authorization header) whose
+ * `verify()` is exactly the bind check — `initialize` with the job's
+ * `x-agent-deck-deck-id` / `x-agent-deck-workspace` scope headers, then
+ * close the session. A Deck rejection (e.g. 404
+ * `LAUNCH_DECK_INVALID: Deck not found`) throws with that message on
+ * `error.deckMessage` so the node can fail the job `deck_bind_failed`
+ * with Deck's own words, before any CLI starts.
+ */
+export function createLocalDeckPreflightClient({
+  url,
+  deckId,
+  workspaceRoot,
+  fetchFn = fetch,
+  timeoutMs = 5_000,
+} = {}) {
+  const client = createWorkerSkillClient({
+    url,
+    token: null,
+    deckId,
+    workspaceRoot,
+    fetchFn,
+    timeoutMs,
+    requireToken: false,
+    initializeOnly: true,
+  });
+  client.deckPreflight = true;
   return client;
 }

@@ -21,6 +21,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { createServer } from "node:http";
 import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync,
   statSync, symlinkSync, writeFileSync,
@@ -182,6 +183,7 @@ test("production services: portable job returns exact result bytes to the VPS ou
   const d = service.dispatcher;
   const controller = new AbortController();
   let nodePromise = null;
+  let deckServer = null;
   const originalPath = process.env.PATH;
 
   const destDir = (jobId) => join(briefsRoot, OWNER, jobId);
@@ -369,7 +371,7 @@ exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=htt
     const cli = async (plan) => {
       launches.push(plan.cwd);
       const config = plan.argv.find(a => a.startsWith("--mcp-config="));
-      assert.equal(JSON.parse(config.split("=")[1]).mcpServers["agent-deck"].url, "http://127.0.0.1:1110/mcp");
+      assert.equal(JSON.parse(config.split("=")[1]).mcpServers["agent-deck"].url, deckUrl);
       if (basename(plan.cwd) === "checkout") {
         assert.equal(git(plan.cwd, "rev-parse", "HEAD"), base);
         assert.ok(!JSON.stringify(plan.env).includes(fixtureToken));
@@ -396,6 +398,24 @@ exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=htt
       }
       return ordinaryCli(plan);
     };
+    // Local-mode Deck endpoint double: the node preflights the bind
+    // (initialize + notifications/initialized + DELETE) before launch.
+    deckServer = createServer(async (req, res) => {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      let body = null;
+      try { body = raw ? JSON.parse(raw) : null; } catch { body = null; }
+      if (req.method === "DELETE") { res.writeHead(200, { "Content-Type": "application/json" }); return res.end("{}"); }
+      if (body?.method === "initialize") {
+        res.writeHead(200, { "Content-Type": "application/json", "mcp-session-id": "sess-outbox-local" });
+        return res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} } } }));
+      }
+      if (body?.method === "notifications/initialized") { res.writeHead(202); return res.end(); }
+      res.writeHead(400, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ jsonrpc: "2.0", id: body?.id ?? null, error: { code: -32000, message: "BAD_REQUEST" } }));
+    });
+    await new Promise((resolve) => deckServer.listen(0, "127.0.0.1", resolve));
+    const deckUrl = `http://127.0.0.1:${deckServer.address().port}/mcp`;
     const budget = createLinuxBudget();
     nodePromise = runNodeService({
       name: "portable-node",
@@ -416,7 +436,7 @@ exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=htt
       }),
       spawnFn: cli,
       capabilityDiscovery: () => structuredClone(CLAUDE_ANTHROPIC_CAPABILITIES),
-      env: { ...process.env, NODE_NO_WARNINGS: "1", AGENT_RUNNER_CLAUDE_MCP_URL: "http://127.0.0.1:1110/mcp", GH_CONFIG_DIR: nodeRoot, GH_TOKEN: "github_pat_ambient" },
+      env: { ...process.env, NODE_NO_WARNINGS: "1", AGENT_RUNNER_CLAUDE_MCP_URL: deckUrl, GH_CONFIG_DIR: nodeRoot, GH_TOKEN: "github_pat_ambient" },
       signal: controller.signal,
       log: () => {},
     });
@@ -502,6 +522,7 @@ exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=htt
     process.env.PATH = originalPath;
     controller.abort();
     if (nodePromise) await nodePromise.catch(() => {});
+    if (deckServer) await new Promise((resolve) => deckServer.close(resolve));
     await service.close();
     rmSync(root, { recursive: true, force: true });
   }

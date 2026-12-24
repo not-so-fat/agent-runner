@@ -45,6 +45,7 @@ import {
   startDispatcherService,
   writePrivateFile,
 } from "../src/service.js";
+import { createLocalDeckPreflightClient } from "../src/worker-skills.js";
 
 const FIXTURE_NOW = 1_700_000_000_000;
 
@@ -626,6 +627,15 @@ async function runNodeCommand(rest, flags) {
         deckRunToken: skillBinding ? (job, ctx) => ctx?.grantRef ?? skillBinding.tokenFor(job) : undefined,
         skillServers: nodeSkillServers(runtime, process.env, skillBinding),
         skillPreflightFor: skillBinding ? (ctx) => skillBinding.clientFor(ctx) : undefined,
+        // Local mode: preflight the Deck bind before launch, same as the
+        // node daemon (src/service.js).
+        deckPreflightFor: !skillBinding && deckUrl
+          ? (ctx) => createLocalDeckPreflightClient({
+            url: deckUrl,
+            deckId: ctx.deckId ?? ctx.job?.deckId,
+            workspaceRoot: ctx.workspaceRoot,
+          })
+          : undefined,
         // HTTP mode: only this job's own run-scoped credential may
         // authenticate — never the node-wide reference fallback.
         grantRef: skillBinding
