@@ -57,7 +57,7 @@ function writeTokenFile(dir, token, mode = 0o600) {
   return path;
 }
 
-test("node Deck entry: bearer-free loopback by default, node grant as an env-template bearer when configured", () => {
+test("node Deck entry: bearer-free loopback by default, claim key as an env-template bearer when a claim carries one", () => {
   const url = "http://127.0.0.1:1110/mcp";
   const headers = {
     "x-agent-deck-deck-id": "${AGENT_DECK_ID}",
@@ -74,18 +74,23 @@ test("node Deck entry: bearer-free loopback by default, node grant as an env-tem
     const [legacy] = nodeSkillServers(runtime, { AGENT_RUNNER_CLAUDE_MCP_URL: url });
     assert.deepEqual(legacy({ deckId: "planner", workspaceRoot: "/workspaces/fixture" }),
       { name: "agent-deck", url, headers }, `${runtime} legacy alias`);
-    // With the node's standing grant: same entry plus the bearer template.
+    // With a key on the claim: same entry plus the bearer template. The
+    // key comes only from the claim — a stale `token` on the endpoint
+    // object is ignored (no claim key means a bearer-free entry).
     const remote = "http://vps-fixture.tail0000.ts.net:1110/mcp";
-    const [granted] = nodeSkillServers(runtime, null, { url: remote, token: TOKEN_A });
-    const server = granted({ deckId: "planner", workspaceRoot: "/workspaces/fixture" });
+    const granted = nodeSkillServers(runtime, null, { url: remote, token: TOKEN_WRONG })[0];
+    assert.deepEqual(granted({ deckId: "planner", workspaceRoot: "/workspaces/fixture" }),
+      { name: "agent-deck", url: remote, headers }, `${runtime} stale endpoint token ignored`);
+    const server = granted({ deckId: "planner", workspaceRoot: "/workspaces/fixture", claim: { deckKey: TOKEN_A } });
     assert.deepEqual(server, {
       name: "agent-deck",
       url: remote,
       headers: { Authorization: "Bearer ${AGENT_DECK_RUN_TOKEN}", ...headers },
     }, `${runtime} granted`);
     assert.ok(!JSON.stringify(server).includes(TOKEN_A), `${runtime} entry never embeds the grant`);
-    // Every client accepts the granted entry; the grant lands only in the child env.
-    const opts = nodeDeckOptions(runtime, { url: remote, token: TOKEN_A });
+    // Every client accepts the granted entry; the claim key lands only in the child env.
+    const opts = nodeDeckOptions(runtime, { url: remote });
+    assert.equal(opts.deckRunToken, undefined, `${runtime} node options carry no configured Deck token`);
     const plan = buildLaunchPlan({
       runtime,
       jobId: "job-fixture-1",
@@ -93,8 +98,8 @@ test("node Deck entry: bearer-free loopback by default, node grant as an env-tem
       mode: "readonly",
       workspaceRoot: "/workspaces/fixture",
       deckId: "planner",
-      deck: { ...opts.deck, deckId: "planner", runToken: opts.deckRunToken },
-      extraMcpServers: [opts.skillServers[0]({ deckId: "planner", workspaceRoot: "/workspaces/fixture" })],
+      deck: { ...opts.deck, deckId: "planner", runToken: TOKEN_A },
+      extraMcpServers: [opts.skillServers[0]({ deckId: "planner", workspaceRoot: "/workspaces/fixture", claim: { deckKey: TOKEN_A } })],
     }, { parentEnv: { PATH: "/usr/bin:/bin", HOME: "/home/fixture" } });
     assert.equal(plan.env.AGENT_DECK_RUN_TOKEN, TOKEN_A, runtime);
     const surface = JSON.stringify({ argv: plan.argv, mcpConfig: plan.mcpConfig, mcpCommands: plan.mcpCommands ?? null });
@@ -117,14 +122,31 @@ test("node Deck entry: bearer-free loopback by default, node grant as an env-tem
   assert.deepEqual(nodeDeckOptions("claude", null), {});
 });
 
-test("node Deck endpoint config: token file rules and the clear-text guard fail startup, sanitized", () => {
+test("node Deck endpoint config: URL normalization, the ignored key-file variable, and the claim-key clear-text guard, sanitized", () => {
   const root = tempRoot("endpoint");
   try {
-    const good = writeTokenFile(root, TOKEN_A);
     assert.equal(resolveNodeDeckEndpoint({}), null);
     assert.equal(resolveNodeDeckEndpoint({ AGENT_DECK_WORKER_MCP_URL: "http://100.64.1.2:2211/mcp" }), null, "retired variable is ignored");
     assert.deepEqual(resolveNodeDeckEndpoint({ AGENT_RUNNER_DECK_MCP_URL: "http://127.0.0.1:1110/mcp" }),
       { url: "http://127.0.0.1:1110/mcp", token: null });
+    // The retired per-node key-file variable is ignored: never opened,
+    // never validated — missing, empty and group-readable files all
+    // resolve exactly like no variable at all.
+    const missing = join(root, "missing");
+    assert.equal(resolveNodeDeckEndpoint({ AGENT_RUNNER_DECK_MCP_TOKEN_FILE: missing }), null, "key-file variable without an endpoint is ignored, not refused");
+    const looseDir = join(root, "loose");
+    mkdirSync(looseDir);
+    const loose = writeTokenFile(looseDir, TOKEN_A, 0o644);
+    const emptyDir = join(root, "empty");
+    mkdirSync(emptyDir);
+    const empty = writeTokenFile(emptyDir, "");
+    for (const ignored of [missing, loose, empty]) {
+      assert.deepEqual(
+        resolveNodeDeckEndpoint({ AGENT_RUNNER_DECK_MCP_URL: "http://127.0.0.1:1110/mcp", AGENT_RUNNER_DECK_MCP_TOKEN_FILE: ignored }),
+        { url: "http://127.0.0.1:1110/mcp", token: null },
+        `ignored key file ${ignored} yields a bearer-free endpoint`,
+      );
+    }
     for (const [raw, href] of [
       ["http://vps-fixture.tail0000.ts.net:1110/mcp", "http://vps-fixture.tail0000.ts.net:1110/mcp"],
       ["vps-fixture.tail0000.ts.net:1110", "http://vps-fixture.tail0000.ts.net:1110/mcp"],
@@ -134,8 +156,8 @@ test("node Deck endpoint config: token file rules and the clear-text guard fail 
       ["https://deck.example.test/mcp", "https://deck.example.test/mcp"],
     ]) {
       assert.deepEqual(
-        resolveNodeDeckEndpoint({ AGENT_RUNNER_DECK_MCP_URL: raw, AGENT_RUNNER_DECK_MCP_TOKEN_FILE: good }),
-        { url: href, token: TOKEN_A },
+        resolveNodeDeckEndpoint({ AGENT_RUNNER_DECK_MCP_URL: raw, AGENT_RUNNER_DECK_MCP_TOKEN_FILE: missing }),
+        { url: href, token: null },
         raw,
       );
     }
@@ -148,20 +170,31 @@ test("node Deck endpoint config: token file rules and the clear-text guard fail 
       },
       label,
     );
-    // The grant never leaves Tailscale in clear text.
-    refuse({ AGENT_RUNNER_DECK_MCP_URL: "http://deck.example.test:1110/mcp", AGENT_RUNNER_DECK_MCP_TOKEN_FILE: good }, /neither loopback nor a tailnet/, "public http");
-    refuse({ AGENT_RUNNER_DECK_MCP_URL: "http://192.168.1.10:1110/mcp", AGENT_RUNNER_DECK_MCP_TOKEN_FILE: good }, /neither loopback nor a tailnet/, "LAN http");
-    refuse({ AGENT_RUNNER_DECK_MCP_URL: `http://100.64.1.2:1110/mcp?token=${TOKEN_A}`, AGENT_RUNNER_DECK_MCP_TOKEN_FILE: good }, /query/, "query");
-    refuse({ AGENT_RUNNER_DECK_MCP_URL: "http://user:pw@100.64.1.2:1110/mcp", AGENT_RUNNER_DECK_MCP_TOKEN_FILE: good }, /credentials/, "userinfo");
-    refuse({ AGENT_RUNNER_DECK_MCP_URL: "http://100.64.1.2:1110/api", AGENT_RUNNER_DECK_MCP_TOKEN_FILE: good }, /path/, "path");
-    refuse({ AGENT_RUNNER_DECK_MCP_TOKEN_FILE: good }, /AGENT_RUNNER_DECK_MCP_URL is not/, "token without endpoint");
-    const sub = join(root, "loose");
-    mkdirSync(sub);
-    refuse({ AGENT_RUNNER_DECK_MCP_URL: "http://100.64.1.2:1110/mcp", AGENT_RUNNER_DECK_MCP_TOKEN_FILE: writeTokenFile(sub, TOKEN_A, 0o644) }, /chmod 600/, "group-readable");
-    const empty = join(root, "empty");
-    mkdirSync(empty);
-    refuse({ AGENT_RUNNER_DECK_MCP_URL: "http://100.64.1.2:1110/mcp", AGENT_RUNNER_DECK_MCP_TOKEN_FILE: writeTokenFile(empty, "") }, /empty/, "empty");
-    refuse({ AGENT_RUNNER_DECK_MCP_URL: "http://100.64.1.2:1110/mcp", AGENT_RUNNER_DECK_MCP_TOKEN_FILE: join(root, "missing") }, /cannot be read/, "missing");
+    // Endpoint shape: path /mcp, no userinfo, query or fragment (now at
+    // startup normalization for every endpoint, key or no key).
+    refuse({ AGENT_RUNNER_DECK_MCP_URL: `http://100.64.1.2:1110/mcp?token=${TOKEN_A}` }, /query/, "query");
+    refuse({ AGENT_RUNNER_DECK_MCP_URL: "http://user:pw@100.64.1.2:1110/mcp" }, /credentials/, "userinfo");
+    refuse({ AGENT_RUNNER_DECK_MCP_URL: "http://100.64.1.2:1110/api" }, /path/, "path");
+    // Plain http to a public or LAN host resolves at startup (the key
+    // has not arrived yet); it is refused per job, before any request,
+    // whenever the claim carries a key.
+    for (const [url, label] of [
+      ["http://deck.example.test:1110/mcp", "public http"],
+      ["http://192.168.1.10:1110/mcp", "LAN http"],
+    ]) {
+      assert.deepEqual(resolveNodeDeckEndpoint({ AGENT_RUNNER_DECK_MCP_URL: url }),
+        { url, token: null }, `${label} resolves at startup`);
+      const opts = nodeDeckOptions("claude", { url });
+      assert.throws(
+        () => opts.deckPreflightFor({ claim: { deckKey: TOKEN_A }, deckId: "planner", workspaceRoot: "/workspaces/fixture" }),
+        (error) => {
+          assert.match(error.message, /neither loopback nor a tailnet/, label);
+          assert.ok(!error.message.includes(TOKEN_A), `${label}: never echoes the claim key`);
+          return true;
+        },
+        `${label} claim key`,
+      );
+    }
     // The URL normalizer no longer pins the retired worker port.
     assert.equal(normalizeDeckMcpUrl("100.64.1.2").href, "http://100.64.1.2/mcp");
   } finally {
@@ -499,24 +532,21 @@ test("Deck MCP client sends the node grant, binds the job deck, and closes its s
   }
 });
 
-test("production node service with a standing Deck grant: launch carries the bearer template, out-of-grant deck fails before the CLI", async () => {
+test("production node service with a claim Deck key: launch carries the bearer template, out-of-key deck fails before the CLI", async () => {
   const root = tempRoot("prod");
   const workspace = join(root, "ws-prod");
   mkdirSync(workspace, { recursive: true });
   const canonicalWorkspace = realpathSync(workspace);
   const emptyBin = join(root, "empty-bin");
   mkdirSync(emptyBin, { recursive: true });
-  const secrets = join(root, "secrets");
-  mkdirSync(secrets, { recursive: true });
-  const tokenFile = writeTokenFile(secrets, TOKEN_A);
   const tokens = new Map([[TOKEN_A, { label: "A", deckId: DECK_ID, workspaceRoot: canonicalWorkspace, playbookId: "pb-prod", body: "PROD-SKILL-BODY" }]]);
   const fixture = await startGrantDeckFixture(tokens);
   const plans = [];
   const logs = [];
   const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir: join(root, "state"), log: () => {} });
-  // Submit requires a stored key (NOT-1433) and the claim carries it,
-  // winning over the node's key file — so the stored key is the same
-  // TOKEN_A the file holds and the fake Deck accepts for this deck.
+  // Submit requires a stored key (NOT-1433) and the claim carries it;
+  // the stored key is TOKEN_A and the fake Deck accepts it for this deck.
+  // There is no per-node key file: the claim key is the node's only key.
   seedDeckKey(service.dispatcher, DECK_ID, TOKEN_A);
   const controller = new AbortController();
   let nodePromise = null;
@@ -535,7 +565,6 @@ test("production node service with a standing Deck grant: launch carries the bea
         HOME: root,
         PATH: emptyBin, // no agent-deck (and no runtime CLI) on PATH
         AGENT_RUNNER_DECK_MCP_URL: fixture.url,
-        AGENT_RUNNER_DECK_MCP_TOKEN_FILE: tokenFile,
       },
       budget: createLinuxBudget(),
       spawnFn: httpRuntimeDouble({ playbookByDeck: { [DECK_ID]: "pb-prod" }, onPlan: (plan) => plans.push(plan) }),
@@ -554,7 +583,7 @@ test("production node service with a standing Deck grant: launch carries the bea
     assert.equal(server.url, fixture.url);
     assert.equal(server.headers.Authorization, "Bearer ${AGENT_DECK_RUN_TOKEN}");
     assert.equal(server.headers["x-agent-deck-deck-id"], "${AGENT_DECK_ID}");
-    assert.equal(plan.env.AGENT_DECK_RUN_TOKEN, TOKEN_A, "the node grant reaches the child env only");
+    assert.equal(plan.env.AGENT_DECK_RUN_TOKEN, TOKEN_A, "the claim key reaches the child env only");
     assert.equal(plan.env.AGENT_DECK_ID, DECK_ID);
     assert.ok(!plan.argv.join(" ").includes(TOKEN_A), "no grant in argv");
     assert.ok(!JSON.stringify(plan.mcpConfig).includes(TOKEN_A), "no grant in MCP config");
@@ -562,16 +591,16 @@ test("production node service with a standing Deck grant: launch carries the bea
     assert.equal(result.skillText, "PROD-SKILL-BODY", "runtime read its deck's playbook through the grant");
     const inits = fixture.records.filter((r) => r.rpc === "initialize");
     assert.ok(inits.length >= 2, "preflight and runtime both initialized");
-    assert.ok(inits.every((r) => r.tokenLabel === "A" && r.deckHeader === DECK_ID), "preflight and runtime carry the node grant and job deck");
+    assert.ok(inits.every((r) => r.tokenLabel === "A" && r.deckHeader === DECK_ID), "preflight and runtime carry the claim key and job deck");
 
-    // A deck the node grant does not list: Deck's own refusal fails the
+    // A deck the claim key does not list: Deck's own refusal fails the
     // job deck_bind_failed and the CLI never starts.
     const otherDeck = "99999999-9999-4999-8999-999999999999";
-    // Seed Runner's standing key for the out-of-grant deck too, so the
+    // Seed Runner's standing key for the out-of-scope deck too, so the
     // submit passes the dispatcher's deck_key_missing check and the job
     // reaches the node, where Deck's own grant refusal fails it. The
-    // seeded key is TOKEN_A (claim key wins over the file): a valid
-    // grant, but for DECK_ID only, so the refusal is out-of-scope.
+    // seeded key is TOKEN_A: a valid grant, but for DECK_ID only, so the
+    // refusal is out-of-scope.
     seedDeckKey(service.dispatcher, otherDeck, TOKEN_A);
     const job2 = { ...makeJob("job-node-grant-2", grant.id, workspace), deckId: otherDeck };
     await service.dispatcher.submit({ principal: { ownerId: "owner-deck-1" }, job: job2, grant });
@@ -580,7 +609,7 @@ test("production node service with a standing Deck grant: launch carries the bea
     const failed = await service.dispatcher.status({ principal: { ownerId: "owner-deck-1" }, jobId: job2.id });
     assert.equal(failed.failure?.code, "deck_bind_failed");
     assert.equal(failed.failure?.reason, "RESOURCE_OUT_OF_SCOPE");
-    assert.equal(plans.length, 1, "no CLI started for the out-of-grant deck");
+    assert.equal(plans.length, 1, "no CLI started for the out-of-scope deck");
 
     controller.abort();
     await nodePromise;
@@ -588,7 +617,7 @@ test("production node service with a standing Deck grant: launch carries the bea
     assert.equal(fixture.sessions.size, 0, "every session (preflight + runtime) cleaned up");
     assert.deepEqual(scanTreeForToken(workspace, TOKEN_A), [], "no grant retained in workspace files");
     assert.ok(!logs.join("\n").includes(TOKEN_A), "no grant in node logs");
-    assert.ok(logs.some((line) => line.includes("standing Deck grant")), "node logs the grant mode");
+    assert.ok(!logs.some((line) => line.includes("AGENT_RUNNER_DECK_MCP_TOKEN_FILE")), "no ignore notice when the retired variable is unset");
   } finally {
     controller.abort();
     if (nodePromise) await nodePromise.catch(() => {});
@@ -598,24 +627,46 @@ test("production node service with a standing Deck grant: launch carries the bea
   }
 });
 
-test("production node service refuses to start with a non-private Deck grant file", async () => {
-  const root = tempRoot("prod-loose");
+test("production node service ignores the retired Deck key-file variable: missing file starts, one notice, claim key binds", async () => {
+  const root = tempRoot("prod-ignored");
+  const workspace = join(root, "ws");
+  mkdirSync(workspace, { recursive: true });
+  const canonicalWorkspace = realpathSync(workspace);
+  const tokens = new Map([[CLAIM_KEY_A, { label: "claim-A", deckId: DECK_ID, workspaceRoot: canonicalWorkspace, playbookId: "pb-ignored", body: "IGNORED-FILE-SKILL-BODY" }]]);
+  const fixture = await startGrantDeckFixture(tokens);
+  const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir: join(root, "state"), log: () => {}, dispatcherHost: CLAIM_DISPATCHER_HOST });
+  const plans = [];
+  const logs = [];
   try {
-    const tokenFile = writeTokenFile(root, TOKEN_A, 0o640);
-    await assert.rejects(
-      runNodeService({
-        name: "node-mac-1",
-        endpoint: "127.0.0.1:9",
-        stateDir: join(root, "state"),
-        workspaces: [root],
-        env: { HOME: root, PATH: "/usr/bin:/bin", AGENT_RUNNER_DECK_MCP_URL: "http://100.64.1.2:1110/mcp", AGENT_RUNNER_DECK_MCP_TOKEN_FILE: tokenFile },
-        budget: createLinuxBudget(),
-        spawnFn: async () => ({ exitCode: 0, lines: [] }),
-        log: () => {},
-      }),
-      (error) => /chmod 600/.test(error.message) && !error.message.includes(TOKEN_A),
-    );
+    setDispatcherDeckKey(root, DECK_ID, CLAIM_KEY_A);
+    const job = claimJob("job-ignored-keyfile", claimTestGrant().id, workspace);
+    const status = await runJobThroughNodeService({
+      root, service, job, grant: claimTestGrant(), logs,
+      spawnFn: httpRuntimeDouble({ playbookByDeck: { [DECK_ID]: "pb-ignored" }, onPlan: (plan) => plans.push(plan) }),
+      deckEnv: {
+        AGENT_RUNNER_DECK_MCP_URL: fixture.url,
+        // Points at a file that does not exist: the node must start
+        // normally, never open it, and bind with the claim key instead.
+        AGENT_RUNNER_DECK_MCP_TOKEN_FILE: join(root, "missing-deck-grant"),
+      },
+    });
+    assert.equal(status.status, "completed", JSON.stringify(status.failure ?? {}));
+    assert.equal(plans.length, 1);
+    assert.equal(plans[0].env.AGENT_DECK_RUN_TOKEN, CLAIM_KEY_A, "job binds its deck with the claim key");
+    const result = JSON.parse(readFileSync(join(workspace, "result.json"), "utf8"));
+    assert.equal(result.skillText, "IGNORED-FILE-SKILL-BODY");
+    const inits = fixture.records.filter((r) => r.rpc === "initialize");
+    assert.ok(inits.length >= 2 && inits.every((r) => r.tokenLabel === "claim-A"),
+      "preflight and launched entry present the claim key");
+    const notices = logs.filter((line) => line.includes("AGENT_RUNNER_DECK_MCP_TOKEN_FILE"));
+    assert.equal(notices.length, 1, "exactly one ignore notice at node start");
+    assert.match(notices[0], /ignored/, "notice says the variable is ignored");
+    assert.match(notices[0], /arrive with the job/, "notice says keys now arrive with the job");
+    assert.ok(!notices[0].includes(CLAIM_KEY_A), "notice carries no file content or key");
+    assert.ok(!logs.join("\n").includes(CLAIM_KEY_A), "no claim key in node logs");
   } finally {
+    await service.close();
+    await fixture.close();
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -629,39 +680,61 @@ test("wrong grant, redirect and unavailable endpoints fail deck_bind_failed with
   const closedPort = fixture.port;
   const cases = [];
   try {
-    const runCase = async ({ label, endpoint, configure, expectReason }) => {
-      const dispatcher = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
-      seedDeckKey(dispatcher, DECK_ID);
+    // Each case's claim key is what the node presents: seeded into the
+    // dispatcher's key store (submit requires one), except the
+    // no-claim-key case, which seeds for submit then removes the key
+    // before the claim so the claim itself carries none.
+    const runCase = async ({ label, endpoint, claimKey = TOKEN_A, stripClaimKey = false, configure, expectReason }) => {
+      const deckKeyStore = createDeckKeyStore();
+      const dispatcher = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000, deckKeyStore });
+      deckKeyStore.set({ deckId: DECK_ID, key: claimKey });
       let spawns = 0;
       const { pull, worker } = await setupGrantWorker({
         root, dispatcher, endpoint,
         spawnFn: async () => { spawns += 1; return { exitCode: 0, lines: [] }; },
       });
       configure?.();
-      const claim = await submitAndClaim({ dispatcher, pull, job: makeJob(`job-${label}`, "grant-deck-readonly-1", workspace), grant: makeGrant("grant-deck-readonly-1") });
+      await dispatcher.submit({
+        principal: { ownerId: "owner-deck-1" },
+        job: makeJob(`job-${label}`, "grant-deck-readonly-1", workspace),
+        grant: makeGrant("grant-deck-readonly-1"),
+      });
+      if (stripClaimKey) deckKeyStore.remove({ deckId: DECK_ID });
+      const claim = await pull.claimNext();
+      assert.ok(claim, `expected a claim for job-${label}`);
+      const recordsBefore = fixture.records.length;
       const outcome = await worker.runClaimed(claim);
       assert.equal(outcome.status, "failed", label);
       assert.equal(spawns, 0, `${label}: adapter never spawned`);
       assert.equal(outcome.deckPreflight?.code, "deck_bind_failed", label);
       assert.match(outcome.reason ?? "", expectReason, label);
+      if (stripClaimKey) {
+        const inits = fixture.records.slice(recordsBefore).filter((r) => r.rpc === "initialize");
+        assert.ok(inits.length >= 1 && inits.every((r) => r.tokenLabel === "none"),
+          `${label}: bind check carries no Authorization header`);
+      }
       for (const token of [TOKEN_A, TOKEN_WRONG]) {
         assert.ok(!JSON.stringify(outcome).includes(token), `${label}: outcome carries no grant`);
       }
       cases.push(label);
       dispatcher.close();
+      deckKeyStore.close();
     };
-    await runCase({ label: "wrong-grant", endpoint: { url: fixture.url, token: TOKEN_WRONG }, expectReason: /GRANT_REQUIRED/ });
-    await runCase({ label: "no-grant", endpoint: { url: fixture.url, token: null }, expectReason: /GRANT_REQUIRED/ });
+    await runCase({ label: "wrong-grant", endpoint: { url: fixture.url }, claimKey: TOKEN_WRONG, expectReason: /GRANT_REQUIRED/ });
+    // No claim key: entry and bind check are bearer-free (a stale
+    // endpoint `token` field is ignored) and Deck's own refusal —
+    // GRANT_REQUIRED on the bearer-free bind check — fails the job.
+    await runCase({ label: "no-claim-key", endpoint: { url: fixture.url, token: TOKEN_A }, stripClaimKey: true, expectReason: /GRANT_REQUIRED/ });
     await runCase({
       label: "redirect",
-      endpoint: { url: fixture.url, token: TOKEN_A },
+      endpoint: { url: fixture.url },
       configure: () => { fixture.mode = "redirect"; },
       expectReason: /redirect/i,
     });
     fixture.mode = "ok";
     await fixture.close();
-    await runCase({ label: "unavailable", endpoint: { url: `http://127.0.0.1:${closedPort}/mcp`, token: TOKEN_A }, expectReason: /unavailable/ });
-    assert.deepEqual(cases.sort(), ["no-grant", "redirect", "unavailable", "wrong-grant"]);
+    await runCase({ label: "unavailable", endpoint: { url: `http://127.0.0.1:${closedPort}/mcp` }, expectReason: /unavailable/ });
+    assert.deepEqual(cases.sort(), ["no-claim-key", "redirect", "unavailable", "wrong-grant"]);
     assert.ok(fixture.records.every((r) => r.query === ""), "grants never in URLs");
   } finally {
     fixture.mode = "ok";
@@ -734,8 +807,8 @@ test("local mode preflights the Deck bind before launch and fails closed with De
     await service.dispatcher.submit({ principal: { ownerId: "owner-deck-1" }, job, grant });
     // Local mode is bearer-free: remove the stored key the submit
     // required before the node claims, so the claim carries no key and
-    // the fallback keeps this leg bearer-free (claim-key precedence is
-    // covered by the claim-key cases below).
+    // this leg stays bearer-free (the claim key is the node's only key;
+    // claim-key binding is covered by the claim-key cases below).
     removeDispatcherDeckKey(root, DECK_ID);
     nodePromise = runNodeService({
       name: "node-vps-1",
@@ -981,77 +1054,26 @@ test("claim key: decks A and B each bind with their own dispatcher key and no no
   }
 });
 
-test("claim key fallback: no claim key uses the key file, then bearer-free; a claim key wins over the file", async () => {
+test("claim key fallback: no claim key is bearer-free (there is no node key file)", async () => {
   const root = tempRoot("claim-fallback");
   const workspace = join(root, "ws");
   mkdirSync(workspace, { recursive: true });
-  const canonicalWorkspace = realpathSync(workspace);
-  const secrets = join(root, "secrets");
-  mkdirSync(secrets, { recursive: true });
-  const tokenFile = writeTokenFile(secrets, TOKEN_A);
-  const tokens = new Map([
-    [TOKEN_A, { label: "file", deckId: DECK_ID, workspaceRoot: canonicalWorkspace, playbookId: "pb-file", body: "FILE-SKILL-BODY" }],
-    [CLAIM_KEY_WINS, { label: "claim-wins", deckId: DECK_ID, workspaceRoot: canonicalWorkspace, playbookId: "pb-claim", body: "CLAIM-SKILL-BODY" }],
-  ]);
-  const fixture = await startGrantDeckFixture(tokens);
   const localDeck = await startLocalDeckFixture();
   const dispatcherLogs = [];
   const logs = [];
   const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir: join(root, "state"), log: (line) => dispatcherLogs.push(String(line)), dispatcherHost: CLAIM_DISPATCHER_HOST });
   const grant = claimTestGrant();
-  const plans = [];
-  const spawnFn = httpRuntimeDouble({
-    playbookByDeck: { [DECK_ID]: "pb-file" },
-    onPlan: (plan) => plans.push(plan),
-  });
   try {
-    // No stored key at claim time, key file configured: the file key binds.
-    // (Submit still requires a stored key — NOT-1433 — so one is seeded
-    // for the submit and removed before the node claims, leaving a claim
-    // that carries no key, as an older dispatcher or a keyless deck would.)
-    setDispatcherDeckKey(root, DECK_ID, CLAIM_KEY_WINS);
-    const jobFile = claimJob("job-fallback-file", grant.id, workspace);
-    let status = await runJobThroughNodeService({
-      root, service, job: jobFile, grant, logs, spawnFn,
-      afterSubmit: () => removeDispatcherDeckKey(root, DECK_ID),
-      deckEnv: { AGENT_RUNNER_DECK_MCP_URL: fixture.url, AGENT_RUNNER_DECK_MCP_TOKEN_FILE: tokenFile },
-    });
-    assert.equal(status.status, "completed", JSON.stringify(status.failure ?? {}));
-    assert.equal(plans.at(-1).env.AGENT_DECK_RUN_TOKEN, TOKEN_A, "key file used when the claim carries none");
-
-    // Stored key present, key file still configured: the claim key wins.
-    setDispatcherDeckKey(root, DECK_ID, CLAIM_KEY_WINS);
-    const beforeWins = fixture.records.length;
-    const jobWins = claimJob("job-claim-wins", grant.id, workspace);
-    const winsSpawn = httpRuntimeDouble({
-      playbookByDeck: { [DECK_ID]: "pb-claim" },
-      onPlan: (plan) => plans.push(plan),
-    });
-    status = await runJobThroughNodeService({
-      root, service, job: jobWins, grant, logs, spawnFn: winsSpawn,
-      deckEnv: { AGENT_RUNNER_DECK_MCP_URL: fixture.url, AGENT_RUNNER_DECK_MCP_TOKEN_FILE: tokenFile },
-    });
-    assert.equal(status.status, "completed", JSON.stringify(status.failure ?? {}));
-    assert.equal(plans.at(-1).env.AGENT_DECK_RUN_TOKEN, CLAIM_KEY_WINS, "claim key wins over the key file");
-    assert.ok(!plans.at(-1).argv.join(" ").includes(CLAIM_KEY_WINS), "no claim key in argv");
-    assert.ok(!JSON.stringify(plans.at(-1).mcpConfig).includes(CLAIM_KEY_WINS), "no claim key in MCP config");
-    const winsInits = fixture.records.slice(beforeWins).filter((r) => r.rpc === "initialize");
-    assert.ok(winsInits.length >= 2 && winsInits.every((r) => r.tokenLabel === "claim-wins"),
-      "preflight and launched entry present the claim key, not the file key");
-    await assertKeyAbsentEverywhere({
-      service, root, jobId: jobWins.id, key: CLAIM_KEY_WINS,
-      extra: [["node logs", logs.join("\n")], ["dispatcher logs", dispatcherLogs.join("\n")]],
-    });
-    assert.ok(!dispatcherLogs.join("\n").includes(CLAIM_KEY_WINS)
-      && !dispatcherLogs.join("\n").includes(TOKEN_A), "no claim or file key in dispatcher logs");
-
-    // No stored key at claim time and no key file: bearer-free, exactly
-    // as today. (Seeded for submit, removed before the claim, as above.)
+    // No stored key at claim time: bearer-free entry and bind check,
+    // exactly the loopback behaviour — Deck's own answer decides. (A
+    // stored key exists only because submit requires one — NOT-1433 —
+    // and is removed before the node claims, leaving a claim that
+    // carries no key, as an older dispatcher or a keyless deck would.)
     setDispatcherDeckKey(root, DECK_ID, CLAIM_KEY_WINS);
     localDeck.mode = "ok";
     const jobBare = claimJob("job-bearer-free", grant.id, workspace);
     const barePlans = [];
-    status = await runJobThroughNodeService({
+    const status = await runJobThroughNodeService({
       root, service, job: jobBare, grant, logs,
       afterSubmit: () => removeDispatcherDeckKey(root, DECK_ID),
       spawnFn: async (plan) => {
@@ -1062,7 +1084,7 @@ test("claim key fallback: no claim key uses the key file, then bearer-free; a cl
     });
     assert.equal(status.status, "completed", JSON.stringify(status.failure ?? {}));
     assert.equal(barePlans.length, 1);
-    assert.equal(barePlans[0].env.AGENT_DECK_RUN_TOKEN, undefined, "no bearer without a claim key or file key");
+    assert.equal(barePlans[0].env.AGENT_DECK_RUN_TOKEN, undefined, "no bearer without a claim key");
     assert.ok(!("Authorization" in (barePlans[0].mcpConfig.mcpServers["agent-deck"].headers ?? {})),
       "bearer-free entry carries no Authorization header");
     const bareInit = localDeck.records.find((r) => r.rpc === "initialize");
@@ -1071,7 +1093,6 @@ test("claim key fallback: no claim key uses the key file, then bearer-free; a cl
       && !logs.join("\n").includes(CLAIM_KEY_WINS), "no claim key in dispatcher or node logs");
   } finally {
     await service.close();
-    await fixture.close();
     await localDeck.close();
     rmSync(root, { recursive: true, force: true });
   }
@@ -1221,7 +1242,7 @@ test("claim key over plain http to a public host fails deck_bind_failed before t
     let preflightFetches = 0;
     globalThis.fetch = async () => { preflightFetches += 1; throw new Error("fetch must not be called"); };
     try {
-      const opts = nodeDeckOptions("claude", { url: "http://deck.example.test:1110/mcp", token: null });
+      const opts = nodeDeckOptions("claude", { url: "http://deck.example.test:1110/mcp" });
       assert.throws(
         () => opts.deckPreflightFor({ claim: { deckKey: CLAIM_KEY_A }, deckId: DECK_ID, workspaceRoot: canonicalWorkspace }),
         /neither loopback nor a tailnet/,

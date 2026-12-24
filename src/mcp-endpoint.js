@@ -1,31 +1,30 @@
 // The node's one Deck MCP endpoint: loopback on a host that runs Deck, or
-// a remote Deck reached over Tailscale with the node's standing Deck grant.
+// a remote Deck reached over Tailscale (the key arrives with the job).
 //
 //   AGENT_RUNNER_DECK_MCP_URL         the endpoint (legacy alias:
 //                                     AGENT_RUNNER_CLAUDE_MCP_URL)
-//   AGENT_RUNNER_DECK_MCP_TOKEN_FILE  optional; a private (mode 600) file
-//                                     holding the node's standing Deck
-//                                     grant secret
 //
-// Without a token file the endpoint carries no Authorization header: a
-// trusted local session that binds the job's deck by header. With one,
-// every launch's `agent-deck` entry and the pre-launch bind check send
-// `Authorization: Bearer <grant>`; Deck then binds the job's deck only when
-// the node grant lists it and answers with its own message otherwise.
+// The node's Deck key comes only from the claim: the dispatcher sends
+// each job's standing key (`deckKey` on the authenticated claim) and the
+// node uses it for that job only. A claim with no key gives a
+// bearer-free entry and bind check, and Deck's own answer decides. The
+// retired per-node key-file variable (see
+// `ignoredDeckTokenFileNotice`) is never read or opened.
 //
-// Safety rules, enforced at node startup with no fallback: the endpoint is
-// http(s) at path /mcp with no userinfo, query or fragment; plain http is
-// allowed only to a loopback or tailnet host (100.64.0.0/10,
-// fd7a:115c:a1e0::/48, *.ts.net), so the grant never leaves Tailscale in
-// clear text; redirects are never followed; errors are sanitized (the
-// bearer never appears in messages, logs, argv or MCP config — runtimes
-// receive it as a `${AGENT_DECK_RUN_TOKEN}` env template, see
-// src/adapters.js).
-
-import { readFileSync, statSync } from "node:fs";
+// Safety rules: the endpoint is http(s) at path /mcp with no userinfo,
+// query or fragment — enforced at node startup by
+// `resolveNodeDeckEndpoint`; and whenever a claim carries a key, plain
+// http is allowed only to a loopback or tailnet host (100.64.0.0/10,
+// fd7a:115c:a1e0::/48, *.ts.net), enforced before any request is sent,
+// so the key never leaves Tailscale in clear text. Redirects are never
+// followed; errors are sanitized (the bearer never appears in messages,
+// logs, argv or MCP config — runtimes receive it as a
+// `${AGENT_DECK_RUN_TOKEN}` env template, see src/adapters.js).
 
 import { MCP_PROTOCOL_VERSION } from "./mcp.js";
 import { PROTOCOL_VERSION } from "./protocol.js";
+
+const RETIRED_TOKEN_FILE_ENV = "AGENT_RUNNER_DECK_MCP_TOKEN_FILE";
 
 export const DECK_MCP_PATH = "/mcp";
 export const DECK_MCP_SERVER_NAME = "agent-deck";
@@ -43,13 +42,25 @@ export class DeckMcpError extends Error {
 const isNonEmptyString = (v) => typeof v === "string" && v.length > 0;
 
 /**
+ * The one-line startup notice for the retired per-node key-file
+ * variable, or null when it is unset. The variable is ignored entirely
+ * — the named file is never opened — because Deck keys now arrive with
+ * the job on the claim. The notice carries no file content.
+ */
+export function ignoredDeckTokenFileNotice(env = process.env) {
+  if (!isNonEmptyString(env?.[RETIRED_TOKEN_FILE_ENV])) return null;
+  return `agent-runner node: ${RETIRED_TOKEN_FILE_ENV} is ignored — Deck keys now arrive with the job on the claim, so the key file can be deleted`;
+}
+
+/**
  * The standing Deck key carried on an authenticated claim, when the
  * dispatcher attached one (`deckKey` on the claim return, or nested on
  * the protocol claim as `claim.deckKey`). Only the documented
  * `deckKey` field is read — no aliases. The key never rides the
  * submitted/stored job, so a `job.deckKey` is deliberately not read.
  * Returns null when the claim carries no key (older dispatcher, or a
- * deck with no stored key) — the node then falls back to its key file.
+ * deck with no stored key) — the node then runs that job bearer-free
+ * and Deck's own answer decides.
  */
 export function claimDeckKey(claim) {
   for (const candidate of [claim?.deckKey, claim?.claim?.deckKey]) {
@@ -87,8 +98,14 @@ export function isLoopbackHost(hostname) {
  * `host[:port]`, an origin, or the full `.../mcp` URL; the result always
  * ends at `/mcp`. Throws DeckMcpError with a sanitized message (the raw
  * input is never echoed: it may carry a secret).
+ *
+ * With `requireSafeTransport` (the default) plain http is refused to a
+ * host that is neither loopback nor tailnet. Node startup resolves the
+ * endpoint with that check deferred (`false`): no key exists at startup
+ * any more, so the clear-text rule applies per job whenever a claim
+ * carries a key (see src/service.js `nodeDeckOptions`).
  */
-export function normalizeDeckMcpUrl(value) {
+export function normalizeDeckMcpUrl(value, { requireSafeTransport = true } = {}) {
   const invalid = (message) => new DeckMcpError("deck_mcp_invalid_target", message);
   if (!isNonEmptyString(value?.trim?.())) throw invalid("Deck MCP endpoint must be a non-empty string");
   const raw = value.trim();
@@ -106,7 +123,7 @@ export function normalizeDeckMcpUrl(value) {
   if (url.hash) throw invalid("Deck MCP endpoint URL must not carry a fragment");
   if (!["", "/", DECK_MCP_PATH].includes(url.pathname)) throw invalid(`Deck MCP endpoint path must be ${DECK_MCP_PATH}`);
   const host = bareHost(url.hostname);
-  if (url.protocol === "http:" && !isTailnetHost(host) && !isLoopbackHost(host)) {
+  if (requireSafeTransport && url.protocol === "http:" && !isTailnetHost(host) && !isLoopbackHost(host)) {
     throw invalid(
       `Deck MCP endpoint host ${host} is plain http to a host that is neither loopback nor a tailnet address (100.64.0.0/10, fd7a:115c:a1e0::/48, *.ts.net); use https or a tailnet address`,
     );
@@ -116,56 +133,21 @@ export function normalizeDeckMcpUrl(value) {
 }
 
 /**
- * Read the node's standing Deck grant from a private file. The file must
- * be a regular file readable by its owner only (no group/other bits) and
- * hold a non-empty secret on its first line. Errors never echo contents.
+ * The node's Deck MCP endpoint from env, validated: `{ url, token }`
+ * with `token` always null (the node's Deck key comes only from each
+ * job's claim — there is no per-node key file any more); null when no
+ * endpoint is configured (no Deck server is launched at all). The
+ * endpoint shape (scheme, path /mcp, no userinfo/query/fragment) is
+ * enforced here at startup; the plain-http clear-text host rule is
+ * deferred to per-job claim-key handling. The retired key-file
+ * variable is ignored entirely: never read, never opened (see
+ * `ignoredDeckTokenFileNotice`, printed once by the node at startup).
  */
-export function readDeckTokenFile(path, { readFile = readFileSync, stat = statSync } = {}) {
-  const fail = (message) => new DeckMcpError("deck_mcp_token_invalid", message);
-  let info;
-  try {
-    info = stat(path);
-  } catch {
-    throw fail(`AGENT_RUNNER_DECK_MCP_TOKEN_FILE ${path} cannot be read`);
-  }
-  if (!info.isFile()) throw fail(`AGENT_RUNNER_DECK_MCP_TOKEN_FILE ${path} is not a regular file`);
-  if ((info.mode & 0o077) !== 0) {
-    throw fail(`AGENT_RUNNER_DECK_MCP_TOKEN_FILE ${path} must be private (chmod 600); refusing a grant other users can read`);
-  }
-  let text;
-  try {
-    text = readFile(path, "utf8");
-  } catch {
-    throw fail(`AGENT_RUNNER_DECK_MCP_TOKEN_FILE ${path} cannot be read`);
-  }
-  const token = String(text).split(/\r?\n/)[0].trim();
-  if (!token) throw fail(`AGENT_RUNNER_DECK_MCP_TOKEN_FILE ${path} is empty`);
-  if (/\s/.test(token)) throw fail(`AGENT_RUNNER_DECK_MCP_TOKEN_FILE ${path} must hold one grant secret`);
-  return token;
-}
-
-/**
- * The node's Deck MCP endpoint from env, validated: `{ url, token }` with
- * `token` null for a bearer-free local endpoint; null when no endpoint is
- * configured (no Deck server is launched at all). A token file without an
- * endpoint, an invalid endpoint, or an unreadable / non-private token file
- * throws at node startup.
- */
-export function resolveNodeDeckEndpoint(env = process.env, io = {}) {
+export function resolveNodeDeckEndpoint(env = process.env) {
   const raw = env?.AGENT_RUNNER_DECK_MCP_URL || env?.AGENT_RUNNER_CLAUDE_MCP_URL;
-  const tokenFile = env?.AGENT_RUNNER_DECK_MCP_TOKEN_FILE;
-  if (!isNonEmptyString(raw)) {
-    if (isNonEmptyString(tokenFile)) {
-      throw new DeckMcpError(
-        "deck_mcp_invalid_target",
-        "AGENT_RUNNER_DECK_MCP_TOKEN_FILE is set but AGENT_RUNNER_DECK_MCP_URL is not; set the node's Deck MCP endpoint",
-      );
-    }
-    return null;
-  }
-  if (!isNonEmptyString(tokenFile)) return { url: raw, token: null };
-  const endpoint = normalizeDeckMcpUrl(raw);
-  return { url: endpoint.href, token: readDeckTokenFile(tokenFile, io) };
+  if (!isNonEmptyString(raw)) return null;
+  const endpoint = normalizeDeckMcpUrl(raw, { requireSafeTransport: false });
+  return { url: endpoint.href, token: null };
 }
 
 function redactToken(text, token) {
@@ -177,8 +159,8 @@ function redactToken(text, token) {
 /**
  * Streamable-HTTP MCP client for one Deck session. `verify()` is the bind
  * check: `initialize` with the job's `x-agent-deck-deck-id` /
- * `x-agent-deck-workspace` scope headers (plus the node grant as a bearer
- * when one is configured). Redirects are refused, the bearer stays in the
+ * `x-agent-deck-workspace` scope headers (plus the claim key as a bearer
+ * when the claim carries one). Redirects are refused, the bearer stays in the
  * Authorization header only, and every error is sanitized. A Deck
  * rejection carries Deck's own message on `error.deckMessage`.
  */
@@ -288,7 +270,7 @@ export function createDeckMcpClient({
     if (status === 401) {
       return failWithDeckMessage(
         "deck_mcp_auth_rejected",
-        deckMessage ?? "Deck MCP endpoint rejected the request (401); the node's Deck grant is missing, wrong or revoked",
+        deckMessage ?? "Deck MCP endpoint rejected the request (401); the job's Deck key is missing, wrong or revoked",
       );
     }
     if (status === 403) {
@@ -374,9 +356,9 @@ export function createDeckMcpClient({
 
 /**
  * Pre-launch Deck bind check for one job: initialize against the node's
- * endpoint with the job's scope headers (and the node grant, when set),
+ * endpoint with the job's scope headers (and the claim key, when the claim carries one),
  * then close the session. A Deck rejection (e.g. 404
- * `LAUNCH_DECK_INVALID: Deck not found`, or the grant's out-of-scope
+ * `LAUNCH_DECK_INVALID: Deck not found`, or the key's out-of-scope
  * refusal) throws with Deck's message on `error.deckMessage`, so the node
  * fails the job `deck_bind_failed` before any CLI starts.
  */

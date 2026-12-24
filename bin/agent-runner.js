@@ -39,6 +39,7 @@ import { prepareJobSubmission } from "../src/contract.js";
 import {
   defaultStateDir,
   dispatcherDbPath,
+  ignoredDeckTokenFileNotice,
   nodeDeckOptions,
   resolveNodeDeckEndpoint,
   runNodeService,
@@ -699,9 +700,11 @@ async function runNodeCommand(rest, flags) {
         }),
       });
       const adapter = createLaunchAdapter(runtime, { parentEnv: process.env });
-      // The node's one Deck endpoint (with its standing Deck grant when
-      // configured), same wiring as the node daemon (src/service.js).
+      // The node's one Deck endpoint (the Deck key comes only from the
+      // claim), same wiring as the node daemon (src/service.js).
       const deckEndpoint = resolveNodeDeckEndpoint(process.env);
+      const ignoredNotice = ignoredDeckTokenFileNotice(process.env);
+      if (ignoredNotice) process.stderr.write(`${ignoredNotice}\n`);
       const worker = createLocalWorker({
         pullNode: pull,
         adapter,

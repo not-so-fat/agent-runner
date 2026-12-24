@@ -831,21 +831,21 @@ AGENT_RUNNER_GRANT_ID=grant-leader-personal-edit-1 AGENT_RUNNER_GRANT_REFERENCE=
 - Terminal callbacks run `RUNNER_WAKE_HOOK <wakeTarget> <runId>` from the
   dispatcher's sweep every 5 s, which also marks silent nodes' jobs `lost`.
 
-### The node's Deck MCP endpoint (loopback, or remote with a standing grant)
+### The node's Deck MCP endpoint (loopback, or remote over Tailscale)
 
 Each node has exactly one Deck MCP endpoint, configured with
 `AGENT_RUNNER_DECK_MCP_URL` (the legacy `AGENT_RUNNER_CLAUDE_MCP_URL` still
 works as an alias). On a host that runs Deck it is the loopback endpoint;
 a node without a local Deck (a Mac worker) points it at the VPS Deck over
-Tailscale and adds the node's standing Deck grant:
+Tailscale. The node's Deck key comes only from the claim (below) — no
+per-node key file is read any more:
 
 ```sh
 # a node on the Deck host: bearer-free loopback
 AGENT_RUNNER_DECK_MCP_URL=http://127.0.0.1:1110/mcp agent-runner node --name vps
 
-# a remote node: the VPS Deck behind the box's bearer gate, plus the grant
+# a remote node: the VPS Deck behind the box's bearer gate
 AGENT_RUNNER_DECK_MCP_URL=http://vps.example.ts.net:1110/mcp \
-AGENT_RUNNER_DECK_MCP_TOKEN_FILE=$HOME/.config/agent-runner/deck-grant \
   agent-runner node --name macbook
 ```
 
@@ -858,50 +858,46 @@ AGENT_RUNNER_DECK_MCP_TOKEN_FILE=$HOME/.config/agent-runner/deck-grant \
   the node's inherited default deck. When no endpoint is configured, no
   Deck MCP server is launched (the former stdio `agent-deck` command
   fallback behind `AGENT_DECK_URL`/`AGENT_DECK_MCP_COMMAND` is gone).
-- `AGENT_RUNNER_DECK_MCP_TOKEN_FILE` (optional) names a private file
-  (mode 600, owner-only) holding the node's standing Deck grant, created
-  once on the Deck dashboard Grants page. When set, the Deck entry for
-  every runtime also carries `Authorization: Bearer ${AGENT_DECK_RUN_TOKEN}`
-  — an env template the runtime expands from its child env (Codex maps it
-  to `bearer_token_env_var`; Cursor materializes `${env:…}` only for the
-  run). The grant never appears in URLs, argv, MCP config, logs, job
-  records or retained workspace files. Deck binds the job's deck only when
-  the grant lists it. Unset: no `Authorization` header, exactly the
-  loopback behaviour.
 - The dispatcher sends each job's own standing Deck key with the job:
   when an authenticated node claims work (over either the HTTP or the
   tailnet transport), the claim carries the stored key (`deck-key set`,
   below) for the job's `deckId`, and the node uses that claim key for
-  that job only — the `agent-deck` entry of every runtime and the
-  pre-launch bind check — on every node, a loopback node on the Deck
-  host included. The key is never added to the stored job, events,
-  `status`, `list`, `wait` or the admin job-status answer, and the
-  node never writes it to disk, argv, MCP config, logs, job records or
-  retained workspace files. Precedence for one job, first match wins:
-  (1) the claim key, (2) the node's key file
-  (`AGENT_RUNNER_DECK_MCP_TOKEN_FILE`) when configured, (3) bearer-free,
-  exactly today's loopback behaviour. A claim without a key (older
-  dispatcher, or a deck with no stored key) falls back in that order.
-  The key is read fresh at claim time, so `deck-key set` replacing a
-  deck's key applies to the next claimed job with no node restart.
-- The clear-text rule below applies to a claim key too: when the node's
-  Deck endpoint would carry it over plain `http` to a host that is
-  neither loopback nor a tailnet address, the job fails
+  that job only — the `agent-deck` entry of every runtime (as
+  `Authorization: Bearer ${AGENT_DECK_RUN_TOKEN}`, an env template the
+  runtime expands from its child env; Codex maps it to
+  `bearer_token_env_var`; Cursor materializes `${env:…}` only for the
+  run) and the pre-launch bind check — on every node, a loopback node on
+  the Deck host included. That claim key is the node's only Deck key:
+  there is no per-node key file. A claim without a key (older dispatcher,
+  or a deck with no stored key) gives a bearer-free entry and bind check,
+  and Deck's own answer decides. The key is never added to the stored
+  job, events, `status`, `list`, `wait` or the admin job-status answer,
+  and the node never writes it to disk, argv, MCP config, logs, job
+  records or retained workspace files. The key is read fresh at claim
+  time, so `deck-key set` replacing a deck's key applies to the next
+  claimed job with no node restart.
+- The clear-text rule below applies whenever a claim carries a key: when
+  the node's Deck endpoint would carry it over plain `http` to a host
+  that is neither loopback nor a tailnet address, the job fails
   `deck_bind_failed` before any CLI starts and the key is not sent.
-- Node startup fails, sanitized and with no fallback, on a token file
-  without an endpoint, a missing, empty or group/other-readable token file,
-  or a grant that would cross the network in clear text: with plain `http`
-  the host must be loopback or a tailnet address (`100.64.0.0/10`,
-  `fd7a:115c:a1e0::/48`, `*.ts.net`); `https` may go anywhere. With a token
-  the endpoint must be at `/mcp` with no userinfo, query or fragment. The
-  file is read at startup; restart the node after rotating the grant.
+- Node startup fails, sanitized and with no fallback, on an invalid
+  endpoint shape: the endpoint must be http(s) at `/mcp` with no
+  userinfo, query or fragment. The retired per-node key-file variable
+  (named in the CHANGELOG) is ignored: a node started with it set —
+  pointing at a missing, empty or unreadable file — starts normally,
+  never opens the file, and prints one notice at startup that the
+  variable is ignored because keys now arrive with the job. An existing
+  key file can be deleted. With plain `http` and a claim key, the host
+  must be loopback or a tailnet address (`100.64.0.0/10`,
+  `fd7a:115c:a1e0::/48`, `*.ts.net`); `https` may go anywhere.
 - Before the CLI starts, the node preflights the bind: it opens the
-  endpoint with the job's deck/workspace headers (and the grant, when set)
-  and calls `initialize`, closing the session afterwards. A Deck rejection —
-  an unknown deck (`LAUNCH_DECK_INVALID: Deck not found`), a deck outside
-  the node grant, or a wrong or revoked grant — fails the job
-  `deck_bind_failed` with Deck's own message as the reason, and no CLI is
-  started. Redirects are never followed.
+  endpoint with the job's deck/workspace headers (and the claim key,
+  when the claim carries one) and calls `initialize`, closing the
+  session afterwards. A Deck rejection — an unknown deck
+  (`LAUNCH_DECK_INVALID: Deck not found`), a deck outside the claim
+  key's scope, or a wrong or revoked key — fails the job
+  `deck_bind_failed` with Deck's own message as the reason, and no CLI
+  is started. Redirects are never followed.
 
 The dispatcher also keeps one standing Deck key per deck UUID in its own
 database (`src/standing-keys.js`, table `deck_keys`), so a key does not have to

@@ -330,7 +330,7 @@ export {
   isTailnetHost,
   isLoopbackHost,
   normalizeDeckMcpUrl,
-  readDeckTokenFile,
+  ignoredDeckTokenFileNotice,
   resolveNodeDeckEndpoint,
   claimDeckKey,
   createDeckMcpClient,
