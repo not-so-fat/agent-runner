@@ -32,6 +32,9 @@ CREATE TABLE IF NOT EXISTS runner_grants (
 
 const DECK = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
+/** The deck UUID pattern grant decks (and deck keys) are validated against. */
+export const DECK_UUID_PATTERN = DECK;
+
 export class GrantError extends Error {
   constructor(code, message) {
     super(message);

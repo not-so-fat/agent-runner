@@ -35,6 +35,8 @@ Count Claude and Cursor CLI login files as client auth, and let read-only Claude
 
 ## Unreleased
 
+- NOT-1426: the dispatcher database keeps one standing Deck key per deck UUID (`src/standing-keys.js`). `agent-runner deck-key set --deck <uuid>` reads the key from stdin (never argv) and replaces any key stored for that deck; `deck-key list` prints deck UUIDs and the time each was set, never a key; `deck-key remove --deck <uuid>` deletes it. A non-UUID `--deck`, empty stdin, or a key with whitespace inside the token is rejected without echoing the input. The raw key is stored as-is in the dispatcher database so the dispatcher can send it with the job later; it never appears in output, logs, job records or events.
+
 One eligibility rule for submit, claim and status; CLI sign-in probes replace hand-written login detection; a fleet feasibility read
 
 - NOT-1410: `eligibility(job, node)` is the only admission rule (compatibility, host, remote opt-in, runtime sign-in state, Ember Meta key, resume affinity, online/draining, memory). Submit rejects `unschedulable` with per-node reasons when every node answers `never`; queued jobs show `waiting:`/`blocked:` reasons computed at read time and expire to `failed: unschedulable` after 10 minutes blocked. The Placement engine and its placed claim path are deleted.

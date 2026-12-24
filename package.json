@@ -32,6 +32,7 @@
     "./mcp-endpoint": "./src/mcp-endpoint.js",
     "./http": "./src/http.js",
     "./grants": "./src/grants.js",
+    "./deck-keys": "./src/standing-keys.js",
     "./service": "./src/service.js",
     "./package.json": "./package.json",
     "./eligibility": "./src/eligibility.js"

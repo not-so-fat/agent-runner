@@ -876,6 +876,32 @@ AGENT_RUNNER_DECK_MCP_TOKEN_FILE=$HOME/.config/agent-runner/deck-grant \
   `deck_bind_failed` with Deck's own message as the reason, and no CLI is
   started. Redirects are never followed.
 
+The dispatcher also keeps one standing Deck key per deck UUID in its own
+database (`src/standing-keys.js`, table `deck_keys`), so a key does not have to
+be delivered to a machine by hand: the operator stores it once on the
+dispatcher and at most one key exists for any deck. The raw key is stored
+as-is in the dispatcher database — whose file mode stays as it is — because
+the dispatcher reads it back to send with the job. It is a Deck agent grant
+(`adg_...`), not a Runner grant (`rgr_...`, see `grant issue` above), and it
+never appears in stdout, stderr, logs, job records or events. Commands
+(next to `grant`, on the dispatcher database given by `--db` or the default
+state dir):
+
+```sh
+# store (or replace) the standing key for one deck UUID; the key comes
+# from stdin only, never argv, and must be one non-empty token
+printf '%s' "$DECK_KEY" | agent-runner deck-key set --deck 7eb62206-f3a3-44d1-99e5-8f40b39be084
+
+# list deck UUIDs and the time each key was set (never a key)
+agent-runner deck-key list
+
+# remove a deck's stored key
+agent-runner deck-key remove --deck 7eb62206-f3a3-44d1-99e5-8f40b39be084
+```
+
+`--deck` must be a deck UUID (the pattern `grant issue` already uses);
+setting a key for a deck that already has one replaces it.
+
 The port-2211 Deck worker mode (`AGENT_DECK_WORKER_MCP_URL`, per-run Deck
 bearers) is removed: Deck 4.0.0 retired that listener and per-run grants.
 The variable is ignored.
