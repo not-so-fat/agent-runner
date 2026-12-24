@@ -23,7 +23,7 @@ import {
 import { unitNameForJobId } from "./linux-budget.js";
 import { sanitizeRuntimeCapabilities } from "./adapters.js";
 import { RESULT_KIND, TRANSCRIPT_KIND } from "./outbox.js";
-import { buildFailure } from "./failure.js";
+import { buildFailure, runtimeAuthFailureLine } from "./failure.js";
 import { WorkspaceError } from "./workspace.js";
 
 /** Default heartbeat cadence for worker nodes (15s). */
@@ -366,6 +366,7 @@ export class LocalWorker {
   #grantRefOption;
   #actorForJob;
   #capabilityCheck;
+  #onRuntimeAuthFailed;
   #setIntervalFn;
   #clearIntervalFn;
   #cancelPollMs;
@@ -385,7 +386,7 @@ export class LocalWorker {
     workspaces = [], workspacePreparer = null, scratchRoot = tmpdir(), deck, skillServers = [],
     deckRunToken = null, skillPreflightFor = null,
     grantReferences = {}, grantRef, actorForJob: actorFn,
-    capabilityCheck = null,
+    capabilityCheck = null, onRuntimeAuthFailed = null,
     setIntervalFn = setInterval, clearIntervalFn = clearInterval,
     cancelPollMs = 1_000, resultFileName = "result.json", outbox = null,
   } = {}) {
@@ -417,6 +418,9 @@ export class LocalWorker {
     if (capabilityCheck !== null && capabilityCheck !== undefined && typeof capabilityCheck !== "function") {
       throw new TypeError("capabilityCheck must be a function (spec) => check result when present");
     }
+    if (onRuntimeAuthFailed !== null && onRuntimeAuthFailed !== undefined && typeof onRuntimeAuthFailed !== "function") {
+      throw new TypeError("onRuntimeAuthFailed must be a function (runtime, reason) when present");
+    }
     this.#pull = pullNode;
     this.#adapter = adapter;
     this.#dispatcher = dispatcher;
@@ -439,6 +443,7 @@ export class LocalWorker {
     this.#grantRefOption = grantRef;
     this.#actorForJob = typeof actorFn === "function" ? actorFn : actorForJob;
     this.#capabilityCheck = typeof capabilityCheck === "function" ? capabilityCheck : null;
+    this.#onRuntimeAuthFailed = typeof onRuntimeAuthFailed === "function" ? onRuntimeAuthFailed : null;
     this.#setIntervalFn = setIntervalFn;
     this.#clearIntervalFn = clearIntervalFn;
     this.#cancelPollMs = cancelPollMs;
@@ -627,6 +632,23 @@ export class LocalWorker {
       heartbeatError: null,
       skillPreflight: null,
       memoryWait: null,
+    };
+
+    // A launch that fails on sign-in (the CLI itself reports no login,
+    // even though the node's last probe said `yes`/`unknown`) ends the
+    // job `failed: runtime_auth_failed`; notify the owner so the node
+    // reports that runtime `no` until the next probe passes. The
+    // dispatcher's completion path also marks the stored node report.
+    const noteRuntimeAuthFailed = (runtime, failureReason) => {
+      if (typeof runtime !== "string" || runtime.length === 0) return;
+      try { this.#onRuntimeAuthFailed?.(runtime, failureReason); } catch { /* observer errors never fail the run */ }
+    };
+    const authFailureLineFrom = (...texts) => {
+      for (const text of texts) {
+        const line = runtimeAuthFailureLine(typeof text === "string" ? text : "");
+        if (line !== null) return line;
+      }
+      return null;
     };
 
     let handle = null;
@@ -862,6 +884,7 @@ export class LocalWorker {
           memoryWait = awaitingMemoryReason(error);
         } else if (error?.code === "runtime_auth_failed") {
           reason = `runtime_auth_failed: ${error?.message ?? String(error)}`;
+          noteRuntimeAuthFailed(spec?.runtime, reason);
         } else {
           reason = `run setup failed: ${error?.message ?? String(error)}`;
         }
@@ -997,6 +1020,7 @@ export class LocalWorker {
       };
 
       let runError = null;
+      let adapterAttempted = false;
       // Worker skill preflight (opt-in Deck worker HTTP mode): initialize
       // the endpoint with this run's scoped bearer and confirm the
       // permitted skill is advertised BEFORE any spawn; the session is
@@ -1033,6 +1057,7 @@ export class LocalWorker {
       }
       if (!runError) {
         try {
+          adapterAttempted = true;
           runResult = await this.#adapter.run(spec, {
             signal: controller.signal,
             onEvent: queueEvent,
@@ -1110,6 +1135,23 @@ export class LocalWorker {
         reason = (runError?.message ?? String(runError)).slice(0, 500);
         exitCode = Number.isInteger(runResult?.exitCode) ? runResult.exitCode : 1;
         adapterFailure = buildAdapterFailure();
+        // A real launch that reached the CLI and failed on sign-in
+        // (adapter throw or captured output) is a runtime auth
+        // failure, not a generic adapter failure: the job ends
+        // `runtime_auth_failed` and the node marks the runtime `no`.
+        if (adapterAttempted) {
+          const authLine = runError?.code === "runtime_auth_failed"
+            ? (runError?.message ?? String(runError))
+            : authFailureLineFrom(
+              runError?.message,
+              adapterFailure?.stderrTail,
+              adapterFailure?.stdoutTail,
+            );
+          if (authLine !== null || String(reason).includes("runtime_auth_failed")) {
+            reason = `runtime_auth_failed: ${String(authLine ?? reason).replace(/^runtime_auth_failed:\s*/, "")}`.slice(0, 500);
+            noteRuntimeAuthFailed(spec?.runtime, reason);
+          }
+        }
         // A contained launch refused only for insufficient memory never
         // started a unit (no handle): that is a memory wait, not an
         // adapter failure — the job is requeued below.
@@ -1131,6 +1173,19 @@ export class LocalWorker {
           .at(-1);
         const signalNote = adapterFailure.signal ? ` (signal ${adapterFailure.signal})` : "";
         reason = `adapter exited ${exitCode}${signalNote}${lastStderrLine ? `: ${lastStderrLine}` : ""}`.slice(0, 500);
+        // The CLI ran and exited for missing authentication: classify
+        // as a sign-in failure (job `failed: runtime_auth_failed`,
+        // runtime marked `no` on this node) rather than a generic
+        // adapter exit.
+        const authLine = authFailureLineFrom(
+          adapterFailure.stderrTail,
+          adapterFailure.stdoutTail,
+          runResult?.reason,
+        );
+        if (authLine !== null) {
+          reason = `runtime_auth_failed: ${authLine}`.slice(0, 500);
+          noteRuntimeAuthFailed(spec?.runtime, reason);
+        }
       }
 
       activeOutbox = this.#outbox && typeof this.#outbox.appliesToJob === "function"

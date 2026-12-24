@@ -16,11 +16,11 @@
 //   7. node online and not draining
 //   8. memory headroom (the pre-existing free-RAM check, unchanged)
 //
-// Compatibility (check 1) gates runtime work: a job naming no runtime
-// and no explicit runtime/model/provider capability is generic work a
-// legacy node (enrolled before capability reports existed) may still
-// claim, exactly as before this ticket. The fleet feasibility read
-// still shows such a node `incompatible: capability report missing`.
+// Compatibility (check 1) is the first, unconditional gate: a node with
+// no capability report, or a `runnerVersion` below the dispatcher's
+// minimum, is `never` for every job — generic work included — and
+// claims nothing. The fleet feasibility read shows the same
+// `incompatible: <reason>`.
 //
 // `kind: "never"` means this node can never run this job in its
 // currently reported state; `kind: "not_now"` means it may run it later
@@ -154,22 +154,15 @@ export function eligibility(job, node, {
   const report = isObject(node?.runtimeCapabilities) ? node.runtimeCapabilities : null;
   const runtime = runtimeOfJob(job);
   const requiredRuntimeCaps = requiredCapabilitiesForJob(job);
-  const gatesRuntimeWork = runtime !== null || requiredRuntimeCaps.length > 0;
 
-  // 1. Node compatible.
+  // 1. Node compatible. Unconditional: an incompatible node (no
+  // capability report, or a below-minimum runnerVersion) answers
+  // `never` for every job, generic work included, and claims nothing.
   {
     const compatibility = nodeCompatibility(node, { minRunnerVersion });
-    if (compatibility !== "compatible") {
-      // Runtime work always needs a current report + version. An
-      // explicit below-minimum version blocks everything. A node with
-      // no report (and no below-minimum version) may still claim
-      // generic work, exactly as legacy nodes did before capability
-      // reports existed; the fleet read still shows it incompatible.
-      if (gatesRuntimeWork) return never(compatibility);
-      if (compatibilitylabelIsVersion(compatibility)) return never(compatibility);
-    }
+    if (compatibility !== "compatible") return never(compatibility);
   }
-  if (report === null && gatesRuntimeWork) {
+  if (report === null) {
     return never("incompatible: capability report missing");
   }
 
@@ -289,10 +282,6 @@ export function eligibility(job, node, {
   }
 
   return { ok: true };
-}
-
-function compatibilitylabelIsVersion(compatibility) {
-  return compatibility.startsWith("incompatible: runnerVersion");
 }
 
 /**

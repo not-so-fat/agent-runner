@@ -1109,7 +1109,11 @@ export async function runNodeService({
       if (cachedReport === null || t - cachedReportAt >= capabilityProbeIntervalMs) {
         cachedReport = rawDiscover();
         cachedReportAt = t;
-        authFailedRuntimes.clear();
+        // Do NOT clear launch-auth suppression here: a refreshed
+        // report only lifts it for a runtime whose new probe state is
+        // `yes` (applyAuthFailures below). A timed-out (`unknown`)
+        // or failing refresh keeps the runtime `no` until a probe
+        // passes.
       }
       base = cachedReport;
     }
@@ -1232,6 +1236,11 @@ export async function runNodeService({
         },
       }
       : {}),
+    // A launch that fails on sign-in at the CLI marks that runtime
+    // `no` on this node until a refreshed probe passes (`yes`).
+    onRuntimeAuthFailed: (runtime) => {
+      if (typeof runtime === "string" && runtime.length > 0) authFailedRuntimes.add(runtime);
+    },
     // Default local mode: per-grant map, then the legacy node-wide
     // fallback. HTTP mode: only this claim's run-scoped credential
     // (claim/job-carried or provider-supplied above) — the per-grant
