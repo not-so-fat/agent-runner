@@ -13,7 +13,6 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { createGrantStore } from "../src/grants.js";
-import { createDeckKeyStore } from "../src/standing-keys.js";
 import { createHttpNodeDispatcher, createHttpTransport } from "../src/http.js";
 import { createSubmitClient, OwnerAuthError } from "../src/client.js";
 import { startDispatcherService } from "../src/service.js";
@@ -358,6 +357,11 @@ test("deck-key set/list/remove round-trips one key per deck UUID without printin
     assert.equal(entries.length, 1);
     assert.equal(entries[0].deckId, LEADER_DECK);
     assert.equal(typeof entries[0].setAt, "number");
+
+    // Loaded lazily (after the CLI assertions above) so that on a base
+    // revision without src/standing-keys.js this test fails on the missing
+    // deck-key CLI behaviour, not on a module-load import error.
+    const { createDeckKeyStore } = await import("../src/standing-keys.js");
 
     // The raw key is readable back from the dispatcher database store.
     let store = createDeckKeyStore({ path: dbPath });
