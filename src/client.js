@@ -211,9 +211,9 @@ export class OwnerAuthError extends SubmitError {
 
 /** The node/session a job would resume on is unavailable. */
 export class ResumeUnavailableError extends SubmitError {
-  constructor(message, { jobId, resumeAffinity } = {}) {
+  constructor(message, { jobId, resumeSessionId } = {}) {
     super(message, { code: "resume_node_unavailable", jobId });
-    if (resumeAffinity !== undefined) this.resumeAffinity = resumeAffinity;
+    if (resumeSessionId !== undefined) this.resumeSessionId = resumeSessionId;
   }
 }
 
@@ -370,9 +370,9 @@ export class SubmitClient {
       if (code === "owner_unauthorized") throw new OwnerAuthError(undefined, { jobId });
       if (code === "owner_conflict") throw new OwnerConflictError(undefined, { jobId });
       if (code === "resume_node_unavailable") {
-        const affinity = p.resumeAffinity ?? error?.resumeAffinity;
-        const resumeAffinity = affinity && !JSON.stringify(affinity).includes(this.#authReference) ? affinity : undefined;
-        throw new ResumeUnavailableError("resume node unavailable", { jobId, resumeAffinity });
+        const affinity = p.resumeSessionId ?? error?.resumeSessionId;
+        const resumeSessionId = affinity && !JSON.stringify(affinity).includes(this.#authReference) ? affinity : undefined;
+        throw new ResumeUnavailableError("resume node unavailable", { jobId, resumeSessionId });
       }
       if (code === "job_not_found") throw new JobNotFoundError("job not found", { jobId });
       // Unschedulable rejections carry the per-node eligibility reasons

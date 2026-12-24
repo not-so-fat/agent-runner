@@ -202,17 +202,15 @@ test("boundaries reject unknown major, absent scope, stale event shape and secre
   assert.equal(validateGrant({ ...roundTrip(v.deckEditGrant), contractVersion: "2.0.0" }, { now }).ok, false);
   assert.throws(() => parseCursor("v2.eyJqb2JJZCI6IngiLCJhZnRlclNlcSI6MX0"), /cursor/);
 
-  // Absent scope fails: empty grant scopes, unknown scope, job without requiredScopes.
+  // Absent scope fails: empty grant scopes, unknown scope, and an edit
+  // job presented to a readonly-only grant (the scope is derived from
+  // the job's mode, never stored on the job).
   assert.equal(validateGrant({ ...roundTrip(v.deckEditGrant), scopes: [] }, { now }).ok, false);
   assert.equal(validateGrant({ ...roundTrip(v.deckEditGrant), scopes: ["job.fly"] }, { now }).ok, false);
-  const scopeless = roundTrip(v.deckEditJob);
-  delete scopeless.requiredScopes;
-  assert.equal(validateJob(scopeless).ok, false);
-  assert.equal(validateJob({ ...roundTrip(v.deckEditJob), requiredScopes: [] }).ok, false);
   assert.equal(
-    validateJob({ ...roundTrip(v.deckEditJob), requiredScopes: ["job.readonly"] }).ok,
+    validateJobForGrant(roundTrip(v.deckEditJob), roundTrip(v.deckReadonlyGrant), { now }).ok,
     false,
-    "edit job must require the edit scope",
+    "edit job requires the edit scope the readonly grant does not hold",
   );
   assert.equal(validateGrantForScope(roundTrip(v.deckReadonlyGrant), "job.edit", { now }).ok, false);
 
@@ -379,19 +377,28 @@ test("boundaries reject unknown major, absent scope, stale event shape and secre
   assert.ok(!/sk-live|Bearer\s|password/i.test(JSON.stringify(GOLDEN_VECTORS)));
 });
 
-test("SCHEMAS.job lists model, effort and resumeAffinity", () => {
-  assert.ok(api.SCHEMAS.job.required.includes("resumeAffinity"));
+test("SCHEMAS.job lists model, effort and resumeSessionId, and no retired field", () => {
+  assert.deepEqual(
+    [...api.SCHEMAS.job.required].sort(),
+    ["clientId", "deckId", "id", "mode", "prompt", "workspace"],
+  );
   assert.ok(api.SCHEMAS.job.optional.includes("model"));
   assert.ok(api.SCHEMAS.job.optional.includes("effort"));
   assert.ok(api.SCHEMAS.job.fields.includes("model"));
   assert.ok(api.SCHEMAS.job.fields.includes("effort"));
-  assert.ok(api.SCHEMAS.job.fields.includes("resumeAffinity"));
-  // The published descriptor is coherent, not just inclusive: the
-  // retired dealerJob field is not listed at all, `fields` is
-  // exactly contractVersion + required + optional with no duplicates,
-  // and no field is both required and optional — so the closed
-  // schema validateJob enforces is the schema SCHEMAS.job publishes.
-  assert.equal(api.SCHEMAS.job.optional.includes("dealerJob"), false, "dealerJob is retired");
+  assert.ok(api.SCHEMAS.job.fields.includes("resumeSessionId"));
+  // The published descriptor is coherent, not just inclusive: every
+  // retired v1 job field is absent, `fields` is exactly
+  // contractVersion + required + optional with no duplicates, and no
+  // field is both required and optional — so the closed schema
+  // validateJob enforces is the schema SCHEMAS.job publishes.
+  for (const retired of [
+    "idempotencyKey", "owner", "grantId", "accountId", "profileId",
+    "requiredScopes", "constraints", "outbox", "callback", "createdAt",
+    "resumeAffinity", "dealerJob",
+  ]) {
+    assert.equal(api.SCHEMAS.job.fields.includes(retired), false, `${retired} is retired`);
+  }
   assert.equal(api.SCHEMAS.dealerJob, undefined, "no dealerJob schema remains");
   assert.deepEqual(
     api.SCHEMAS.job.fields,
@@ -480,9 +487,6 @@ test("leader grant deckIds: one grant covers the leader deck and listed workers 
   const leaderJobOn = (deckId, suffix) => ({
     ...roundTrip(v.deckEditJob),
     id: `job-leader-personal-${suffix}`,
-    idempotencyKey: `idem-leader-personal-${suffix}`,
-    owner: { kind: "leader", id: "leader:personal" },
-    grantId: "grant-leader-personal-edit-1",
     deckId,
   });
 
@@ -505,11 +509,11 @@ test("leader grant deckIds: one grant covers the leader deck and listed workers 
   assert.deepEqual(grantDeckIds(personalGrant), [LEADER_DECK, PLANNER_DECK]);
 
   // Both the leader's own deck and the listed worker deck are admitted
-  // under the same grant, retaining the leader identity.
+  // under the same grant; the leader identity is the grant's subject,
+  // never a field on the job.
   for (const deckId of [LEADER_DECK, PLANNER_DECK]) {
     const job = leaderJobOn(deckId, deckId);
     assert.deepEqual(validateJobForGrant(job, roundTrip(personalGrant), { now }), { ok: true, errors: [] }, deckId);
-    assert.equal(job.owner.id, "leader:personal");
   }
 
   // Changing only the job deck to an unlisted deck is denied: the binding
@@ -607,9 +611,7 @@ test("legacy job limits are optional and discarded", async () => {
   const { createJob, GOLDEN_VECTORS } = await import("../src/protocol.js");
   const job = structuredClone(GOLDEN_VECTORS.deckEditJob);
   job.weight = "legacy";
-  job.constraints.maxDurationMs = -1;
   const clean = createJob(job);
   assert.equal("weight" in clean, false);
-  assert.equal("maxDurationMs" in clean.constraints, false);
   assert.deepEqual(createJob(clean), clean);
 });

@@ -711,27 +711,18 @@ export function requiredCapabilitiesForLaunch(runtime, model) {
 /**
  * Capability strings a job needs, derived from `clientId` and `model`
  * only: after the submit door (src/contract.js) the stored job's runtime
- * is its clientId and its model is its model — the eight-place
- * runtime/model lookup across job/constraints/launch fields is
- * gone, so a Dealer runtime name or a constraints model can no longer
- * steer eligibility. An Ember model with no runtime implies the Claude
- * runtime. Jobs naming no launch runtime and no Ember model need no
- * runtime capability, except any they state explicitly: `runtime:`/
- * `model:`/`provider:` entries in `constraints.capabilities` are merged
- * exactly as before (eligibility adds the same entries, and the admission
- * check must not skip a job that carries only an explicit entry).
+ * is its clientId and its model is its model — runtime and model come
+ * from those two v2 fields and nothing else. An Ember model with no
+ * runtime implies the Claude runtime.
  */
 export function requiredCapabilitiesForJob(job) {
   if (!isObject(job)) return [];
-  const explicit = (Array.isArray(job.constraints?.capabilities) ? job.constraints.capabilities : [])
-    .filter((cap) => typeof cap === "string" && /^(runtime|model|provider):/.test(cap));
   let runtime = typeof job.clientId === "string" && RUNTIME_INFO[job.clientId.toLowerCase()]
     ? job.clientId.toLowerCase()
     : null;
   const model = typeof job.model === "string" && job.model.length > 0 ? job.model : null;
   if (!runtime && model !== null && META_CLAUDE_MODEL_RE.test(model)) runtime = "claude";
-  const derived = runtime ? requiredCapabilitiesForLaunch(runtime, model) : [];
-  return [...new Set([...derived, ...explicit])];
+  return runtime ? requiredCapabilitiesForLaunch(runtime, model) : [];
 }
 
 function clientViewAvailable(client) {
@@ -890,7 +881,7 @@ export function buildChildEnv(runtime, spec, parentEnv = process.env) {
 // -- launch spec validation / normalization ----------------------------------
 
 const SPEC_KEYS = new Set([
-  "runtime", "prompt", "mode", "model", "resumeId", "resumeAffinity", "sandbox",
+  "runtime", "prompt", "mode", "model", "resumeId", "sandbox",
   "scratchDir", "pins", "extraMcpServers", "deck", "deckId", "grantRef", "jobId",
   "workspaceRoot", "cwd", "binary", "env", "commitEdits", "denyDeckMutation",
 ]);
@@ -1078,7 +1069,7 @@ function normalizeSpec(spec, parentEnv) {
   if (spec.grantRef !== undefined && !isNonEmptyString(spec.grantRef)) fail(["grantRef must be a non-empty string when present"]);
   if (spec.jobId !== undefined && !isNonEmptyString(spec.jobId)) fail(["jobId must be a non-empty string when present"]);
 
-  const resumeId = spec.resumeId ?? spec.resumeAffinity ?? null;
+  const resumeId = spec.resumeId ?? null;
   if (resumeId !== null && !isNonEmptyString(resumeId)) fail(["resumeId must be a non-empty string when present"]);
 
   const sandboxExplicit = spec.sandbox !== undefined;
@@ -2484,7 +2475,7 @@ function specFromMessage(message) {
     prompt: pick(payload.prompt, job.prompt),
     mode: pick(payload.mode, job.mode),
     model: pick(payload.model, job.model),
-    resumeId: pick(payload.resumeId, payload.resumeAffinity, job.resumeId, job.resumeAffinity),
+    resumeId: pick(payload.resumeId, job.resumeId, job.resumeSessionId),
     sandbox: pick(payload.sandbox, job.sandbox),
     scratchDir: pick(payload.scratchDir, job.scratchDir),
     pins: pick(payload.pins, job.pins),

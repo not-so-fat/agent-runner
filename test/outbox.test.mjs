@@ -112,8 +112,8 @@ function makeJob(id, key, workspacePath) {
     deckId: g.deckId.replace(/^deck-/, ""),
     workspace: { path: workspacePath },
     prompt: g.prompt,
-    wakeTarget: g.callback.ref,
-    ...(g.resumeAffinity ? { resumeSessionId: g.resumeAffinity } : {}),
+    wakeTarget: g.wakeTarget,
+    ...(g.resumeSessionId ? { resumeSessionId: g.resumeSessionId } : {}),
   };
 }
 

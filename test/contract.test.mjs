@@ -167,12 +167,71 @@ test("every reject vector fails with its named code, by field name where require
   assert.ok(deckName.errors.includes("deckId must be a deck UUID"));
 });
 
-test("no v1 converter remains in src", () => {
+test("no v1 converter or retired job field remains in src", () => {
   const srcDir = join(root, "src");
+  const retired = [
+    "idempotencyKey", "owner", "grantId", "accountId", "profileId",
+    "requiredScopes", "constraints", "outbox", "callback", "createdAt",
+    "resumeAffinity", "dealerJob",
+  ];
+  // The stored-job schema publishes no retired field.
+  for (const field of retired) {
+    assert.equal(schema.properties[field], undefined, `${field} is not a v2 field`);
+  }
   for (const name of readdirSync(srcDir).filter((f) => f.endsWith(".js"))) {
-    const text = readFileSync(join(srcDir, name), "utf8");
+    let text = readFileSync(join(srcDir, name), "utf8");
     assert.ok(!text.includes("convertV1JobToV2"), `src/${name} has no v1 converter`);
     assert.ok(!text.includes("v1Source"), `src/${name} has no v1-source door path`);
+    // The one-time legacy migration in jobs.js is the only place the
+    // retired names may appear: it reads them off pre-retirement rows
+    // once, backfills the record columns, and strips them from every
+    // stored job. Nothing else in src may name them as job fields.
+    if (name === "jobs.js") {
+      const start = text.indexOf("\n  #ensureJobBindingColumns() {");
+      const end = text.indexOf("\n  // Databases created before pull-node registration", start);
+      assert.ok(start > 0 && end > start, "jobs.js legacy migration is present to exclude");
+      text = text.slice(0, start) + text.slice(end);
+    }
+    // No reader takes a retired fact off a job-shaped object. (The
+    // message type "job.callback.retarget" is a type name, not a field
+    // read, so a receiver preceded by a quote does not count.)
+    const jobFieldRead = new RegExp(
+      `(?<![\\w"'\`])(?:record\\.job|door\\.job|byId\\.job|other\\.job|claim\\.job|goldenEdit|spec|payload|job)\\??\\.(${retired.join("|")})\\b`,
+    );
+    assert.ok(!jobFieldRead.test(text), `src/${name} reads no retired field off a job`);
+    for (const field of ["idempotencyKey", "profileId", "requiredScopes", "resumeAffinity", "dealerJob"]) {
+      assert.ok(!new RegExp(`\\b${field}\\b`).test(text), `src/${name} has no ${field}`);
+    }
+    assert.ok(!/constraints\?\.\s*capabilities|constraints\.capabilities/.test(text), `src/${name} has no constraints.capabilities reader`);
+  }
+});
+
+test("a retired contractVersion as number 1, string, or missing is refused naming the retired version", async () => {
+  const dispatcher = harness();
+  try {
+    const grant = leaderGrant();
+    const principal = { ownerId: "leader:personal" };
+    const { job } = readVector("leader-edit.json");
+    for (const contractVersion of [1, "1", "1.0.0", undefined]) {
+      const candidate = structuredClone(job);
+      if (contractVersion === undefined) delete candidate.contractVersion;
+      else candidate.contractVersion = contractVersion;
+      const verdict = prepareJobSubmission(structuredClone(candidate), {
+        ownerId: "leader:personal", grant, now: () => NOW,
+      });
+      assert.equal(verdict.ok, false, String(contractVersion));
+      assert.equal(verdict.code, "invalid_job", String(contractVersion));
+      assert.equal(verdict.message, "invalid_job: contractVersion 1 is retired; send 2.0.0", String(contractVersion));
+      await assert.rejects(
+        dispatcher.submit({ principal, job: structuredClone(candidate), grant }),
+        (error) => error.code === "invalid_job"
+          && error.message.includes("contractVersion 1 is retired; send 2.0.0"),
+        String(contractVersion),
+      );
+    }
+    assert.equal((await dispatcher.list({ principal })).length, 0, "nothing stored");
+  } finally {
+    dispatcher.close();
   }
 });
 
@@ -206,7 +265,7 @@ test("v1 jobs in today's box and Dealer shapes are rejected at submit and nothin
   }
 });
 
-test("a v2 submit takes owner and grantId from the grant, dedupes by owner+id, and refuses an unbound deck", async () => {
+test("a v2 submit takes owner and grantId from the grant onto the record, dedupes by owner+id, and refuses an unbound deck", async () => {
   const dispatcher = harness();
   try {
     const grant = leaderGrant();
@@ -216,10 +275,17 @@ test("a v2 submit takes owner and grantId from the grant, dedupes by owner+id, a
     assert.equal(first.deduplicated, false);
     assert.equal(first.job.id, "leader-edit-1");
     const record = (await dispatcher.list({ principal }))[0];
-    assert.equal(record.job.owner.id, "leader:personal", "owner comes from the grant, not the job");
-    assert.equal(record.job.grantId, grant.id);
-    assert.equal(record.job.idempotencyKey, "leader-edit-1", "id is the dedupe key per owner");
-    assert.equal(record.job.outbox[0], "job-events:leader-edit-1");
+    // Owner and grant binding come from the grant onto the record —
+    // never from, or onto, the submitted/stored job.
+    assert.equal(record.ownerId, "leader:personal", "owner comes from the grant, not the job");
+    assert.equal(record.grantId, grant.id);
+    for (const retired of [
+      "idempotencyKey", "owner", "grantId", "accountId", "profileId",
+      "requiredScopes", "constraints", "outbox", "callback", "createdAt",
+      "resumeAffinity", "dealerJob",
+    ]) {
+      assert.equal(retired in record.job, false, `stored job has no ${retired}`);
+    }
 
     const repeat = await dispatcher.submit({ principal, job, grant });
     assert.equal(repeat.deduplicated, true);
@@ -402,8 +468,8 @@ test("after the door, runtime/model come from clientId and model only", () => {
       clientId: "client-deck-1",
       constraints: { capabilities: ["runtime:codex", "provider:openai", "custom:cap"] },
     }),
-    ["runtime:codex", "provider:openai"],
-    "explicit runtime:/model:/provider: entries in constraints.capabilities still merge (as on main)",
+    [],
+    "explicit runtime:/model:/provider: entries are no longer read off a job (the retired capabilities list is gone)",
   );
 });
 

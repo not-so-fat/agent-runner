@@ -133,8 +133,8 @@ function makeJob(id) {
     deckId: g.deckId.replace(/^deck-/, ""),
     workspace: { path: g.workspace.path },
     prompt: g.prompt,
-    wakeTarget: g.callback.ref,
-    ...(g.resumeAffinity ? { resumeSessionId: g.resumeAffinity } : {}),
+    wakeTarget: g.wakeTarget,
+    ...(g.resumeSessionId ? { resumeSessionId: g.resumeSessionId } : {}),
   };
 }
 
@@ -274,7 +274,7 @@ test("transfer during pending delivery retargets the retry; old owner loses acce
     assert.equal(moved.previousOwnerId, "owner-a");
     assert.equal(moved.wakeTarget, "wake-new");
     assert.equal(moved.retargeted, 1);
-    assert.equal(moved.job.owner.id, "owner-b");
+    assert.equal(moved.job.owner, undefined, "owner lives on the record, not the stored job");
 
     // Old owner loses status/cancel/retarget and sees no deliveries.
     await assert.rejects(d.status({ principal: ownerA, jobId: job.id }), isCode("forbidden"));
@@ -597,7 +597,7 @@ test("completed, canceled and lost each commit exactly one delivery; no configur
     assert.equal(byJob.get(jobDone.id).terminalStatus, "completed");
     assert.equal(byJob.get(jobDone.id).wakeTarget, "wake-1");
     assert.equal(byJob.get(jobCancel.id).terminalStatus, "canceled");
-    assert.equal(byJob.get(jobCancel.id).wakeTarget, GOLDEN_VECTORS.deckEditJob.callback.ref);
+    assert.equal(byJob.get(jobCancel.id).wakeTarget, GOLDEN_VECTORS.deckEditJob.wakeTarget);
     assert.equal(byJob.get(jobLost.id).terminalStatus, "lost");
     assert.equal(byJob.get(jobLost.id).wakeTarget, "wake-3");
     for (const row of byJob.values()) {
@@ -638,7 +638,7 @@ test("completed, canceled and lost each commit exactly one delivery; no configur
     assert.deepEqual(argvPairs, [
       ["wake-1", "job-cb-complete"],
       ["wake-3", "job-cb-lost"],
-      [GOLDEN_VECTORS.deckEditJob.callback.ref, "job-cb-cancel"],
+      [GOLDEN_VECTORS.deckEditJob.wakeTarget, "job-cb-cancel"],
     ].sort());
     for (const call of hook0.calls) {
       assert.equal(call.cmd, "/hooks/wake");

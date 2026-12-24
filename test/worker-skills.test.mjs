@@ -281,8 +281,8 @@ function makeJob(id, grantId, workspacePath) {
     deckId: g.deckId.replace(/^deck-/, ""),
     workspace: { path: workspacePath },
     prompt: g.prompt,
-    wakeTarget: g.callback.ref,
-    ...(g.resumeAffinity ? { resumeSessionId: g.resumeAffinity } : {}),
+    wakeTarget: g.wakeTarget,
+    ...(g.resumeSessionId ? { resumeSessionId: g.resumeSessionId } : {}),
   };
 }
 
@@ -681,7 +681,7 @@ test("worker honors a per-claim grant credential carried on the authenticated cl
     [TOKEN_A, { label: "A", deckId: DECK_ID, workspaceRoot: realpathSync(wsA), playbookId: "pb-a", body: "SKILL-FOR-A" }],
   ]);
   const fixture = await startWorkerMcpFixture(tokens);
-  const dispatcher = createJobDispatcher({ path: ":memory:", now: () => GOLDEN_VECTORS.deckReadonlyJob.createdAt });
+  const dispatcher = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
   try {
     const binding = resolveWorkerSkillBinding({ AGENT_DECK_WORKER_MCP_URL: fixture.url });
     const { pull, worker } = await setupHttpWorker({
@@ -858,7 +858,7 @@ test("missing, expired, redirected and unavailable worker endpoints fail closed 
   const cases = [];
   try {
     const runCase = async ({ label, bindingEnv, grantReferences, configure, expectCode, expectReason }) => {
-      const dispatcher = createJobDispatcher({ path: ":memory:", now: () => GOLDEN_VECTORS.deckReadonlyJob.createdAt });
+      const dispatcher = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
       let spawns = 0;
       const binding = resolveWorkerSkillBinding(bindingEnv);
       const { pull, worker } = await setupHttpWorker({
@@ -934,7 +934,7 @@ test("concurrent runs use distinct scoped credentials; sessions cleaned up after
     [TOKEN_B, { label: "B", deckId: DECK_ID, workspaceRoot: realpathSync(wsB), playbookId: "pb-b", body: "SKILL-FOR-B" }],
   ]);
   const fixture = await startWorkerMcpFixture(tokens);
-  const dispatcher = createJobDispatcher({ path: ":memory:", now: () => GOLDEN_VECTORS.deckReadonlyJob.createdAt });
+  const dispatcher = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
   try {
     const binding = resolveWorkerSkillBinding({ AGENT_DECK_WORKER_MCP_URL: fixture.url });
     // Barrier: both runtime doubles must be inside their runs together.
@@ -987,7 +987,7 @@ test("concurrent runs use distinct scoped credentials; sessions cleaned up after
       blockOnSignal: true,
       seen: seenCancel,
     });
-    const dispatcher2 = createJobDispatcher({ path: ":memory:", now: () => GOLDEN_VECTORS.deckReadonlyJob.createdAt });
+    const dispatcher2 = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
     const second = await setupHttpWorker({
       root,
       dispatcher: dispatcher2,

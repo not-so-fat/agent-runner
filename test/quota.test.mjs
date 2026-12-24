@@ -155,8 +155,8 @@ function makeJob(id, { prompt = "quota fixture prompt" } = {}) {
     deckId: g.deckId.replace(/^deck-/, ""),
     workspace: { path: g.workspace.path },
     prompt,
-    wakeTarget: g.callback.ref,
-    ...(g.resumeAffinity ? { resumeSessionId: g.resumeAffinity } : {}),
+    wakeTarget: g.wakeTarget,
+    ...(g.resumeSessionId ? { resumeSessionId: g.resumeSessionId } : {}),
   };
 }
 

@@ -96,8 +96,8 @@ function makeJob(id, { prompt = "fixture prompt" } = {}) {
     deckId: g.deckId.replace(/^deck-/, ""),
     workspace: { path: g.workspace.path },
     prompt,
-    wakeTarget: g.callback.ref,
-    ...(g.resumeAffinity ? { resumeSessionId: g.resumeAffinity } : {}),
+    wakeTarget: g.wakeTarget,
+    ...(g.resumeSessionId ? { resumeSessionId: g.resumeSessionId } : {}),
   };
 }
 
@@ -280,7 +280,7 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
       "OTHER-OWNER-PROMPT-SENTINEL",
       "wake-secret-fleet-1",
       api.GOLDEN_VECTORS.deckEditGrant.reference,
-      api.GOLDEN_VECTORS.deckEditJob.callback.ref,
+      api.GOLDEN_VECTORS.deckEditJob.wakeTarget,
       '"prompt"',
     ]) {
       assert.ok(!serialized.includes(secret), `fleet snapshot leaked: ${secret}`);
@@ -465,7 +465,7 @@ test("client, MCP and fleet --json over the fixture return the same snapshot and
   for (const secret of [
     api.GOLDEN_VECTORS.deckEditJob.prompt,
     api.GOLDEN_VECTORS.deckEditGrant.reference,
-    api.GOLDEN_VECTORS.deckEditJob.callback.ref,
+    api.GOLDEN_VECTORS.deckEditJob.wakeTarget,
     '"prompt"',
     '"wakeTarget"',
   ]) {

@@ -77,8 +77,8 @@ function goldenV2(job) {
     prompt: job.prompt,
     ...(job.model !== undefined ? { model: job.model } : {}),
     ...(job.effort !== undefined ? { effort: job.effort } : {}),
-    wakeTarget: job.callback.ref,
-    ...(job.resumeAffinity ? { resumeSessionId: job.resumeAffinity } : {}),
+    wakeTarget: job.wakeTarget,
+    ...(job.resumeSessionId ? { resumeSessionId: job.resumeSessionId } : {}),
   };
 }
 
@@ -500,7 +500,7 @@ test("status/list/capacity/drain and Dealer stream/completion share one transpor
   assert.equal(collide.runId, "job-other-collide");
   assert.equal(collide.wakeTarget, "other-wake");
   const goldenStatus = await client.status(v.deckEditJob.id);
-  assert.equal(goldenStatus.wakeTarget, v.deckEditJob.callback.ref);
+  assert.equal(goldenStatus.wakeTarget, v.deckEditJob.wakeTarget);
   assert.equal(goldenStatus.status, "queued");
 
   // Same owner through a different grant is a different boundary too:
@@ -512,7 +512,7 @@ test("status/list/capacity/drain and Dealer stream/completion share one transpor
   });
   const crossGrant = await readonlyAgain.submit(crossGrantJob, { wakeTarget: "cross-grant-wake" });
   assert.equal(crossGrant.jobId, "job-deck-cross-grant");
-  assert.equal((await client.status(v.deckEditJob.id)).wakeTarget, v.deckEditJob.callback.ref);
+  assert.equal((await client.status(v.deckEditJob.id)).wakeTarget, v.deckEditJob.wakeTarget);
   readonlyAgain.close();
 
   // A legitimate re-submit by the same owner+grant still dedupes to the
@@ -653,7 +653,8 @@ test("leader grant: configured leader submits as itself to its bound deck; unkno
   assert.equal(ack.status, "queued");
   assert.equal(ack.runId, leaderJob.id);
   const stored = fx.jobs().find((job) => job.id === leaderJob.id);
-  assert.deepEqual(stored.owner, { kind: "leader", id: "leader:alice" });
+  assert.equal(stored.ownerId, "leader:alice", "leader identity is record metadata from the grant");
+  assert.equal(stored.owner, undefined, "no owner field on the stored job");
   assert.equal(stored.grantId, leaderGrant.id);
   assert.equal(stored.deckId, aliceDeckId, "leader job targets the existing deck");
   leaderClient.close();
@@ -824,7 +825,8 @@ test("leader grant deckIds: personal grant admits leader and listed planner work
     assert.equal(ack.status, "queued", deckId);
     assert.equal(ack.runId, job.id);
     const stored = fx.jobs().find((candidate) => candidate.id === job.id);
-    assert.deepEqual(stored.owner, { kind: "leader", id: "leader:personal" }, "job retains leader:personal");
+    assert.equal(stored.ownerId, "leader:personal", "record retains leader:personal");
+    assert.equal(stored.owner, undefined, "no owner field on the stored job");
     assert.equal(stored.grantId, personalGrant.id);
     assert.equal(stored.deckId, deckId);
   }

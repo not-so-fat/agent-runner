@@ -68,8 +68,8 @@ function makeJob(id) {
     deckId: g.deckId.replace(/^deck-/, ""),
     workspace: { path: g.workspace.path },
     prompt: g.prompt,
-    wakeTarget: g.callback.ref,
-    ...(g.resumeAffinity ? { resumeSessionId: g.resumeAffinity } : {}),
+    wakeTarget: g.wakeTarget,
+    ...(g.resumeSessionId ? { resumeSessionId: g.resumeSessionId } : {}),
   };
 }
 
@@ -472,7 +472,7 @@ test("upgrade removes legacy node columns and job limits without losing queued w
     const db = new DatabaseSync(path);
     const stored = JSON.parse(db.prepare("SELECT job_json FROM jobs").get().job_json);
     assert.equal("weight" in stored, false);
-    assert.equal("maxDurationMs" in stored.constraints, false);
+    assert.equal("constraints" in stored, false, "stored job carries no retired constraints field");
     db.exec("ALTER TABLE nodes ADD COLUMN total_weight REAL; ALTER TABLE nodes ADD COLUMN available_weight REAL");
     db.prepare("UPDATE jobs SET job_json = ?").run(JSON.stringify(stored));
     db.close();

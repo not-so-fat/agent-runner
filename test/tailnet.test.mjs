@@ -120,11 +120,11 @@ function makeJob(id, { placement } = {}) {
     deckId: g.deckId.replace(/^deck-/, ""),
     workspace: { path: g.workspace.path },
     prompt: g.prompt,
-    wakeTarget: g.callback.ref,
+    wakeTarget: g.wakeTarget,
     ...(placement !== undefined ? { placement } : {}),
     // A non-default host requires an outbox return at the door.
     ...(placement?.host !== undefined && placement.host !== "vps" ? { outboxReturn: { destination: "briefs" } } : {}),
-    ...(g.resumeAffinity ? { resumeSessionId: g.resumeAffinity } : {}),
+    ...(g.resumeSessionId ? { resumeSessionId: g.resumeSessionId } : {}),
   };
 }
 

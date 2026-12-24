@@ -16,7 +16,6 @@
 //   5. Ember models need the Meta key on that node
 //   6. resume only on the node that ran the session
 //   7. node online and not draining
-//   8. memory headroom (the pre-existing free-RAM check, unchanged)
 //
 // Compatibility (check 1) is the first, unconditional gate: a node with
 // no capability report, or a `runnerVersion` below the dispatcher's
@@ -117,27 +116,13 @@ export function runtimeOfJob(job) {
   if (fromRuntime) return fromRuntime;
   const model = isNonEmptyString(job.model) ? job.model : null;
   if (model !== null && isMetaClaudeModel("claude", model)) return "claude";
-  const explicit = (Array.isArray(job.constraints?.capabilities) ? job.constraints.capabilities : [])
-    .find((cap) => typeof cap === "string" && cap.startsWith("runtime:"));
-  if (explicit) {
-    const named = explicit.slice("runtime:".length).toLowerCase();
-    return LAUNCH_RUNTIMES.includes(named) ? named : named;
-  }
   return null;
 }
 
 function isRemoteOptIn(job) {
   return job?.placement?.remote === true
     || job?.remote === true
-    || job?.allowRemote === true
-    || job?.constraints?.remote === true
-    || job?.constraints?.allowRemote === true;
-}
-
-function requiredRamMb(job) {
-  const c = isObject(job?.constraints) ? job.constraints : {};
-  const value = c.minRamMb ?? c.requiredRamMb ?? c.memoryMb ?? c.ramMb ?? null;
-  return Number.isFinite(value) && value > 0 ? value : null;
+    || job?.allowRemote === true;
 }
 
 function never(reason) { return { ok: false, kind: "never", reason }; }
@@ -175,10 +160,10 @@ export function eligibility(job, node, {
 
   // 2. Host: job.placement.host, else explicit host label, else the
   // dispatcher's default host. A node with no host label (legacy
-  // enrolment) passes, as the legacy claim path allowed.
-  const jobLabels = isObject(job?.constraints?.labels)
-    ? job.constraints.labels
-    : isObject(job?.labels) ? job.labels : {};
+  // enrolment) passes, as the legacy claim path allowed. Explicit
+  // labels can only come from the capacity read's synthetic job —
+  // a stored job carries placement, never labels.
+  const jobLabels = isObject(job?.labels) ? job.labels : {};
   const requiredHost = (isNonEmptyString(job?.placement?.host) ? job.placement.host
     : isNonEmptyString(jobLabels.host) ? jobLabels.host
     : dispatcherHost);
@@ -250,28 +235,13 @@ export function eligibility(job, node, {
     return never("incompatible: capability report missing");
   }
 
-  // Generic explicit capabilities (`read`, `write`, ...) still gate.
-  const genericCaps = (Array.isArray(job?.constraints?.capabilities) ? job.constraints.capabilities : [])
-    .filter((cap) => typeof cap === "string" && !/^(runtime|model|provider):/.test(cap));
-  if (genericCaps.length > 0) {
-    const offered = new Set([
-      ...(Array.isArray(node?.capabilities) ? node.capabilities : []),
-      ...capabilityStringsForView(report, { now }),
-    ]);
-    const missing = missingCapabilities(offered, genericCaps);
-    if (missing.length > 0) {
-      return never(`capability missing: ${missing.join(", ")}`);
-    }
-  }
-
   // 5. Ember models need the Meta key on that node.
   if (ember && report?.meta?.available !== true) {
     return never(`ember model ${model} needs the Meta API key on node ${nodeId} (meta: no)`);
   }
 
   // 6. Resume only on the node that ran the session.
-  const affinityNodeId = job?.originalNodeId ?? job?.affinityNodeId ?? job?.resumeNodeId
-    ?? job?.constraints?.affinityNodeId ?? job?.constraints?.nodeId ?? null;
+  const affinityNodeId = job?.originalNodeId ?? job?.affinityNodeId ?? job?.resumeNodeId ?? null;
   if (affinityNodeId && affinityNodeId !== nodeId) {
     return never(`resume session only on node ${affinityNodeId}, not node ${nodeId}`);
   }
@@ -284,14 +254,6 @@ export function eligibility(job, node, {
   }
   if (rawState === "offline" || node?.available === false) {
     return notNow(`node ${nodeId} offline`);
-  }
-
-  // 8. Memory headroom (unchanged): a stated requirement the node's
-  // reported free RAM cannot meet waits; unknown free RAM does not block.
-  const needRam = requiredRamMb(job);
-  const nodeRamMb = Number.isFinite(node?.freeRamMb) ? node.freeRamMb : null;
-  if (needRam !== null && nodeRamMb !== null && nodeRamMb < needRam) {
-    return notNow(`insufficient memory: job needs ${needRam} Mb free, node ${nodeId} has ${nodeRamMb} Mb free`);
   }
 
   return { ok: true };

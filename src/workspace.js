@@ -136,7 +136,7 @@ export function normalizeRef(input) {
  * credential and run no git. Throws `workspace_invalid_request` for a
  * malformed repository, ref, or expected SHA.
  */
-export function resolveWorkspaceRequest(job) {
+export function resolveWorkspaceRequest(job, { grantId = null } = {}) {
   const workspace = job?.workspace;
   if (!isObject(workspace) || workspace.repository === undefined || workspace.repository === null || workspace.repository === "") {
     return null;
@@ -153,7 +153,9 @@ export function resolveWorkspaceRequest(job) {
   }
   return {
     jobId: job?.id ?? null,
-    grantId: job?.grantId ?? null,
+    // The grant binding is claim/record metadata passed by the caller,
+    // never a field read off the stored job.
+    grantId: grantId ?? null,
     mode: job?.mode ?? null,
     repository,
     ref,
@@ -397,8 +399,8 @@ export class WorkspacePreparer {
    * property). Any failure cleans the scratch tree and throws a
    * named `WorkspaceError`; there is no fallback retry.
    */
-  async prepare(job, { signal, onEvent } = {}) {
-    const request = resolveWorkspaceRequest(job);
+  async prepare(job, { signal, onEvent, grantId } = {}) {
+    const request = resolveWorkspaceRequest(job, { grantId });
     if (request === null) {
       let disposed = false;
       return {

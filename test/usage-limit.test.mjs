@@ -127,7 +127,7 @@ test("eligibility: a capped client waits (not_now) until its reset, then is elig
       meta: { available: false, source: null, provider: null }, ember: false,
     },
   };
-  const codexJob = { clientId: "codex", model: null, constraints: { capabilities: ["read"] } };
+  const codexJob = { clientId: "codex", model: null };
   const during = eligibility(codexJob, node, { now: () => HIT_AT });
   assert.equal(during.ok, false);
   assert.equal(during.kind, "not_now", "capped is a wait, not a permanent block");

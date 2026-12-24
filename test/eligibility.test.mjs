@@ -153,14 +153,13 @@ function job(overrides = {}) {
     id: "job-1",
     clientId: "claude",
     model: "claude-opus-4-1",
-    constraints: { capabilities: ["read"] },
     ...overrides,
   };
 }
 
 test("eligibility table: one case per ordered reason, plus missing report and unknown state", async () => {
   const { eligibility } = await import("../src/eligibility.js");
-  const genericJob = () => job({ clientId: "client-deck-1", model: null, constraints: { capabilities: ["read"] } });
+  const genericJob = () => job({ clientId: "client-deck-1", model: null });
   const cases = [
     ["capability report missing", job(), node({ runtimeCapabilities: null }),
       { ok: false, kind: "never", match: /incompatible: capability report missing/ }],
@@ -170,10 +169,10 @@ test("eligibility table: one case per ordered reason, plus missing report and un
       { ok: false, kind: "never", match: /incompatible: runnerVersion 0\.1\.0 below/ }],
     ["runnerVersion below minimum", job(), node({ runnerVersion: "0.1.0" }),
       { ok: false, kind: "never", match: /incompatible: runnerVersion 0\.1\.0 below/ }],
-    ["host mismatch", job({ placement: { host: "mac" }, constraints: { capabilities: ["read"] } }), node(),
+    ["host mismatch", job({ placement: { host: "mac" } }), node(),
       { ok: false, kind: "never", match: /host mismatch: job requires host mac/ }],
     ["remote opt-in for non-dispatcher host",
-      job({ placement: { host: "mac" }, constraints: { capabilities: ["read"] } }),
+      job({ placement: { host: "mac" } }),
       node({ labels: { host: "mac" } }),
       { ok: false, kind: "never", match: /remote opt-in/ }],
     ["runtime signed out", job(),
@@ -189,8 +188,6 @@ test("eligibility table: one case per ordered reason, plus missing report and un
       { ok: false, kind: "not_now", match: /offline/ }],
     ["node draining", job(), node({ draining: true, state: "draining", available: false }),
       { ok: false, kind: "not_now", match: /draining/ }],
-    ["memory headroom", job({ constraints: { capabilities: ["read"], minRamMb: 99999 } }), node(),
-      { ok: false, kind: "not_now", match: /insufficient memory/ }],
   ];
   for (const [name, j, n, want] of cases) {
     const verdict = eligibility(j, n);
@@ -220,7 +217,7 @@ test("eligibility table: one case per ordered reason, plus missing report and un
   assert.deepEqual(eligibility(job({ model: "muse-ember-1" }), emberNode), { ok: true });
   assert.deepEqual(
     eligibility(
-      job({ placement: { host: "mac", remote: true }, constraints: { capabilities: ["read"], remote: true } }),
+      job({ placement: { host: "mac", remote: true } }),
       node({ labels: { host: "mac" } }),
     ),
     { ok: true },
@@ -679,7 +676,6 @@ test("node service: launch auth failure stays no through a timed-out probe refre
       id: "job-1410-auth-refresh",
       idempotencyKey: "idem-auth-refresh",
       workspace: { path: wsDir, ref: "local" },
-      constraints: { capabilities: ["read"] },
     });
     await d.submit({ principal: { ownerId: "owner-1" }, job });
     await until(async () => {

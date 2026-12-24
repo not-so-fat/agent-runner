@@ -409,8 +409,8 @@ function goldenJobV2() {
     deckId: g.deckId.replace(/^deck-/, ""),
     workspace: { path: g.workspace.path },
     prompt: g.prompt,
-    wakeTarget: g.callback.ref,
-    ...(g.resumeAffinity ? { resumeSessionId: g.resumeAffinity } : {}),
+    wakeTarget: g.wakeTarget,
+    ...(g.resumeSessionId ? { resumeSessionId: g.resumeSessionId } : {}),
   };
 }
 
@@ -711,7 +711,7 @@ async function runNodeCommand(rest, flags) {
     job.workspace = { path: workspace };
     if (runtime === "muse") delete job.resumeSessionId;
     await dispatcher.submit({
-      principal: { ownerId: GOLDEN_VECTORS.deckEditJob.owner.id },
+      principal: { ownerId: GOLDEN_VECTORS.deckEditGrant.subject.id },
       job,
       grant: structuredClone(GOLDEN_VECTORS.deckEditGrant),
     });

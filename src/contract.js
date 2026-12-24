@@ -13,18 +13,21 @@
 //   omitted when unset and `null`/`""` are rejected at submit. A grant's
 //   deck list is matched by UUID only: a grant holding only deck names
 //   authorizes nothing.
-// - The door expands a validated v2 job to the internal stored job the
-//   rest of Runner reads. Runner-known facts are never taken from the job:
-//   owner and grant binding come from the authenticated grant (the
-//   principal's owner when no grant object is supplied), the stored
-//   account binding falls back to that owner, createdAt comes from the
-//   door clock, the stored outbox is always `job-events:<id>`, and the
-//   dedupe key is the job `id` — a repeat submit with the same owner and
-//   id returns the first job with no second row (the dispatcher's
-//   (owner, key) uniqueness). The v2-only fields (result, placement,
-//   audit, resumeSessionId, wakeTarget) are carried on the stored job,
-//   derived into the internal fields placement and the launcher read
-//   (constraints.labels/remote, the resume affinity).
+// - The door expands a validated v2 job to the stored job (the v2 shape
+//   plus the door-normalized workspace ref). Runner-known facts are
+//   never taken from the job and never stored on it: owner, grant
+//   binding and account binding are returned by the door from the
+//   authenticated grant (the principal's owner when no grant object is
+//   supplied) for the dispatcher record columns, the submission time is
+//   the record's created timestamp from the door/dispatcher clock, the
+//   wake handle is the record's wake-target column (default
+//   `job-events:<id>`), and the dedupe key is the job `id` — a repeat
+//   submit with the same owner and id returns the first job with no
+//   second row (the dispatcher's (owner, key) uniqueness). The scope a
+//   mode needs is derived from `mode`, resume is `resumeSessionId`, and
+//   placement travels as the v2 `placement` field itself. The v2-only
+//   fields (result, placement, audit, resumeSessionId, wakeTarget) are
+//   carried on the stored job as validated.
 //
 import {
   CONTRACT_VERSION,
@@ -140,6 +143,18 @@ function checkWorkspaceV2(workspace, errors) {
 }
 
 /**
+ * True when a submitted `contractVersion` names the retired contract:
+ * number `1`, a string whose major is 1 (`"1"`, `"1.0.0"`), or no
+ * version at all (a job that does not declare 2.0.0 is not a v2 job,
+ * and the retired-version message is the one named refusal for it).
+ */
+function isRetiredContractVersion(version) {
+  if (version === undefined || version === null) return true;
+  if (version === 1) return true;
+  return typeof version === "string" && /^1(\.|$)/.test(version);
+}
+
+/**
  * Validate a v2 job against the published contract (contract/job.schema.json).
  * Returns `{ ok, errors, code }`; every rejection carries code
  * `invalid_job` and names the offending field. `host` is the dispatcher's
@@ -147,7 +162,7 @@ function checkWorkspaceV2(workspace, errors) {
  */
 export function validateJobV2(job, { host = DEFAULT_HOST } = {}) {
   if (!isObject(job)) return resultOf(["job must be an object"]);
-  if (typeof job.contractVersion === "string" && /^1(\.|$)/.test(job.contractVersion)) {
+  if (isRetiredContractVersion(job.contractVersion)) {
     return resultOf(["contractVersion 1 is retired; send 2.0.0"]);
   }
   const errors = [];
@@ -249,59 +264,34 @@ export function validateJobV2(job, { host = DEFAULT_HOST } = {}) {
 // -- v2 -> internal stored job (expansion at the door) ------------------------
 
 /**
- * Expand a validated v2 job into the internal stored job the rest of the
- * Runner reads. Runner-known facts come from the authenticated grant /
- * principal (`ownerId`, `grant`) and the door clock (`now`), never from
- * the submitted job: the job carries no retired v1 fields, so nothing is
- * read from them here.
+ * Expand a validated v2 job into the stored job: the v2 fields as
+ * submitted, with the workspace normalized to the stored form
+ * (`{path, ref: "local"}` for a local folder, the checkout as-is).
+ * Runner-known facts are never put on the stored job: the owner,
+ * grant binding and account binding for the dispatcher record come
+ * from the authenticated grant / principal (`ownerId`, `grant`) —
+ * see `prepareJobSubmission`, which returns them beside the job.
  */
 export function expandJobV2(job, { ownerId, grant, grantId, now = Date.now } = {}) {
-  const mode = job.mode;
-  const constraints = { capabilities: [] };
-  if (isObject(job.placement)) {
-    if (isNonEmptyString(job.placement.host)) {
-      constraints.labels = { host: job.placement.host };
-    }
-    if (job.placement.remote === true) constraints.remote = true;
-  }
-  const wakeTarget = job.wakeTarget;
   const expanded = {
     contractVersion: CONTRACT_VERSION,
     id: job.id,
-    idempotencyKey: job.id,
-    owner: {
-      id: ownerId,
-      ...(grant?.subject?.kind !== undefined ? { kind: grant.subject.kind } : {}),
-    },
     clientId: job.clientId,
-    accountId: grant?.accountId ?? ownerId,
     prompt: job.prompt,
-    mode,
+    mode: job.mode,
     deckId: job.deckId,
-    profileId: mode === "edit" ? "profile-edit" : "profile-readonly",
     workspace: job.workspace?.repository !== undefined
       ? { ...structuredClone(job.workspace) }
       : { path: job.workspace.path, ref: "local" },
-    constraints,
-    resumeAffinity: job.resumeSessionId ?? null,
-    outbox: [`job-events:${job.id}`],
-    callback: { ref: typeof wakeTarget === "string" ? wakeTarget : `job-events:${job.id}` },
-    requiredScopes: [requiredScopeForMode(mode)],
-    // From the authenticated grant; an in-process submit with no grant
-    // object records the owner as the binding identity (production
-    // submits always carry the grant rebuilt from the registry).
-    grantId: grant?.id ?? grantId ?? ownerId,
-    createdAt: now(),
   };
   const model = firstNonEmptyString(job.model);
   if (model !== undefined) expanded.model = model;
   const effort = firstNonEmptyString(job.effort);
   if (effort !== undefined) expanded.effort = effort;
   if (job.outboxReturn !== undefined) expanded.outboxReturn = structuredClone(job.outboxReturn);
-  // v2-only fields are carried on the stored job (validated by validateJob):
-  // result is stored only (enforcement is a later ticket), placement and
-  // resumeSessionId mirror their derived internal fields, audit is stored
-  // and never read, wakeTarget mirrors the callback/wake column.
+  // v2-only fields are carried on the stored job (validated by
+  // validateJob/validateJobV2): result is stored only (enforcement is a
+  // later ticket), audit is stored and never read.
   if (job.result !== undefined) expanded.result = structuredClone(job.result);
   if (job.placement !== undefined) expanded.placement = structuredClone(job.placement);
   if (job.audit !== undefined) expanded.audit = structuredClone(job.audit);
@@ -331,10 +321,9 @@ function doorFailure(code, errors) {
  * resolved wake target. Pure: stores nothing, so `submit --dry-run` and
  * the dispatcher dry-run share it.
  */
-export function prepareJobSubmission(job, { ownerId, grant, wakeTarget, now = Date.now, host = DEFAULT_HOST } = {}) {
+export function prepareJobSubmission(job, { ownerId, grant, grantId, wakeTarget, now = Date.now, host = DEFAULT_HOST } = {}) {
   if (!isObject(job)) return doorFailure("validation", ["job must be an object"]);
-  const version = typeof job.contractVersion === "string" ? job.contractVersion : "";
-  if (/^1(\.|$)/.test(version)) {
+  if (isRetiredContractVersion(job.contractVersion)) {
     return doorFailure(INVALID_JOB_CODE, ["contractVersion 1 is retired; send 2.0.0"]);
   }
   const check = validateJobV2(job, { host });
@@ -359,6 +348,14 @@ export function prepareJobSubmission(job, { ownerId, grant, wakeTarget, now = Da
     ok: true,
     version: 2,
     job: expanded,
+    // Runner-known bindings for the dispatcher record columns — derived
+    // from the authenticated grant (an in-process submit with no grant
+    // object records the owner as the binding identity; production
+    // submits always carry the grant rebuilt from the registry), never
+    // stored on the job itself.
+    ownerId,
+    grantId: grant?.id ?? grantId ?? ownerId,
+    accountId: isNonEmptyString(grant?.accountId) ? grant.accountId : ownerId,
     wakeTarget: wakeTarget !== undefined ? structuredClone(wakeTarget) : job.wakeTarget,
   };
 }
