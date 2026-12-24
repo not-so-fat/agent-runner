@@ -1,3 +1,9 @@
+## v0.7.2
+
+Runner sends the node's optional standing Deck grant and drops the port-2211 worker mode
+
+- agent-runner: send the node's standing Deck grant on its Deck endpoint and preflight; remove the port-2211 worker mode (#86)
+
 ## v0.7.1
 
 A Mac repository-checkout job needs no outboxReturn
