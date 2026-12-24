@@ -17,8 +17,8 @@ requires SQLite).
 | `@not-so-fat/agent-runner/node` | Worker node descriptor, hello/heartbeat messages, explicit start/stop, and `LocalWorker`: one local pull worker from claim through cleanup. |
 | `@not-so-fat/agent-runner/adapters` | Adapter registry, an in-memory adapter double, and the unified Claude/Codex/Cursor/Muse launch adapters. |
 | `@not-so-fat/agent-runner/client` | Generic request/response client plus the typed submit client (`createSubmitClient`) over an injected transport. |
-| `@not-so-fat/agent-runner/contract` | Job contract v2: `validateJobV2`, the v1 -> v2 converter (`convertV1JobToV2`), and the submit door (`prepareJobSubmission`) both versions pass through. |
-| `@not-so-fat/agent-runner/fixture` | Deterministic in-memory v1 fixture transport built from the golden vectors. |
+| `@not-so-fat/agent-runner/contract` | Job contract v2 (the only contract accepted): `validateJobV2` and the submit door (`prepareJobSubmission`). A v1 job is refused at the door naming the retired version. |
+| `@not-so-fat/agent-runner/fixture` | Deterministic in-memory fixture transport built from the golden vectors; accepts only v2 jobs. |
 | `@not-so-fat/agent-runner/mcp` | Leader MCP tools (including Dealer stream/completion) over a typed submit client. |
 | `@not-so-fat/agent-runner/jobs` | Durable SQLite job queue / loopback dispatcher: authenticated submit/status/list/wait/cancel/resume/transfer, idempotent by owner/key, fenced claim/terminal hooks, transactional callback outbox. |
 | `@not-so-fat/agent-runner/failure` | Structured adapter-failure capture: capped (last 64 KiB / last 200 lines per stream) and secret-scrubbed stdout/stderr tails with exit code/signal, sign-in and usage-limit error classification (with provider reset parsing), stored on failed job records and exposed through status snapshots and terminal events. |
@@ -57,29 +57,23 @@ The protocol and main entry points also publish versioned v1 contract
 schemas and validators (`CONTRACT_VERSION` is `"1.0.0"`; only major 1 is
 accepted, any other major fails validation):
 
-- **Job** — idempotency key, owner, client/account, prompt, mode
-  (`readonly`/`edit`), deck/profile, workspace ref, constraints,
-  resume affinity, outbox topics and an opaque callback reference.
+- **Job (stored)** — the expanded v2 job: client, prompt, mode
+  (`readonly`/`edit`), deck UUID, workspace ref, and the optional v2
+  fields (`model`, `effort`, `outboxReturn`, `result`, `placement`,
+  `audit`, `resumeSessionId`, `wakeTarget`). Runner-known facts are
+  never job fields: owner, grant and account bindings live on the
+  dispatcher record, the submission time is the record timestamp, and
+  the scope a mode needs is derived from `mode`.
   `SCHEMAS.job` publishes the required fields plus the optional
-  `model`, `effort`, `outboxReturn` and retained `dealerJob` fields
-  (together: `SCHEMAS.job.fields`). The schema is closed:
-  `validateJob` rejects an unknown top-level field by name, so a typo
-  cannot queue a job whose setting would be silently ignored; the
-  declared `dealerJob` exception is likewise closed and typed
-  (`SCHEMAS.dealerJob`). Its accepted fields, every one optional:
-  `role` (non-empty string), `runtime` (non-empty string, Dealer's
-  runtime name, read by the eligibility capability check), `model`
-  (non-empty string or null, also read by eligibility), `effort` (an
-  effort pin, see below; omitted when unset — `null` is refused),
-  `permissionPolicy` (object), `issueId` and `attemptId` (non-empty
-  strings) and `deckCorrelationId` (non-empty string or null).
-  `permissionPolicy` accepts exactly the booleans `worktreeWrite`,
-  `outboundMutation`, `publishReview` and `resolveHumanAction`; the
-  node narrows on the first two (Claude nodes) and keeps the other two
-  as Dealer's role-ceiling record. Any other `dealerJob` or
-  `permissionPolicy` field, or a wrong type, is refused by name.
-  `test/dealer-contract.test.mjs` checks this against real Dealer jobs
-  (`test/fixtures/dealer-jobs-2026-12-23.json`). `model` is passed
+  fields (together: `SCHEMAS.job.fields`). The schema is closed: `validateJob` rejects
+  an unknown top-level field by name, so a typo cannot queue a job
+  whose setting would be silently ignored. Every retired v1 job field
+  (`idempotencyKey`, `owner`, `grantId`, `accountId`, `profileId`,
+  `requiredScopes`, `constraints`, `outbox`, `callback`, `createdAt`,
+  `resumeAffinity`, `dealerJob`) is no longer declared, validated or
+  read: a job carrying one is refused by name as an unknown field
+  (today's v1 box and Dealer shapes are kept as reject vectors,
+  `contract/vectors/reject/v1-box.json` and `v1-dealer.json`). `model` is passed
   verbatim to the runtime CLI, and `effort` becomes that CLI's effort
   pin at launch — Claude `--effort`, Codex
   `-c model_reasoning_effort="…"`, Muse `--reasoning-effort`. Effort
@@ -87,14 +81,14 @@ accepted, any other major fails validation):
   a runtime with no effort flag (Cursor) or a value outside that
   runtime's list (`RUNTIME_EFFORTS`, the same table the launch
   adapters use) is refused at admission with a named error, never
-  silently dropped at launch. An effort pin (top-level `effort` or
-  retained `dealerJob.effort`) whose `clientId` does not name a launch
-  runtime (`claude`, `codex`, `cursor`, `muse`) — e.g. an aliased
-  deck client id — is likewise refused at admission: the launching
-  node would map that alias to its own configured default runtime,
-  which admission cannot determine (it may be Cursor, with no effort
-  flag), so the pin must not be admitted to fail only after claim.
-  Jobs without an effort pin are unaffected by this rule.
+  silently dropped at launch. An effort pin whose `clientId` does
+  not name a launch runtime (`claude`, `codex`, `cursor`, `muse`) —
+  e.g. an aliased deck client id — is likewise refused at admission:
+  the launching node would map that alias to its own configured
+  default runtime, which admission cannot determine (it may be
+  Cursor, with no effort flag), so the pin must not be admitted to
+  fail only after claim. Jobs without an effort pin are unaffected
+  by this rule.
   `validateJob`, `validateJobForGrant`, `createJobMessage`.
 - **Grant** — subject, scopes (`job.readonly`, `job.edit`, `node.enrol`,
   `node.heartbeat`, `node.claim`, `events.read`, `events.write`,
@@ -132,12 +126,12 @@ Runner publishes one job contract a caller (the box, Dealer) can test
 against: `contract/job.schema.json` (a closed JSON Schema, shipped in the
 npm package), its executable twin in `@not-so-fat/agent-runner/contract`
 (`validateJobV2`), and golden examples in `contract/vectors/` — each file
-`{ "input": <what the caller knows today, a v1 job>, "job": <the exact v2
-job to send> }` for leader edit, leader read-only, leader portable (Mac),
-leader resume, Dealer developer (VPS), Dealer developer (Mac) and Dealer
-reviewer. `contract/vectors/reject/*.json` carry the expected error code
-for jobs the door refuses (a top-level `labels`, a deck-name `deckId`,
-`model: null`, `model: ""`).
+carries the exact v2 `job` to send, for leader edit, leader read-only,
+leader portable (Mac), leader resume, Dealer developer (VPS), Dealer
+developer (Mac) and Dealer reviewer. `contract/vectors/reject/*.json`
+carry the expected error code for jobs the door refuses (a top-level
+`labels`, a deck-name `deckId`, `model: null`, `model: ""`, and the
+retired v1 box and Dealer shapes).
 
 A v2 job carries only what the caller decides:
 
@@ -157,31 +151,32 @@ A v2 job carries only what the caller decides:
   `resumeSessionId` (pins the job to the node that ran the session) and
   `audit` (a free object, stored and never read).
 
-Runner-known facts are **not** in a v2 job: `owner` and `grantId` come
-from the authenticated grant, `accountId`/`createdAt` are Runner's, `outbox`
-is always `job-events:<id>`, and there is no `idempotencyKey` — a repeat
+Runner-known facts are **not** in a v2 job — and not on the stored job
+either: `owner` and `grantId` come from the authenticated grant onto
+the dispatcher record, `accountId`/`createdAt` are record columns,
+the wake handle is the record's wake-target column (default
+`job-events:<id>`), and there is no deduplication key field — a repeat
 submit with the same owner and `id` returns the first job. An unknown
 top-level field is rejected by name with `invalid_job` (so a box sending
 `labels` fails naming `labels`, never queues silently).
 
-**One converter at the submit door.** Today's v1 jobs are accepted
-unchanged: the door validates them exactly as before (including
-name-or-UUID `deckId`, because leader grants hold names until a later
-ticket), converts with `convertV1JobToV2` (Dealer runtime names map to
-launch runtimes, a null dealer effort/model is omitted, `constraints.labels`
-host/remote become `placement`, `resumeAffinity` becomes
-`resumeSessionId`, and the retained `dealerJob` record travels under
-`audit.dealerJob`), and expands the result to the internal stored job,
-retaining the v1-only fields Runner already knows (`accountId`,
-`profileId`, `constraints`, `callback`, and the retained `dealerJob` the
-launcher reads). The stored v1 job's top-level `model`/`effort` stay
-exactly as submitted — a model/effort carried only in `dealerJob` is
-not promoted to the top level, so a v1 Dealer job launches exactly as
-it did before (no new effort/model pin on non-Claude nodes). Everything after the door reads the expanded job:
+**Contract v1 is retired at the submit door.** A job whose
+`contractVersion` major is 1 — today's box shape and today's Dealer
+shape, kept as `contract/vectors/reject/v1-box.json` and
+`v1-dealer.json` — is rejected with
+`invalid_job: contractVersion 1 is retired; send 2.0.0` and nothing
+is stored. There is no converter: each fact has the one v2 field
+(runtime and model are `clientId`/`model`, effort is the top-level
+`effort`, placement is `placement`, resume is `resumeSessionId`, the
+wake handle is `wakeTarget`), and Runner-known facts are derived at
+the door from the authenticated grant and clock onto the dispatcher
+record, never read from a submitted job and never stored on the job.
+A grant's deck list is matched by UUID only: a
+`deckId` that is a deck name fails validation, and a grant whose
+deck list holds only names authorizes no deck. Everything after the door reads the stored job:
 runtime and model come from `clientId` and `model` only — the old
-eight-place runtime/model lookup across job/constraints/dealerJob/launch
-fields is gone (explicit `runtime:`/`model:`/`provider:` entries in
-`constraints.capabilities` are still merged, as before).
+eight-place runtime/model lookup across job/launch
+fields is gone.
 
 **Dry run.** `agent-runner submit --dry-run --job <file>` runs the job
 through the same door — validation, the grant check and the deck check —
@@ -209,10 +204,12 @@ terminal event: `{ status, failure: { code, reason } }` (adapter exit
 code/signal and capped tails ride alongside `code`/`reason`).
 
 Focused evidence: `node --test test/contract.test.mjs` — every golden
-vector validates against the schema and converts from its v1 input,
-every reject vector fails with its named code, a v2 submit takes its
-owner from the grant and dedupes by owner+id with no second row, a v1
-Dealer job is claimed and runs unchanged, and the CLI dry-run prints
+vector validates against the schema, every reject vector (including
+the retired v1 box and Dealer shapes) fails with its named code, a
+v1 job is rejected at submit with the retired-version message and
+nothing stored, a v2 submit takes its owner from the grant and
+dedupes by owner+id with no second row, a v2 job submitted end to
+end is claimed and completes, and the CLI dry-run prints
 accept/reject without storing.
 
 ## Typed submit client, CLI and MCP tools
@@ -225,7 +222,7 @@ the request envelope and never appears in results or errors. `wakeTarget`
 is an opaque caller-owned handle passed through untouched.
 
 - `submit(job, { wakeTarget })` — queued acknowledgement with run ID,
-  queued reason and cursor; idempotent by `idempotencyKey`, scoped per
+  queued reason and cursor; idempotent by (owner, job id), scoped per
   owner and grant.
 - `status(jobId)`, `list()` — status snapshots (queued carries its reason).
 - `wait(jobId, { cursor, onEvent, signal })` — blocks on streamed events
@@ -251,8 +248,9 @@ agent-runner wait <runId> --fixture      # streams events to terminal
 agent-runner mcp --fixture               # MCP tools over stdio JSON-RPC
 ```
 
-`--fixture` selects the in-memory v1 fixture transport
-(`createFixtureTransport`, golden vectors, virtual time, no service);
+`--fixture` selects the in-memory fixture transport
+(`createFixtureTransport`, golden vectors, virtual time, no service;
+it accepts only v2 jobs);
 without it the commands use the dispatcher daemon (see "Production
 transport" below). MCP
 tools mirror the typed operations: `submit_job`, `job_status`, `list_jobs`,
@@ -269,12 +267,12 @@ grant provisioned for that leader alone. The exact contract a consumer
 
 | Field | Value |
 | --- | --- |
-| Owner id | `leader:<name>`; job `owner: { kind: "leader", id: "leader:<name>" }` |
-| Grant id (`job.grantId`) | `grant-leader-<name>-edit-1` |
+| Owner id | `leader:<name>` — the grant subject; recorded as the job record's owner, never a job field |
+| Grant id | `grant-leader-<name>-edit-1` — recorded as the job record's grant binding, never a job field |
 | Grant subject | `{ kind: "leader", id: "leader:<name>" }` |
 | Grant scopes | exactly `["job.edit", "job.readonly"]` |
 | Grant deck binding | grant `deckIds` = non-empty list of provisioned decks (trusted configuration, see below): the leader's own deck first, then owner-approved worker decks; a legacy grant instead carries `deckId` (the leader's own deck), which normalizes to the singleton list `[deckId]` and is kept on provisioned grants as the first `deckIds` entry |
-| Job | `mode: "edit"` or `"readonly"`, the matching `requiredScopes` (`["job.edit"]` or `["job.readonly"]`), and `deckId` equal to one of the grant's provisioned `deckIds` — an unlisted deck is rejected and queues no job |
+| Job | `mode: "edit"` or `"readonly"` (the required scope is derived from the mode), and `deckId` — a deck UUID — equal to one of the grant's provisioned `deckIds`; an unlisted deck is rejected and queues no job |
 | Grant reference | an opaque, per-leader provisioned value (see below) |
 
 **Provisioning.** The operator explicitly configures each leader name
@@ -363,13 +361,13 @@ and denies `planner`.
 
 ## Durable job queue (`@not-so-fat/agent-runner/jobs`)
 
-`JobDispatcher` persists v1 jobs and their sequenced events in SQLite
+`JobDispatcher` persists stored jobs and their sequenced events in SQLite
 (`node:sqlite`, no dependencies) and exposes an in-process loopback handler
 (`handle({ method, path, query, body, principal })` — no sockets are opened)
 plus direct async methods: `submit`, `status`, `list`, `wait`, `cancel`,
 `resume`, `enrollNode`, `claimNext`, `appendLog`/`appendArtifact`, `complete`.
 
-- **Idempotent submit** — jobs are unique by `(owner.id, idempotencyKey)`, so
+- **Idempotent submit** — jobs are unique by (owner, job id), so
   a repeat submit, including after reopening the same database file, returns
   the one existing job instead of inserting a second.
 - **Owner authorization** — any session whose principal owner matches the job
@@ -439,8 +437,8 @@ for tests) as:
 <hook> <wakeTarget> <runId>
 ```
 
-`wakeTarget` (the opaque handle from submit — default the job's
-`callback.ref` — or an object JSON-encoded into the one argv entry) and
+`wakeTarget` (the opaque handle from submit — default
+`job-events:<id>` on the record's wake-target column — or an object JSON-encoded into the one argv entry) and
 the run id are separate argv elements, never passed through a shell,
 and the runner never parses or routes on the target: session routing
 stays outside the runner, in whatever the hook wakes. `dispatchCallbacks({ limit })`
@@ -575,9 +573,11 @@ contention. The slice's own memory limit is reported by the preflight
 but never required.
 
 Linux and Darwin track running job IDs for heartbeats and duplicate
-prevention. Older submitters may include `weight` or
-`constraints.maxDurationMs`. Both are discarded before validation
-and storage, so they never trip the closed job schema.
+prevention. Older submitters may include `weight`; it is discarded
+before validation and storage, so it never trips the closed job
+schema. Rows stored by older builds are upgraded on open: their grant
+and account bindings move to record columns and every retired v1 job
+field is stripped from the stored job.
 `createLinuxUnitLauncher` records the job,
 preflights the slice via `systemctl --user show` (loaded, `CPUWeight`),
 and only then starts the unit — a failed preflight or launch releases the
@@ -615,7 +615,7 @@ and checks, in order, each with its own reason text:
    `host mismatch: ...`). A node with no host label (legacy enrolment)
    passes, and other explicit labels must match.
 3. **Remote opt-in** — a node that is not on the dispatcher's host (or a
-   tailnet node) needs `placement.remote` / `constraints.remote`.
+   tailnet node) needs `placement.remote`.
 4. **Runtime sign-in state** — `yes` passes, `unknown` is schedulable,
    only `no` blocks (`<runtime>: no: ...`). Every non-Ember Claude
    launch needs Anthropic auth (probe or env key); the Meta key alone
@@ -628,8 +628,6 @@ and checks, in order, each with its own reason text:
    that node (`meta: no` otherwise).
 6. **Resume affinity** — a session resumes only on the node that ran it.
 7. **Online / draining** — offline and draining nodes answer `not_now`.
-8. **Memory headroom** — a stated `minRamMb` the node's reported free
-   RAM cannot meet waits (`not_now`); unknown free RAM does not block.
 
 Compatibility is the first, unconditional gate: a node with no
 capability report (or a `runnerVersion` below the minimum) answers
@@ -878,7 +876,8 @@ AGENT_DECK_WORKER_MCP_URL=http://100.64.1.2:2211/mcp agent-runner node --name vp
   job/attempt, e.g.
   `runGrantCredentialFor: (claim) => credentialsByJobId[claim.jobId] ?? null`).
   A grantId is reusable across jobs, so HTTP mode never authenticates
-  with the per-grant map (`grantReferences[job.grantId]` /
+  with the per-grant map (`grantReferences` keyed by the claim record's
+  grant binding /
   `AGENT_RUNNER_GRANT_REFERENCES` — still used for the grant file in
   default local mode) or with the node-wide
   `AGENT_RUNNER_GRANT_REFERENCE` / `AGENT_DECK_WORKER_MCP_TOKEN`
@@ -1144,7 +1143,7 @@ RPCs without that context fail closed — they belong on the fenced
 tailnet transport, which talks only to the node-RPC allowlist
 (submit, enrolment issuance, node removal and fleet traffic are
 refused there before dispatch). Eligibility completes the boundary: a `tailnet-mac`
-node fits work with `constraints.remote`/`allowRemote` whose
+node fits work with `placement.remote` whose
 labels match (e.g. `host:mac`); unlabelled and `host:vps` work stays
 pinned to the VPS. Lease renewal after a
 reconnect (same peer, same credential) extends the running job's
@@ -1179,13 +1178,11 @@ intended repositories. Edit jobs need Contents write permission and an
 attempt branch named `runner/<issue>/<session>` already pointing at the
 submitted SHA. The agent commits its edits before exit. Claude edit sessions
 (including isolated Ember and local workspaces) preapprove Bash, file tools,
-Skill and Deck reads. Bash can run arbitrary shell commands. Dealer's
-`worktreeWrite: false` narrows the launch to plan mode, and
-`outboundMutation: false` blocks the Deck service call tool on edits.
-Runner passes Dealer effort to Claude when supplied (a retained
-`dealerJob.effort` still wins on Claude nodes), and a job's own
-top-level `effort` reaches every CLI as its effort pin (see Job
-above); an effort the named runtime cannot take — or whose
+Skill and Deck reads. Bash can run arbitrary shell commands. Dealer
+encodes its permission ceiling in the v2 job it sends (`mode` and the
+top-level `effort` pin); Runner no longer reads a `dealerJob` record
+off a job. A job's own top-level `effort` reaches every CLI as its
+effort pin (see Job above); an effort the named runtime cannot take — or whose
 `clientId` names no launch runtime, so the effective runtime cannot
 be determined at admission — is refused at submit. For repository edits Runner pushes
 the resulting HEAD to that branch at the original clone URL. The ref

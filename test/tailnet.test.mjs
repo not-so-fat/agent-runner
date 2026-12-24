@@ -19,6 +19,9 @@
 //       verifying, including a completion without an exitCode.
 
 import { test } from "node:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import assert from "node:assert/strict";
 
 import { GOLDEN_VECTORS, PROTOCOL_VERSION } from "../src/protocol.js";
@@ -34,6 +37,7 @@ import {
   startTailnetListener,
 } from "../src/tailnet.js";
 import { discoverLocalCapabilities } from "../src/adapters.js";
+import { RESULT_KIND, createFencedOutbox } from "../src/outbox.js";
 
 // Compatible node report (see jobs.test.mjs): fixture nodes enrol
 // with a capability report and the current runnerVersion.
@@ -51,7 +55,7 @@ const ALL_RUNTIME_CAPABILITIES = discoverLocalCapabilities({
 
 const NOW = 1_700_000_000_000;
 const OWNER = { ownerId: "owner-a", sessionId: "s1" };
-const CLIENT = "client-deck-1";
+const CLIENT = "claude";
 const ACCOUNT = "acct-deck-1";
 const PEER_MAC = "peer-mac-1";
 const PEER_OTHER = "peer-mac-2";
@@ -76,10 +80,19 @@ const MAC_SNAPSHOT = {
 function harness() {
   let t = NOW;
   let n = 0;
+  const outboxRoot = mkdtempSync(join(tmpdir(), "agent-runner-tailnet-outbox-"));
   const dispatcher = createJobDispatcher({
     now: () => t,
     idGenerator: () => `id-${++n}`,
     tailnet: { bind: BIND, serverId: SERVER_ID, allowRemote: true },
+    // Mac-placement jobs declare an outbox return (v2 door rule), so the
+    // harness dispatcher carries a fenced outbox for their completion.
+    outbox: createFencedOutbox({
+      root: join(outboxRoot, "staging"),
+      briefsRoot: join(outboxRoot, "briefs"),
+      allowedSourceRoots: [outboxRoot],
+      now: () => t,
+    }),
   });
   return {
     dispatcher,
@@ -97,18 +110,26 @@ const verifyPeer = (connection) => {
   return id === PEER_MAC || id === PEER_OTHER ? { peerId: id } : null;
 };
 
-function makeJob(id, { weight = 1, constraints = {} } = {}) {
-  const job = structuredClone(GOLDEN_VECTORS.deckEditJob);
-  job.id = id;
-  job.idempotencyKey = `idem-${id}`;
-  job.owner = { kind: "deck", id: "owner-a" };
-  job.clientId = CLIENT;
-  job.accountId = ACCOUNT;
-  job.grantId = "grant-1";
-  job.weight = weight;
-  job.constraints = { capabilities: ["read", "write"], ...constraints };
-  job.createdAt = NOW;
-  return job;
+function makeJob(id, { placement } = {}) {
+  const g = GOLDEN_VECTORS.deckEditJob;
+  return {
+    contractVersion: "2.0.0",
+    id,
+    clientId: CLIENT,
+    mode: g.mode,
+    deckId: g.deckId.replace(/^deck-/, ""),
+    workspace: { path: g.workspace.path },
+    prompt: g.prompt,
+    wakeTarget: g.wakeTarget,
+    ...(placement !== undefined ? { placement } : {}),
+    // A non-default host requires an outbox return at the door.
+    ...(placement?.host !== undefined && placement.host !== "vps" ? { outboxReturn: { destination: "briefs" } } : {}),
+    ...(g.resumeSessionId ? { resumeSessionId: g.resumeSessionId } : {}),
+  };
+}
+
+function grantWithAccount() {
+  return { ...structuredClone(GOLDEN_VECTORS.deckEditGrant), accountId: ACCOUNT };
 }
 
 const isJobCode = (code) => (error) => error instanceof JobError && error.code === code;
@@ -311,11 +332,13 @@ test("replay, revoked node, wrong server and missing listener config fail closed
     // skip it on labels and take only the matching host:mac opt-in job.
     await d.submit({
       principal: OWNER,
-      job: makeJob("job-tailnet-0-vps", { constraints: { remote: true, labels: { host: "vps" } } }),
+      grant: grantWithAccount(),
+      job: makeJob("job-tailnet-0-vps", { placement: { host: "vps", remote: true } }),
     });
     await d.submit({
       principal: OWNER,
-      job: makeJob("job-tailnet-1", { constraints: { remote: true, labels: { host: "mac" } } }),
+      grant: grantWithAccount(),
+      job: makeJob("job-tailnet-1", { placement: { host: "mac", remote: true } }),
     });
 
     // Replay with the right credential from another verified identity —
@@ -579,17 +602,17 @@ test("a healthy labelled Mac gets only matching opt-in work; default and host:vp
     const vpsPull = createPullNode({ dispatcher: d, nodeId: "node-vps-1", credential: vps.credential });
 
     const jobDefault = makeJob("job-default-1");
-    const jobVps = makeJob("job-vps-1", { constraints: { labels: { host: "vps" } } });
-    const jobMac = makeJob("job-mac-1", { constraints: { remote: true, labels: { host: "mac" } } });
-    const jobMacNoOpt = makeJob("job-mac-noopt-1", { constraints: { labels: { host: "mac" } } });
+    const jobVps = makeJob("job-vps-1", { placement: { host: "vps" } });
+    const jobMac = makeJob("job-mac-1", { placement: { host: "mac", remote: true } });
+    const jobMacNoOpt = makeJob("job-mac-noopt-1", { placement: { host: "mac" } });
     for (const job of [jobDefault, jobVps, jobMac]) {
-      await d.submit({ principal: OWNER, job });
+      await d.submit({ principal: OWNER, grant: grantWithAccount(), job });
     }
     // A host:mac job without the remote opt-in answers `never` on every
     // node (Mac: remote opt-in required; VPS: host mismatch), so submit
     // rejects it unschedulable and stores nothing.
     await assert.rejects(
-      d.submit({ principal: OWNER, job: jobMacNoOpt }),
+      d.submit({ principal: OWNER, grant: grantWithAccount(), job: jobMacNoOpt }),
       (error) => error.code === "unschedulable" && /remote opt-in/.test(error.message),
     );
     await assert.rejects(
@@ -645,11 +668,13 @@ test("lease renewal survives reconnect without a second claim", async () => {
 
     await d.submit({
       principal: OWNER,
-      job: makeJob("job-mac-live-1", { constraints: { remote: true, labels: { host: "mac" } } }),
+      grant: grantWithAccount(),
+      job: makeJob("job-mac-live-1", { placement: { host: "mac", remote: true } }),
     });
     await d.submit({
       principal: OWNER,
-      job: makeJob("job-mac-live-2", { constraints: { remote: true, labels: { host: "mac" } } }),
+      grant: grantWithAccount(),
+      job: makeJob("job-mac-live-2", { placement: { host: "mac", remote: true } }),
     });
 
     const claimed = await pull1.claimNext();
@@ -724,9 +749,16 @@ test("lease renewal survives reconnect without a second claim", async () => {
       expectedServerPublicKey: SERVER_KEYS.publicKey,
       workerMcpEndpoint: MCP_ENDPOINT, remoteOptIn: true, nodeId: "node-mac-1",
     });
+    const staged = await d.stageOutboxArtifact({
+      jobId: second.jobId, nodeId: "node-mac-1", credential, peerId: PEER_MAC,
+      attemptId: second.attemptId, fencingToken: second.fencingToken,
+      kind: RESULT_KIND, dataBase64: Buffer.from("done\n", "utf8").toString("base64"),
+      destination: "briefs", resultFileName: "result.json",
+    });
     const completed = await jsonClient.complete({
       nodeId: "node-mac-1", credential, jobId: second.jobId,
       attemptId: second.attemptId, fencingToken: second.fencingToken, status: "completed",
+      artifactRefs: [staged.stagedRef],
     });
     assert.equal(completed.status, "completed");
     assert.equal(completed.event.payload.exitCode, undefined);

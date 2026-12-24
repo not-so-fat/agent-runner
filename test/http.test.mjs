@@ -44,27 +44,19 @@ const CLAUDE_ANTHROPIC_CAPABILITIES = {
   ember: false,
 };
 
-function makeJob(id, { deckId = "leader", workspace = "/nonexistent" } = {}) {
+const LEADER_DECK = "7eb62206-f3a3-44d1-99e5-8f40b39be084";
+const PLANNER_DECK = "11111111-2222-4333-8444-555555555555";
+
+function makeJob(id, { deckId = LEADER_DECK, workspace = "/nonexistent" } = {}) {
   return {
-    contractVersion: "1.0.0",
+    contractVersion: "2.0.0",
     id,
-    idempotencyKey: `idem-${id}`,
-    owner: { kind: "leader", id: "leader:personal" },
     clientId: "claude",
-    accountId: "agent-box",
     prompt: "Say done.",
     mode: "edit",
     deckId,
-    profileId: "edit",
-    workspace: { ref: workspace, path: workspace },
-    weight: 1,
-    constraints: { capabilities: ["read", "write"] },
-    resumeAffinity: null,
-    outbox: [`job-events:${id}`],
-    callback: { ref: id },
-    requiredScopes: ["job.edit"],
-    grantId: "grant-leader-personal-edit-1",
-    createdAt: Date.now(),
+    workspace: { path: workspace },
+    wakeTarget: id,
   };
 }
 
@@ -99,7 +91,7 @@ test("dispatcher authenticates owners against the grant registry and binds decks
   const root = mkdtempSync(join(tmpdir(), "agent-runner-http-"));
   const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir: join(root, "state"), log: () => {} });
   const endpoint = `127.0.0.1:${service.address.port}`;
-  const issued = service.grants.issue({ ownerId: "leader:personal", deckIds: ["leader", "planner"] });
+  const issued = service.grants.issue({ ownerId: "leader:personal", deckIds: [LEADER_DECK, PLANNER_DECK] });
   const clients = [];
   const client = (reference) => {
     const c = createSubmitClient({
@@ -121,13 +113,10 @@ test("dispatcher authenticates owners against the grant registry and binds decks
     assert.equal(again.jobId, "rrun-auth-1", "a repeated idempotency key returns the one job");
     assert.equal((await good.list()).length, 1);
     // Worker deck from the registry is accepted; an unregistered deck is not.
-    assert.equal((await good.submit(makeJob("rrun-auth-2", { deckId: "planner" }))).status, "queued");
-    await assert.rejects(good.submit(makeJob("rrun-auth-3", { deckId: "release" })), (error) => error.code === "invalid_job");
-    const lookup = {
-      ...makeJob("rrun-lookup"), mode: "readonly", profileId: "readonly",
-      constraints: { capabilities: ["read"] }, requiredScopes: ["job.readonly"],
-    };
-    await assert.rejects(good.submit({ ...lookup, deckId: "release" }), (error) => error.code === "invalid_job");
+    assert.equal((await good.submit(makeJob("rrun-auth-2", { deckId: PLANNER_DECK }))).status, "queued");
+    await assert.rejects(good.submit(makeJob("rrun-auth-3", { deckId: "release" })), (error) => /invalid_job/.test(error.message) && /deckId must be a deck UUID/.test(error.message));
+    const lookup = { ...makeJob("rrun-lookup"), mode: "readonly" };
+    await assert.rejects(good.submit({ ...lookup, deckId: "release" }), (error) => /invalid_job/.test(error.message) && /deckId must be a deck UUID/.test(error.message));
     assert.equal((await good.submit(lookup)).status, "queued");
     // A wrong reference is refused on every verb.
     const bad = client("not-the-reference");
@@ -138,7 +127,7 @@ test("dispatcher authenticates owners against the grant registry and binds decks
     assert.equal(canceled.status, "canceled");
     assert.equal((await good.status("rrun-auth-2")).status, "canceled");
     // Rotation invalidates the old reference.
-    service.grants.issue({ ownerId: "leader:personal", deckIds: ["leader"] });
+    service.grants.issue({ ownerId: "leader:personal", deckIds: [LEADER_DECK] });
     await assert.rejects(good.list(), OwnerAuthError);
   } finally {
     for (const c of clients) c.close();
@@ -177,12 +166,13 @@ test("dispatcher --bind service enforces host placement labels for HTTP-enrolled
     const vpsCredential = await enrol("vps", { host: "vps" }, "linux/x64");
     const macCredential = await enrol("macbook-pro-2021", { host: "mac" }, "darwin/arm64");
     const claim = (nodeId, credential) => proxy.claimNext({ nodeId, credential });
-    const submit = (id, labels, createdAt, extraConstraints = {}) => service.dispatcher.submit({
+    const submit = (id, placement, extra = {}) => service.dispatcher.submit({
       principal,
       job: {
         ...makeJob(id),
-        createdAt,
-        constraints: { capabilities: ["read", "write"], ...(labels ? { labels } : {}), ...extraConstraints },
+        ...(placement ? { placement } : {}),
+        ...(placement?.host !== undefined && placement.host !== "vps" ? { outboxReturn: { destination: "briefs" } } : {}),
+        ...extra,
       },
     });
 
@@ -192,10 +182,10 @@ test("dispatcher --bind service enforces host placement labels for HTTP-enrolled
     // the remote opt-in every node answers never and submit rejects
     // unschedulable (the one eligibility rule).
     await assert.rejects(
-      submit("rrun-label-mac-noopt", { host: "mac" }, 1_700_000_000_000),
+      submit("rrun-label-mac-noopt", { host: "mac" }),
       (error) => error.code === "unschedulable" && /remote opt-in/.test(error.message),
     );
-    await submit("rrun-label-mac-1", { host: "mac" }, 1_700_000_000_000, { remote: true });
+    await submit("rrun-label-mac-1", { host: "mac", remote: true });
     assert.equal(await claim("vps", vpsCredential), null, "host:vps node must not claim a host:mac job");
     assert.equal((await claim("macbook-pro-2021", macCredential)).jobId, "rrun-label-mac-1");
 
@@ -268,16 +258,16 @@ process.exit(1);
     await until(() => dispatcher.log.includes("listening on"), { label: "dispatcher listen" });
 
     const grantFile = join(root, "personal.json");
-    const issued = await run(["grant", "issue", "--owner", "leader:personal", "--deck", "leader", "--out", grantFile], { env: baseEnv });
+    const issued = await run(["grant", "issue", "--owner", "leader:personal", "--deck", LEADER_DECK, "--out", grantFile], { env: baseEnv });
     assert.equal(issued.status, 0, issued.stderr);
-    assert.equal(readFileSync(grantFile, "utf8").includes('"deckId":"leader"'), true);
+    assert.equal(readFileSync(grantFile, "utf8").includes(`"deckId":"${LEADER_DECK}"`), true);
     const { reference } = JSON.parse(readFileSync(grantFile, "utf8"));
     // The leader env agent-box renders (leader-runner-env.py), plus the dispatcher address default.
     const leaderEnv = {
       ...process.env,
       NODE_NO_WARNINGS: "1",
       AGENT_RUNNER_DISPATCHER: `127.0.0.1:${port}`,
-      AGENT_RUNNER_LEADERS: "personal:leader",
+      AGENT_RUNNER_LEADERS: `personal:${LEADER_DECK}`,
       AGENT_RUNNER_OWNER_ID: "leader:personal",
       AGENT_RUNNER_GRANT_ID: "grant-leader-personal-edit-1",
       AGENT_RUNNER_GRANT_REFERENCE: reference,

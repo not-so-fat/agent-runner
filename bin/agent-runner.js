@@ -6,7 +6,7 @@
 // retarget, capacity, drain, fleet)
 // and the `mcp` stdio server all run through the typed SubmitClient over
 // an injected transport: the loopback HTTP transport to the dispatcher
-// daemon (`dispatcher --bind`, src/http.js) by default, or the v1 fixture
+// daemon (`dispatcher --bind`, src/http.js) by default, or the fixture
 // transport (`--fixture`, built from the golden consumer vectors); owner
 // authentication comes from AGENT_RUNNER_GRANT_REFERENCE /
 // AGENT_RUNNER_OWNER_ID (or --owner) and is never printed.
@@ -112,7 +112,7 @@ and authenticate with AGENT_RUNNER_OWNER_ID + AGENT_RUNNER_GRANT_REFERENCE
 (+ AGENT_RUNNER_GRANT_ID / AGENT_RUNNER_LEADERS).
 
 Submit options:
-  --fixture                     Use the in-memory v1 fixture transport
+  --fixture                     Use the in-memory fixture transport
   --fixture-resume-unavailable  (fixture) mark every resume node unavailable
   --job <path|->                Job JSON file (default: golden edit fixture)
   --dry-run                      (submit) validate and apply the grant/deck check,
@@ -399,8 +399,23 @@ function runGrantCommand(rest, flags) {
   }
 }
 
+function goldenJobV2() {
+  const g = GOLDEN_VECTORS.deckEditJob;
+  return {
+    contractVersion: "2.0.0",
+    id: g.id,
+    clientId: "claude",
+    mode: g.mode,
+    deckId: g.deckId.replace(/^deck-/, ""),
+    workspace: { path: g.workspace.path },
+    prompt: g.prompt,
+    wakeTarget: g.wakeTarget,
+    ...(g.resumeSessionId ? { resumeSessionId: g.resumeSessionId } : {}),
+  };
+}
+
 function loadJob(spec) {
-  if (spec === undefined) return structuredClone(GOLDEN_VECTORS.deckEditJob);
+  if (spec === undefined) return goldenJobV2();
   const text = spec === "-" ? readFileSync(0, "utf8") : readFileSync(spec, "utf8");
   return JSON.parse(text);
 }
@@ -458,7 +473,6 @@ async function runSubmitDryRun(flags) {
     if (envReference) grant.reference = envReference;
     ownerId ??= grant.subject.id;
   }
-  ownerId ??= (job !== null && typeof job === "object" ? job.owner?.id : undefined);
   if (!ownerId) throw new CliError("owner authentication required: set AGENT_RUNNER_OWNER_ID or --owner", "owner_unauthorized");
   const verdict = prepareJobSubmission(job, {
     ownerId,
@@ -684,17 +698,20 @@ async function runNodeCommand(rest, flags) {
             OPENAI_API_KEY: "fixture-openai-key",
             CURSOR_API_KEY: "fixture-cursor-key",
           },
+          // Fixture smoke mode launches the fake CLI, so no real client
+          // binary is required for the v2 job (clientId claude) to be
+          // schedulable on a host without one (e.g. CI).
+          binaryAvailable: () => true,
         }),
       },
     });
     await pull.enrol();
-    const job = structuredClone(GOLDEN_VECTORS.deckEditJob);
+    const job = goldenJobV2();
     job.id = "job-node-cli-1";
-    job.idempotencyKey = "idem-node-cli-1";
-    job.workspace = { ...job.workspace, path: workspace };
-    if (runtime === "muse") job.resumeAffinity = null;
+    job.workspace = { path: workspace };
+    if (runtime === "muse") delete job.resumeSessionId;
     await dispatcher.submit({
-      principal: { ownerId: job.owner.id },
+      principal: { ownerId: GOLDEN_VECTORS.deckEditGrant.subject.id },
       job,
       grant: structuredClone(GOLDEN_VECTORS.deckEditGrant),
     });

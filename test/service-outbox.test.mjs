@@ -60,25 +60,14 @@ const CLAUDE_ANTHROPIC_CAPABILITIES = {
 
 function makeJob(id, workspacePath, { outboxReturn } = {}) {
   const job = {
-    contractVersion: "1.0.0",
+    contractVersion: "2.0.0",
     id,
-    idempotencyKey: `idem-${id}`,
-    owner: { kind: "leader", id: OWNER },
     clientId: "claude",
-    accountId: "agent-box",
     prompt: "Say done.",
     mode: "edit",
-    deckId: "leader",
-    profileId: "edit",
-    workspace: { ref: workspacePath, path: workspacePath },
-    weight: 1,
-    constraints: { capabilities: ["read", "write"] },
-    resumeAffinity: null,
-    outbox: [`job-events:${id}`],
-    callback: { ref: id },
-    requiredScopes: ["job.edit"],
-    grantId: "grant-leader-personal-edit-1",
-    createdAt: Date.now(),
+    deckId: "7eb62206-f3a3-44d1-99e5-8f40b39be084",
+    workspace: { path: workspacePath },
+    wakeTarget: id,
   };
   if (outboxReturn !== undefined) job.outboxReturn = outboxReturn;
   return job;
@@ -364,7 +353,9 @@ case " $* " in
 esac
 exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=https://github.com/test/project.git" "$@"
 `, { mode: 0o700 });
-    symlinkSync(execFileSync("which", ["git"], { encoding: "utf8" }).trim(), join(nodeRoot, "real-git"));
+    // A wrapper script, not a symlink named real-git: Apple's git shim
+    // dispatches on argv[0] and fails to locate itself under that name.
+    writeFileSync(join(nodeRoot, "real-git"), `#!/bin/sh\nexec "${execFileSync("which", ["git"], { encoding: "utf8" }).trim()}" "$@"\n`, { mode: 0o700 });
     process.env.PATH = nodeRoot + ":" + originalPath;
     const launches = [];
     const ordinaryCli = fakeCli({ nodeRoot });
@@ -383,7 +374,6 @@ exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=htt
         if (index !== -1) {
           assert.ok(plan.argv[index + 1].split(",").includes("Bash"));
           assert.equal(plan.argv[plan.argv.indexOf("--effort") + 1], "high");
-          assert.ok(plan.argv.includes("mcp__agent-deck__call_service_tool"));
           git(plan.cwd, "add", "change");
           git(plan.cwd, "commit", "-m", "edit");
         }
@@ -443,14 +433,14 @@ exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=htt
 
     const repository = { repository: "test/project", ref: branch, sha: base };
     const submit = async (id, workspace) => {
-      await d.submit({ principal: PRINCIPAL, job: { ...makeJob(id), workspace,
-        dealerJob: { effort: "high", permissionPolicy: { worktreeWrite: id !== "job-scratch", outboundMutation: false } } } });
+      await d.submit({ principal: PRINCIPAL, job: { ...makeJob(id), workspace, mode: id === "job-scratch" ? "readonly" : "edit", effort: "high" } });
       return waitTerminal(id);
     };
     assert.equal(await submit("job-no-login", repository), "failed");
     assert.match((await d.status({ principal: PRINCIPAL, jobId: "job-no-login" })).reason, /workspace_auth_failed/);
     assert.deepEqual(launches, []);
-    assert.equal(await submit("job-scratch", { ref: "scratch" }), "completed");
+    mkdirSync(join(nodeRoot, "scratch-outside"), { recursive: true });
+    assert.equal(await submit("job-scratch", { path: join(nodeRoot, "scratch-outside") }), "completed");
     assert.match(basename(launches[0]), /^agent-runner-run-/);
     writeFileSync(join(nodeRoot, "fixture"), fixtureToken);
     assert.equal(await submit("job-main", { ...repository, ref: "main" }), "failed");
@@ -515,7 +505,7 @@ exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=htt
     await rejectsCode(d.submit({
       principal: PRINCIPAL,
       job: makeJob("job-traversal", ws("traversal"), { outboxReturn: { destination: "briefs", resultFileName: "../escape.json" } }),
-    }), "validation");
+    }), "invalid_job");
     assert.equal(existsSync(join(nodeRoot, "escape.json")), false);
     assert.equal(existsSync(join(workspacesRoot, "escape.json")), false);
   } finally {

@@ -213,7 +213,7 @@ export class WorkerError extends Error {
 
 /** Per-run lexicon actor identity for a claimed job. */
 export function actorForJob(job, claim = {}) {
-  const owner = job?.owner?.id ?? job?.accountId ?? "unknown";
+  const owner = claim?.ownerId ?? "unknown";
   return `${owner}:${claim.jobId ?? job?.id ?? "unknown"}`;
 }
 
@@ -644,7 +644,10 @@ export class LocalWorker {
     ]) {
       if (isNonEmptyStringValue(candidate)) return candidate;
     }
-    if (job?.grantId && this.#grantReferences[job.grantId]) return this.#grantReferences[job.grantId];
+    // The grant binding lives on the claim record (the dispatcher's
+    // record column), never on the stored job.
+    const claimedGrantId = claim?.grantId ?? claim?.claim?.grantId ?? null;
+    if (claimedGrantId && this.#grantReferences[claimedGrantId]) return this.#grantReferences[claimedGrantId];
     return typeof this.#grantRefOption === "function"
       ? this.#grantRefOption(job)
       : this.#grantRefOption;
@@ -652,7 +655,7 @@ export class LocalWorker {
 
   async #readbackStatus(job, claim) {
     if (!this.#dispatcher || typeof this.#dispatcher.status !== "function") return null;
-    const ownerId = job?.owner?.id ?? claim?.ownerId ?? null;
+    const ownerId = claim?.ownerId ?? null;
     if (!ownerId) return null;
     try {
       const record = await this.#dispatcher.status({ principal: { ownerId }, jobId: claim.jobId });
@@ -669,12 +672,7 @@ export class LocalWorker {
    */
   async runClaimed(claim, { signal, onEvent } = {}) {
     const jobId = claim.jobId;
-    const submitted = claim.job ?? {};
-    const dealer = this.#adapter.runtime === "claude" ? submitted.dealerJob : undefined;
-    const policy = dealer?.permissionPolicy;
-    // Dealer may narrow the authorized mode, never elevate it. Apply this
-    // before workspace preparation so a narrowed job cannot publish edits.
-    const job = policy && policy.worktreeWrite !== true ? { ...submitted, mode: "readonly" } : submitted;
+    const job = claim.job ?? {};
     const fence = {
       jobId,
       attemptId: claim.attemptId ?? null,
@@ -856,6 +854,7 @@ export class LocalWorker {
       try {
         prepared = await this.#workspacePreparer.prepare(job, {
           signal: controller.signal,
+          grantId: claim?.grantId ?? null,
           onEvent: (event) => earlyEvents.push(event),
         });
         if (!prepared?.path) {
@@ -907,7 +906,7 @@ export class LocalWorker {
     try {
       if (authorized) mkdirSync(workspaceRoot, { recursive: true });
       writeFileSync(grantFile, `${JSON.stringify({
-        jobId, grantId: job.grantId ?? null, grantRef: grantRef ?? null,
+        jobId, grantId: claim?.grantId ?? null, grantRef: grantRef ?? null,
         actor, deckId: job.deckId ?? null, workspaceRoot, scratchDir: runDir,
       })}\n`);
     } catch (error) {
@@ -947,20 +946,18 @@ export class LocalWorker {
         const resolvedRunToken = typeof this.#deckRunToken === "function"
           ? this.#deckRunToken(job, skillCtx)
           : this.#deckRunToken;
-        // Effort pin: a retained dealerJob.effort (Claude nodes) still
-        // wins, then the job's own declared `effort`, which reaches
-        // every runtime's launch spec as pins.effort (Claude --effort,
+        // Effort pin: the job's own declared `effort` reaches every
+        // runtime's launch spec as pins.effort (Claude --effort,
         // Codex -c model_reasoning_effort, Muse --reasoning-effort;
         // Cursor has no effort flag and was refused at submit).
-        const effort = dealer?.effort ?? job.effort ?? undefined;
+        const effort = job.effort ?? undefined;
         spec = {
           runtime: this.#adapter.runtime,
           ...(effort != null ? { pins: { effort } } : {}),
-          ...(policy && policy.outboundMutation !== true ? { denyDeckMutation: true } : {}),
           prompt: job.prompt,
           mode: job.mode ?? "readonly",
           model: job.model,
-          resumeId: job.resumeAffinity ?? undefined,
+          resumeId: job.resumeSessionId ?? undefined,
           workspaceRoot,
           scratchDir: runDir,
           // Authoritative id from the claim (the same id fencing this run):
@@ -1469,7 +1466,7 @@ export class LocalWorker {
         // completed run whose required result cannot be staged
         // surfaces as failed here rather than completing silently
         // without its result.
-        const leaderId = job?.owner?.id ?? claim?.ownerId ?? null;
+        const leaderId = claim?.ownerId ?? null;
         const outFence = {
           ...fence,
           nodeId: claim?.nodeId ?? this.nodeId,

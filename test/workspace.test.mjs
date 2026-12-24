@@ -43,8 +43,6 @@ function tempRoot(label) {
 function githubJob(overrides = {}) {
   const job = structuredClone(GOLDEN_VECTORS.deckEditJob);
   job.id = "job-ws-1";
-  job.idempotencyKey = "idem-ws-1";
-  job.createdAt = NOW;
   job.workspace = { ref: "main", repository: REPO, sha: SHA_A };
   return { ...job, ...overrides };
 }
@@ -115,7 +113,9 @@ test("fake git checks out the requested SHA and permits an authorized branch pus
     assert.equal(requests[0].ref, "main");
     assert.equal(requests[0].sha, SHA_A);
     assert.equal(requests[0].jobId, "job-ws-1");
-    assert.equal(requests[0].grantId, GOLDEN_VECTORS.deckEditJob.grantId);
+    // The grant binding is claim metadata passed by the caller, never a
+    // job field: a direct prepare with none supplied carries null.
+    assert.equal(requests[0].grantId, null);
 
     // The token travelled only in the git child env: clean remote
     // URL, isolated HOME inside the per-run scratch, helpers off.

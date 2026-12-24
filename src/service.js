@@ -76,8 +76,9 @@ export { resolveWorkerSkillBinding } from "./worker-skills.js";
 
 /**
  * Per-grant credential map for the node daemon: grantId -> scoped grant
- * reference, resolved by LocalWorker as `grantReferences[job.grantId]`.
- * Normal job contracts carry only `grantId`, never the credential, and
+ * reference, resolved by LocalWorker from the claim record's grant binding.
+ * Normal job contracts carry only the grant binding on the claim record,
+ * never the credential, and
  * the dispatcher's grant registry stores only a hash of each reference —
  * so distinct per-run bearers for concurrent jobs must be provisioned to
  * the node out of band: the `grantReferences` option, or the
@@ -1212,7 +1213,7 @@ export async function runNodeService({
     const perClaimGrantReferences = skillBinding
       ? {}
       : { ...nodeGrantReferences };
-    const claimedGrantId = claim?.job?.grantId;
+    const claimedGrantId = claim?.grantId ?? claim?.claim?.grantId;
     if (claimCredential && typeof claimedGrantId === "string" && claimedGrantId.length > 0) {
       perClaimGrantReferences[claimedGrantId] = claimCredential;
     }

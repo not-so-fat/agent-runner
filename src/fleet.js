@@ -162,17 +162,19 @@ function projectNode(node, now, staleAfterMs, runningJobIds, { minRunnerVersion 
   };
 }
 
-function projectJob(job) {
-  const jobId = job?.jobId ?? job?.id ?? null;
+// Fleet job projections are inputs to the snapshot builder, not stored
+// jobs: they carry their own jobId/status/node/account fields.
+function projectJob(entry) {
+  const jobId = entry?.jobId ?? entry?.id ?? null;
   return {
     jobId,
-    status: job?.status ?? "queued",
+    status: entry?.status ?? "queued",
     // Only the recorded/affinity node is projected for queued work; a
     // running job's holding node is its current node.
-    nodeId: job?.nodeId ?? job?.currentNodeId ?? job?.originalNodeId ?? null,
-    clientId: job?.clientId ?? null,
-    accountId: job?.accountId ?? null,
-    reason: job?.reason ?? job?.status_reason ?? null,
+    nodeId: entry?.nodeId ?? entry?.currentNodeId ?? entry?.originalNodeId ?? null,
+    clientId: entry?.clientId ?? null,
+    accountId: entry?.accountId ?? null,
+    reason: entry?.reason ?? entry?.status_reason ?? null,
   };
 }
 
@@ -261,15 +263,15 @@ export function buildFleetSnapshot({
     accountMap.set(key, mergeAccountEntry(accountMap.get(key), entry));
   };
   for (const entry of accounts) addAccount(entry);
-  for (const job of projectedJobs) addAccount({ clientId: job.clientId, accountId: job.accountId });
+  for (const entry of projectedJobs) addAccount({ clientId: entry.clientId, accountId: entry.accountId });
 
   const projectedAccounts = [...accountMap.values()].map((entry) => {
     let runningJobCount = 0;
     let queuedJobCount = 0;
-    for (const job of projectedJobs) {
-      if (job.clientId !== entry.clientId || job.accountId !== entry.accountId) continue;
-      if (job.status === "running") runningJobCount += 1;
-      else if (job.status === "queued") queuedJobCount += 1;
+    for (const projected of projectedJobs) {
+      if (projected.clientId !== entry.clientId || projected.accountId !== entry.accountId) continue;
+      if (projected.status === "running") runningJobCount += 1;
+      else if (projected.status === "queued") queuedJobCount += 1;
     }
     const { status } = entry;
     return {

@@ -14,11 +14,8 @@ import {
   encodeCursor,
   parseCursor,
   validateAttemptCompletion,
-  cleanJob,
   validateEvent,
   validateGrant,
-  validateJob,
-  validateJobForGrant,
   validateJobStatus,
   createMessage,
 } from "./protocol.js";
@@ -30,7 +27,6 @@ import {
   validateFleetSnapshot,
 } from "./fleet.js";
 import {
-  JOB_CONTRACT_VERSION,
   grantDeckErrorsForV2,
   validateJobV2,
 } from "./contract.js";
@@ -215,9 +211,9 @@ export class OwnerAuthError extends SubmitError {
 
 /** The node/session a job would resume on is unavailable. */
 export class ResumeUnavailableError extends SubmitError {
-  constructor(message, { jobId, resumeAffinity } = {}) {
+  constructor(message, { jobId, resumeSessionId } = {}) {
     super(message, { code: "resume_node_unavailable", jobId });
-    if (resumeAffinity !== undefined) this.resumeAffinity = resumeAffinity;
+    if (resumeSessionId !== undefined) this.resumeSessionId = resumeSessionId;
   }
 }
 
@@ -374,9 +370,9 @@ export class SubmitClient {
       if (code === "owner_unauthorized") throw new OwnerAuthError(undefined, { jobId });
       if (code === "owner_conflict") throw new OwnerConflictError(undefined, { jobId });
       if (code === "resume_node_unavailable") {
-        const affinity = p.resumeAffinity ?? error?.resumeAffinity;
-        const resumeAffinity = affinity && !JSON.stringify(affinity).includes(this.#authReference) ? affinity : undefined;
-        throw new ResumeUnavailableError("resume node unavailable", { jobId, resumeAffinity });
+        const affinity = p.resumeSessionId ?? error?.resumeSessionId;
+        const resumeSessionId = affinity && !JSON.stringify(affinity).includes(this.#authReference) ? affinity : undefined;
+        throw new ResumeUnavailableError("resume node unavailable", { jobId, resumeSessionId });
       }
       if (code === "job_not_found") throw new JobNotFoundError("job not found", { jobId });
       // Unschedulable rejections carry the per-node eligibility reasons
@@ -756,77 +752,42 @@ export class SubmitClient {
   }
 
   /**
-   * Submit a job — a v2 job (`contractVersion "2.0.0"`, validated against
-   * the published v2 contract; owner and grantId come from the grant, so
-   * the job carries neither) or a v1 job exactly as before. Resolves with
-   * the queued acknowledgement:
+   * Submit a v2 job (`contractVersion "2.0.0"` — the only contract this
+   * client sends; a v1 job is refused locally with the retired-version
+   * message). Owner and grant binding come from the grant, so the job
+   * carries neither. Resolves with the queued acknowledgement:
    * `{ jobId, runId, status: "queued", reason, seq, cursor, wakeTarget? }`.
-   * Re-submitting the same idempotency key (v1) or the same owner + job
-   * id (v2) for the same owner and grant returns the same run. Throws
-   * TypeError for a malformed job and OwnerAuthError when the authenticated
-   * owner/grant does not authorize the job.
+   * Re-submitting the same owner + job id for the same owner and grant
+   * returns the same run. Throws TypeError for a malformed job and
+   * OwnerAuthError when the authenticated owner/grant does not authorize
+   * the job.
    */
   async submit(job, { wakeTarget, timeoutMs = 0 } = {}) {
     const auth = this.#auth();
-    if (isObject(job) && job.contractVersion === JOB_CONTRACT_VERSION) {
-      const check = validateJobV2(job);
-      if (!check.ok) throw new TypeError(`invalid_job: ${check.errors.join("; ")}`);
-      if (isObject(this.#grant)) {
-        const forGrant = grantDeckErrorsForV2(job, this.#grant);
-        if (forGrant.length > 0) {
-          throw new OwnerAuthError(`owner grant does not authorize job: ${forGrant.join("; ")}`);
-        }
-      }
-      if (wakeTarget !== undefined && !(isNonEmptyString(wakeTarget) || isObject(wakeTarget) || Array.isArray(wakeTarget))) {
-        throw new TypeError("wakeTarget must be a non-empty string or an opaque object when present");
-      }
-      const payload = { job: structuredClone(job), auth };
-      const effectiveWake = wakeTarget ?? job.wakeTarget;
-      if (effectiveWake !== undefined) payload.wakeTarget = structuredClone(effectiveWake);
-      const p = await this.#request(SUBMIT_TYPES.SUBMIT, payload, { timeoutMs });
-      return this.#snapshotResult({
-        contractVersion: CONTRACT_VERSION,
-        jobId: p.jobId ?? job.id,
-        status: p.status ?? "queued",
-        reason: p.reason ?? null,
-        seq: p.seq ?? 1,
-        ts: p.ts ?? this.#now(),
-        wakeTarget: p.wakeTarget ?? effectiveWake,
-      });
-    }
-    // Strip legacy fields before validation (as createJob and the
-    // dispatcher do), so older submitters keep working while unknown
-    // fields are rejected by name.
-    const cleaned = isObject(job) ? cleanJob(job) : job;
-    const check = validateJob(cleaned);
-    if (!check.ok) throw new TypeError(`invalid job: ${check.errors.join("; ")}`);
-    if (cleaned.owner?.id !== this.#ownerId) {
-      throw new OwnerAuthError("authenticated owner does not match job owner");
-    }
+    const check = validateJobV2(job);
+    if (!check.ok) throw new TypeError(`invalid_job: ${check.errors.join("; ")}`);
     if (isObject(this.#grant)) {
-      const forGrant = validateJobForGrant(cleaned, this.#grant, { now: this.#now });
-      if (!forGrant.ok) {
-        throw new OwnerAuthError(`owner grant does not authorize job: ${forGrant.errors.join("; ")}`);
+      const forGrant = grantDeckErrorsForV2(job, this.#grant, { now: this.#now });
+      if (forGrant.length > 0) {
+        throw new OwnerAuthError(`owner grant does not authorize job: ${forGrant.join("; ")}`);
       }
-    } else if (this.#grantId !== undefined && cleaned.grantId !== this.#grantId) {
-      throw new OwnerAuthError("authenticated grant does not match job grantId");
     }
     if (wakeTarget !== undefined && !(isNonEmptyString(wakeTarget) || isObject(wakeTarget) || Array.isArray(wakeTarget))) {
       throw new TypeError("wakeTarget must be a non-empty string or an opaque object when present");
     }
-    const payload = { job: cleaned, auth };
-    if (wakeTarget !== undefined) payload.wakeTarget = structuredClone(wakeTarget);
+    const payload = { job: structuredClone(job), auth };
+    const effectiveWake = wakeTarget ?? job.wakeTarget;
+    if (effectiveWake !== undefined) payload.wakeTarget = structuredClone(effectiveWake);
     const p = await this.#request(SUBMIT_TYPES.SUBMIT, payload, { timeoutMs });
-    const result = this.#snapshotResult({
+    return this.#snapshotResult({
       contractVersion: CONTRACT_VERSION,
-      jobId: p.jobId ?? cleaned.id,
+      jobId: p.jobId ?? job.id,
       status: p.status ?? "queued",
       reason: p.reason ?? null,
       seq: p.seq ?? 1,
       ts: p.ts ?? this.#now(),
-      wakeTarget: p.wakeTarget ?? wakeTarget ?? cleaned.callback?.ref,
+      wakeTarget: p.wakeTarget ?? effectiveWake,
     });
-    return result;
   }
 
   close() {

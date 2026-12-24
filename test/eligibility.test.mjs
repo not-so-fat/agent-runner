@@ -153,14 +153,13 @@ function job(overrides = {}) {
     id: "job-1",
     clientId: "claude",
     model: "claude-opus-4-1",
-    constraints: { capabilities: ["read"] },
     ...overrides,
   };
 }
 
 test("eligibility table: one case per ordered reason, plus missing report and unknown state", async () => {
   const { eligibility } = await import("../src/eligibility.js");
-  const genericJob = () => job({ clientId: "client-deck-1", model: null, constraints: { capabilities: ["read"] } });
+  const genericJob = () => job({ clientId: "client-deck-1", model: null });
   const cases = [
     ["capability report missing", job(), node({ runtimeCapabilities: null }),
       { ok: false, kind: "never", match: /incompatible: capability report missing/ }],
@@ -170,10 +169,10 @@ test("eligibility table: one case per ordered reason, plus missing report and un
       { ok: false, kind: "never", match: /incompatible: runnerVersion 0\.1\.0 below/ }],
     ["runnerVersion below minimum", job(), node({ runnerVersion: "0.1.0" }),
       { ok: false, kind: "never", match: /incompatible: runnerVersion 0\.1\.0 below/ }],
-    ["host mismatch", job({ placement: { host: "mac" }, constraints: { capabilities: ["read"] } }), node(),
+    ["host mismatch", job({ placement: { host: "mac" } }), node(),
       { ok: false, kind: "never", match: /host mismatch: job requires host mac/ }],
     ["remote opt-in for non-dispatcher host",
-      job({ placement: { host: "mac" }, constraints: { capabilities: ["read"] } }),
+      job({ placement: { host: "mac" } }),
       node({ labels: { host: "mac" } }),
       { ok: false, kind: "never", match: /remote opt-in/ }],
     ["runtime signed out", job(),
@@ -189,8 +188,6 @@ test("eligibility table: one case per ordered reason, plus missing report and un
       { ok: false, kind: "not_now", match: /offline/ }],
     ["node draining", job(), node({ draining: true, state: "draining", available: false }),
       { ok: false, kind: "not_now", match: /draining/ }],
-    ["memory headroom", job({ constraints: { capabilities: ["read"], minRamMb: 99999 } }), node(),
-      { ok: false, kind: "not_now", match: /insufficient memory/ }],
   ];
   for (const [name, j, n, want] of cases) {
     const verdict = eligibility(j, n);
@@ -220,7 +217,7 @@ test("eligibility table: one case per ordered reason, plus missing report and un
   assert.deepEqual(eligibility(job({ model: "muse-ember-1" }), emberNode), { ok: true });
   assert.deepEqual(
     eligibility(
-      job({ placement: { host: "mac", remote: true }, constraints: { capabilities: ["read"], remote: true } }),
+      job({ placement: { host: "mac", remote: true } }),
       node({ labels: { host: "mac" } }),
     ),
     { ok: true },
@@ -279,28 +276,24 @@ async function enroll(d, overrides = {}) {
 
 let jobCounter = 0;
 function submitJob(overrides = {}) {
-  jobCounter += 1;
-  return {
-    contractVersion: "1.0.0",
-    accountId: "acct-1",
-    id: `job-1410-${jobCounter}`,
-    idempotencyKey: `idem-1410-${jobCounter}`,
-    owner: { id: "owner-1" },
+  const job = {
+    contractVersion: "2.0.0",
+    id: `job-1410-${++jobCounter}`,
     clientId: "claude",
     prompt: "do the thing",
     mode: "readonly",
-    deckId: "deck-1",
-    profileId: "profile-readonly",
-    workspace: { path: "/tmp", ref: "local" },
-    constraints: { capabilities: ["read"] },
-    resumeAffinity: null,
-    outbox: ["job-events:x"],
-    callback: { ref: "wake-1" },
-    requiredScopes: ["job.readonly"],
-    grantId: "grant-1",
-    createdAt: 1_700_000_000_000 + jobCounter,
+    deckId: "7eb62206-f3a3-44d1-99e5-8f40b39be084",
+    workspace: { path: "/tmp" },
+    wakeTarget: "wake-1",
     ...overrides,
   };
+  for (const field of ["idempotencyKey", "owner", "accountId", "profileId", "constraints", "resumeAffinity", "outbox", "callback", "requiredScopes", "grantId", "createdAt", "weight"]) {
+    delete job[field];
+  }
+  if (job.workspace && job.workspace.repository === undefined && job.workspace.path !== undefined) {
+    job.workspace = { path: job.workspace.path };
+  }
+  return job;
 }
 
 test("submit rejected unschedulable when every node answers never; nothing stored; awaiting-capacity never returned", async () => {
@@ -321,16 +314,15 @@ test("submit rejected unschedulable when every node answers never; nothing store
   } finally { d.close(); }
 });
 
-test("a node with no capability report is incompatible for generic work too: submit rejected, nothing stored, nothing claimed", async () => {
+test("a node with no capability report is incompatible for every job: submit rejected, nothing stored, nothing claimed", async () => {
   const d = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
   try {
     await d.enrollNode({ nodeId: "node-legacy", capabilities: ["read", "write"], labels: { host: "vps" } });
-    // Generic work (a non-runtime clientId) is not an exception:
-    // compatibility is the first, unconditional gate.
+    // Compatibility is the first, unconditional gate, for every job.
     await assert.rejects(
       d.submit({
         principal: { ownerId: "owner-1" },
-        job: submitJob({ clientId: "client-deck-1" }),
+        job: submitJob(),
       }),
       (error) => {
         assert.equal(error.code, "unschedulable");
@@ -555,12 +547,7 @@ test("a real launch failing on sign-in ends failed: runtime_auth_failed, notifie
       cancelPollMs: 1_000,
     });
 
-    const job = structuredClone(GOLDEN_VECTORS.deckEditJob);
-    job.id = "job-1410-launch-auth";
-    job.idempotencyKey = "idem-launch-auth";
-    job.workspace = { ...job.workspace, path: workspace };
-    job.clientId = "claude";
-    job.owner = { kind: "leader", id: "owner-1" };
+    const job = submitJob({ id: "job-1410-launch-auth", workspace: { path: workspace }, clientId: "claude" });
     await d.submit({ principal: { ownerId: "owner-1" }, job });
 
     const outcome = await worker.runNext();
@@ -689,7 +676,6 @@ test("node service: launch auth failure stays no through a timed-out probe refre
       id: "job-1410-auth-refresh",
       idempotencyKey: "idem-auth-refresh",
       workspace: { path: wsDir, ref: "local" },
-      constraints: { capabilities: ["read"] },
     });
     await d.submit({ principal: { ownerId: "owner-1" }, job });
     await until(async () => {

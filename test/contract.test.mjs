@@ -1,6 +1,6 @@
-// Job contract v2: schema, validator, golden/reject vectors, the v1 -> v2
-// converter, the submit door (v2 validation/expansion and v1 conversion),
-// submit --dry-run, and the adapter runtime/model read.
+// Job contract v2 (the only contract Runner accepts): schema, validator,
+// golden/reject vectors (including the retired v1 box and Dealer shapes),
+// the submit door, submit --dry-run, and the adapter runtime/model read.
 //
 // Deterministic cases, doubles and virtual time only, no live services.
 
@@ -14,11 +14,10 @@ import { fileURLToPath } from "node:url";
 
 import {
   JOB_CONTRACT_VERSION,
-  convertV1JobToV2,
   validateJobV2,
   prepareJobSubmission,
 } from "../src/contract.js";
-import { cleanJob, createLeaderGrant } from "../src/protocol.js";
+import { createLeaderGrant } from "../src/protocol.js";
 import { createGrantStore } from "../src/grants.js";
 import { createJobDispatcher } from "../src/jobs.js";
 import { requiredCapabilitiesForJob } from "../src/adapters.js";
@@ -137,6 +136,7 @@ test("every golden vector job validates against the schema and the v2 validator"
     assert.deepEqual(schemaErrors(job, schema), [], `${file} job validates against job.schema.json`);
     assert.deepEqual(validateJobV2(job), { ok: true, errors: [], code: null }, `${file} job validates`);
     assert.equal(job.contractVersion, JOB_CONTRACT_VERSION);
+    assert.equal("input" in readVector(file), false, `${file} carries no v1 converter input`);
   }
 });
 
@@ -145,6 +145,8 @@ test("every reject vector fails with its named code, by field name where require
   assert.ok(rejectFiles.includes("deck-name.json"), "reject vectors include a deck name deckId");
   assert.ok(rejectFiles.includes("model-null.json"), "reject vectors include model: null");
   assert.ok(rejectFiles.includes("model-empty.json"), "reject vectors include model: empty string");
+  assert.ok(rejectFiles.includes("v1-box.json"), "reject vectors include today's v1 box shape");
+  assert.ok(rejectFiles.includes("v1-dealer.json"), "reject vectors include today's v1 Dealer shape");
   for (const file of rejectFiles) {
     const { input, code, error } = readReject(file);
     const check = validateJobV2(input);
@@ -165,32 +167,105 @@ test("every reject vector fails with its named code, by field name where require
   assert.ok(deckName.errors.includes("deckId must be a deck UUID"));
 });
 
-test("the v1 -> v2 converter turns each vector input into its exact v2 job", () => {
-  for (const file of vectorFiles) {
-    const { input, job } = readVector(file);
-    assert.deepEqual(convertV1JobToV2(input), job, `${file}: convertV1JobToV2(input) === job`);
+test("no v1 converter or retired job field remains in src", () => {
+  const srcDir = join(root, "src");
+  const retired = [
+    "idempotencyKey", "owner", "grantId", "accountId", "profileId",
+    "requiredScopes", "constraints", "outbox", "callback", "createdAt",
+    "resumeAffinity", "dealerJob",
+  ];
+  // The stored-job schema publishes no retired field.
+  for (const field of retired) {
+    assert.equal(schema.properties[field], undefined, `${field} is not a v2 field`);
+  }
+  for (const name of readdirSync(srcDir).filter((f) => f.endsWith(".js"))) {
+    let text = readFileSync(join(srcDir, name), "utf8");
+    assert.ok(!text.includes("convertV1JobToV2"), `src/${name} has no v1 converter`);
+    assert.ok(!text.includes("v1Source"), `src/${name} has no v1-source door path`);
+    // The one-time legacy migration in jobs.js is the only place the
+    // retired names may appear: it reads them off pre-retirement rows
+    // once, backfills the record columns, and strips them from every
+    // stored job. Nothing else in src may name them as job fields.
+    if (name === "jobs.js") {
+      const start = text.indexOf("\n  #ensureJobBindingColumns() {");
+      const end = text.indexOf("\n  // Databases created before pull-node registration", start);
+      assert.ok(start > 0 && end > start, "jobs.js legacy migration is present to exclude");
+      text = text.slice(0, start) + text.slice(end);
+    }
+    // No reader takes a retired fact off a job-shaped object. (The
+    // message type "job.callback.retarget" is a type name, not a field
+    // read, so a receiver preceded by a quote does not count.)
+    const jobFieldRead = new RegExp(
+      `(?<![\\w"'\`])(?:record\\.job|door\\.job|byId\\.job|other\\.job|claim\\.job|goldenEdit|spec|payload|job)\\??\\.(${retired.join("|")})\\b`,
+    );
+    assert.ok(!jobFieldRead.test(text), `src/${name} reads no retired field off a job`);
+    for (const field of ["idempotencyKey", "profileId", "requiredScopes", "resumeAffinity", "dealerJob"]) {
+      assert.ok(!new RegExp(`\\b${field}\\b`).test(text), `src/${name} has no ${field}`);
+    }
+    assert.ok(!/constraints\?\.\s*capabilities|constraints\.capabilities/.test(text), `src/${name} has no constraints.capabilities reader`);
   }
 });
 
-test("today's real Dealer shapes convert to valid v2 jobs (null effort omitted)", () => {
-  const fixture = JSON.parse(
-    readFileSync(join(root, "test/fixtures/dealer-jobs-2026-12-23.json"), "utf8"),
-  );
-  for (const name of Object.keys(fixture.jobs)) {
-    const converted = convertV1JobToV2(structuredClone(fixture.jobs[name]));
-    assert.deepEqual(validateJobV2(converted), { ok: true, errors: [], code: null }, `${name} converts to a valid v2 job`);
-    assert.ok(!("effort" in converted) || (typeof converted.effort === "string" && converted.effort.length > 0), `${name} effort is omitted or a non-empty string`);
+test("a retired contractVersion as number 1, string, or missing is refused naming the retired version", async () => {
+  const dispatcher = harness();
+  try {
+    const grant = leaderGrant();
+    const principal = { ownerId: "leader:personal" };
+    const { job } = readVector("leader-edit.json");
+    for (const contractVersion of [1, "1", "1.0.0", undefined]) {
+      const candidate = structuredClone(job);
+      if (contractVersion === undefined) delete candidate.contractVersion;
+      else candidate.contractVersion = contractVersion;
+      const verdict = prepareJobSubmission(structuredClone(candidate), {
+        ownerId: "leader:personal", grant, now: () => NOW,
+      });
+      assert.equal(verdict.ok, false, String(contractVersion));
+      assert.equal(verdict.code, "invalid_job", String(contractVersion));
+      assert.equal(verdict.message, "invalid_job: contractVersion 1 is retired; send 2.0.0", String(contractVersion));
+      await assert.rejects(
+        dispatcher.submit({ principal, job: structuredClone(candidate), grant }),
+        (error) => error.code === "invalid_job"
+          && error.message.includes("contractVersion 1 is retired; send 2.0.0"),
+        String(contractVersion),
+      );
+    }
+    assert.equal((await dispatcher.list({ principal })).length, 0, "nothing stored");
+  } finally {
+    dispatcher.close();
   }
-  const nullEffort = convertV1JobToV2(structuredClone(fixture.jobs.dealerNullEffort));
-  assert.equal("effort" in nullEffort, false, "a null dealer effort is omitted, never carried as null");
-  assert.equal(nullEffort.clientId, "claude");
-  assert.deepEqual(nullEffort.workspace.repository, "not-so-fat/agent-dealer");
-  const pinned = convertV1JobToV2(structuredClone(fixture.jobs.dealerEffortPinned));
-  assert.equal(pinned.effort, "medium");
-  assert.equal(pinned.clientId, "codex");
 });
 
-test("a v2 submit takes owner and grantId from the grant, dedupes by owner+id, and refuses an unbound deck", async () => {
+test("v1 jobs in today's box and Dealer shapes are rejected at submit and nothing is stored", async () => {
+  const cases = [
+    { file: "v1-box.json", grantName: "personal", ownerId: "leader:personal" },
+    { file: "v1-dealer.json", grantName: "dealer", ownerId: "leader:dealer" },
+  ];
+  for (const { file, grantName, ownerId } of cases) {
+    const dispatcher = harness();
+    try {
+      const grant = leaderGrant([DECK], grantName);
+      const { input } = readReject(file);
+      assert.equal(input.contractVersion, "1.0.0", file);
+      await assert.rejects(
+        dispatcher.submit({ principal: { ownerId }, job: structuredClone(input), grant }),
+        (error) => error.code === "invalid_job"
+          && error.message.includes("invalid_job: contractVersion 1 is retired; send 2.0.0"),
+        file,
+      );
+      assert.equal((await dispatcher.list({ principal: { ownerId } })).length, 0, `${file}: nothing stored`);
+      const verdict = prepareJobSubmission(structuredClone(input), {
+        ownerId, grant, now: () => NOW,
+      });
+      assert.equal(verdict.ok, false, file);
+      assert.equal(verdict.code, "invalid_job", file);
+      assert.equal(verdict.message, "invalid_job: contractVersion 1 is retired; send 2.0.0", file);
+    } finally {
+      dispatcher.close();
+    }
+  }
+});
+
+test("a v2 submit takes owner and grantId from the grant onto the record, dedupes by owner+id, and refuses an unbound deck", async () => {
   const dispatcher = harness();
   try {
     const grant = leaderGrant();
@@ -200,10 +275,17 @@ test("a v2 submit takes owner and grantId from the grant, dedupes by owner+id, a
     assert.equal(first.deduplicated, false);
     assert.equal(first.job.id, "leader-edit-1");
     const record = (await dispatcher.list({ principal }))[0];
-    assert.equal(record.job.owner.id, "leader:personal", "owner comes from the grant, not the job");
-    assert.equal(record.job.grantId, grant.id);
-    assert.equal(record.job.idempotencyKey, "leader-edit-1", "id is the dedupe key per owner");
-    assert.equal(record.job.outbox[0], "job-events:leader-edit-1");
+    // Owner and grant binding come from the grant onto the record —
+    // never from, or onto, the submitted/stored job.
+    assert.equal(record.ownerId, "leader:personal", "owner comes from the grant, not the job");
+    assert.equal(record.grantId, grant.id);
+    for (const retired of [
+      "idempotencyKey", "owner", "grantId", "accountId", "profileId",
+      "requiredScopes", "constraints", "outbox", "callback", "createdAt",
+      "resumeAffinity", "dealerJob",
+    ]) {
+      assert.equal(retired in record.job, false, `stored job has no ${retired}`);
+    }
 
     const repeat = await dispatcher.submit({ principal, job, grant });
     assert.equal(repeat.deduplicated, true);
@@ -222,13 +304,11 @@ test("a v2 submit takes owner and grantId from the grant, dedupes by owner+id, a
   }
 });
 
-test("a v1 job in today's Dealer shape is claimed and runs unchanged", async () => {
+test("a v2 job submitted end to end is claimed and completes", async () => {
   const dispatcher = harness();
   try {
     const grant = leaderGrant([DECK], "dealer");
-    const { input } = readVector("dealer-reviewer.json");
-    input.grantId = grant.id;
-    input.owner = { kind: "leader", id: "leader:dealer" };
+    const { job: v2job } = readVector("dealer-reviewer.json");
     const client = (available, provider) => ({
       binary: available, auth: available, available,
       provider: available ? provider : null, providers: available ? [provider] : [],
@@ -248,96 +328,57 @@ test("a v1 job in today's Dealer shape is claimed and runs unchanged", async () 
     });
     const submitted = await dispatcher.submit({
       principal: { ownerId: "leader:dealer" },
-      job: structuredClone(input),
+      job: structuredClone(v2job),
       grant: structuredClone(grant),
     });
     assert.equal(submitted.status, "queued");
     const claimed = await dispatcher.claimNext({ nodeId: "node-1" });
-    assert.ok(claimed, "the v1 job is claimable exactly as today");
-    assert.equal(claimed.jobId, input.id);
+    assert.ok(claimed, "the v2 job is claimable");
+    assert.equal(claimed.jobId, v2job.id);
     assert.equal(claimed.job.clientId, "codex");
     assert.equal(claimed.job.model, "gpt-5.6-sol");
-    assert.equal(claimed.job.dealerJob.effort, "medium", "the retained dealerJob survives the door");
-    // The v1 door must not promote dealerJob effort/model to top-level:
-    // the submitted v1 job had no top-level effort, so the stored/claimed
-    // job must not gain one (on a non-Claude node that would newly pin
-    // -c model_reasoning_effort=medium at launch).
-    assert.equal("effort" in claimed.job, false, "no top-level effort is injected from dealerJob.effort");
-    assert.equal(claimed.job.model, input.model, "top-level model is exactly the v1 submitted model");
-    assert.deepEqual(claimed.job, cleanJob(input), "the claimed job equals the cleaned v1 input, unchanged");
+    assert.equal(claimed.job.effort, "medium", "effort is the top-level v2 field");
     const fence = {
       jobId: claimed.jobId, nodeId: "node-1",
       attemptId: claimed.attemptId, fencingToken: claimed.fencingToken,
     };
     await dispatcher.appendLog({ ...fence, stream: "stdout", text: "reviewing\n" });
     await dispatcher.complete({ ...fence, status: "completed", exitCode: 0 });
-    const status = await dispatcher.status({ principal: { ownerId: "leader:dealer" }, jobId: input.id });
+    const status = await dispatcher.status({ principal: { ownerId: "leader:dealer" }, jobId: v2job.id });
     assert.equal(status.status, "completed");
   } finally {
     dispatcher.close();
   }
 });
 
-test("the door applies the grant deck check to a v1 deck name job exactly as today", async () => {
+test("a v2 job whose deckId is a deck name is refused, and a grant holding only deck names is refused", async () => {
   const dispatcher = harness();
   try {
-    const grant = leaderGrant(["leader", "planner"]);
-    const { input } = readVector("leader-edit.json");
-    input.deckId = "planner";
-    input.grantId = grant.id;
-    const submitted = await dispatcher.submit({
-      principal: { ownerId: "leader:personal" },
-      job: structuredClone(input),
-      grant: structuredClone(grant),
-    });
-    assert.equal(submitted.status, "queued", "a v1 name deckId inside the grant still submits");
-    const denied = structuredClone(input);
-    denied.id = "leader-edit-denied";
-    denied.idempotencyKey = denied.id;
-    denied.outbox = [`job-events:${denied.id}`];
-    denied.deckId = "unbound-deck";
+    const grant = leaderGrant();
+    const principal = { ownerId: "leader:personal" };
+    const { job } = readVector("leader-edit.json");
+
+    const named = structuredClone(job);
+    named.id = "leader-edit-named-deck";
+    named.deckId = "planner";
     await assert.rejects(
-      dispatcher.submit({ principal: { ownerId: "leader:personal" }, job: denied, grant: structuredClone(grant) }),
-      /job\.deckId must match the deck bound to the grant/,
+      dispatcher.submit({ principal, job: named, grant: structuredClone(grant) }),
+      (error) => error.code === "invalid_job" && error.message.includes("deckId must be a deck UUID"),
     );
+
+    const namesOnlyGrant = leaderGrant();
+    namesOnlyGrant.deckId = "leader";
+    namesOnlyGrant.deckIds = ["leader", "planner"];
+    await assert.rejects(
+      dispatcher.submit({
+        principal, job: structuredClone(job), grant: namesOnlyGrant,
+      }),
+      (error) => error.code === "invalid_job" && /deck UUID/.test(error.message),
+    );
+    assert.equal((await dispatcher.list({ principal })).length, 0, "nothing stored");
   } finally {
     dispatcher.close();
   }
-});
-
-test("the v1 door keeps top-level model/effort exactly as submitted (dealerJob does not leak)", () => {
-  const grant = leaderGrant([DECK], "dealer");
-  const base = readVector("dealer-reviewer.json").input;
-  base.grantId = grant.id;
-  base.owner = { kind: "leader", id: "leader:dealer" };
-
-  // Only dealerJob carries model/effort: the stored job gains neither
-  // top-level field, so launch behaviour is exactly as on v1 (a Claude
-  // node still reads the retained dealerJob.effort; a Codex node gets
-  // no effort/model pin it did not have before).
-  const dealerOnly = structuredClone(base);
-  delete dealerOnly.model;
-  assert.equal("effort" in dealerOnly, false);
-  const dealerOnlyVerdict = prepareJobSubmission(dealerOnly, {
-    ownerId: "leader:dealer", grant, now: () => NOW,
-  });
-  assert.equal(dealerOnlyVerdict.ok, true, dealerOnlyVerdict.message);
-  assert.equal("model" in dealerOnlyVerdict.job, false, "dealerJob.model is not promoted to top-level model");
-  assert.equal("effort" in dealerOnlyVerdict.job, false, "dealerJob.effort is not promoted to top-level effort");
-  assert.equal(dealerOnlyVerdict.job.dealerJob.model, "gpt-5.6-sol");
-  assert.equal(dealerOnlyVerdict.job.dealerJob.effort, "medium");
-
-  // Top-level fields present in v1 are kept exactly, even when dealerJob
-  // disagrees.
-  const topLevel = structuredClone(base);
-  topLevel.model = "gpt-5.6-sol";
-  topLevel.effort = "high";
-  const topLevelVerdict = prepareJobSubmission(topLevel, {
-    ownerId: "leader:dealer", grant, now: () => NOW,
-  });
-  assert.equal(topLevelVerdict.ok, true, topLevelVerdict.message);
-  assert.equal(topLevelVerdict.job.model, "gpt-5.6-sol");
-  assert.equal(topLevelVerdict.job.effort, "high", "the v1 top-level effort wins exactly as submitted");
 });
 
 test("prepareJobSubmission rejects v2 labels and model:null by name with invalid_job", () => {
@@ -427,8 +468,8 @@ test("after the door, runtime/model come from clientId and model only", () => {
       clientId: "client-deck-1",
       constraints: { capabilities: ["runtime:codex", "provider:openai", "custom:cap"] },
     }),
-    ["runtime:codex", "provider:openai"],
-    "explicit runtime:/model:/provider: entries in constraints.capabilities still merge (as on main)",
+    [],
+    "explicit runtime:/model:/provider: entries are no longer read off a job (the retired capabilities list is gone)",
   );
 });
 

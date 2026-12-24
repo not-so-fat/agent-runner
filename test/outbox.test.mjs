@@ -103,13 +103,18 @@ function intervalCapture() {
 }
 
 function makeJob(id, key, workspacePath) {
-  const job = structuredClone(GOLDEN_VECTORS.deckEditJob);
-  job.id = id;
-  job.idempotencyKey = key;
-  job.weight = 2;
-  job.workspace = { ...job.workspace, path: workspacePath };
-  job.createdAt = NOW;
-  return job;
+  const g = GOLDEN_VECTORS.deckEditJob;
+  return {
+    contractVersion: "2.0.0",
+    id,
+    clientId: "claude",
+    mode: g.mode,
+    deckId: g.deckId.replace(/^deck-/, ""),
+    workspace: { path: workspacePath },
+    prompt: g.prompt,
+    wakeTarget: g.wakeTarget,
+    ...(g.resumeSessionId ? { resumeSessionId: g.resumeSessionId } : {}),
+  };
 }
 
 // Callback hook double: records argv, and at invocation time whether
@@ -243,7 +248,7 @@ test("staged result + transcript publish through the pre-terminal hook before th
     const { worker } = await setupWorker({
       dispatcher: d, intervals, cli: fakeCli({}), budget, outbox, root,
     });
-    await d.submit({ principal: OWNER, job: makeJob("job-outbox-1", "idem-outbox-1", workspace) });
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-outbox-1", "idem-outbox-1", workspace) });
     t += 5_000;
     const outcome = await worker.runNext();
 
@@ -364,7 +369,7 @@ test("required missing result surfaces failure; hook rejection withholds termina
     const { pull, worker } = await setupWorker({
       dispatcher: d, intervals, cli: fakeCli({ resultBytes: null }), budget, outbox, root,
     });
-    await d.submit({ principal: OWNER, job: makeJob("job-outbox-missing", "idem-outbox-missing", workspace) });
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-outbox-missing", "idem-outbox-missing", workspace) });
     t += 5_000;
     const outcome = await worker.runNext();
     assert.equal(outcome.status, "failed", "missing required result surfaces failure, never silent success");
@@ -391,7 +396,7 @@ test("required missing result surfaces failure; hook rejection withholds termina
     // pre-terminal hook rejects the completed completion (required
     // result missing): no terminal record, no callback row — then the
     // lease lapses and the sweep marks the job lost.
-    await d.submit({ principal: OWNER, job: makeJob("job-outbox-lost", "idem-outbox-lost", workspace) });
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-outbox-lost", "idem-outbox-lost", workspace) });
     const claim = await pull.claimNext();
     assert.equal(claim.jobId, "job-outbox-lost");
     const fenceB = {
@@ -448,7 +453,7 @@ test("required missing result surfaces failure; hook rejection withholds termina
       return !existsSync(dir) || readdirSync(dir).every((name) => !name.startsWith(".publish-"));
     };
     const stageClaim = async (jobId, key) => {
-      await d.submit({ principal: OWNER, job: makeJob(jobId, key, workspace) });
+      await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob(jobId, key, workspace) });
       const claim = await pull.claimNext();
       assert.equal(claim.jobId, jobId);
       const fence = {
@@ -599,7 +604,7 @@ test("required missing result surfaces failure; hook rejection withholds termina
     const { pull: pullF } = await setupWorker({
       dispatcher: dF, intervals: intervalsF, cli: fakeCli({}), budget: createLinuxBudget(), outbox, root,
     });
-    await dF.submit({ principal: OWNER, job: makeJob("job-outbox-held", "idem-outbox-held", workspace) });
+    await dF.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-outbox-held", "idem-outbox-held", workspace) });
     const claimF = await pullF.claimNext();
     assert.equal(claimF.jobId, "job-outbox-held");
     const fenceF = {
@@ -680,7 +685,7 @@ test("required missing result surfaces failure; hook rejection withholds termina
       const { pull: pullG } = await setupWorker({
         dispatcher: dG, intervals: intervalsG, cli: fakeCli({}), budget: createLinuxBudget(), outbox, root,
       });
-      await dG.submit({ principal: OWNER, job: makeJob("job-outbox-held-retry", "idem-outbox-held-retry", workspace) });
+      await dG.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-outbox-held-retry", "idem-outbox-held-retry", workspace) });
       const claimG = await pullG.claimNext();
       assert.equal(claimG.jobId, "job-outbox-held-retry");
       const fenceG = {

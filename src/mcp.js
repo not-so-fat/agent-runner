@@ -24,11 +24,11 @@ export const MCP_TOOLS = Object.freeze([
   {
     name: "submit_job",
     description:
-      "Submit a v1 job fixture and return its queued acknowledgement (runId, queued reason, cursor). Idempotent per owner and grant: the same idempotencyKey returns the same run.",
+      "Submit a v2 job and return its queued acknowledgement (runId, queued reason, cursor). Idempotent per owner and job id: resubmitting the same id returns the same run.",
     inputSchema: {
       type: "object",
       properties: {
-        job: { type: "object", description: "v1 job object (see validateJob/createJob)" },
+        job: { type: "object", description: "v2 job object (see validateJobV2/prepareJobSubmission)" },
         wakeTarget: { description: "Opaque wake handle passed through untouched" },
       },
       required: ["job"],

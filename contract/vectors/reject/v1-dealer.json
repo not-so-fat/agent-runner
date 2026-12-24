@@ -1,0 +1,58 @@
+{
+  "input": {
+    "contractVersion": "1.0.0",
+    "owner": {
+      "kind": "leader",
+      "id": "leader:dealer"
+    },
+    "accountId": "acct-dealer-1",
+    "deckId": "7eb62206-f3a3-44d1-99e5-8f40b39be084",
+    "grantId": "grant-leader-dealer-edit-1",
+    "createdAt": 1700000000000,
+    "resumeAffinity": null,
+    "constraints": {
+      "capabilities": [],
+      "labels": {
+        "host": "vps"
+      }
+    },
+    "id": "dealer:2d8495ab-458f-4241-875f-e2518c74010d",
+    "clientId": "codex",
+    "prompt": "<redacted prompt>",
+    "mode": "readonly",
+    "profileId": "dealer-reviewer-readonly",
+    "requiredScopes": [
+      "job.readonly"
+    ],
+    "workspace": {
+      "ref": "52f90ef3738735e1d09cf5023d0e599461714de0",
+      "repository": "not-so-fat/agent-dealer",
+      "sha": "52f90ef3738735e1d09cf5023d0e599461714de0"
+    },
+    "model": "gpt-5.6-sol",
+    "dealerJob": {
+      "role": "reviewer",
+      "runtime": "codex_local",
+      "model": "gpt-5.6-sol",
+      "effort": "medium",
+      "permissionPolicy": {
+        "worktreeWrite": false,
+        "publishReview": false,
+        "outboundMutation": false,
+        "resolveHumanAction": false
+      },
+      "issueId": "ebdd997b-852a-41b0-9279-de52300b656c",
+      "attemptId": "2d8495ab-458f-4241-875f-e2518c74010d",
+      "deckCorrelationId": null
+    },
+    "outbox": [
+      "job-events:dealer:2d8495ab-458f-4241-875f-e2518c74010d"
+    ],
+    "callback": {
+      "ref": "dealer:dealer:2d8495ab-458f-4241-875f-e2518c74010d"
+    },
+    "idempotencyKey": "dealer:2d8495ab-458f-4241-875f-e2518c74010d"
+  },
+  "code": "invalid_job",
+  "error": "contractVersion 1 is retired; send 2.0.0"
+}

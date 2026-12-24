@@ -157,12 +157,9 @@ export function createOwnerRpcHandler({ dispatcher, grants }) {
       case SUBMIT_TYPES.SUBMIT: {
         const { job, wakeTarget } = payload;
         if (!isObject(job)) throw new RpcFailure("invalid_job", "job must be an object");
-        // A v2 job carries no owner: the dispatcher's door takes the owner
-        // from the grant authenticated above. A v1 job must name the
-        // authenticated owner exactly as before.
-        if (job.contractVersion !== "2.0.0" && job.owner?.id !== principal.ownerId) {
-          throw new RpcFailure("owner_unauthorized", "authenticated owner does not match job owner", { jobId: job.id });
-        }
+        // A v2 job carries no owner: the dispatcher's door takes the
+        // owner from the grant authenticated above, and a v1 job is
+        // rejected there naming the retired contract version.
         const out = await dispatcher.submit({ principal, job, grant, wakeTarget });
         const snap = snapshotOf(out);
         return { jobId: out.jobId, runId: out.jobId, status: snap.status, reason: snap.reason, seq: snap.seq, ts: snap.ts, wakeTarget: out.wakeTarget };

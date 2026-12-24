@@ -55,7 +55,7 @@ const FLEET_CLIENTS = Object.fromEntries(
 );
 
 const NOW = 1_700_000_000_000;
-const CLIENT = "client-deck-1";
+const CLIENT = "claude";
 const ACCOUNT = "acct-deck-1";
 const OWNER_A = { ownerId: "owner-a", sessionId: "s1" };
 const OWNER_B = { ownerId: "owner-b", sessionId: "s1" };
@@ -86,18 +86,25 @@ function harness({ initialStatus = "active" } = {}) {
   };
 }
 
-function makeJob(id, { ownerId = "owner-a", prompt = "fixture prompt", weight = 2 } = {}) {
-  const job = clone(api.GOLDEN_VECTORS.deckEditJob);
-  job.id = id;
-  job.idempotencyKey = `idem-${id}`;
-  job.owner = { kind: "deck", id: ownerId };
-  job.prompt = prompt;
-  job.clientId = CLIENT;
-  job.accountId = ACCOUNT;
-  job.weight = weight;
-  job.constraints = { capabilities: ["read", "write"] };
-  job.createdAt = NOW;
-  return job;
+function makeJob(id, { prompt = "fixture prompt" } = {}) {
+  const g = api.GOLDEN_VECTORS.deckEditJob;
+  return {
+    contractVersion: "2.0.0",
+    id,
+    clientId: CLIENT,
+    mode: g.mode,
+    deckId: g.deckId.replace(/^deck-/, ""),
+    workspace: { path: g.workspace.path },
+    prompt,
+    wakeTarget: g.wakeTarget,
+    ...(g.resumeSessionId ? { resumeSessionId: g.resumeSessionId } : {}),
+  };
+}
+
+// The grant carries the fixture quota account: expansion derives the
+// stored account binding from the grant, never from the job.
+function grantWithAccount() {
+  return { ...clone(api.GOLDEN_VECTORS.deckEditGrant), accountId: ACCOUNT };
 }
 
 const NODE_SNAPSHOT = {
@@ -146,6 +153,7 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
 
     await d.submit({
       principal: OWNER_A,
+      grant: grantWithAccount(),
       job: makeJob("job-fleet-1", { prompt: "RUNNING-PROMPT-SENTINEL", weight: 2 }),
       wakeTarget: "wake-secret-fleet-1",
     });
@@ -153,11 +161,13 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
     assert.equal(claimed.status, "running");
     await d.submit({
       principal: OWNER_A,
+      grant: grantWithAccount(),
       job: makeJob("job-fleet-2", { prompt: "QUEUED-PROMPT-SENTINEL", weight: 3 }),
     });
     await d.submit({
       principal: OWNER_B,
-      job: makeJob("job-fleet-3", { ownerId: "owner-b", prompt: "OTHER-OWNER-PROMPT-SENTINEL", weight: 1 }),
+      grant: grantWithAccount(),
+      job: makeJob("job-fleet-3", { prompt: "OTHER-OWNER-PROMPT-SENTINEL", weight: 1 }),
     });
 
     const snapshot = await d.fleetSnapshot({ principal: OWNER_A });
@@ -270,7 +280,7 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
       "OTHER-OWNER-PROMPT-SENTINEL",
       "wake-secret-fleet-1",
       api.GOLDEN_VECTORS.deckEditGrant.reference,
-      api.GOLDEN_VECTORS.deckEditJob.callback.ref,
+      api.GOLDEN_VECTORS.deckEditJob.wakeTarget,
       '"prompt"',
     ]) {
       assert.ok(!serialized.includes(secret), `fleet snapshot leaked: ${secret}`);
@@ -432,7 +442,8 @@ test("client, MCP and fleet --json over the fixture return the same snapshot and
   ]);
   assert.deepEqual(expected.accounts, [
     {
-      clientId: CLIENT, accountId: ACCOUNT, status: "active",
+      // The fixture snapshot's account is its own hardcoded pair.
+      clientId: "client-deck-1", accountId: ACCOUNT, status: "active",
       runningJobCount: 1, queuedJobCount: 1,
     },
   ]);
@@ -454,7 +465,7 @@ test("client, MCP and fleet --json over the fixture return the same snapshot and
   for (const secret of [
     api.GOLDEN_VECTORS.deckEditJob.prompt,
     api.GOLDEN_VECTORS.deckEditGrant.reference,
-    api.GOLDEN_VECTORS.deckEditJob.callback.ref,
+    api.GOLDEN_VECTORS.deckEditJob.wakeTarget,
     '"prompt"',
     '"wakeTarget"',
   ]) {
@@ -525,14 +536,14 @@ test("client, MCP and fleet --json over the fixture return the same snapshot and
       enrolledAt: n.enrolledAt, heartbeatAt: n.heartbeatAt,
     })),
     jobs: [
-      { jobId: "job-fleet-running-1", status: "running", nodeId: "node-dealer-1", clientId: CLIENT, accountId: ACCOUNT, weight: 2 },
-      { jobId: "job-fleet-queued-1", status: "queued", reason: "awaiting-capacity", originalNodeId: "node-vps-2", clientId: CLIENT, accountId: ACCOUNT, weight: 3 },
+      { jobId: "job-fleet-running-1", status: "running", nodeId: "node-dealer-1", clientId: "client-deck-1", accountId: ACCOUNT, weight: 2 },
+      { jobId: "job-fleet-queued-1", status: "queued", reason: "awaiting-capacity", originalNodeId: "node-vps-2", clientId: "client-deck-1", accountId: ACCOUNT, weight: 3 },
       // A duplicate projection of the running job must not double-count.
-      { jobId: "job-fleet-running-1", status: "running", nodeId: "node-dealer-1", clientId: CLIENT, accountId: ACCOUNT, weight: 2 },
+      { jobId: "job-fleet-running-1", status: "running", nodeId: "node-dealer-1", clientId: "client-deck-1", accountId: ACCOUNT, weight: 2 },
     ],
     accounts: [
-      { clientId: CLIENT, accountId: ACCOUNT, status: "active", capWeight: 10, usedWeight: 2 },
-      { clientId: CLIENT, accountId: ACCOUNT, status: "active", capWeight: 10, usedWeight: 2 },
+      { clientId: "client-deck-1", accountId: ACCOUNT, status: "active", capWeight: 10, usedWeight: 2 },
+      { clientId: "client-deck-1", accountId: ACCOUNT, status: "active", capWeight: 10, usedWeight: 2 },
     ],
   });
   assert.deepEqual(rebuilt.accounts, expected.accounts);

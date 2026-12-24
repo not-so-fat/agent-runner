@@ -93,13 +93,18 @@ function harness({ path } = {}) {
 }
 
 function makeJob(id, key, workspacePath) {
-  const job = structuredClone(GOLDEN_VECTORS.deckEditJob);
-  job.id = id;
-  job.idempotencyKey = key;
-  job.weight = 2;
-  job.workspace = { ...job.workspace, path: workspacePath };
-  job.createdAt = NOW;
-  return job;
+  const g = GOLDEN_VECTORS.deckEditJob;
+  return {
+    contractVersion: "2.0.0",
+    id,
+    clientId: "claude",
+    mode: g.mode,
+    deckId: g.deckId.replace(/^deck-/, ""),
+    workspace: { path: workspacePath },
+    prompt: g.prompt,
+    wakeTarget: g.wakeTarget,
+    ...(g.resumeSessionId ? { resumeSessionId: g.resumeSessionId } : {}),
+  };
 }
 
 // Fake CLI: reads the Deck skill binding out of the launch plan, writes a
@@ -234,7 +239,7 @@ test("fake CLI receives Deck skill binding, writes local result; status replays 
       return originalComplete(...args);
     };
 
-    await d.submit({ principal: OWNER, job: makeJob("job-node-1", "idem-node-1", workspace) });
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-node-1", "idem-node-1", workspace) });
     tick(5_000);
     const outcome = await worker.runNext();
 
@@ -274,7 +279,7 @@ test("fake CLI receives Deck skill binding, writes local result; status replays 
     assert.equal(plans[0].resumeId, "session-deck-1");
     assert.equal(plans[0].env.LEXICON_ACTOR, "owner-deck-1:job-node-1");
     assert.equal(plans[0].env.AGENT_RUNNER_JOB_ID, "job-node-1", "resumed launch carries the authoritative job id");
-    assert.equal(plans[0].env.AGENT_DECK_ID, GOLDEN_VECTORS.deckEditJob.deckId);
+    assert.equal(plans[0].env.AGENT_DECK_ID, GOLDEN_VECTORS.deckEditJob.deckId.replace(/^deck-/, ""));
     assert.equal(plans[0].mcpConfig.mcpServers["agent-deck"].env.AGENT_RUN_GRANT_REF, "grant-ref-deck-edit-1");
     const result = JSON.parse(readFileSync(join(workspace, "result.json"), "utf8"));
     assert.deepEqual(result, {
@@ -282,7 +287,7 @@ test("fake CLI receives Deck skill binding, writes local result; status replays 
       actor: "owner-deck-1:job-node-1",
       grantRef: "grant-ref-deck-edit-1",
       skillGrantRef: "grant-ref-deck-edit-1",
-      deckId: GOLDEN_VECTORS.deckEditJob.deckId,
+      deckId: GOLDEN_VECTORS.deckEditJob.deckId.replace(/^deck-/, ""),
       tmpdir: outcome.scratchDir,
     });
 
@@ -309,8 +314,8 @@ test("fake CLI receives Deck skill binding, writes local result; status replays 
 
     // Resume data carries into the next run's launch plan.
     const next = makeJob("job-node-2", "idem-node-2", workspace);
-    next.resumeAffinity = outcome.resumeId;
-    await d.submit({ principal: OWNER, job: next });
+    next.resumeSessionId = outcome.resumeId;
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: next });
     const second = await worker.runNext();
     assert.equal(second.status, "completed");
     assert.equal(second.actor, "owner-deck-1:job-node-2");
@@ -354,7 +359,7 @@ test("fake CLI receives Deck skill binding, writes local result; status replays 
       clearIntervalFn: intervals.clearIntervalFn,
       cancelPollMs: 1_000,
     });
-    await d.submit({ principal: OWNER, job: makeJob("job-node-fail-1", "idem-node-fail-1", workspace) });
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-node-fail-1", "idem-node-fail-1", workspace) });
     const failOutcome = await failWorker.runNext();
     assert.equal(failOutcome.status, "failed");
     assert.match(failOutcome.reason, /failed to capture unit properties/);
@@ -406,7 +411,7 @@ test("fake CLI receives Deck skill binding, writes local result; status replays 
       clearIntervalFn: intervals.clearIntervalFn,
       cancelPollMs: 1_000,
     });
-    await d.submit({ principal: OWNER, job: makeJob("job-node-stuck-1", "idem-node-stuck-1", workspace) });
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-node-stuck-1", "idem-node-stuck-1", workspace) });
     const stuckOutcome = await stuckWorker.runNext();
     assert.equal(stuckOutcome.intendedStatus, "completed");
     assert.equal(stuckOutcome.completionWithheld, true);
@@ -454,7 +459,7 @@ test("cancel terminates the launch, releases its unit, and leaves no grant file"
       dispatcher: d, intervals, adapter, budget, launcher,
       workspaces: [root], scratchRoot,
     });
-    await d.submit({ principal: OWNER, job: makeJob("job-cancel-1", "idem-cancel-1", workspace) });
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-cancel-1", "idem-cancel-1", workspace) });
 
     const runPromise = worker.runNext();
     await entered;
@@ -527,8 +532,8 @@ test("drain rejects new work while the current run finishes in isolated scratch;
     });
     // Job A names a workspace outside the authorized roots: it must run
     // in isolated scratch. Job B is authorized and stays queued.
-    await d.submit({ principal: OWNER, job: makeJob("job-drain-a", "idem-drain-a", join(root, "unauthorized")) });
-    await d.submit({ principal: OWNER, job: makeJob("job-drain-b", "idem-drain-b", join(root, "authorized", "b")) });
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-drain-a", "idem-drain-a", join(root, "unauthorized")) });
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-drain-b", "idem-drain-b", join(root, "authorized", "b")) });
 
     const runPromise = worker.runNext();
     await entered;
@@ -561,7 +566,7 @@ test("drain rejects new work while the current run finishes in isolated scratch;
     mkdirSync(authorizedRoot, { recursive: true });
     const outsideTarget = join(root, "outside-target");
     symlinkSync(outsideTarget, join(authorizedRoot, "escape"), "dir");
-    await d.submit({ principal: OWNER, job: makeJob("job-symlink-1", "idem-symlink-1", join(authorizedRoot, "escape")) });
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-symlink-1", "idem-symlink-1", join(authorizedRoot, "escape")) });
     const queuedB = await worker.runNext();
     assert.equal(queuedB.status, "completed", "previously queued authorized job runs first");
     const slinkOutcome = await worker.runNext();
@@ -577,8 +582,8 @@ test("drain rejects new work while the current run finishes in isolated scratch;
     symlinkSync(join(authorizedRoot, "cycle-b"), join(authorizedRoot, "cycle-a"), "dir");
     symlinkSync(join(authorizedRoot, "cycle-a"), join(authorizedRoot, "cycle-b"), "dir");
     symlinkSync(join(authorizedRoot, "self"), join(authorizedRoot, "self"), "dir");
-    await d.submit({ principal: OWNER, job: makeJob("job-cycle-1", "idem-cycle-1", join(authorizedRoot, "cycle-a")) });
-    await d.submit({ principal: OWNER, job: makeJob("job-cycle-2", "idem-cycle-2", join(authorizedRoot, "self")) });
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-cycle-1", "idem-cycle-1", join(authorizedRoot, "cycle-a")) });
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-cycle-2", "idem-cycle-2", join(authorizedRoot, "self")) });
     const cycleOutcome = await worker.runNext();
     assert.equal(cycleOutcome.jobId, "job-cycle-1");
     assert.equal(cycleOutcome.status, "completed");
@@ -628,7 +633,7 @@ test("drain rejects new work while the current run finishes in isolated scratch;
     });
     const cursorWs = join(authorizedRoot, "cursor-ws");
     mkdirSync(cursorWs, { recursive: true });
-    await d.submit({ principal: OWNER, job: makeJob("job-cursor-1", "idem-cursor-1", cursorWs) });
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-cursor-1", "idem-cursor-1", cursorWs) });
     const cursorOutcome = await cursorWorker.runNext();
     assert.equal(cursorOutcome.status, "completed");
     assert.equal(cursorSeen.exists, true, "contained cursor CLI saw materialized .cursor/mcp.json");
@@ -653,10 +658,20 @@ test("drain rejects new work while the current run finishes in isolated scratch;
     assert.equal(cliResult.actor, "owner-deck-1:job-node-cli-1");
     assert.equal(cliResult.skillGrantRef, "grant-ref-deck-edit-1");
 
+    // The v2 fixture job names clientId claude, so enrolment/run-one
+    // capability discovery only reports the node schedulable when a
+    // claude binary is on PATH (absent on CI). A stub binary whose
+    // sign-in probe exits 0 stands in; launches themselves go through
+    // the fake systemd runner below, never this stub.
+    const fakeBinDir = join(root, "fake-bin");
+    mkdirSync(fakeBinDir, { recursive: true });
+    writeFileSync(join(fakeBinDir, "claude"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const pathWithFakeClaude = `${fakeBinDir}:${process.env.PATH ?? ""}`;
+
     const enrol = spawnSync(
       process.execPath,
       [BIN, "dispatcher", "enrol", "node-cli-1", "--db", join(root, "dispatcher.sqlite")],
-      { encoding: "utf8", timeout: 10_000 },
+      { encoding: "utf8", timeout: 10_000, env: { ...process.env, PATH: pathWithFakeClaude } },
     );
     assert.equal(enrol.status, 0, enrol.stderr);
     const enrolled = JSON.parse(enrol.stdout.trim().split("\n")[0]);
@@ -760,7 +775,7 @@ test("drain rejects new work while the current run finishes in isolated scratch;
       clearIntervalFn: intervals.clearIntervalFn,
       cancelPollMs: 1_000,
     });
-    await d.submit({ principal: OWNER, job: makeJob("job-prod-1", "idem-prod-1", prodWorkspace) });
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-prod-1", "idem-prod-1", prodWorkspace) });
     const observed = [];
     let prodSettled = false;
     const prodRun = prodWorker.runNext({ onEvent: (event) => observed.push(event) })
@@ -906,6 +921,7 @@ process.exit(1);
           timeout: 10_000,
           env: {
             ...process.env,
+            PATH: pathWithFakeClaude,
             AGENT_RUNNER_DECK_MCP_URL: deckUrl,
             AGENT_RUNNER_GRANT_REFERENCE: "grant-ref-deck-edit-1",
             AGENT_RUNNER_FAKE_SYSTEMD_LOG: fakeSystemdLog,
@@ -996,7 +1012,7 @@ test("job with result.path completes by the worker result outcome, with failure.
       mkdirSync(workspace, { recursive: true });
       const job = makeJob(id, `idem-${id}`, workspace);
       if (id !== "job-no-result") job.result = { path: "worker-result.md" };
-      await d.submit({ principal: OWNER, job });
+      await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job });
       return worker.runNext();
     };
 
@@ -1103,7 +1119,6 @@ test("failed adapter keeps a capped, redacted stdout/stderr tail in the job fail
       dispatcher: d, intervals, adapter, workspaces: [root], scratchRoot, runToken: "z9q",
     });
     const job = makeJob("job-fail-stub-1", "idem-fail-stub-1", workspace);
-    job.owner = { kind: "leader", id: "leader:personal" };
     await d.submit({ principal: LEADER, job });
     const outcome = await worker.runNext();
 
@@ -1395,7 +1410,6 @@ test("failed adapter keeps a capped, redacted stdout/stderr tail in the job fail
       cancelPollMs: 1_000,
     });
     const signalJob = makeJob("job-fail-signal-1", "idem-fail-signal-1", workspace);
-    signalJob.owner = { kind: "leader", id: "leader:personal" };
     await d.submit({ principal: LEADER, job: signalJob });
     const signalOutcome = await signalWorker.runNext();
     assert.equal(signalOutcome.status, "failed");
@@ -1482,7 +1496,7 @@ test("a Linux claim never waits or fails for local room: it runs on the first cl
       dispatcher: d, intervals, adapter, budget, launcher,
       workspaces: [root], scratchRoot,
     });
-    await d.submit({ principal: OWNER, job: makeJob("job-unthrottled-1", "idem-unthrottled-1", workspace) });
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-unthrottled-1", "idem-unthrottled-1", workspace) });
     tick(1_000);
     const done = await worker.runNext();
     assert.equal(done.status, "completed", "no local room gate: the job runs at once");
@@ -1517,8 +1531,8 @@ async function runEffortJob(runtime, assertArgv) {
     const job = makeJob(`job-effort-${runtime}`, `idem-effort-${runtime}`, workspace);
     job.clientId = runtime;
     job.effort = "high";
-    job.resumeAffinity = null;
-    await d.submit({ principal: OWNER, job });
+    delete job.resumeSessionId;
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job });
     const outcome = await worker.runNext();
     assert.equal(outcome.status, "completed", `${runtime} outcome: ${outcome.reason ?? ""}`);
     assert.equal(plans.length, 1, `${runtime} launched exactly once`);
@@ -1560,10 +1574,9 @@ test("cursor effort is refused at submit with a named error", async () => {
     const job = makeJob("job-effort-cursor", "idem-effort-cursor", join(root, "ws"));
     job.clientId = "cursor";
     job.effort = "high";
-    job.resumeAffinity = null;
     await assert.rejects(
-      d.submit({ principal: OWNER, job }),
-      (error) => error?.code === "validation"
+      d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job }),
+      (error) => error?.code === "invalid_job"
         && /effort/.test(error.message)
         && /cursor/.test(error.message)
         && /no effort flag|unsupported/.test(error.message),
@@ -1585,12 +1598,10 @@ test("aliased clientId with effort is refused at submit (runtime cannot be deter
     const job = makeJob("job-effort-aliased", "idem-effort-aliased", join(root, "ws"));
     job.clientId = "client-deck-1";
     job.effort = "high";
-    job.resumeAffinity = null;
     await assert.rejects(
-      d.submit({ principal: OWNER, job }),
-      (error) => error?.code === "validation"
-        && /effort/.test(error.message)
-        && /client-deck-1/.test(error.message),
+      d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job }),
+      (error) => error?.code === "invalid_job"
+        && /clientId must be one of/.test(error.message),
     );
   } finally {
     d.close();

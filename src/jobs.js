@@ -1,8 +1,7 @@
 // Durable, fenced job queue with a resumable event stream (loopback dispatcher).
 //
 // Jobs and sequenced events persist in SQLite (node:sqlite), so a repeat
-// submit across a restart yields the one queued job for its owner/idempotency
-// key. This module opens no sockets: the "loopback" dispatcher is an
+// submit across a restart yields the one queued job for its owner and job id. This module opens no sockets: the "loopback" dispatcher is an
 // in-process handler (`handle`) plus direct async methods, which keeps tests
 // on doubles and virtual time with no live service calls. `listen` is never
 // called here. `node:sqlite` (added in Node 22.5.0) is loaded lazily at
@@ -13,7 +12,7 @@
 // Authorization is by owner, not by session: any authenticated session whose
 // principal owner matches the job owner may read/cancel/resume it, and a
 // different owner fails with `forbidden`. Submit additionally validates the
-// v1 job contract (and, when a grant is supplied, the job against it).
+// v2 job contract at the door (and, when a grant is supplied, the job against it).
 //
 // Fencing: every claim bumps the job's fencing token. Worker writes
 // (log/artifact/completion) must present the current token, node and attempt
@@ -295,6 +294,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   job_id TEXT PRIMARY KEY,
   owner_id TEXT NOT NULL,
   idempotency_key TEXT NOT NULL,
+  grant_id TEXT,
+  account_id TEXT,
   job_json TEXT NOT NULL,
   status TEXT NOT NULL,
   status_reason TEXT,
@@ -537,6 +538,7 @@ export class JobDispatcher {
     this.#db.exec(SCHEMA);
     this.#ensureLeaseColumns();
     this.#ensureCallbackArtifacts();
+    this.#ensureJobBindingColumns();
     this.#ensureNodeColumns();
 
     // Centralized live quota (src/quota.js) is optional: when supplied
@@ -627,6 +629,54 @@ export class JobDispatcher {
     ).all(...TERMINAL_JOB_STATUSES);
     for (const row of missing) {
       this.#insertOutboxRow(row, { seq: Math.max(1, row.next_seq - 1), status: row.status }, at);
+    }
+  }
+
+  // Databases whose stored jobs still carry the retired v1 job fields
+  // (owner/grant binding, account, submission time, wake handle, mode
+  // scopes, resume affinity — all now record columns or v2 fields):
+  // backfill the grant/account columns and the wake-target column from
+  // the legacy fields, fold the legacy resume affinity into the v2
+  // `resumeSessionId`, then strip every retired field from `job_json`
+  // so no stored job reintroduces them. Runs after the callback
+  // backfill, which still reads the legacy wake handle on old rows.
+  #ensureJobBindingColumns() {
+    const columns = new Set(
+      this.#db.prepare("PRAGMA table_info(jobs)").all().map((row) => row.name),
+    );
+    if (!columns.has("grant_id")) this.#db.exec("ALTER TABLE jobs ADD COLUMN grant_id TEXT");
+    if (!columns.has("account_id")) this.#db.exec("ALTER TABLE jobs ADD COLUMN account_id TEXT");
+    const retired = [
+      "idempotencyKey", "owner", "accountId", "profileId", "requiredScopes",
+      "constraints", "outbox", "callback", "createdAt", "resumeAffinity", "grantId",
+    ];
+    const rows = this.#db.prepare("SELECT job_id, job_json, wake_target_json FROM jobs").all();
+    const update = this.#db.prepare(
+      "UPDATE jobs SET job_json = ?, grant_id = COALESCE(grant_id, ?), account_id = COALESCE(account_id, ?), wake_target_json = COALESCE(wake_target_json, ?) WHERE job_id = ?",
+    );
+    for (const row of rows) {
+      let job;
+      try { job = JSON.parse(row.job_json); } catch { continue; }
+      if (!job || typeof job !== "object" || Array.isArray(job)) continue;
+      const legacyWake = isPlainLabelObject(job.callback) && typeof job.callback.ref === "string" && job.callback.ref.length > 0
+        ? job.callback.ref
+        : null;
+      const legacyResume = typeof job.resumeAffinity === "string" && job.resumeAffinity.length > 0
+        ? job.resumeAffinity
+        : null;
+      const legacyGrant = typeof job.grantId === "string" && job.grantId.length > 0 ? job.grantId : null;
+      const legacyAccount = typeof job.accountId === "string" && job.accountId.length > 0 ? job.accountId : null;
+      const hasRetired = retired.some((field) => field in job);
+      if (!hasRetired && legacyResume === null) continue;
+      if (legacyResume !== null && job.resumeSessionId === undefined) job.resumeSessionId = legacyResume;
+      for (const field of retired) delete job[field];
+      update.run(
+        JSON.stringify(job),
+        legacyGrant,
+        legacyAccount,
+        legacyWake === null ? null : JSON.stringify(legacyWake),
+        row.job_id,
+      );
     }
   }
 
@@ -943,9 +993,9 @@ export class JobDispatcher {
     return {
       id: row.job_id,
       jobId: row.job_id,
-      idempotencyKey: row.idempotency_key,
       ownerId: row.owner_id,
-      owner: { id: row.owner_id },
+      grantId: row.grant_id ?? null,
+      accountId: row.account_id ?? null,
       status: row.status,
       reason: row.status === "queued" ? this.#effectiveQueuedReason(row) : (row.status_reason ?? null),
       originalNodeId: row.original_node_id ?? null,
@@ -967,14 +1017,15 @@ export class JobDispatcher {
     };
   }
 
-  // The job's opaque wake target: the persisted column when present, else
-  // the job's callback ref (rows predating the column). Returned parsed —
-  // a string handle stays a string, an object handle stays an object.
+  // The job's opaque wake target: the persisted record column only
+  // (legacy rows are backfilled from their old job field at startup —
+  // see #ensureJobBindingColumns). Returned parsed — a string handle
+  // stays a string, an object handle stays an object.
   #wakeTargetOf(row) {
     if (row.wake_target_json !== null && row.wake_target_json !== undefined) {
       return JSON.parse(row.wake_target_json);
     }
-    return JSON.parse(row.job_json).callback?.ref ?? null;
+    return null;
   }
 
   #validateWakeTarget(wakeTarget) {
@@ -1112,12 +1163,12 @@ export class JobDispatcher {
 
   #persistJob(row) {
     this.#db.prepare(
-      `UPDATE jobs SET owner_id = ?, job_json = ?, status = ?, status_reason = ?, original_node_id = ?,
+      `UPDATE jobs SET owner_id = ?, grant_id = ?, account_id = ?, job_json = ?, status = ?, status_reason = ?, original_node_id = ?,
          current_node_id = ?, attempt_id = ?, lease_id = ?,
          lease_acquired_at = ?, lease_expires_at = ?,
          fencing_token = ?, next_seq = ?, wake_target_json = ?, failure_json = ?, updated_at = ?, blocked_since = ? WHERE job_id = ?`,
     ).run(
-      row.owner_id, row.job_json,
+      row.owner_id, row.grant_id ?? null, row.account_id ?? null, row.job_json,
       row.status, row.status_reason ?? null, row.original_node_id ?? null,
       row.current_node_id ?? null, row.attempt_id ?? null, row.lease_id ?? null,
       row.lease_acquired_at ?? null, row.lease_expires_at ?? null,
@@ -1441,8 +1492,10 @@ export class JobDispatcher {
     }
     const job = isPlainLabelObject(raw.job) ? raw.job : {
       clientId: raw.clientId ?? null,
-      accountId: raw.accountId ?? null,
-      constraints: { labels: isPlainLabelObject(raw.labels) ? raw.labels : {} },
+      ...(isPlainLabelObject(raw.labels) && typeof raw.labels.host === "string"
+        ? { placement: { host: raw.labels.host } }
+        : {}),
+      ...(isPlainLabelObject(raw.labels) ? { labels: { ...raw.labels } } : {}),
     };
     const nodes = this.#nodeRecords();
     const verdicts = nodes.map((node) => {
@@ -1461,18 +1514,18 @@ export class JobDispatcher {
     let accountStatus = "unknown";
     if (this.#quotaRegistry) {
       try {
-        accountStatus = this.#quotaRegistry.accountProvider(job.clientId ?? null, job.accountId ?? null)?.status ?? "unknown";
+        accountStatus = this.#quotaRegistry.accountProvider(job.clientId ?? null, raw.accountId ?? null)?.status ?? "unknown";
       } catch { accountStatus = "unknown"; }
     }
     return {
       status: chosen ? "ok" : verdicts.length > 0 && verdicts.every((v) => v.kind === "never") ? "refused" : "waiting",
       admissible: chosen !== null,
       chosenNodeId: chosen?.nodeId ?? null,
-      labels: isPlainLabelObject(job.constraints?.labels) ? { ...job.constraints.labels } : {},
+      labels: isPlainLabelObject(job.labels) ? { ...job.labels } : (isPlainLabelObject(job.placement) && typeof job.placement.host === "string" ? { host: job.placement.host } : {}),
       nodes: verdicts,
       account: {
         clientId: job.clientId ?? null,
-        accountId: job.accountId ?? null,
+        accountId: raw.accountId ?? null,
         status: accountStatus,
       },
     };
@@ -1502,7 +1555,7 @@ export class JobDispatcher {
         nodeId: row.current_node_id ?? null,
         originalNodeId: row.original_node_id ?? null,
         clientId: job.clientId ?? null,
-        accountId: job.accountId ?? null,
+        accountId: row.account_id ?? null,
       };
     });
     const pairs = new Map();
@@ -1510,7 +1563,7 @@ export class JobDispatcher {
       if (!clientId && !accountId) return;
       pairs.set(JSON.stringify([clientId ?? null, accountId ?? null]), [clientId ?? null, accountId ?? null]);
     };
-    for (const job of jobs) addPair(job.clientId, job.accountId);
+    for (const entry of jobs) addPair(entry.clientId, entry.accountId);
     // Accounts known only to the quota registry (probed/observed, with
     // no job naming them yet) still project once.
     if (this.#quotaRegistry) {
@@ -1665,15 +1718,16 @@ export class JobDispatcher {
   // -- submit / status / list --------------------------------------------------
 
   /**
-   * Submit a job through the one submit door (src/contract.js): a v2 job
-   * (`contractVersion "2.0.0"`) is validated against the published v2
-   * contract and expanded with owner/grantId taken from the grant, while
-   * a v1 job keeps today's validation and name-or-UUID deck handling and
-   * is converted at the door. Idempotent by (owner, idempotencyKey) —
-   * for v2 jobs the key is the job `id`, so a repeat submit with the same
-   * owner and id returns the first job with no second row. An optional
-   * opaque `wakeTarget` is persisted as the job's callback target (default:
-   * the job's wake target / `callback.ref`); supplying one on a
+   * Submit a job through the one submit door (src/contract.js): only a
+   * v2 job (`contractVersion "2.0.0"`) is accepted — validated against
+   * the published v2 contract and expanded to the stored job, with the
+   * owner/grant/account bindings carried on the record columns (never
+   * on the job); a v1 job is rejected `invalid_job` naming the retired
+   * contract version and nothing is stored. Idempotent by
+   * (owner, job id) — a repeat submit with the same owner and id returns
+   * the first job with no second row. An optional opaque `wakeTarget`
+   * is persisted as the record's wake-target column (default: the job's
+   * `wakeTarget`, else `job-events:<id>`); supplying one on a
    * deduplicated submit retargets the job and any still-pending delivery.
    */
   async submit({ principal, job, grant, wakeTarget } = {}) {
@@ -1681,13 +1735,9 @@ export class JobDispatcher {
     const effectiveGrant = grant ?? principal?.grant;
     if (wakeTarget !== undefined) this.#validateWakeTarget(wakeTarget);
     if (job === null || typeof job !== "object") fail("validation", "job must be an object");
-    const ownerFromJob = job.owner?.id;
-    if (ownerFromJob && ownerFromJob !== ownerId) {
-      fail("forbidden", `principal owner ${ownerId} may not submit a job owned by ${ownerFromJob}`);
-    }
-    // The submit door: v2 validation/expansion or the v1 converter, then
-    // the grant/deck check with today's messages. Everything after this
-    // point reads the expanded internal job only.
+    // The submit door: v2 validation/expansion (v1 is rejected there),
+    // then the grant/deck check with today's messages. Everything after
+    // this point reads the expanded internal job only.
     const door = prepareJobSubmission(job, {
       ownerId,
       grant: effectiveGrant ?? undefined,
@@ -1697,11 +1747,13 @@ export class JobDispatcher {
     if (!door.ok) fail(door.code, door.message);
     job = door.job;
     wakeTarget = door.wakeTarget;
+    const grantId = door.grantId ?? null;
+    const accountId = door.accountId ?? ownerId;
     let createdEvent = null;
     const record = this.#tx(() => {
       const existing = this.#db.prepare(
         "SELECT * FROM jobs WHERE owner_id = ? AND idempotency_key = ?",
-      ).get(ownerId, job.idempotencyKey);
+      ).get(ownerId, job.id);
       if (existing) {
         if (wakeTarget !== undefined) {
           const row = { ...existing };
@@ -1736,7 +1788,9 @@ export class JobDispatcher {
       const row = {
         job_id: jobId,
         owner_id: ownerId,
-        idempotency_key: job.idempotencyKey,
+        idempotency_key: job.id,
+        grant_id: grantId,
+        account_id: accountId,
         job_json: JSON.stringify(job),
         status: "queued",
         status_reason: queuedReason,
@@ -1754,16 +1808,16 @@ export class JobDispatcher {
         lease_expires_at: null,
         fencing_token: 1,
         next_seq: 1,
-        wake_target_json: JSON.stringify(wakeTarget ?? job.callback.ref),
-        created_at: Number.isFinite(job.createdAt) ? job.createdAt : at,
+        wake_target_json: JSON.stringify(wakeTarget ?? job.wakeTarget ?? `job-events:${job.id}`),
+        created_at: at,
         updated_at: at,
       };
       this.#db.prepare(
-        `INSERT INTO jobs (job_id, owner_id, idempotency_key, job_json, status, status_reason,
+        `INSERT INTO jobs (job_id, owner_id, idempotency_key, grant_id, account_id, job_json, status, status_reason,
            original_node_id, current_node_id, attempt_id, lease_id, lease_acquired_at, lease_expires_at,
            fencing_token, next_seq, wake_target_json, created_at, updated_at, blocked_since)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(row.job_id, row.owner_id, row.idempotency_key, row.job_json, row.status, row.status_reason,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(row.job_id, row.owner_id, row.idempotency_key, row.grant_id, row.account_id, row.job_json, row.status, row.status_reason,
         null, null, row.attempt_id, null, null, null, row.fencing_token, 1, row.wake_target_json,
         row.created_at, row.updated_at, row.blocked_since);
       createdEvent = this.#insertEvent(row, {
@@ -1796,14 +1850,6 @@ export class JobDispatcher {
     if (job === null || typeof job !== "object") {
       return { accept: false, code: "validation", message: "invalid job: job must be an object" };
     }
-    const ownerFromJob = job.owner?.id;
-    if (ownerFromJob && ownerFromJob !== ownerId) {
-      return {
-        accept: false,
-        code: "forbidden",
-        message: `principal owner ${ownerId} may not submit a job owned by ${ownerFromJob}`,
-      };
-    }
     const door = prepareJobSubmission(job, {
       ownerId,
       grant: effectiveGrant ?? undefined,
@@ -1817,7 +1863,7 @@ export class JobDispatcher {
       jobId: door.job.id,
       contractVersion: job.contractVersion ?? CONTRACT_VERSION,
       ownerId,
-      grantId: door.job.grantId ?? null,
+      grantId: door.grantId ?? null,
       eligibility: {
         ok: aggregate.state === "eligible",
         state: aggregate.state,
@@ -2740,7 +2786,7 @@ export class JobDispatcher {
     if (this.#preTerminalHook) {
       const preRow = this.#requireJob(jobId);
       this.#checkFence(preRow, { nodeId, attemptId, fencingToken });
-      this.#checkWorkerCredential(preRow, credential);
+      this.#checkWorkerCredential(preRow, credential, peerId);
       hookOwnerId = preRow.owner_id;
       const deferPublication = (entry) => {
         if (!entry || typeof entry.commit !== "function") {
@@ -2988,13 +3034,10 @@ export class JobDispatcher {
         "SELECT job_id FROM jobs WHERE owner_id = ? AND idempotency_key = ? AND job_id != ?",
       ).get(newOwnerId, row.idempotency_key, row.job_id);
       if (collision) {
-        fail("owner_conflict", `new owner ${newOwnerId} already has job ${collision.job_id} with idempotencyKey ${row.idempotency_key}`);
+        fail("owner_conflict", `new owner ${newOwnerId} already has job ${collision.job_id} with the same job id key`);
       }
       const previousOwnerId = row.owner_id;
       row.owner_id = newOwnerId;
-      const job = JSON.parse(row.job_json);
-      job.owner = { ...job.owner, id: newOwnerId };
-      row.job_json = JSON.stringify(job);
       let retargeted = 0;
       if (wakeTarget !== undefined) retargeted = this.#applyWakeTarget(row, wakeTarget);
       this.#persistJob(row);

@@ -56,13 +56,19 @@ function harness() {
   };
 }
 
-function makeJob(id, idempotencyKey) {
-  const job = structuredClone(GOLDEN_VECTORS.deckEditJob);
-  job.id = id;
-  job.idempotencyKey = idempotencyKey;
-  job.owner = { kind: "deck", id: "owner-a" };
-  job.createdAt = NOW;
-  return job;
+function makeJob(id) {
+  const g = GOLDEN_VECTORS.deckEditJob;
+  return {
+    contractVersion: "2.0.0",
+    id,
+    clientId: "claude",
+    mode: g.mode,
+    deckId: g.deckId.replace(/^deck-/, ""),
+    workspace: { path: g.workspace.path },
+    prompt: g.prompt,
+    wakeTarget: g.wakeTarget,
+    ...(g.resumeSessionId ? { resumeSessionId: g.resumeSessionId } : {}),
+  };
 }
 
 const isCode = (code) => (error) => error instanceof JobError && error.code === code;

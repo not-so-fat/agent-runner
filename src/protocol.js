@@ -206,18 +206,18 @@ export const RUNTIME_EFFORTS = Object.freeze({
   muse: Object.freeze(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]),
 });
 
+// The stored job is the expanded v2 job (src/contract.js): only the
+// caller-decided v2 fields plus the door-normalized workspace ref. Every
+// Runner-known fact lives outside the job — owner, grant binding and the
+// account binding in dispatcher record columns, the submission time in
+// the record's created timestamp, the wake handle in its wake-target
+// column — and the scope a mode needs is derived from `mode`, never
+// stored on the job.
 const JOB_REQUIRED_FIELDS = Object.freeze([
-  "id", "idempotencyKey", "owner", "clientId", "accountId", "prompt",
-  "mode", "deckId", "profileId", "workspace", "constraints",
-  "resumeAffinity", "outbox", "callback", "requiredScopes", "grantId",
-  "createdAt",
+  "id", "clientId", "prompt", "mode", "deckId", "workspace",
 ]);
 const JOB_OPTIONAL_FIELDS = Object.freeze([
-  "model", "effort", "outboxReturn", "dealerJob",
-  // v2 fields carried on the expanded internal job after the submit door
-  // (src/contract.js): a v2-native submit's result/placement/audit/
-  // resumeSessionId/wakeTarget are stored here alongside the derived
-  // internal fields placement and the launcher read.
+  "model", "effort", "outboxReturn",
   "result", "placement", "audit", "resumeSessionId", "wakeTarget",
 ]);
 const JOB_FIELDS = Object.freeze([
@@ -225,45 +225,13 @@ const JOB_FIELDS = Object.freeze([
 ]);
 const KNOWN_JOB_FIELDS = new Set(JOB_FIELDS);
 
-/**
- * The declared `dealerJob` shape: the fields agent-dealer sends on every
- * attempt job (see agent-dealer `toRunnerWireJob`). The node acts on
- * `effort` and `permissionPolicy.worktreeWrite|outboundMutation`; the
- * eligibility capability check reads `runtime` and `model`; the rest is
- * the Dealer attempt record (role, ids, its full role ceiling) kept on
- * the stored job for audit. Each field has a type; any other field is
- * refused by name. `effort` is omitted when unset — never null.
- */
-const DEALER_JOB_FIELDS = Object.freeze({
-  role: "string",
-  runtime: "string",
-  model: "string|null",
-  effort: "effort",
-  permissionPolicy: "object",
-  issueId: "string",
-  attemptId: "string",
-  deckCorrelationId: "string|null",
-});
-const DEALER_PERMISSION_POLICY_FIELDS = Object.freeze([
-  "worktreeWrite", "outboundMutation", "publishReview", "resolveHumanAction",
-]);
-
-/** Published schema descriptors: required fields per v1 contract object. */
+/** Published schema descriptors: required fields per internal contract object. */
 export const SCHEMAS = Object.freeze({
   job: Object.freeze({
     contractVersion: CONTRACT_VERSION,
     required: JOB_REQUIRED_FIELDS,
     optional: JOB_OPTIONAL_FIELDS,
     fields: JOB_FIELDS,
-  }),
-  dealerJob: Object.freeze({
-    contractVersion: CONTRACT_VERSION,
-    fields: Object.freeze(Object.keys(DEALER_JOB_FIELDS)),
-    types: DEALER_JOB_FIELDS,
-    permissionPolicy: Object.freeze({
-      fields: DEALER_PERMISSION_POLICY_FIELDS,
-      types: Object.freeze(Object.fromEntries(DEALER_PERMISSION_POLICY_FIELDS.map((f) => [f, "boolean"]))),
-    }),
   }),
   grant: Object.freeze({
     contractVersion: CONTRACT_VERSION,
@@ -400,51 +368,21 @@ function checkEffort(value, label, clientId, errors) {
   }
 }
 
-/** Validate a declared `dealerJob` against SCHEMAS.dealerJob (closed, typed). */
-function checkDealerJob(dealerJob, clientId, errors) {
-  if (!isObject(dealerJob)) {
-    errors.push("dealerJob must be an object when present");
-    return;
-  }
-  for (const [field, value] of Object.entries(dealerJob)) {
-    const type = Object.hasOwn(DEALER_JOB_FIELDS, field) ? DEALER_JOB_FIELDS[field] : undefined;
-    if (type === undefined) {
-      errors.push(`dealerJob.${field} is not a supported dealerJob field`);
-    } else if (type === "effort") {
-      // Omitted when unset: null is refused like any other non-string.
-      checkEffort(value, "dealerJob.effort", clientId, errors);
-    } else if (type === "string" && !isNonEmptyString(value)) {
-      errors.push(`dealerJob.${field} must be a non-empty string when present`);
-    } else if (type === "string|null" && !(value === null || isNonEmptyString(value))) {
-      errors.push(`dealerJob.${field} must be a non-empty string or null when present`);
-    } else if (type === "object") {
-      checkDealerPermissionPolicy(value, errors);
-    }
-  }
-}
+const DECK_UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
-function checkDealerPermissionPolicy(policy, errors) {
-  if (!isObject(policy)) {
-    errors.push("dealerJob.permissionPolicy must be an object when present");
-    return;
-  }
-  for (const [field, value] of Object.entries(policy)) {
-    if (!DEALER_PERMISSION_POLICY_FIELDS.includes(field)) {
-      errors.push(`dealerJob.permissionPolicy.${field} is not a supported permissionPolicy field`);
-    } else if (typeof value !== "boolean") {
-      errors.push(`dealerJob.permissionPolicy.${field} must be a boolean when present`);
-    }
-  }
+/** True when `value` is a deck UUID (the only deck identifier a grant matches on). */
+export function isDeckUUIDValue(value) {
+  return typeof value === "string" && DECK_UUID_RE.test(value);
 }
 
 /**
- * The decks a grant is provisioned for, normalized to a list: the
- * provisioned `deckIds` when it is a valid non-empty list, else the
- * legacy singleton `[deckId]`, else `[]` (unbound). The binding always
- * comes from the grant record — trusted provisioning configuration —
- * never from the job being submitted.
+ * Every deck entry a grant carries, unfiltered: the provisioned
+ * `deckIds` when it is a valid non-empty list, else the legacy singleton
+ * `[deckId]`, else `[]` (unbound). The binding always comes from the
+ * grant record — trusted provisioning configuration — never from the
+ * job being submitted.
  */
-export function grantDeckIds(grant) {
+export function grantDeckEntries(grant) {
   if (!isObject(grant)) return [];
   if (
     Array.isArray(grant.deckIds) &&
@@ -455,6 +393,16 @@ export function grantDeckIds(grant) {
   }
   if (isNonEmptyString(grant.deckId)) return [grant.deckId];
   return [];
+}
+
+/**
+ * The decks a grant is provisioned for, matched by UUID only: deck
+ * *names* and any other non-UUID entries never match a job's `deckId`
+ * (which must itself be a UUID). A grant whose deck list holds only
+ * names therefore authorizes no deck.
+ */
+export function grantDeckIds(grant) {
+  return grantDeckEntries(grant).filter((v) => DECK_UUID_RE.test(v));
 }
 
 function stamp(options) {
@@ -481,27 +429,19 @@ export function validateJob(job) {
   const errors = [];
   checkContractVersion(job, errors);
   collectSecretKeys(job, "job", errors);
-  // The published job schema is closed: an unknown top-level field is
+  // The stored job schema is closed: an unknown top-level field is
   // rejected by name (a typo must not queue a job whose setting is
-  // silently ignored), except the declared optional fields — model,
-  // effort, outboxReturn and the retained dealerJob. Legacy fields
-  // such as `weight` are stripped by cleanJob before admission, so
-  // they never reach this validator on a stored job.
+  // silently ignored). Runner-known facts (owner, grant binding,
+  // account, submission time, wake handle) are never job fields — the
+  // dispatcher record carries them — and the scope a mode needs is
+  // derived from `mode` (see requiredScopeForMode), never stored.
   for (const field of Object.keys(job)) {
     if (!KNOWN_JOB_FIELDS.has(field)) {
       errors.push(`unknown top-level job field: ${field}`);
     }
   }
-  for (const field of [
-    "id", "idempotencyKey", "clientId", "accountId", "prompt",
-    "deckId", "profileId", "grantId",
-  ]) {
+  for (const field of ["id", "clientId", "prompt", "deckId"]) {
     checkString(job, field, errors);
-  }
-  if (!isObject(job.owner) || !isNonEmptyString(job.owner.id)) {
-    errors.push("owner must be an object with a non-empty id");
-  } else if (job.owner.kind !== undefined && !isNonEmptyString(job.owner.kind)) {
-    errors.push("owner.kind must be a non-empty string when present");
   }
   if (!JOB_MODES.includes(job.mode)) {
     errors.push(`mode must be one of ${JOB_MODES.join(", ")}`);
@@ -510,16 +450,6 @@ export function validateJob(job) {
     errors.push("workspace must be an object with a non-empty ref");
   } else if (job.workspace.path !== undefined && !isNonEmptyString(job.workspace.path)) {
     errors.push("workspace.path must be a non-empty string when present");
-  }
-  if (!isObject(job.constraints)) {
-    errors.push("constraints must be an object");
-  } else {
-    if (job.constraints.capabilities !== undefined) {
-      checkStringArray(job.constraints.capabilities, "constraints.capabilities", errors);
-    }
-  }
-  if (!("resumeAffinity" in job) || !(job.resumeAffinity === null || isNonEmptyString(job.resumeAffinity))) {
-    errors.push("resumeAffinity must be present and be a non-empty string or null");
   }
   // Optional launch pins carried on the job itself: `model` is passed
   // verbatim to the runtime CLI and `effort` becomes that CLI's effort
@@ -530,12 +460,6 @@ export function validateJob(job) {
     errors.push("model must be a non-empty string when present");
   }
   if (job.effort !== undefined) checkEffort(job.effort, "effort", job.clientId, errors);
-  // Declared dealerJob is retained on the stored job (SCHEMAS.dealerJob):
-  // the node reads its `effort` pin and `permissionPolicy` narrowing,
-  // eligibility reads `runtime`/`model`, and the rest is Dealer's attempt
-  // record. Its shape is closed and typed the same way, so a typo or a
-  // wrong type inside it is rejected by name too.
-  if (job.dealerJob !== undefined) checkDealerJob(job.dealerJob, job.clientId, errors);
   // v2 fields carried on an expanded internal job (see src/contract.js):
   // validated with the same shapes the v2 validator enforces, so a stored
   // job never carries a malformed result/placement/audit/resumeSessionId.
@@ -570,7 +494,6 @@ export function validateJob(job) {
   ) {
     errors.push("wakeTarget must be a non-empty string or an opaque object when present");
   }
-  checkStringArray(job.outbox, "outbox", errors);
   // Optional portable outbox return (src/outbox.js, wired through the
   // production node path in src/service.js). Absent = ordinary job: the
   // legacy completion path is unchanged. When present it declares, on
@@ -603,36 +526,21 @@ export function validateJob(job) {
       }
     }
   }
-  if (!isObject(job.callback) || !isNonEmptyString(job.callback.ref)) {
-    errors.push("callback must be an opaque object with a non-empty ref");
-  }
-  if (!Array.isArray(job.requiredScopes) || job.requiredScopes.length === 0) {
-    errors.push("requiredScopes must be a non-empty array (absent scope fails validation)");
-  } else {
-    checkStringArray(job.requiredScopes, "requiredScopes", errors);
-    for (const scope of job.requiredScopes) {
-      if (!KNOWN_SCOPES.has(scope)) errors.push(`unknown required scope: ${scope}`);
-    }
-    const modeScope = requiredScopeForMode(job.mode);
-    if (modeScope && !job.requiredScopes.includes(modeScope)) {
-      errors.push(`requiredScopes must include ${modeScope} for a ${job.mode} job`);
-    }
-  }
-  if (!isFiniteNumber(job.createdAt)) errors.push("createdAt must be a finite number");
   return result(errors);
 }
 
-/** Validate a job against a grant: grant valid now, job bound to it, scopes held. */
+/** Validate a stored job against a grant: grant valid now, mode scope held, deck bound. */
 export function validateJobForGrant(job, grant, { now = Date.now } = {}) {
   const errors = [];
   errors.push(...validateJob(job).errors);
-  if (isObject(job) && isObject(grant) && job.grantId !== grant.id) {
-    errors.push("job.grantId must reference the authorizing grant id");
-  }
   errors.push(...validateGrant(grant, { now }).errors);
-  if (isObject(job) && isObject(grant) && Array.isArray(job.requiredScopes) && Array.isArray(grant.scopes)) {
-    for (const scope of job.requiredScopes) {
-      if (!grant.scopes.includes(scope)) errors.push(`grant is missing required scope: ${scope}`);
+  // The scope a job needs is derived from its mode, never stored on the
+  // job; the grant binding itself lives on the dispatcher record, not
+  // the job, so there is no job-side grant reference to compare here.
+  if (isObject(job) && isObject(grant)) {
+    const modeScope = requiredScopeForMode(job.mode);
+    if (modeScope && Array.isArray(grant.scopes) && !grant.scopes.includes(modeScope)) {
+      errors.push(`grant is missing required scope: ${modeScope}`);
     }
   }
   // A grant provisioned with a deck binding (every leader grant) authorizes
@@ -642,7 +550,9 @@ export function validateJobForGrant(job, grant, { now = Date.now } = {}) {
   // provisioning configuration, never from the job being submitted.
   if (isObject(job) && isObject(grant)) {
     const boundDeckIds = grantDeckIds(grant);
-    if (boundDeckIds.length > 0 && !boundDeckIds.includes(job.deckId)) {
+    if (grantDeckEntries(grant).length > 0 && boundDeckIds.length === 0) {
+      errors.push("grant deckIds must be deck UUIDs (deck names are not matched)");
+    } else if (boundDeckIds.length > 0 && !boundDeckIds.includes(job.deckId)) {
       errors.push("job.deckId must match the deck bound to the grant (one of its provisioned deckIds)");
     }
   }
@@ -653,23 +563,22 @@ export function validateJobForGrant(job, grant, { now = Date.now } = {}) {
 export function cleanJob(fields) {
   const job = structuredClone(fields);
   delete job.weight;
-  if (isObject(job.constraints)) delete job.constraints.maxDurationMs;
   return job;
 }
 
-/** Build a validated, frozen v1 job. Throws TypeError when invalid. */
+/** Build a validated, frozen stored job. Throws TypeError when invalid. */
 export function createJob(fields, { now = Date.now } = {}) {
   const job = cleanJob(fields ?? {});
   job.contractVersion = CONTRACT_VERSION;
-  job.createdAt = job.createdAt ?? now();
-  job.constraints = job.constraints ?? {};
-  job.resumeAffinity = job.resumeAffinity ?? null;
+  if (isObject(job.workspace) && job.workspace.ref === undefined && job.workspace.path !== undefined) {
+    job.workspace.ref = "local";
+  }
   const check = validateJob(job);
   if (!check.ok) throw fail(check.errors.map((e) => `invalid job: ${e}`));
   return deepFreeze(job);
 }
 
-/** Wrap a v1 job in a `job.request` message. Throws TypeError when invalid. */
+/** Wrap a stored job in a `job.request` message. Throws TypeError when invalid. */
 export function createJobMessage(job, options = {}) {
   const check = validateJob(job);
   if (!check.ok) throw fail(check.errors.map((e) => `invalid job: ${e}`));
@@ -1707,46 +1616,33 @@ const goldenDeckEditGrant = {
   reference: "grant-ref-deck-edit-1",
 };
 
+// Golden stored jobs: the expanded v2 shape the dispatcher stores and
+// the fixture transport preloads. Runner-known facts (the deck grant's
+// subject owner, its grant id, the account binding, the submission
+// time, the wake handle's delivery state) are not job fields — the
+// granting records above carry the identities, and the wake handle is
+// the v2 `wakeTarget`.
 const goldenDeckReadonlyJob = {
   contractVersion: CONTRACT_VERSION,
   id: "job-deck-readonly-1",
-  idempotencyKey: "idem-deck-readonly-1",
-  owner: { kind: "deck", id: "owner-deck-1" },
-  clientId: "client-deck-1",
-  accountId: "acct-deck-1",
+  clientId: "claude",
   prompt: "Summarize the workspace README (read only).",
   mode: "readonly",
-  deckId: "deck-7eb62206-f3a3-44d1-99e5-8f40b39be084",
-  profileId: "profile-readonly",
+  deckId: "7eb62206-f3a3-44d1-99e5-8f40b39be084",
   workspace: { path: "/workspaces/deck-readonly", ref: "main" },
-  constraints: { capabilities: ["read"] },
-  resumeAffinity: null,
-  outbox: ["job-events:job-deck-readonly-1"],
-  callback: { ref: "callback-ref-deck-readonly-1" },
-  requiredScopes: [SCOPES.JOB_READONLY],
-  grantId: "grant-deck-readonly-1",
-  createdAt: GOLDEN_TS,
+  wakeTarget: "callback-ref-deck-readonly-1",
 };
 
 const goldenDeckEditJob = {
   contractVersion: CONTRACT_VERSION,
   id: "job-deck-edit-1",
-  idempotencyKey: "idem-deck-edit-1",
-  owner: { kind: "deck", id: "owner-deck-1" },
-  clientId: "client-deck-1",
-  accountId: "acct-deck-1",
+  clientId: "claude",
   prompt: "Update the workspace README and run the focused tests.",
   mode: "edit",
-  deckId: "deck-7eb62206-f3a3-44d1-99e5-8f40b39be084",
-  profileId: "profile-edit",
+  deckId: "7eb62206-f3a3-44d1-99e5-8f40b39be084",
   workspace: { path: "/workspaces/deck-edit", ref: "main" },
-  constraints: { capabilities: ["read", "write"] },
-  resumeAffinity: "session-deck-1",
-  outbox: ["job-events:job-deck-edit-1"],
-  callback: { ref: "callback-ref-deck-edit-1" },
-  requiredScopes: [SCOPES.JOB_EDIT],
-  grantId: "grant-deck-edit-1",
-  createdAt: GOLDEN_TS + 1_000,
+  resumeSessionId: "session-deck-1",
+  wakeTarget: "callback-ref-deck-edit-1",
 };
 
 const goldenNodeEnrol = {

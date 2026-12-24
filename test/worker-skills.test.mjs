@@ -22,7 +22,7 @@ import { createLinuxBudget } from "../src/linux-budget.js";
 import { resolveWorkerSkillBinding, normalizeWorkerMcpUrl, createWorkerSkillClient } from "../src/worker-skills.js";
 import { nodeSkillServers, runNodeService, startDispatcherService } from "../src/service.js";
 
-const DECK_ID = GOLDEN_VECTORS.deckReadonlyJob.deckId;
+const DECK_ID = GOLDEN_VECTORS.deckReadonlyJob.deckId.replace(/^deck-/, "");
 const TOKEN_A = "per-run-token-A-do-not-log";
 const TOKEN_B = "per-run-token-B-do-not-log";
 const TOKEN_EXPIRED = "expired-token-do-not-log";
@@ -272,13 +272,18 @@ function tempRoot(label) {
 }
 
 function makeJob(id, grantId, workspacePath) {
-  const job = structuredClone(GOLDEN_VECTORS.deckReadonlyJob);
-  job.id = id;
-  job.idempotencyKey = `idem-${id}`;
-  job.grantId = grantId;
-  job.workspace = { ...job.workspace, path: workspacePath };
-  job.createdAt = GOLDEN_VECTORS.deckReadonlyJob.createdAt;
-  return job;
+  const g = GOLDEN_VECTORS.deckReadonlyJob;
+  return {
+    contractVersion: "2.0.0",
+    id,
+    clientId: "claude",
+    mode: g.mode,
+    deckId: g.deckId.replace(/^deck-/, ""),
+    workspace: { path: workspacePath },
+    prompt: g.prompt,
+    wakeTarget: g.wakeTarget,
+    ...(g.resumeSessionId ? { resumeSessionId: g.resumeSessionId } : {}),
+  };
 }
 
 function makeGrant(id) {
@@ -321,7 +326,7 @@ async function setupHttpWorker({ root, dispatcher, spawnFn, binding, grantRefere
 
 async function submitAndClaim({ dispatcher, pull, job, grant }) {
   await dispatcher.submit({
-    principal: { ownerId: job.owner.id },
+    principal: { ownerId: "owner-deck-1" },
     job,
     grant,
   });
@@ -336,7 +341,7 @@ async function waitForTerminalStatuses(service, jobs, timeoutMs = 15_000) {
   while (Date.now() < deadline) {
     let done = true;
     for (const job of jobs) {
-      const record = await service.dispatcher.status({ principal: { ownerId: job.owner.id }, jobId: job.id }).catch(() => null);
+      const record = await service.dispatcher.status({ principal: { ownerId: "owner-deck-1" }, jobId: job.id }).catch(() => null);
       statuses[job.id] = record?.status ?? record?.snapshot?.status ?? null;
       if (!["completed", "failed", "canceled"].includes(statuses[job.id])) done = false;
     }
@@ -469,14 +474,13 @@ test("production node service without agent-deck on PATH reads a permitted skill
     // The daemon runs on wall-clock time, so the golden vectors are
     // re-stamped fresh for this submit (shape unchanged).
     const now = Date.now();
-    job.createdAt = now;
     const grant = {
       ...structuredClone(GOLDEN_VECTORS.deckReadonlyGrant),
       issuedAt: now,
       expiresAt: now + 3_600_000,
     };
     await service.dispatcher.submit({
-      principal: { ownerId: job.owner.id },
+      principal: { ownerId: "owner-deck-1" },
       job,
       grant,
     });
@@ -509,7 +513,7 @@ test("production node service without agent-deck on PATH reads a permitted skill
     const deadline = Date.now() + 15_000;
     let status = null;
     while (Date.now() < deadline) {
-      const record = await service.dispatcher.status({ principal: { ownerId: job.owner.id }, jobId: job.id }).catch(() => null);
+      const record = await service.dispatcher.status({ principal: { ownerId: "owner-deck-1" }, jobId: job.id }).catch(() => null);
       status = record?.status ?? record?.snapshot?.status ?? null;
       if (["completed", "failed", "canceled"].includes(status)) break;
       await sleep(50);
@@ -579,16 +583,16 @@ test("production node service runs two concurrent same-grant jobs on distinct pe
       // Same grantId for both jobs: grants are reusable across jobs, so a
       // per-grant credential would hand both concurrent runs one bearer.
       // Only per-run (claim/job-scoped) credentials may authenticate them.
-      { ...makeJob("job-prod-conc-a", "grant-shared", wsA), createdAt: now },
-      { ...makeJob("job-prod-conc-b", "grant-shared", wsB), createdAt: now },
+      { ...makeJob("job-prod-conc-a", "grant-shared", wsA) },
+      { ...makeJob("job-prod-conc-b", "grant-shared", wsB) },
     ];
     for (const job of jobs) {
       const grant = {
-        ...makeGrant(job.grantId),
+        ...makeGrant("grant-shared"),
         issuedAt: now,
         expiresAt: now + 3_600_000,
       };
-      await service.dispatcher.submit({ principal: { ownerId: job.owner.id }, job, grant });
+      await service.dispatcher.submit({ principal: { ownerId: "owner-deck-1" }, job, grant });
     }
     // Barrier: both runtime doubles must be inside their runs together, so
     // the two jobs genuinely overlap under the daemon's concurrency.
@@ -640,7 +644,7 @@ test("production node service runs two concurrent same-grant jobs on distinct pe
     while (Date.now() < deadline) {
       let done = true;
       for (const job of jobs) {
-        const record = await service.dispatcher.status({ principal: { ownerId: job.owner.id }, jobId: job.id }).catch(() => null);
+        const record = await service.dispatcher.status({ principal: { ownerId: "owner-deck-1" }, jobId: job.id }).catch(() => null);
         statuses[job.id] = record?.status ?? record?.snapshot?.status ?? null;
         if (!["completed", "failed", "canceled"].includes(statuses[job.id])) done = false;
       }
@@ -677,7 +681,7 @@ test("worker honors a per-claim grant credential carried on the authenticated cl
     [TOKEN_A, { label: "A", deckId: DECK_ID, workspaceRoot: realpathSync(wsA), playbookId: "pb-a", body: "SKILL-FOR-A" }],
   ]);
   const fixture = await startWorkerMcpFixture(tokens);
-  const dispatcher = createJobDispatcher({ path: ":memory:", now: () => GOLDEN_VECTORS.deckReadonlyJob.createdAt });
+  const dispatcher = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
   try {
     const binding = resolveWorkerSkillBinding({ AGENT_DECK_WORKER_MCP_URL: fixture.url });
     const { pull, worker } = await setupHttpWorker({
@@ -724,9 +728,9 @@ test("production HTTP mode rejects the shared node-wide and per-grant fallbacks 
   let spawns = 0;
   try {
     const now = Date.now();
-    const job = { ...makeJob("job-prod-shared-1", "grant-shared", workspace), createdAt: now };
+    const job = { ...makeJob("job-prod-shared-1", "grant-shared", workspace) };
     const grant = { ...makeGrant("grant-shared"), issuedAt: now, expiresAt: now + 3_600_000 };
-    await service.dispatcher.submit({ principal: { ownerId: job.owner.id }, job, grant });
+    await service.dispatcher.submit({ principal: { ownerId: "owner-deck-1" }, job, grant });
     nodePromise = runNodeService({
       name: "node-vps-1",
       endpoint: `127.0.0.1:${service.address.port}`,
@@ -787,12 +791,12 @@ test("production HTTP mode fails a concurrent run whose per-run credential dupli
   try {
     const now = Date.now();
     const jobs = [
-      { ...makeJob("job-prod-dup-a", "grant-shared", wsA), createdAt: now },
-      { ...makeJob("job-prod-dup-b", "grant-shared", wsB), createdAt: now },
+      { ...makeJob("job-prod-dup-a", "grant-shared", wsA) },
+      { ...makeJob("job-prod-dup-b", "grant-shared", wsB) },
     ];
     for (const job of jobs) {
       const grant = { ...makeGrant("grant-shared"), issuedAt: now, expiresAt: now + 3_600_000 };
-      await service.dispatcher.submit({ principal: { ownerId: job.owner.id }, job, grant });
+      await service.dispatcher.submit({ principal: { ownerId: "owner-deck-1" }, job, grant });
     }
     const plans = [];
     nodePromise = runNodeService({
@@ -854,7 +858,7 @@ test("missing, expired, redirected and unavailable worker endpoints fail closed 
   const cases = [];
   try {
     const runCase = async ({ label, bindingEnv, grantReferences, configure, expectCode, expectReason }) => {
-      const dispatcher = createJobDispatcher({ path: ":memory:", now: () => GOLDEN_VECTORS.deckReadonlyJob.createdAt });
+      const dispatcher = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
       let spawns = 0;
       const binding = resolveWorkerSkillBinding(bindingEnv);
       const { pull, worker } = await setupHttpWorker({
@@ -866,7 +870,7 @@ test("missing, expired, redirected and unavailable worker endpoints fail closed 
       });
       const job = makeJob(`job-${label}`, label === "missing" ? "grant-deck-readonly-1" : "grant-deck-readonly-1", workspace);
       configure?.();
-      const claim = await submitAndClaim({ dispatcher, pull, job, grant: makeGrant(job.grantId) });
+      const claim = await submitAndClaim({ dispatcher, pull, job, grant: makeGrant("grant-deck-readonly-1") });
       const outcome = await worker.runClaimed(claim);
       assert.equal(outcome.status, "failed", label);
       assert.equal(spawns, 0, `${label}: adapter never spawned, no stdio fallback`);
@@ -930,7 +934,7 @@ test("concurrent runs use distinct scoped credentials; sessions cleaned up after
     [TOKEN_B, { label: "B", deckId: DECK_ID, workspaceRoot: realpathSync(wsB), playbookId: "pb-b", body: "SKILL-FOR-B" }],
   ]);
   const fixture = await startWorkerMcpFixture(tokens);
-  const dispatcher = createJobDispatcher({ path: ":memory:", now: () => GOLDEN_VECTORS.deckReadonlyJob.createdAt });
+  const dispatcher = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
   try {
     const binding = resolveWorkerSkillBinding({ AGENT_DECK_WORKER_MCP_URL: fixture.url });
     // Barrier: both runtime doubles must be inside their runs together.
@@ -983,7 +987,7 @@ test("concurrent runs use distinct scoped credentials; sessions cleaned up after
       blockOnSignal: true,
       seen: seenCancel,
     });
-    const dispatcher2 = createJobDispatcher({ path: ":memory:", now: () => GOLDEN_VECTORS.deckReadonlyJob.createdAt });
+    const dispatcher2 = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
     const second = await setupHttpWorker({
       root,
       dispatcher: dispatcher2,
@@ -1074,9 +1078,9 @@ test("local mode preflights the Deck bind before launch and fails closed with De
   const plans = [];
   try {
     const now = Date.now();
-    const job = { ...makeJob("job-local-preflight-1", GOLDEN_VECTORS.deckReadonlyGrant.id, workspace), createdAt: now };
+    const job = { ...makeJob("job-local-preflight-1", GOLDEN_VECTORS.deckReadonlyGrant.id, workspace) };
     const grant = { ...structuredClone(GOLDEN_VECTORS.deckReadonlyGrant), issuedAt: now, expiresAt: now + 3_600_000 };
-    await service.dispatcher.submit({ principal: { ownerId: job.owner.id }, job, grant });
+    await service.dispatcher.submit({ principal: { ownerId: "owner-deck-1" }, job, grant });
     nodePromise = runNodeService({
       name: "node-vps-1",
       endpoint: `127.0.0.1:${service.address.port}`,
@@ -1103,7 +1107,7 @@ test("local mode preflights the Deck bind before launch and fails closed with De
     // and the CLI is never invoked.
     let statuses = await waitForTerminalStatuses(service, [job]);
     assert.equal(statuses[job.id], "failed");
-    const failedStatus = await service.dispatcher.status({ principal: { ownerId: job.owner.id }, jobId: job.id });
+    const failedStatus = await service.dispatcher.status({ principal: { ownerId: "owner-deck-1" }, jobId: job.id });
     assert.equal(failedStatus.failure?.code, "deck_bind_failed");
     assert.equal(failedStatus.failure?.reason, "LAUNCH_DECK_INVALID: Deck not found");
     assert.equal(failedStatus.snapshot.failure?.code, "deck_bind_failed");
@@ -1116,8 +1120,8 @@ test("local mode preflights the Deck bind before launch and fails closed with De
     // Accepting Deck: preflight passes, the CLI starts with the same
     // Deck headers as before, and the preflight session is closed.
     fakeDeck.mode = "ok";
-    const job2 = { ...makeJob("job-local-preflight-2", GOLDEN_VECTORS.deckReadonlyGrant.id, workspace), createdAt: now };
-    await service.dispatcher.submit({ principal: { ownerId: job2.owner.id }, job: job2, grant });
+    const job2 = { ...makeJob("job-local-preflight-2", GOLDEN_VECTORS.deckReadonlyGrant.id, workspace) };
+    await service.dispatcher.submit({ principal: { ownerId: "owner-deck-1" }, job: job2, grant });
     statuses = await waitForTerminalStatuses(service, [job2]);
     controller.abort();
     await nodePromise;

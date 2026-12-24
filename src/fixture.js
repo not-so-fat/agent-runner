@@ -1,4 +1,4 @@
-// In-memory v1 fixture transport: a deterministic service double built from
+// In-memory fixture transport: a deterministic service double built from
 // the golden consumer vectors in protocol.js.
 //
 // It implements the server side of the typed submit protocol (submit,
@@ -19,13 +19,14 @@ import {
   TERMINAL_JOB_STATUSES,
   grantDeckIds,
   replayEvents,
+  requiredScopeForMode,
   validateAttemptCompletion,
   validateGrant,
   cleanJob,
   validateJob,
 } from "./protocol.js";
 import { SUBMIT_TYPES } from "./client.js";
-import { JOB_CONTRACT_VERSION, expandJobV2, validateJobV2 } from "./contract.js";
+import { expandJobV2, validateJobV2 } from "./contract.js";
 import {
   FleetHealthLog,
   buildFleetSnapshot,
@@ -36,18 +37,19 @@ const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v)
 const isNonEmptyString = (v) => typeof v === "string" && v.length > 0;
 const clone = (v) => structuredClone(v);
 
-// Idempotency keys are scoped by the authorizing identity (owner plus
-// the grant the job is bound to): the same key string presented by
-// another owner or grant is a different job, never a dedupe hit.
-function idempotencyScope(job) {
+// Dedupe keys are scoped by the authorizing identity (owner plus
+// the grant the job is bound to) and the job id: the same id presented
+// by another owner or grant is a different job, never a dedupe hit.
+// Owner and grant binding are record metadata, never job fields.
+function dedupeScope(job, ownerId, grantId) {
   if (
-    !isNonEmptyString(job?.idempotencyKey) ||
-    !isNonEmptyString(job?.owner?.id) ||
-    !isNonEmptyString(job?.grantId)
+    !isNonEmptyString(job?.id) ||
+    !isNonEmptyString(ownerId) ||
+    !isNonEmptyString(grantId)
   ) {
     return null;
   }
-  return JSON.stringify([job.owner.id, job.grantId, job.idempotencyKey]);
+  return JSON.stringify([ownerId, grantId, job.id]);
 }
 
 const FIXTURE_NODE_ID = "node-dealer-1";
@@ -146,7 +148,7 @@ export class FixtureTransport {
   #availableResumeNodes;
   #handlers = new Set();
   #records = new Map();
-  #byIdempotencyKey = new Map();
+  #byDedupeKey = new Map();
   #grants = new Map();
   #counter = 0;
   #drainedNodes = new Set();
@@ -167,7 +169,7 @@ export class FixtureTransport {
     this.#holdTerminal = holdTerminal;
     const goldenEdit = GOLDEN_VECTORS.deckEditJob;
     this.#availableResumeNodes = new Set(
-      availableResumeNodes ?? [goldenEdit.resumeAffinity, FIXTURE_NODE_ID],
+      availableResumeNodes ?? [goldenEdit.resumeSessionId, FIXTURE_NODE_ID],
     );
     // Golden grants plus any caller-supplied grants (multi-owner doubles
     // seed a second owner's grant here so list isolation is testable
@@ -189,7 +191,9 @@ export class FixtureTransport {
       const events = clone(GOLDEN_VECTORS.events);
       this.#addRecord({
         job: clone(goldenEdit),
-        wakeTarget: goldenEdit.callback.ref,
+        ownerId: GOLDEN_VECTORS.deckEditGrant.subject.id,
+        grantId: GOLDEN_VECTORS.deckEditGrant.id,
+        wakeTarget: goldenEdit.wakeTarget,
         events: events.slice(0, 1),
         pending: events.slice(1),
         held: [],
@@ -234,9 +238,15 @@ export class FixtureTransport {
     return this.#fleetLog.observe(clone(this.#fleetSnapshot));
   }
 
-  /** Cloned jobs currently held by the fixture, in insertion order. */
+  /**
+   * Cloned jobs currently held by the fixture, in insertion order. Each
+   * entry is the stored job plus its record metadata (`ownerId`,
+   * `grantId`) — the bindings live on the record, never on the job.
+   */
   jobs() {
-    return [...this.#records.values()].map((record) => clone(record.job));
+    return [...this.#records.values()].map((record) => ({
+      ...clone(record.job), ownerId: record.ownerId, grantId: record.grantId,
+    }));
   }
 
   onMessage(handler) {
@@ -262,8 +272,8 @@ export class FixtureTransport {
   #addRecord(record) {
     record.snapshot = snapshotFromEvent(record.events.at(-1), null);
     this.#records.set(record.job.id, record);
-    const scope = idempotencyScope(record.job);
-    if (scope) this.#byIdempotencyKey.set(scope, record);
+    const scope = dedupeScope(record.job, record.ownerId, record.grantId);
+    if (scope) this.#byDedupeKey.set(scope, record);
     return record;
   }
 
@@ -301,12 +311,14 @@ export class FixtureTransport {
   // A credential is always required: grantId plus the opaque reference
   // bound to that grant, presented by the grant's subject and currently
   // valid. OwnerId alone, grantId alone and reference alone are all
-  // rejected. Messages never echo the presented credential.
-  #authError(auth, job) {
+  // rejected. Messages never echo the presented credential. `ownerId`
+  // is the record's owning identity (for reads) — the stored job itself
+  // carries no owner.
+  #authError(auth, job, ownerId) {
     if (!isObject(auth) || !isNonEmptyString(auth.ownerId)) {
       return { code: "owner_unauthorized", message: "owner authentication required" };
     }
-    if (job && auth.ownerId !== job.owner?.id) {
+    if (ownerId !== undefined && auth.ownerId !== ownerId) {
       return { code: "owner_unauthorized", message: "authenticated owner does not match job owner" };
     }
     if (!isNonEmptyString(auth.grantId) || !isNonEmptyString(auth.reference)) {
@@ -324,10 +336,11 @@ export class FixtureTransport {
       return { code: "owner_unauthorized", message: "owner authentication failed" };
     }
     if (job) {
-      for (const scope of job.requiredScopes ?? []) {
-        if (!grant.scopes.includes(scope)) {
-          return { code: "owner_unauthorized", message: "grant does not hold a required scope" };
-        }
+      // The scope the job's mode needs is derived from the mode, never
+      // stored on the job.
+      const modeScope = requiredScopeForMode(job.mode);
+      if (modeScope && !grant.scopes.includes(modeScope)) {
+        return { code: "owner_unauthorized", message: "grant does not hold a required scope" };
       }
       // A deck-bound grant (every leader grant) authorizes only its
       // provisioned decks — the leader's own first, then owner-approved
@@ -414,11 +427,11 @@ export class FixtureTransport {
     switch (request.type) {
       case SUBMIT_TYPES.SUBMIT: {
         const { auth, wakeTarget } = payload;
-        // v2 jobs pass the same door as the durable dispatcher (owner and
-        // grantId from the authenticated grant); v1 jobs keep the legacy
-        // strip-then-validate path below.
+        // Only v2 jobs are accepted, through the same door validation as
+        // the durable dispatcher (owner and grant binding from the
+        // authenticated grant); a v1 job is rejected here by name.
         let job = payload.job;
-        if (isObject(job) && job.contractVersion === JOB_CONTRACT_VERSION) {
+        {
           const v2check = validateJobV2(job);
           if (!v2check.ok) return this.#fail(request, "invalid_job", `invalid_job: ${v2check.errors.join("; ")}`);
           job = expandJobV2(job, {
@@ -427,33 +440,18 @@ export class FixtureTransport {
             grantId: auth?.grantId,
             now: this.#now,
           });
-        } else {
-          // Strip legacy fields before validation, as createJob, the
-          // typed client and the dispatcher do at admission.
-          job = isObject(job) ? cleanJob(job) : job;
-          const check = validateJob(job);
-          if (!check.ok) return this.#fail(request, "invalid_job", check.errors.join("; "));
         }
         const authError = this.#authError(auth, job);
         if (authError) return this.#fail(request, authError.code, authError.message, { jobId: job.id });
-        // The job must be bound to the authenticated grant (the v1
-        // validateJobForGrant rule the typed client also enforces), so
-        // the scoped lookup below cannot be aimed at a record held
-        // under a different grant.
-        if (job.grantId !== auth.grantId) {
-          return this.#fail(request, "owner_unauthorized", "authenticated grant does not match job grantId", {
-            jobId: job.id,
-          });
-        }
-        let record = this.#byIdempotencyKey.get(idempotencyScope(job));
+        let record = this.#byDedupeKey.get(dedupeScope(job, auth.ownerId, auth.grantId));
         // Only a record owned by (and bound to a grant of) the
         // submitting identity may be returned or mutated here; any
         // other collision is treated as a miss, never a hit.
         if (
           record &&
-          (record.job.owner?.id !== auth.ownerId ||
-            record.job.grantId !== auth.grantId ||
-            record.job.idempotencyKey !== job.idempotencyKey)
+          (record.ownerId !== auth.ownerId ||
+            record.grantId !== auth.grantId ||
+            record.job.id !== job.id)
         ) {
           record = undefined;
         }
@@ -464,7 +462,7 @@ export class FixtureTransport {
             // Job ids are primary keys: never overwrite a record the
             // submitter is not authorized for. An authorized re-submit
             // of the same id dedupes onto the existing record instead.
-            if (byId.job.owner?.id !== auth.ownerId || byId.job.grantId !== auth.grantId) {
+            if (byId.ownerId !== auth.ownerId || byId.grantId !== auth.grantId) {
               return this.#fail(request, "owner_unauthorized", "owner authentication failed", { jobId: job.id });
             }
             record = byId;
@@ -472,7 +470,9 @@ export class FixtureTransport {
           } else {
             record = {
               job: cleanJob(job),
-              wakeTarget: clone(wakeTarget ?? job.callback?.ref),
+              ownerId: auth.ownerId,
+              grantId: auth.grantId,
+              wakeTarget: clone(wakeTarget ?? job.wakeTarget ?? `job-events:${job.id}`),
               events: [],
               pending: [],
               held: [],
@@ -509,7 +509,7 @@ export class FixtureTransport {
       case SUBMIT_TYPES.STATUS: {
         const record = recordFor(payload.jobId);
         if (!record) return notFound(payload.jobId);
-        const authError = this.#authError(payload.auth, record.job);
+        const authError = this.#authError(payload.auth, record.job, record.ownerId);
         if (authError) return this.#fail(request, authError.code, authError.message, { jobId: payload.jobId });
         return ok({ status: this.#withSnapshot(record), jobId: record.job.id });
       }
@@ -519,14 +519,14 @@ export class FixtureTransport {
         // Only jobs owned by the authenticated owner are visible; other
         // owners' jobs are neither returned nor hinted at.
         const jobs = [...this.#records.values()]
-          .filter((r) => r.job.owner?.id === payload.auth.ownerId)
+          .filter((r) => r.ownerId === payload.auth.ownerId)
           .map((r) => this.#withSnapshot(r));
         return ok({ jobs });
       }
       case SUBMIT_TYPES.CANCEL: {
         const record = recordFor(payload.jobId);
         if (!record) return notFound(payload.jobId);
-        const authError = this.#authError(payload.auth, record.job);
+        const authError = this.#authError(payload.auth, record.job, record.ownerId);
         if (authError) return this.#fail(request, authError.code, authError.message, { jobId: payload.jobId });
         if (!TERMINAL_JOB_STATUSES.includes(record.snapshot.status)) {
           const event = this.#syntheticEvent(record, "terminal", {
@@ -541,13 +541,13 @@ export class FixtureTransport {
       case SUBMIT_TYPES.RESUME: {
         const record = recordFor(payload.jobId);
         if (!record) return notFound(payload.jobId);
-        const authError = this.#authError(payload.auth, record.job);
+        const authError = this.#authError(payload.auth, record.job, record.ownerId);
         if (authError) return this.#fail(request, authError.code, authError.message, { jobId: payload.jobId });
-        const affinity = record.job.resumeAffinity;
+        const affinity = record.job.resumeSessionId;
         if (affinity !== null && affinity !== undefined && !this.#availableResumeNodes.has(affinity)) {
           return this.#fail(request, "resume_node_unavailable", `resume node unavailable for job ${payload.jobId}`, {
             jobId: payload.jobId,
-            resumeAffinity: affinity,
+            resumeSessionId: affinity,
           });
         }
         if (payload.wakeTarget !== undefined) record.wakeTarget = clone(payload.wakeTarget);
@@ -563,7 +563,7 @@ export class FixtureTransport {
       case SUBMIT_TYPES.EVENTS_READ: {
         const record = recordFor(payload.jobId);
         if (!record) return notFound(payload.jobId);
-        const authError = this.#authError(payload.auth, record.job);
+        const authError = this.#authError(payload.auth, record.job, record.ownerId);
         if (authError) return this.#fail(request, authError.code, authError.message, { jobId: payload.jobId });
         if (this.#autoStream) this.#releasePending(record);
         const events = this.#replay(record, payload.cursor);
@@ -599,13 +599,13 @@ export class FixtureTransport {
       case SUBMIT_TYPES.TRANSFER: {
         const record = recordFor(payload.jobId);
         if (!record) return notFound(payload.jobId);
-        const authError = this.#authError(payload.auth, record.job);
+        const authError = this.#authError(payload.auth, record.job, record.ownerId);
         if (authError) return this.#fail(request, authError.code, authError.message, { jobId: payload.jobId });
         if (!isNonEmptyString(payload.newOwnerId)) {
           return this.#fail(request, "invalid_job", "newOwnerId must be a non-empty string", { jobId: payload.jobId });
         }
         const expected = payload.expectedOwnerId ?? payload.auth.ownerId;
-        const currentOwnerId = record.job.owner?.id;
+        const currentOwnerId = record.ownerId;
         if (expected !== currentOwnerId) {
           return this.#fail(request, "owner_conflict", "owner transfer conflict: expected owner no longer owns the job", {
             jobId: payload.jobId,
@@ -614,32 +614,27 @@ export class FixtureTransport {
         if (payload.newOwnerId === currentOwnerId) {
           return this.#fail(request, "invalid_job", "newOwnerId must differ from the current owner", { jobId: payload.jobId });
         }
-        // Re-key idempotency under the new owner; a collision with a
+        // Re-key the dedupe scope under the new owner; a collision with a
         // different record conflicts the transfer. The collision boundary
-        // is the target owner + idempotency key only (as in the durable
+        // is the target owner + job id only (as in the durable
         // dispatcher): the target's existing job may sit under the
         // target's own grant, so a scope keyed by this job's old grant
         // would miss it.
-        const oldScope = idempotencyScope(record.job);
-        const newScope = idempotencyScope({
-          ...record.job,
-          owner: { ...record.job.owner, id: payload.newOwnerId },
-        });
-        const collision = isNonEmptyString(record.job.idempotencyKey)
-          ? [...this.#records.values()].find((other) =>
-              other !== record &&
-              other.job.owner?.id === payload.newOwnerId &&
-              other.job.idempotencyKey === record.job.idempotencyKey)
-          : undefined;
+        const oldScope = dedupeScope(record.job, currentOwnerId, record.grantId);
+        const newScope = dedupeScope(record.job, payload.newOwnerId, record.grantId);
+        const collision = [...this.#records.values()].find((other) =>
+          other !== record &&
+          other.ownerId === payload.newOwnerId &&
+          other.job.id === record.job.id);
         if (collision) {
-          return this.#fail(request, "owner_conflict", "new owner already holds a job for this idempotency key", {
+          return this.#fail(request, "owner_conflict", "new owner already holds a job with this id", {
             jobId: payload.jobId,
           });
         }
         const previousOwnerId = currentOwnerId;
-        record.job.owner = { ...record.job.owner, id: payload.newOwnerId };
-        if (oldScope) this.#byIdempotencyKey.delete(oldScope);
-        if (newScope) this.#byIdempotencyKey.set(newScope, record);
+        record.ownerId = payload.newOwnerId;
+        if (oldScope) this.#byDedupeKey.delete(oldScope);
+        if (newScope) this.#byDedupeKey.set(newScope, record);
         if (payload.wakeTarget !== undefined) record.wakeTarget = clone(payload.wakeTarget);
         return ok({
           jobId: record.job.id,
@@ -653,7 +648,7 @@ export class FixtureTransport {
       case SUBMIT_TYPES.RETARGET_CALLBACK: {
         const record = recordFor(payload.jobId);
         if (!record) return notFound(payload.jobId);
-        const authError = this.#authError(payload.auth, record.job);
+        const authError = this.#authError(payload.auth, record.job, record.ownerId);
         if (authError) return this.#fail(request, authError.code, authError.message, { jobId: payload.jobId });
         if (payload.wakeTarget === undefined) {
           return this.#fail(request, "invalid_job", "wakeTarget is required", { jobId: payload.jobId });
@@ -680,7 +675,7 @@ export class FixtureTransport {
         const { completion, auth } = payload;
         const record = recordFor(completion?.jobId);
         if (!record) return notFound(completion?.jobId);
-        const authError = this.#authError(auth, record.job);
+        const authError = this.#authError(auth, record.job, record.ownerId);
         if (authError) return this.#fail(request, authError.code, authError.message, { jobId: completion.jobId });
         const check = validateAttemptCompletion(completion);
         if (!check.ok) {
