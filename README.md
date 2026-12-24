@@ -21,7 +21,7 @@ requires SQLite).
 | `@not-so-fat/agent-runner/fixture` | Deterministic in-memory v1 fixture transport built from the golden vectors. |
 | `@not-so-fat/agent-runner/mcp` | Leader MCP tools (including Dealer stream/completion) over a typed submit client. |
 | `@not-so-fat/agent-runner/jobs` | Durable SQLite job queue / loopback dispatcher: authenticated submit/status/list/wait/cancel/resume/transfer, idempotent by owner/key, fenced claim/terminal hooks, transactional callback outbox. |
-| `@not-so-fat/agent-runner/failure` | Structured adapter-failure capture: capped (last 64 KiB / last 200 lines per stream) and secret-scrubbed stdout/stderr tails with exit code/signal, stored on failed job records and exposed through status snapshots and terminal events. |
+| `@not-so-fat/agent-runner/failure` | Structured adapter-failure capture: capped (last 64 KiB / last 200 lines per stream) and secret-scrubbed stdout/stderr tails with exit code/signal, sign-in and usage-limit error classification (with provider reset parsing), stored on failed job records and exposed through status snapshots and terminal events. |
 | `@not-so-fat/agent-runner/callback` | Terminal-callback hook invocation: opaque wake target + run id argv, exit-0 acknowledgement, exponential backoff. |
 | `@not-so-fat/agent-runner/leases` | Pull-node client: single-use enrol, identity-bound credential, outbound claim, 15s heartbeat snapshot, 60s fenced lease. |
 | `@not-so-fat/agent-runner/linux-budget` | Linux worker units with no local throttle: running-job ledger advertising unbounded capacity, worker units as first OOM victims, systemd slice/unit properties, fail-closed transient-unit launcher over an injected runner. |
@@ -619,7 +619,11 @@ and checks, in order, each with its own reason text:
 4. **Runtime sign-in state** — `yes` passes, `unknown` is schedulable,
    only `no` blocks (`<runtime>: no: ...`). Every non-Ember Claude
    launch needs Anthropic auth (probe or env key); the Meta key alone
-   never satisfies it.
+   never satisfies it. A client inside its usage-limit window
+   (`cappedUntil` in the report, still in the future) answers
+   `not_now` instead (`<runtime>: usage limited (capped) until
+   <reset>`) — the job waits or runs elsewhere, and the cap lifts by
+   itself at the reset.
 5. **Ember Meta key** — a `muse-ember-*` model needs the Meta key on
    that node (`meta: no` otherwise).
 6. **Resume affinity** — a session resumes only on the node that ran it.
@@ -676,6 +680,32 @@ not lift that suppression, only a passing (`yes`) probe does. Ember
 availability still resolves through `META_API_KEY` or the Muse login
 (`providers.meta.api_key`).
 
+A launch that ends on the provider's usage limit — a Codex
+`You've hit your usage limit. Please try again at 10:43 PM.` error
+event, a Claude/Cursor rate-limit error, an HTTP 429 quota error —
+ends `failed: usage_limited` instead (a distinct failure code whose
+reason is the client's own error text, reset time included). The node
+then marks that client capped in its capability report
+(`cappedUntil`, the parsed reset time — ISO, same-day clock, relative
+or epoch forms — or a one-hour default backoff when the error names
+none, `USAGE_LIMIT_DEFAULT_BACKOFF_MS` in `src/failure.js`): every
+heartbeat carries the cap until the reset passes, eligibility answers
+`not_now` (`<runtime>: usage limited (capped) until <reset>`) for that
+client in the meantime, and claim skips the node for those jobs, so
+the job waits (not `blocked`) or is claimed elsewhere. The cap lifts
+on its own at the reset; the worker also refuses to spawn into a
+window it learned from its own earlier launch. The structured failure
+carries the reset as `failure.resetAt` alongside `code`/`reason`.
+Classification looks only at error sources — parsed `kind: "error"`
+events, structured error events in the stdout tail (`type` naming an
+error/failure such as Codex `error`/`turn.failed`, or an `error`
+field), and stderr — and every pattern names the usage/rate/quota
+limit itself. Tool or agent-message output that merely mentions a
+limit (a command printing "rate limit", "memory limit exceeded", a
+"context window limit reached" note) never classifies as
+`usage_limited`, never caps the client, and never replaces the real
+failure reason; a bare "limit reached/exceeded" is not enough.
+
 `agent-runner fleet --json` is the feasibility read a leader uses
 before choosing a client: per node its host, online/draining state,
 `runnerVersion`, `compatible` or `incompatible: <reason>`, each
@@ -728,9 +758,14 @@ stored on the job record as structured `failure: { exitCode, signal,
 stderrTail, stdoutTail }`, recorded on the terminal event, and exposed
 through the status snapshot (dispatcher `status`, the typed client's
 `status()`/`list()`, and therefore `agent-runner status` output); the
-failure reason also appends the last meaningful stderr line after
-`adapter exited <code>`. Successful jobs carry no failure field and are
-otherwise unchanged.
+failure reason appends the last structured error event when the run
+produced one (parsed event text first, then the message of the last
+JSON error line), else the last meaningful stderr line, after
+`adapter exited <code>` — systemd/unit footer lines such as
+`Memory swap peak: 0B` are filtered and never become the reason.
+(`usage_limited` and `runtime_auth_failed` runs carry their own
+classified reason instead; see "Sign-in probes" above.) Successful
+jobs carry no failure field and are otherwise unchanged.
 
 Focused evidence: `node --test test/node.test.mjs` (three deterministic
 cases on doubles and virtual time) — fake CLI receives the Deck skill

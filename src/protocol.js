@@ -1051,6 +1051,9 @@ function checkNodeSnapshotFields(obj, errors) {
           if (client.state !== undefined && !["yes", "no", "unknown"].includes(client.state)) {
             errors.push(`runtimeCapabilities.clients.${runtime}.state must be one of yes, no, unknown when present`);
           }
+          if (client.cappedUntil !== undefined && client.cappedUntil !== null && !isFiniteNumber(client.cappedUntil)) {
+            errors.push(`runtimeCapabilities.clients.${runtime}.cappedUntil must be a finite number when present`);
+          }
           if (client.reason !== undefined && !(typeof client.reason === "string" && client.reason.length > 0)) {
             errors.push(`runtimeCapabilities.clients.${runtime}.reason must be a non-empty string when present`);
           }
@@ -1272,6 +1275,9 @@ function validateFailure(failure, errors, path = "failure") {
     if (failure[field] !== undefined && failure[field] !== null && typeof failure[field] !== "string") {
       errors.push(`${path}.${field} must be a string when present`);
     }
+  }
+  if (failure.resetAt !== undefined && failure.resetAt !== null && !isFiniteNumber(failure.resetAt)) {
+    errors.push(`${path}.resetAt must be a finite number when present`);
   }
 }
 

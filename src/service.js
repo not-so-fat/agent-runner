@@ -37,7 +37,8 @@ import { createGrantStore } from "./grants.js";
 import { DEFAULT_DISPATCHER_ENDPOINT, createHttpNodeDispatcher, createRunnerHttpServer } from "./http.js";
 import { createPullNode } from "./leases.js";
 import { createLocalWorker } from "./node.js";
-import { LAUNCH_RUNTIMES, capabilityStringsForView, createLaunchAdapter, discoverLocalCapabilities, localDeckMcpServer, missingCapabilities, requiredCapabilitiesForLaunch, sanitizeRuntimeCapabilities } from "./adapters.js";
+import { USAGE_LIMIT_DEFAULT_BACKOFF_MS } from "./failure.js";
+import { LAUNCH_RUNTIMES, activeCappedUntil, capabilityStringsForView, createLaunchAdapter, discoverLocalCapabilities, localDeckMcpServer, missingCapabilities, requiredCapabilitiesForLaunch, sanitizeRuntimeCapabilities } from "./adapters.js";
 import { PROTOCOL_VERSION } from "./protocol.js";
 import { createLocalDeckPreflightClient, resolveWorkerSkillBinding } from "./worker-skills.js";
 import { createFencedOutbox, sha256Hex, stagedArtifactRef } from "./outbox.js";
@@ -1083,6 +1084,13 @@ export async function runNodeService({
         ...(capabilityProbeTimeoutMs !== undefined ? { probeTimeoutMs: capabilityProbeTimeoutMs } : {}),
       });
   const authFailedRuntimes = new Set();
+  // Runtime -> usage-limit reset (ms epoch) learned from a launch that
+  // ended `usage_limited`. Like the auth suppression above, every
+  // heartbeat report carries the cap (state `unknown` + `cappedUntil`)
+  // until the reset passes, so eligibility/claim skip the client for
+  // the whole window instead of re-dispatching into the exhausted
+  // quota; the entry then drops and the live probe report rules again.
+  const usageLimitedRuntimes = new Map();
   let cachedReport = null;
   let cachedReportAt = 0;
   const applyAuthFailures = (report) => {
@@ -1099,6 +1107,24 @@ export async function runNodeService({
         provider: runtime === "claude" && (client.providers ?? []).includes("meta") ? "meta" : null,
         state: "no",
         reason: "no: auth failed at launch",
+      };
+    }
+    return sanitizeRuntimeCapabilities({ ...report, clients });
+  };
+  const applyUsageLimits = (report) => {
+    if (!report || usageLimitedRuntimes.size === 0) return report;
+    const at = Date.now();
+    const clients = {};
+    for (const [runtime, client] of Object.entries(report.clients ?? {})) {
+      const resetAt = usageLimitedRuntimes.get(runtime);
+      if (resetAt === undefined) { clients[runtime] = client; continue; }
+      if (resetAt <= at) { usageLimitedRuntimes.delete(runtime); clients[runtime] = client; continue; }
+      clients[runtime] = {
+        ...client,
+        available: false,
+        state: "unknown",
+        reason: `unknown: capped until ${new Date(resetAt).toISOString()}`,
+        cappedUntil: resetAt,
       };
     }
     return sanitizeRuntimeCapabilities({ ...report, clients });
@@ -1120,7 +1146,7 @@ export async function runNodeService({
       }
       base = cachedReport;
     }
-    return applyAuthFailures(base);
+    return applyAuthFailures(applyUsageLimits(base));
   };
   const liveSnapshot = () => ({
     ...snapshot(),
@@ -1234,16 +1260,21 @@ export async function runNodeService({
           );
           // `unknown` is schedulable: a timed-out probe does not fail a
           // launch either (the launch itself will surface a real
-          // sign-in failure, which then marks the runtime `no`).
+          // sign-in failure, which then marks the runtime `no`). A
+          // usage-limit-capped client is the exception: it is `unknown`
+          // too, but launching into the exhausted quota is pointless,
+          // so its missing capabilities stand (and it is never marked
+          // an auth failure for it).
           const client = view?.clients?.[spec.runtime];
-          if (client?.state === "unknown") {
+          const emberLaunch = spec.runtime === "claude" && typeof spec.model === "string" && /^muse-ember-/.test(spec.model);
+          const capped = !emberLaunch && activeCappedUntil(client) !== null;
+          if (client?.state === "unknown" && !capped) {
             missing = missing.filter((cap) => cap !== `runtime:${spec.runtime}` && !cap.startsWith("provider:"));
           }
           // A missing auth provider at launch is a sign-in failure:
           // mark this runtime `no` on the node until a probe passes.
           const ownProvider = { claude: "anthropic", codex: "openai", cursor: "cursor", muse: "meta" }[spec.runtime];
-          const emberLaunch = spec.runtime === "claude" && typeof spec.model === "string" && /^muse-ember-/.test(spec.model);
-          if (!emberLaunch && ownProvider && missing.includes(`provider:${ownProvider}`)) {
+          if (!capped && !emberLaunch && ownProvider && missing.includes(`provider:${ownProvider}`)) {
             authFailedRuntimes.add(spec.runtime);
           }
           return { ok: missing.length === 0, missing, capabilities: view };
@@ -1254,6 +1285,17 @@ export async function runNodeService({
     // `no` on this node until a refreshed probe passes (`yes`).
     onRuntimeAuthFailed: (runtime) => {
       if (typeof runtime === "string" && runtime.length > 0) authFailedRuntimes.add(runtime);
+    },
+    // A launch that ends on the provider's usage limit caps that
+    // runtime on this node's report until the reset (see
+    // applyUsageLimits above).
+    onRuntimeUsageLimited: (runtime, resetAt) => {
+      if (typeof runtime === "string" && runtime.length > 0) {
+        usageLimitedRuntimes.set(
+          runtime,
+          Number.isFinite(resetAt) && resetAt > 0 ? resetAt : Date.now() + USAGE_LIMIT_DEFAULT_BACKOFF_MS,
+        );
+      }
     },
     // Default local mode: per-grant map, then the legacy node-wide
     // fallback. HTTP mode: only this claim's run-scoped credential

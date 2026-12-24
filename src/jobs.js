@@ -176,7 +176,7 @@ import {
   fleetIncidentKey,
   parseFleetCursor,
 } from "./fleet.js";
-import { normalizeFailure } from "./failure.js";
+import { USAGE_LIMIT_DEFAULT_BACKOFF_MS, USAGE_LIMIT_FAILURE_CODE, normalizeFailure, parseUsageLimitReset } from "./failure.js";
 import {
   sanitizeRuntimeCapabilities,
 } from "./adapters.js";
@@ -1265,7 +1265,7 @@ export class JobDispatcher {
   // -- eligibility (the one rule for submit, claim and status) ---------
 
   #eligibilityOptions() {
-    return { dispatcherHost: this.#dispatcherHost, minRunnerVersion: this.#minRunnerVersion };
+    return { dispatcherHost: this.#dispatcherHost, minRunnerVersion: this.#minRunnerVersion, now: this.#now };
   }
 
   // Enrolled, non-removed node records, oldest enrolment first.
@@ -1292,7 +1292,7 @@ export class JobDispatcher {
   // A memory-released claim keeps its awaiting-memory reason (the node
   // budget, not the dispatcher snapshot, owns that wait).
   #effectiveQueuedReason(row) {
-    if (typeof row.status_reason === "string" && row.status_reason.startsWith("awaiting memory")) {
+    if (typeof row.status_reason === "string" && (row.status_reason.startsWith("awaiting memory") || row.status_reason.startsWith("awaiting usage limit"))) {
       return row.status_reason;
     }
     try {
@@ -1375,6 +1375,40 @@ export class JobDispatcher {
       provider: runtime === "claude" ? (client.providers.includes("meta") ? "meta" : null) : null,
       state: "no",
       reason: "no: auth failed at launch",
+    };
+    report.ember = report.clients.claude.binary === true && report.meta?.available === true;
+    this.#db.prepare("UPDATE nodes SET runtime_capabilities_json = ? WHERE node_id = ?")
+      .run(JSON.stringify(sanitizeRuntimeCapabilities(report)), nodeRow.node_id);
+  }
+
+  // A launch that ended on the provider's usage limit marks that
+  // runtime capped on the holding node until the reset: eligibility
+  // then answers `not_now` for it (the job waits or runs elsewhere)
+  // instead of repeatedly claiming into the same exhausted quota.
+  // The reset comes from the structured failure when present, else
+  // is parsed from the reason text, else the default backoff applies.
+  // Runs inside the terminal transaction. The node's own heartbeat
+  // report carries the same cap (see runNodeService) until the reset
+  // passes, so a heartbeat cannot lift it early.
+  #markRuntimeUsageLimitedTx(row, failure, reason) {
+    let job;
+    try { job = JSON.parse(row.job_json); } catch { return; }
+    const runtime = runtimeOfJob(job);
+    if (!runtime || !row.current_node_id) return;
+    const nodeRow = this.#nodeRow(row.current_node_id);
+    if (!nodeRow) return;
+    const report = this.#runtimeCapabilitiesOf(nodeRow);
+    if (!report || !report.clients?.[runtime]) return;
+    const at = this.#now();
+    const resetAt = Number.isFinite(failure?.resetAt) && failure.resetAt > at
+      ? failure.resetAt
+      : (parseUsageLimitReset(typeof reason === "string" ? reason : "", at) ?? at + USAGE_LIMIT_DEFAULT_BACKOFF_MS);
+    const client = report.clients[runtime];
+    report.clients[runtime] = {
+      ...client,
+      state: "unknown",
+      reason: `unknown: capped until ${new Date(resetAt).toISOString()}`,
+      cappedUntil: resetAt,
     };
     report.ember = report.clients.claude.binary === true && report.meta?.available === true;
     this.#db.prepare("UPDATE nodes SET runtime_capabilities_json = ? WHERE node_id = ?")
@@ -2766,6 +2800,9 @@ export class JobDispatcher {
         }
         if (status === "failed" && typeof reason === "string" && reason.includes("runtime_auth_failed")) {
           this.#markRuntimeAuthFailedTx(row);
+        }
+        if (status === "failed" && (failure?.code === USAGE_LIMIT_FAILURE_CODE || (typeof reason === "string" && reason.includes(`${USAGE_LIMIT_FAILURE_CODE}:`)))) {
+          this.#markRuntimeUsageLimitedTx(row, failure, reason);
         }
         event = this.#commitTerminal(row, {
           status, reason: reason ?? null, exitCode, failure,

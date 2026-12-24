@@ -608,6 +608,7 @@ const REASON_TEMPLATES = [
   /^no: auth failed at launch$/,
   /^unknown: probe timed out$/,
   /^unknown: state unknown$/,
+  /^unknown: capped until \S+$/,
 ];
 
 function sanitizeReason(state, rawReason, binary) {
@@ -648,14 +649,21 @@ export function sanitizeRuntimeCapabilities(view) {
       state = (raw.available === true || auth) && binary ? "yes" : "no";
     }
     if (!binary && state !== "unknown") state = "no";
+    // A usage-limit cap is the one numeric field a client view may
+    // carry: `cappedUntil` (ms epoch) while the provider quota is
+    // exhausted. It survives sanitization verbatim (consumers compare
+    // it against their own clock) and forces `available` off, so a
+    // capped client offers no capabilities until lifted.
+    const cappedUntil = Number.isFinite(raw.cappedUntil) && raw.cappedUntil >= 0 ? raw.cappedUntil : null;
     clients[runtime] = {
       binary,
       auth,
-      available: binary && auth,
+      available: binary && auth && cappedUntil === null,
       provider: providers[0] ?? null,
       providers,
       state,
       reason: sanitizeReason(state, raw.reason, binary),
+      ...(cappedUntil !== null ? { cappedUntil } : {}),
     };
   }
   const metaRaw = isObject(view.meta) ? view.meta : {};
@@ -732,19 +740,37 @@ function clientViewAvailable(client) {
 }
 
 /**
+ * The active usage-limit cap on one client view entry at `now` (ms
+ * epoch or a clock function): its `cappedUntil` while that reset is
+ * still in the future, else null (no cap, or a cap whose reset has
+ * been reached — the client is usable again).
+ */
+export function activeCappedUntil(client, now = Date.now()) {
+  if (!isObject(client)) return null;
+  const resetAt = client.cappedUntil;
+  if (!Number.isFinite(resetAt) || resetAt < 0) return null;
+  const at = typeof now === "function" ? now() : now;
+  if (!Number.isFinite(at)) return null;
+  return resetAt > at ? resetAt : null;
+}
+
+/**
  * The capability strings a published view offers: `runtime:<r>` per
  * available client, `provider:<p>` per usable provider, and
  * `model:muse-ember-*` when the Claude binary is present and Meta is
  * usable (either source). Read tolerantly: a hand-built view with only
  * `available: true` per client still advertises its runtime.
  */
-export function capabilityStringsForView(view) {
+export function capabilityStringsForView(view, { now = Date.now } = {}) {
   const offered = new Set();
   if (!isObject(view)) return offered;
   const metaAvailable = view.meta?.available === true || view.meta?.source === "env" || view.meta?.source === "muse-auth";
   for (const runtime of LAUNCH_RUNTIMES) {
     const client = view.clients?.[runtime];
     if (!clientViewAvailable(client)) continue;
+    // A client inside its usage-limit window offers nothing, whatever
+    // its stored availability says; the cap lifts at the reset time.
+    if (activeCappedUntil(client, now) !== null) continue;
     offered.add(`runtime:${runtime}`);
     const providers = [...(Array.isArray(client.providers) ? client.providers : []), client.provider];
     for (const name of providers) {
