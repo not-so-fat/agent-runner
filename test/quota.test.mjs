@@ -39,7 +39,7 @@ const ALL_RUNTIME_CAPABILITIES = discoverLocalCapabilities({
 });
 
 const NOW = 1_700_000_000_000;
-const CLIENT = "client-deck-1";
+const CLIENT = "claude";
 const ACCOUNT = "acct-deck-1";
 const OWNER_A = { ownerId: "owner-a", sessionId: "s1" };
 const LOGIN_SENTINEL = "login-secret-sentinel";
@@ -145,18 +145,25 @@ test("probes dedupe per account and two machines share one allowance; a cap on e
   assert.deepEqual(registry.accountProvider(CLIENT, ACCOUNT), { status: "active" });
 });
 
-function makeJob(id, { prompt = "quota fixture prompt", weight = 1 } = {}) {
-  const job = clone(api.GOLDEN_VECTORS.deckEditJob);
-  job.id = id;
-  job.idempotencyKey = `idem-${id}`;
-  job.owner = { kind: "deck", id: "owner-a" };
-  job.prompt = prompt;
-  job.clientId = CLIENT;
-  job.accountId = ACCOUNT;
-  job.weight = weight;
-  job.constraints = { capabilities: ["read", "write"] };
-  job.createdAt = NOW;
-  return job;
+function makeJob(id, { prompt = "quota fixture prompt" } = {}) {
+  const g = api.GOLDEN_VECTORS.deckEditJob;
+  return {
+    contractVersion: "2.0.0",
+    id,
+    clientId: CLIENT,
+    mode: g.mode,
+    deckId: g.deckId.replace(/^deck-/, ""),
+    workspace: { path: g.workspace.path },
+    prompt,
+    wakeTarget: g.callback.ref,
+    ...(g.resumeAffinity ? { resumeSessionId: g.resumeAffinity } : {}),
+  };
+}
+
+// The grant carries the fixture quota account: expansion derives the
+// stored account binding from the grant, never from the job.
+function grantWithAccount() {
+  return { ...clone(api.GOLDEN_VECTORS.deckEditGrant), accountId: ACCOUNT };
 }
 
 const NODE_SNAPSHOT = {
@@ -205,10 +212,10 @@ test("dispatcher: fleet account status follows the quota registry; a cap does no
     const node1 = await enrol("node-vps-1");
     const node2 = await enrol("node-vps-2");
 
-    await d.submit({ principal: OWNER_A, job: makeJob("job-quota-1", { weight: 2 }) });
+    await d.submit({ principal: OWNER_A, grant: grantWithAccount(), job: makeJob("job-quota-1", { weight: 2 }) });
     const claimed = await d.claimNext({ nodeId: "node-vps-1", credential: node1.credential });
     assert.equal(claimed.status, "running");
-    await d.submit({ principal: OWNER_A, job: makeJob("job-quota-2", { weight: 1 }) });
+    await d.submit({ principal: OWNER_A, grant: grantWithAccount(), job: makeJob("job-quota-2", { weight: 1 }) });
     const claimedFinalUnit = await d.claimNext({ nodeId: "node-vps-1", credential: node1.credential });
     assert.equal(claimedFinalUnit.jobId, "job-quota-2");
 
@@ -226,7 +233,7 @@ test("dispatcher: fleet account status follows the quota registry; a cap does no
     const evaluation = await d.capacity({ clientId: CLIENT, accountId: ACCOUNT });
     assert.equal(evaluation.account.status, "capped");
     assert.equal(evaluation.status, "ok", "eligible nodes exist; quota does not gate eligibility");
-    await d.submit({ principal: OWNER_A, job: makeJob("job-quota-3", { weight: 1 }) });
+    await d.submit({ principal: OWNER_A, grant: grantWithAccount(), job: makeJob("job-quota-3", { weight: 1 }) });
     const claimedWhileCapped = await d.claimNext({ nodeId: "node-vps-2", credential: node2.credential });
     assert.equal(claimedWhileCapped.jobId, "job-quota-3");
     assert.equal(claimedWhileCapped.status, "running");

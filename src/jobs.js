@@ -2728,7 +2728,7 @@ export class JobDispatcher {
     if (this.#preTerminalHook) {
       const preRow = this.#requireJob(jobId);
       this.#checkFence(preRow, { nodeId, attemptId, fencingToken });
-      this.#checkWorkerCredential(preRow, credential);
+      this.#checkWorkerCredential(preRow, credential, peerId);
       hookOwnerId = preRow.owner_id;
       const deferPublication = (entry) => {
         if (!entry || typeof entry.commit !== "function") {
