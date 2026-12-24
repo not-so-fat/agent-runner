@@ -78,6 +78,23 @@ test("npm pack --dry-run lists the five entry points and the binary", () => {
     for (const entry of [...ENTRY_POINT_FILES, BINARY_FILE, "src/index.js", "package.json"]) {
       assert.ok(files.has(entry), `pack missing ${entry}; got: ${[...files].sort().join(", ")}`);
     }
+    // The v2 job contract ships in the package: schema + golden/reject vectors.
+    for (const entry of [
+      "contract/job.schema.json",
+      "contract/vectors/leader-edit.json",
+      "contract/vectors/leader-readonly.json",
+      "contract/vectors/leader-portable-mac.json",
+      "contract/vectors/leader-resume.json",
+      "contract/vectors/dealer-developer-vps.json",
+      "contract/vectors/dealer-developer-mac.json",
+      "contract/vectors/dealer-reviewer.json",
+      "contract/vectors/reject/labels.json",
+      "contract/vectors/reject/deck-name.json",
+      "contract/vectors/reject/model-null.json",
+      "contract/vectors/reject/model-empty.json",
+    ]) {
+      assert.ok(files.has(entry), `pack missing ${entry}; got: ${[...files].sort().join(", ")}`);
+    }
   } finally {
     rmSync(cacheDir, { recursive: true, force: true });
   }

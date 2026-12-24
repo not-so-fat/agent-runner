@@ -374,7 +374,7 @@ export function expandJobV2(job, { ownerId, grant, grantId, now = Date.now, v1So
   const expanded = {
     contractVersion: CONTRACT_VERSION,
     id: job.id,
-    idempotencyKey: job.id,
+    idempotencyKey: v1Source?.idempotencyKey ?? job.id,
     owner: {
       id: ownerId,
       ...(((grant?.subject?.kind) ?? v1Source?.owner?.kind) !== undefined
@@ -394,7 +394,7 @@ export function expandJobV2(job, { ownerId, grant, grantId, now = Date.now, v1So
         : { path: job.workspace.path, ref: "local" },
     constraints,
     resumeAffinity: job.resumeSessionId ?? v1Source?.resumeAffinity ?? null,
-    outbox: [`job-events:${job.id}`],
+    outbox: v1Source?.outbox !== undefined ? structuredClone(v1Source.outbox) : [`job-events:${job.id}`],
     callback: v1Source?.callback?.ref !== undefined
       ? structuredClone(v1Source.callback)
       : { ref: typeof wakeTarget === "string" ? wakeTarget : `job-events:${job.id}` },
@@ -416,12 +416,20 @@ export function expandJobV2(job, { ownerId, grant, grantId, now = Date.now, v1So
   // v2-only fields are carried on the stored job (validated by validateJob):
   // result is stored only (enforcement is a later ticket), placement and
   // resumeSessionId mirror their derived internal fields, audit is stored
-  // and never read, wakeTarget mirrors the callback/wake column.
-  if (job.result !== undefined) expanded.result = structuredClone(job.result);
-  if (job.placement !== undefined) expanded.placement = structuredClone(job.placement);
-  if (job.audit !== undefined) expanded.audit = structuredClone(job.audit);
-  if (job.resumeSessionId !== undefined) expanded.resumeSessionId = job.resumeSessionId;
-  if (job.wakeTarget !== undefined) expanded.wakeTarget = structuredClone(job.wakeTarget);
+  // and never read, wakeTarget mirrors the callback/wake column. On the
+  // legacy v1 path the stored job stays exactly the cleaned v1 job (its
+  // constraints/callback/resumeAffinity already carry these facts).
+  if (!v1Source) {
+    if (job.result !== undefined) expanded.result = structuredClone(job.result);
+    if (job.placement !== undefined) expanded.placement = structuredClone(job.placement);
+    if (job.audit !== undefined) expanded.audit = structuredClone(job.audit);
+    if (job.resumeSessionId !== undefined) expanded.resumeSessionId = job.resumeSessionId;
+    if (job.wakeTarget !== undefined) expanded.wakeTarget = structuredClone(job.wakeTarget);
+  } else {
+    for (const field of ["result", "placement", "audit", "resumeSessionId", "wakeTarget"]) {
+      if (v1Source[field] !== undefined) expanded[field] = structuredClone(v1Source[field]);
+    }
+  }
   if (v1Source?.outboxReturn !== undefined && expanded.outboxReturn === undefined) {
     expanded.outboxReturn = structuredClone(v1Source.outboxReturn);
   }
