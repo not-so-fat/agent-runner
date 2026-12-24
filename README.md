@@ -601,10 +601,11 @@ and checks, in order, each with its own reason text:
 8. **Memory headroom** — a stated `minRamMb` the node's reported free
    RAM cannot meet waits (`not_now`); unknown free RAM does not block.
 
-Compatibility gates runtime work: a node with no capability report
-(or an old `runnerVersion`) claims no runtime/model job (legacy nodes
-with neither report nor version may still claim generic work, as
-before). The three uses:
+Compatibility is the first, unconditional gate: a node with no
+capability report (or a `runnerVersion` below the minimum) answers
+`never` for every job, generic work included, and claims nothing —
+it shows `incompatible: <reason>` in the fleet read until a current
+Runner enrols it with a fresh report. The three uses:
 
 - **Submit** runs the rule against every enrolled node. When every node
   answers `never`, submit rejects `unschedulable` with the per-node
@@ -640,10 +641,14 @@ reason (`no: binary not found`, `no: claude auth status exited 1`,
 stored or reported; reports are re-sanitized on receipt so a smuggled
 secret in a reason is re-derived generically. The node probes at start
 and every 5 minutes and sends the report plus `runnerVersion` with
-every heartbeat. A launch that fails on sign-in ends
-`failed: runtime_auth_failed` and marks that runtime `no` on the node
-until the next probe passes. Ember availability still resolves
-through `META_API_KEY` or the Muse login (`providers.meta.api_key`).
+every heartbeat. A launch that fails on sign-in — whether the setup
+capability check loses the client's provider or the CLI itself exits
+reporting it is not logged in — ends `failed: runtime_auth_failed`
+(not a generic adapter exit) and marks that runtime `no` on the node
+until the next probe passes; a timed-out (`unknown`) refresh does
+not lift that suppression, only a passing (`yes`) probe does. Ember
+availability still resolves through `META_API_KEY` or the Muse login
+(`providers.meta.api_key`).
 
 `agent-runner fleet --json` is the feasibility read a leader uses
 before choosing a client: per node its host, online/draining state,
