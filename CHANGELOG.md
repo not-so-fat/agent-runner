@@ -1,3 +1,12 @@
+## v0.6.2
+
+Job contract v2, one eligibility rule, Deck preflight and usage-limit capping
+
+- agent-runner: treat a client usage-limit error as a capped account and put the error text in the failure reason (#80)
+- NOT-1412: agent-runner: Deck preflight before launch, result-based completion and read-only git for Claude reviewers (#79)
+- NOT-1410: agent-runner: One eligibility rule for submit, claim and status, CLI sign-in probes, node version and a feasibility read (#78)
+- NOT-1409: agent-runner: Job contract v2 as a schema, validator and golden examples, with a v1 converter and submit --dry-run (#74)
+
 ## v0.6.1
 
 Count Claude and Cursor CLI login files as client auth, and let read-only Claude reviewers run read-only git
