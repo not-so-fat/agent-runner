@@ -1,3 +1,11 @@
+## v0.6.1
+
+Count Claude and Cursor CLI login files as client auth, and let read-only Claude reviewers run read-only git
+
+- fix(claude): read-only jobs may run read-only git commands (#76)
+- fix(capabilities): count the Cursor CLI login file as Cursor auth (#75)
+- fix(capabilities): count the Claude CLI login file as Anthropic auth (#73)
+
 ## v0.6.0
 
 Runner accepts every Dealer job field in a closed schema, launches readonly Claude in dontAsk mode, reports node client and model capabilities, and binds every client to the assigned Deck
