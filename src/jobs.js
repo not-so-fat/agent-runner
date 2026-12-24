@@ -337,6 +337,11 @@ CREATE TABLE IF NOT EXISTS deferred_publications (
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS deck_keys (
+  deck_id TEXT PRIMARY KEY,
+  deck_key TEXT NOT NULL,
+  set_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS events (
   job_id TEXT NOT NULL,
   seq INTEGER NOT NULL,
@@ -437,6 +442,7 @@ export class JobDispatcher {
   #tailnet = null;
   #outbox = null;
   #outboxDestination = "briefs";
+  #deckKeyStore = null;
 
   constructor({
     path = ":memory:",
@@ -456,6 +462,7 @@ export class JobDispatcher {
     tailnet = null,
     outbox = null,
     outboxDestination = "briefs",
+    deckKeyStore = null,
   } = {}) {
     if (typeof now !== "function") throw new TypeError("now must be a function");
     if (!Number.isFinite(leaseMs) || leaseMs <= 0) throw new TypeError("leaseMs must be a positive finite number");
@@ -555,6 +562,17 @@ export class JobDispatcher {
     }
     this.#dispatcherHost = dispatcherHost;
     this.#minRunnerVersion = minRunnerVersion;
+    // Standing Deck keys (src/standing-keys.js): by default the claim
+    // path reads the `deck_keys` table in this dispatcher's own
+    // database (the same file `deck-key set` writes), so a replacement
+    // applies to the next claim with no restart. An injected store
+    // with `get({ deckId })` may supply keys instead.
+    if (deckKeyStore !== null && deckKeyStore !== undefined) {
+      if (typeof deckKeyStore.get !== "function") {
+        throw new TypeError("deckKeyStore must provide get({ deckId }) (see DeckKeyStore)");
+      }
+      this.#deckKeyStore = deckKeyStore;
+    }
   }
 
   /** The dispatcher host new work defaults to (the only default host). */
@@ -577,6 +595,29 @@ export class JobDispatcher {
 
   /** Resolved tailnet listener config, or null when remote access is off. */
   get tailnet() { return this.#tailnet; }
+
+  /** Injected standing-Deck-key store, or null (the `deck_keys` table). */
+  get deckKeyStore() { return this.#deckKeyStore; }
+
+  /**
+   * The standing Deck key stored for `deckId`, read fresh on every
+   * claim (so `deck-key set` replacements apply to the next job), or
+   * null when none is stored. Deck UUIDs are case-insensitive: the
+   * store normalizes to lowercase. A lookup failure yields null — the
+   * claim simply carries no key and the node falls back.
+   */
+  #deckKeyFor(deckId) {
+    if (typeof deckId !== "string" || deckId.length === 0) return null;
+    try {
+      const key = this.#deckKeyStore
+        ? this.#deckKeyStore.get({ deckId })
+        : this.#db.prepare("SELECT deck_key FROM deck_keys WHERE deck_id = ?")
+          .get(deckId.toLowerCase())?.deck_key;
+      return typeof key === "string" && key.length > 0 ? key : null;
+    } catch {
+      return null;
+    }
+  }
 
   // Databases created before lease bounds were persisted lack the columns;
   // add them in place so reopening an existing file keeps every job row.
@@ -1743,6 +1784,7 @@ export class JobDispatcher {
       grant: effectiveGrant ?? undefined,
       wakeTarget,
       now: this.#now,
+      host: this.#dispatcherHost,
     });
     if (!door.ok) fail(door.code, door.message);
     job = door.job;
@@ -1855,6 +1897,7 @@ export class JobDispatcher {
       grant: effectiveGrant ?? undefined,
       wakeTarget,
       now: this.#now,
+      host: this.#dispatcherHost,
     });
     if (!door.ok) return { accept: false, code: door.code, message: door.message };
     const aggregate = eligibilityAcrossNodes(door.job, this.#nodeRecords(), this.#eligibilityOptions());
@@ -2512,6 +2555,7 @@ export class JobDispatcher {
     if (typeof nodeId !== "string" || nodeId.length === 0) fail("validation", "nodeId must be a non-empty string");
     let appended = null;
     let claimOut = null;
+    let deckKey = null;
     const record = this.#tx(() => {
       const node = this.#requireClaimableNode(nodeId, credential, peerId);
       const capabilities = new Set(JSON.parse(node.capabilities_json));
@@ -2561,13 +2605,26 @@ export class JobDispatcher {
           claimId: this.#generateId("claim"), nodeId, jobId: row.job_id,
           lease,
         }, { job, node: enrol, now: this.#now });
+        // The job's standing Deck key rides the claim to this
+        // authenticated node only: it is never added to the stored
+        // job, events, status/list/wait snapshots or the admin
+        // job-status answer (all built from the row/record above,
+        // which carry no key), and it is read fresh here so a
+        // `deck-key set` replacement applies to the next claim.
+        deckKey = this.#deckKeyFor(job?.deckId);
         return this.#record(row);
       }
       return null;
     });
     if (!record) return null;
     if (appended) this.#notify(record.jobId);
-    return { ...record, claim: claimOut, lease: claimOut.lease, snapshot: this.#statusSnapshot(this.#requireJob(record.jobId)) };
+    return {
+      ...record,
+      claim: claimOut,
+      lease: claimOut.lease,
+      snapshot: this.#statusSnapshot(this.#requireJob(record.jobId)),
+      ...(deckKey ? { deckKey } : {}),
+    };
   }
 
   // -- worker write hooks (fenced) ----------------------------------------------

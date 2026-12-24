@@ -40,7 +40,7 @@ import { createLocalWorker } from "./node.js";
 import { USAGE_LIMIT_DEFAULT_BACKOFF_MS } from "./failure.js";
 import { LAUNCH_RUNTIMES, activeCappedUntil, capabilityStringsForView, createLaunchAdapter, discoverLocalCapabilities, localDeckMcpServer, missingCapabilities, requiredCapabilitiesForLaunch, sanitizeRuntimeCapabilities } from "./adapters.js";
 import { PROTOCOL_VERSION } from "./protocol.js";
-import { DECK_TOKEN_TEMPLATE, createLocalDeckPreflightClient, resolveNodeDeckEndpoint } from "./mcp-endpoint.js";
+import { DECK_TOKEN_TEMPLATE, claimDeckKey, createLocalDeckPreflightClient, normalizeDeckMcpUrl, resolveNodeDeckEndpoint } from "./mcp-endpoint.js";
 import { createFencedOutbox, sha256Hex, stagedArtifactRef } from "./outbox.js";
 
 /**
@@ -56,18 +56,23 @@ export function resolveLocalDeckMcpUrl(env = process.env) {
 }
 
 // Every runtime launches against the node's one Deck endpoint (loopback,
-// or remote with the node's standing Deck grant) with the job's deck and
+// or remote with a standing Deck grant) with the job's deck and
 // workspace as scope headers. With a grant (AGENT_RUNNER_DECK_MCP_TOKEN_FILE)
 // the entry also carries `Authorization: Bearer ${AGENT_DECK_RUN_TOKEN}`,
 // an env template the runtime expands from its child env; the secret never
 // enters argv or MCP config. Before launch the node preflights that bind
 // (initialize with the same headers, session closed) so an unbindable deck
 // fails the job instead of stranding the worker at its Deck gate.
+// A Deck key carried on the claim (the dispatcher's standing key for
+// the job's deck) wins for that job over the node's key file; with no
+// claim key the file key applies, and with neither the entry stays
+// bearer-free.
 export function nodeSkillServers(runtime, env, endpoint = resolveNodeDeckEndpoint(env)) {
   if (!endpoint) return [];
-  return [({ deckId, workspaceRoot, job }) => {
+  return [({ deckId, workspaceRoot, job, claim }) => {
     const server = localDeckMcpServer(endpoint.url, { deckId: deckId ?? job?.deckId, workspaceRoot });
-    if (!endpoint.token) return server;
+    const token = claimDeckKey(claim) ?? endpoint.token ?? null;
+    if (!token) return server;
     return { ...server, headers: { Authorization: DECK_TOKEN_TEMPLATE, ...(server.headers ?? {}) } };
   }];
 }
@@ -77,6 +82,10 @@ export function nodeSkillServers(runtime, env, endpoint = resolveNodeDeckEndpoin
  * daemon and `agent-runner node --once`): the Deck binding, the launch
  * entry, the node grant handed to each child env as AGENT_DECK_RUN_TOKEN,
  * and the pre-launch bind check. Empty when no endpoint is configured.
+ * Per job, a Deck key carried on the claim wins over the node's key
+ * file in both the entry and the bind check (LocalWorker applies the
+ * same precedence to the child-env token); the clear-text rule is
+ * enforced for a claim key before any request is sent.
  */
 export function nodeDeckOptions(runtime, endpoint) {
   if (!endpoint) return {};
@@ -84,12 +93,19 @@ export function nodeDeckOptions(runtime, endpoint) {
     deck: { url: endpoint.url },
     skillServers: nodeSkillServers(runtime, null, endpoint),
     ...(endpoint.token ? { deckRunToken: endpoint.token } : {}),
-    deckPreflightFor: (ctx) => createLocalDeckPreflightClient({
-      url: endpoint.url,
-      token: endpoint.token,
-      deckId: ctx.deckId ?? ctx.job?.deckId,
-      workspaceRoot: ctx.workspaceRoot,
-    }),
+    deckPreflightFor: (ctx) => {
+      const token = claimDeckKey(ctx.claim) ?? endpoint.token ?? null;
+      // A bearer (file or claim key alike) never crosses plain http to
+      // a host that is neither loopback nor tailnet: normalize throws
+      // here, before any request, and the job fails deck_bind_failed.
+      if (token) normalizeDeckMcpUrl(endpoint.url);
+      return createLocalDeckPreflightClient({
+        url: endpoint.url,
+        token,
+        deckId: ctx.deckId ?? ctx.job?.deckId,
+        workspaceRoot: ctx.workspaceRoot,
+      });
+    },
   };
 }
 
@@ -235,6 +251,7 @@ export async function startDispatcherService({
   briefsRoot,
   outboxDestination = "briefs",
   outboxForbiddenRoots = [],
+  dispatcherHost,
 } = {}) {
   ensurePrivateDir(stateDir);
   const path = dbPath ?? dispatcherDbPath(stateDir);
@@ -261,6 +278,7 @@ export async function startDispatcherService({
   }
   const dispatcher = createJobDispatcher({
     path, callbackHook, outbox: resolvedOutbox, outboxDestination,
+    ...(dispatcherHost !== undefined ? { dispatcherHost } : {}),
     ...(typeof now === "function" ? { now } : {}),
   });
   const grants = createGrantStore({ path });
