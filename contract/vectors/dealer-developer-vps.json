@@ -1,0 +1,92 @@
+{
+  "input": {
+    "contractVersion": "1.0.0",
+    "owner": {
+      "kind": "leader",
+      "id": "leader:dealer"
+    },
+    "accountId": "acct-dealer-1",
+    "deckId": "7eb62206-f3a3-44d1-99e5-8f40b39be084",
+    "grantId": "grant-leader-dealer-edit-1",
+    "createdAt": 1700000000000,
+    "resumeAffinity": null,
+    "constraints": {
+      "capabilities": [],
+      "labels": {
+        "host": "vps"
+      }
+    },
+    "id": "dealer:11111111-1111-4111-8111-111111111111",
+    "clientId": "claude",
+    "prompt": "Implement the ticket in agent-dealer.",
+    "mode": "edit",
+    "profileId": "dealer-developer-edit",
+    "requiredScopes": [
+      "job.edit"
+    ],
+    "workspace": {
+      "ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "repository": "not-so-fat/agent-dealer",
+      "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "model": "claude-opus-5-5",
+    "dealerJob": {
+      "role": "developer",
+      "runtime": "claude_code",
+      "model": "claude-opus-5-5",
+      "effort": "high",
+      "permissionPolicy": {
+        "worktreeWrite": true,
+        "outboundMutation": false,
+        "publishReview": false,
+        "resolveHumanAction": false
+      },
+      "issueId": "b1495873-10f1-42f2-a67a-291f7ab72a05",
+      "attemptId": "11111111-1111-4111-8111-111111111111",
+      "deckCorrelationId": null
+    },
+    "outbox": [
+      "job-events:dealer:11111111-1111-4111-8111-111111111111"
+    ],
+    "callback": {
+      "ref": "dealer:dealer:11111111-1111-4111-8111-111111111111"
+    },
+    "idempotencyKey": "dealer:11111111-1111-4111-8111-111111111111"
+  },
+  "job": {
+    "contractVersion": "2.0.0",
+    "id": "dealer:11111111-1111-4111-8111-111111111111",
+    "clientId": "claude",
+    "mode": "edit",
+    "deckId": "7eb62206-f3a3-44d1-99e5-8f40b39be084",
+    "workspace": {
+      "repository": "not-so-fat/agent-dealer",
+      "ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "prompt": "Implement the ticket in agent-dealer.",
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "wakeTarget": "dealer:dealer:11111111-1111-4111-8111-111111111111",
+    "placement": {
+      "host": "vps"
+    },
+    "audit": {
+      "dealerJob": {
+        "role": "developer",
+        "runtime": "claude_code",
+        "model": "claude-opus-5-5",
+        "effort": "high",
+        "permissionPolicy": {
+          "worktreeWrite": true,
+          "outboundMutation": false,
+          "publishReview": false,
+          "resolveHumanAction": false
+        },
+        "issueId": "b1495873-10f1-42f2-a67a-291f7ab72a05",
+        "attemptId": "11111111-1111-4111-8111-111111111111",
+        "deckCorrelationId": null
+      }
+    }
+  }
+}

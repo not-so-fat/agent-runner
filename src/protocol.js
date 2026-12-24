@@ -214,6 +214,11 @@ const JOB_REQUIRED_FIELDS = Object.freeze([
 ]);
 const JOB_OPTIONAL_FIELDS = Object.freeze([
   "model", "effort", "outboxReturn", "dealerJob",
+  // v2 fields carried on the expanded internal job after the submit door
+  // (src/contract.js): a v2-native submit's result/placement/audit/
+  // resumeSessionId/wakeTarget are stored here alongside the derived
+  // internal fields placement and the launcher read.
+  "result", "placement", "audit", "resumeSessionId", "wakeTarget",
 ]);
 const JOB_FIELDS = Object.freeze([
   "contractVersion", ...JOB_REQUIRED_FIELDS, ...JOB_OPTIONAL_FIELDS,
@@ -531,6 +536,40 @@ export function validateJob(job) {
   // record. Its shape is closed and typed the same way, so a typo or a
   // wrong type inside it is rejected by name too.
   if (job.dealerJob !== undefined) checkDealerJob(job.dealerJob, job.clientId, errors);
+  // v2 fields carried on an expanded internal job (see src/contract.js):
+  // validated with the same shapes the v2 validator enforces, so a stored
+  // job never carries a malformed result/placement/audit/resumeSessionId.
+  if (job.result !== undefined) {
+    if (!isObject(job.result)) {
+      errors.push("result must be an object ({path}) when present");
+    } else if (!isNonEmptyString(job.result.path)) {
+      errors.push("result.path must be a non-empty string when present");
+    }
+  }
+  if (job.placement !== undefined) {
+    if (!isObject(job.placement)) {
+      errors.push("placement must be an object ({host, remote}) when present");
+    } else {
+      if (job.placement.host !== undefined && !["vps", "mac"].includes(job.placement.host)) {
+        errors.push("placement.host must be one of vps, mac when present");
+      }
+      if (job.placement.remote !== undefined && typeof job.placement.remote !== "boolean") {
+        errors.push("placement.remote must be a boolean when present");
+      }
+    }
+  }
+  if (job.audit !== undefined && !isObject(job.audit)) {
+    errors.push("audit must be an object when present");
+  }
+  if (job.resumeSessionId !== undefined && !isNonEmptyString(job.resumeSessionId)) {
+    errors.push("resumeSessionId must be a non-empty string when present");
+  }
+  if (
+    job.wakeTarget !== undefined
+    && !(isNonEmptyString(job.wakeTarget) || isObject(job.wakeTarget))
+  ) {
+    errors.push("wakeTarget must be a non-empty string or an opaque object when present");
+  }
   checkStringArray(job.outbox, "outbox", errors);
   // Optional portable outbox return (src/outbox.js, wired through the
   // production node path in src/service.js). Absent = ordinary job: the

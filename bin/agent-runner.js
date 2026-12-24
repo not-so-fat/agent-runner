@@ -33,6 +33,7 @@ import { createLinuxBudget, createLinuxUnitLauncher, createSpawnRunner } from ".
 import { createDarwinBudget, createDarwinLauncher, createMemoryPressureSampler } from "../src/darwin.js";
 import { DEFAULT_DISPATCHER_ENDPOINT, createHttpTransport } from "../src/http.js";
 import { createGrantStore } from "../src/grants.js";
+import { prepareJobSubmission } from "../src/contract.js";
 import {
   defaultStateDir,
   dispatcherDbPath,
@@ -69,6 +70,8 @@ Commands:
   --help, -h        Show this help
   protocol          Print the protocol identifier (agent-runner/<version>)
   submit            Submit a job; prints run ID, queued reason and cursor
+                    submit --dry-run --job <file>: validate + grant/deck check only,
+                    print the verdict, store nothing (nonzero exit on reject)
   status <runId>    Print a job status snapshot (--cursor also prints events)
   list              List jobs visible to the authenticated owner
   wait <runId>      Block until a terminal status, streaming events
@@ -110,6 +113,8 @@ Submit options:
   --fixture                     Use the in-memory v1 fixture transport
   --fixture-resume-unavailable  (fixture) mark every resume node unavailable
   --job <path|->                Job JSON file (default: golden edit fixture)
+  --dry-run                      (submit) validate and apply the grant/deck check,
+                                  print accept or the reject code, store nothing
   --cursor <cursor>             Resume event reading from this cursor
   --wake-target <ref>           Opaque wake handle, passed through untouched
   --owner <id>                  Authenticated owner id (env AGENT_RUNNER_OWNER_ID;
@@ -167,6 +172,8 @@ function parseArgs(argv) {
       flags.events = true;
     } else if (arg === "--fixture") {
       flags.fixture = true;
+    } else if (arg === "--dry-run") {
+      flags.dryRun = true;
     } else if (arg === "--fixture-resume-unavailable") {
       flags.fixtureResumeUnavailable = true;
     } else if (arg === "--version" || arg === "--help") {
@@ -394,6 +401,54 @@ function loadJob(spec) {
   if (spec === undefined) return structuredClone(GOLDEN_VECTORS.deckEditJob);
   const text = spec === "-" ? readFileSync(0, "utf8") : readFileSync(spec, "utf8");
   return JSON.parse(text);
+}
+
+// `submit --dry-run`: run the job through the submit door (validation,
+// the grant check and the deck check) and print the verdict, storing
+// nothing. The grant is resolved from the same local configuration a
+// real submit uses — a configured leader grant
+// (AGENT_RUNNER_LEADERS), or the golden fixture grant under --fixture;
+// with only an opaque grant id the deck binding is not known locally, so
+// the door validates the job and the dispatcher applies the binding at
+// real submit. No eligibility/capability step runs (ticket 2 adds it).
+function runSubmitDryRun(flags) {
+  const job = loadJob(flags.job);
+  const envReference = process.env.AGENT_RUNNER_GRANT_REFERENCE;
+  let ownerId = flags.owner ?? process.env.AGENT_RUNNER_OWNER_ID ?? undefined;
+  let grant;
+  if (ownerId !== undefined && ownerId.startsWith(LEADER_OWNER_PREFIX)) {
+    const name = ownerId.slice(LEADER_OWNER_PREFIX.length);
+    const configured = configuredLeaders().find((leader) => leader.name === name);
+    if (!configured) throw new CliError("owner authentication failed", "owner_unauthorized");
+    grant = structuredClone(createLeaderGrant(name, {
+      reference: envReference ?? "grant-ref-dry-run",
+      deckIds: configured.deckIds,
+    }));
+  } else if (flags.fixture || process.env.AGENT_RUNNER_TRANSPORT === "fixture") {
+    grant = structuredClone(
+      job?.mode === "readonly" ? GOLDEN_VECTORS.deckReadonlyGrant : GOLDEN_VECTORS.deckEditGrant,
+    );
+    if (envReference) grant.reference = envReference;
+    ownerId ??= grant.subject.id;
+  }
+  ownerId ??= (job !== null && typeof job === "object" ? job.owner?.id : undefined);
+  if (!ownerId) throw new CliError("owner authentication required: set AGENT_RUNNER_OWNER_ID or --owner", "owner_unauthorized");
+  const verdict = prepareJobSubmission(job, {
+    ownerId,
+    grant,
+    wakeTarget: flags["wake-target"],
+    now: () => FIXTURE_NOW,
+  });
+  if (!verdict.ok) throw new CliError(verdict.message, verdict.code);
+  print({
+    accept: true,
+    dryRun: true,
+    jobId: verdict.job.id,
+    contractVersion: job.contractVersion ?? "1.0.0",
+    ownerId,
+    grantId: verdict.job.grantId ?? null,
+  });
+  return 0;
 }
 
 function print(value) {
@@ -649,6 +704,15 @@ async function main() {
   if (command === "dispatcher" && rest.length === 0 && flags.bind !== undefined) return runDispatcherDaemon(flags);
   if (command === "dispatcher") return runDispatcherCommand(rest, flags);
   if (command === "grant") return runGrantCommand(rest, flags);
+  if (command === "submit" && flags.dryRun) {
+    try {
+      return runSubmitDryRun(flags);
+    } catch (error) {
+      if (error instanceof CliError) throw error;
+      if (error instanceof SyntaxError) throw new CliError(`job file is not valid JSON: ${error.message}`);
+      throw error;
+    }
+  }
 
   const known = ["submit", "status", "list", "wait", "cancel", "resume", "transfer", "retarget", "capacity", "drain", "fleet", "mcp"];
   if (!known.includes(command)) {

@@ -1,0 +1,18 @@
+{
+  "input": {
+    "contractVersion": "2.0.0",
+    "id": "leader-edit-1",
+    "clientId": "claude",
+    "mode": "edit",
+    "deckId": "builder",
+    "workspace": {
+      "path": "/workspaces/leader-edit"
+    },
+    "prompt": "Edit the README and run the focused tests.",
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "wakeTarget": "leader:leader-edit-1"
+  },
+  "code": "invalid_job",
+  "error": "deckId must be a deck UUID"
+}
