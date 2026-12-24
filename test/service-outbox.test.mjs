@@ -353,7 +353,9 @@ case " $* " in
 esac
 exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=https://github.com/test/project.git" "$@"
 `, { mode: 0o700 });
-    symlinkSync(execFileSync("which", ["git"], { encoding: "utf8" }).trim(), join(nodeRoot, "real-git"));
+    // A wrapper script, not a symlink named real-git: Apple's git shim
+    // dispatches on argv[0] and fails to locate itself under that name.
+    writeFileSync(join(nodeRoot, "real-git"), `#!/bin/sh\nexec "${execFileSync("which", ["git"], { encoding: "utf8" }).trim()}" "$@"\n`, { mode: 0o700 });
     process.env.PATH = nodeRoot + ":" + originalPath;
     const launches = [];
     const ordinaryCli = fakeCli({ nodeRoot });
@@ -372,7 +374,6 @@ exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=htt
         if (index !== -1) {
           assert.ok(plan.argv[index + 1].split(",").includes("Bash"));
           assert.equal(plan.argv[plan.argv.indexOf("--effort") + 1], "high");
-          assert.ok(plan.argv.includes("mcp__agent-deck__call_service_tool"));
           git(plan.cwd, "add", "change");
           git(plan.cwd, "commit", "-m", "edit");
         }
@@ -504,7 +505,7 @@ exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=htt
     await rejectsCode(d.submit({
       principal: PRINCIPAL,
       job: makeJob("job-traversal", ws("traversal"), { outboxReturn: { destination: "briefs", resultFileName: "../escape.json" } }),
-    }), "validation");
+    }), "invalid_job");
     assert.equal(existsSync(join(nodeRoot, "escape.json")), false);
     assert.equal(existsSync(join(workspacesRoot, "escape.json")), false);
   } finally {

@@ -658,10 +658,20 @@ test("drain rejects new work while the current run finishes in isolated scratch;
     assert.equal(cliResult.actor, "owner-deck-1:job-node-cli-1");
     assert.equal(cliResult.skillGrantRef, "grant-ref-deck-edit-1");
 
+    // The v2 fixture job names clientId claude, so enrolment/run-one
+    // capability discovery only reports the node schedulable when a
+    // claude binary is on PATH (absent on CI). A stub binary whose
+    // sign-in probe exits 0 stands in; launches themselves go through
+    // the fake systemd runner below, never this stub.
+    const fakeBinDir = join(root, "fake-bin");
+    mkdirSync(fakeBinDir, { recursive: true });
+    writeFileSync(join(fakeBinDir, "claude"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const pathWithFakeClaude = `${fakeBinDir}:${process.env.PATH ?? ""}`;
+
     const enrol = spawnSync(
       process.execPath,
       [BIN, "dispatcher", "enrol", "node-cli-1", "--db", join(root, "dispatcher.sqlite")],
-      { encoding: "utf8", timeout: 10_000 },
+      { encoding: "utf8", timeout: 10_000, env: { ...process.env, PATH: pathWithFakeClaude } },
     );
     assert.equal(enrol.status, 0, enrol.stderr);
     const enrolled = JSON.parse(enrol.stdout.trim().split("\n")[0]);
@@ -911,6 +921,7 @@ process.exit(1);
           timeout: 10_000,
           env: {
             ...process.env,
+            PATH: pathWithFakeClaude,
             AGENT_RUNNER_DECK_MCP_URL: deckUrl,
             AGENT_RUNNER_GRANT_REFERENCE: "grant-ref-deck-edit-1",
             AGENT_RUNNER_FAKE_SYSTEMD_LOG: fakeSystemdLog,

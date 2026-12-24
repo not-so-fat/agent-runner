@@ -698,6 +698,10 @@ async function runNodeCommand(rest, flags) {
             OPENAI_API_KEY: "fixture-openai-key",
             CURSOR_API_KEY: "fixture-cursor-key",
           },
+          // Fixture smoke mode launches the fake CLI, so no real client
+          // binary is required for the v2 job (clientId claude) to be
+          // schedulable on a host without one (e.g. CI).
+          binaryAvailable: () => true,
         }),
       },
     });
