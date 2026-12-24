@@ -945,16 +945,15 @@ test("local Deck MCP binds the job deck name or UUID on every runtime with no in
       assert.ok(!surface.includes(ADMIN_SENTINEL), `${runtime} leaks an inherited admin credential`);
       assert.ok(!surface.includes("node-default-deck"), `${runtime} inherits the node default deck`);
       assert.ok(!surface.includes("Authorization"), `${runtime} carries an authorization header`);
-      assert.ok(!surface.includes(":2211"), `${runtime} uses the worker port`);
       assert.ok(!("AGENT_DECK_RUN_TOKEN" in plan.env), `${runtime} carries a run token`);
     }
   }
 });
 
-test("Deck worker HTTP skill server: bearer template never embeds the token in argv or files", async () => {
+test("Deck node-grant HTTP server: bearer template never embeds the grant in argv or files", async () => {
   const httpDeck = {
     name: "agent-deck",
-    url: "http://100.64.1.2:2211/mcp",
+    url: "http://vps-fixture.tail0000.ts.net:1110/mcp",
     headers: {
       Authorization: "Bearer ${AGENT_DECK_RUN_TOKEN}",
       "x-agent-deck-deck-id": DECK.deckId,
@@ -966,13 +965,13 @@ test("Deck worker HTTP skill server: bearer template never embeds the token in a
   for (const runtime of LAUNCH_RUNTIMES) {
     const plan = buildLaunchPlan(spec(runtime), { parentEnv: PARENT_ENV });
     assert.deepEqual(plan.mcpConfig.mcpServers["agent-deck"], {
-      url: "http://100.64.1.2:2211/mcp",
+      url: "http://vps-fixture.tail0000.ts.net:1110/mcp",
       headers: httpDeck.headers,
     }, runtime);
     assert.equal("command" in plan.mcpConfig.mcpServers["agent-deck"], false, runtime);
     assert.ok(!plan.argv.join(" ").includes(DECK.runToken), `${runtime} argv carries no token`);
     assert.ok(!JSON.stringify(plan.mcpConfig).includes(DECK.runToken), `${runtime} MCP config carries no token`);
-    // The child env is the one place the per-run bearer lands.
+    // The child env is the one place the Deck bearer lands.
     assert.equal(plan.env.AGENT_DECK_RUN_TOKEN, DECK.runToken, runtime);
   }
 
@@ -1015,7 +1014,7 @@ test("Deck worker HTTP skill server: bearer template never embeds the token in a
     assert.throws(
       () => buildLaunchPlan(baseSpec({
         runtime: "codex",
-        extraMcpServers: [{ name: "agent-deck", url: "http://100.64.1.2:2211/mcp", headers: { Authorization: `Bearer ${DECK.runToken}` } }],
+        extraMcpServers: [{ name: "agent-deck", url: "http://vps-fixture.tail0000.ts.net:1110/mcp", headers: { Authorization: `Bearer ${DECK.runToken}` } }],
       }), { parentEnv: PARENT_ENV }),
       /bearer_token_env_var/,
     );
@@ -1023,7 +1022,7 @@ test("Deck worker HTTP skill server: bearer template never embeds the token in a
     assert.throws(
       () => buildLaunchPlan(baseSpec({
         runtime: "claude",
-        extraMcpServers: [{ name: "agent-deck", url: "http://100.64.1.2:2211/mcp", headers: { Authorization: "Bearer ${NOT_A_BINDING}" } }],
+        extraMcpServers: [{ name: "agent-deck", url: "http://vps-fixture.tail0000.ts.net:1110/mcp", headers: { Authorization: "Bearer ${NOT_A_BINDING}" } }],
       }), { parentEnv: PARENT_ENV }),
       /not an allowlisted variable/,
     );

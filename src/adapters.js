@@ -989,7 +989,7 @@ function normalizeMcpServers(spec, runtime, parentEnv, bindingEnv, deniedValues)
       normalized.headers = {};
       for (const [key, value] of Object.entries(server.headers)) {
         if (typeof value !== "string") fail([`${label}.headers.${key} must be a string`]);
-        // Header values may carry ${VAR} env templates (the Deck worker
+        // Header values may carry ${VAR} env templates (the node Deck
         // HTTP bearer is `Bearer ${AGENT_DECK_RUN_TOKEN}`): the template —
         // never the token itself — lands in argv/config, and the runtime
         // expands it from the child env. Each referenced variable must be
@@ -1213,13 +1213,14 @@ function mcpConfigOf(servers) {
 const tomlString = (value) => JSON.stringify(value);
 
 /**
- * The single normal local Deck MCP server for every runtime. The
+ * The node's single Deck MCP server for every runtime. The
  * scope headers are sent whenever the job names a deck or a workspace
  * — omitting them would silently bind the client to the node's
  * inherited default deck. Values are child-env templates
  * (`${AGENT_DECK_ID}` / `${AGENT_DECK_WORKSPACE_ROOT}`, expanded from
- * the job binding env), never literals, and the local endpoint carries
- * no Authorization/admin header and no per-run token. Accepts either
+ * the job binding env), never literals. This entry carries no
+ * Authorization/admin header; a node with a standing Deck grant adds
+ * the `Bearer ${AGENT_DECK_RUN_TOKEN}` template (src/service.js). Accepts either
  * `(url, deckId, workspaceRoot)` or `(url, { deckId, workspaceRoot })`
  * (also tolerating a node skill context `{ deckId, workspaceRoot, job }`).
  */
