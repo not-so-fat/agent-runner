@@ -870,7 +870,7 @@ test("missing, expired, redirected and unavailable worker endpoints fail closed 
       });
       const job = makeJob(`job-${label}`, label === "missing" ? "grant-deck-readonly-1" : "grant-deck-readonly-1", workspace);
       configure?.();
-      const claim = await submitAndClaim({ dispatcher, pull, job, grant: makeGrant("grant-shared") });
+      const claim = await submitAndClaim({ dispatcher, pull, job, grant: makeGrant("grant-deck-readonly-1") });
       const outcome = await worker.runClaimed(claim);
       assert.equal(outcome.status, "failed", label);
       assert.equal(spawns, 0, `${label}: adapter never spawned, no stdio fallback`);
