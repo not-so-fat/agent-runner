@@ -25,6 +25,7 @@ import { sanitizeRuntimeCapabilities } from "./adapters.js";
 import { RESULT_KIND, TRANSCRIPT_KIND } from "./outbox.js";
 import { USAGE_LIMIT_DEFAULT_BACKOFF_MS, USAGE_LIMIT_FAILURE_CODE, buildFailure, lastFailureLine, lastStructuredErrorText, parseUsageLimitReset, runtimeAuthFailureLine, usageLimitFromStructuredText, usageLimitFromText } from "./failure.js";
 import { WorkspaceError } from "./workspace.js";
+import { claimDeckKey } from "./mcp-endpoint.js";
 
 /** Default heartbeat cadence for worker nodes (15s). */
 export const HEARTBEAT_INTERVAL_MS = 15_000;
@@ -939,9 +940,18 @@ export class LocalWorker {
           const server = typeof entry === "function" ? await entry(skillCtx) : entry;
           if (server) resolvedSkillServers.push(server);
         }
-        const resolvedRunToken = typeof this.#deckRunToken === "function"
+        // Deck key precedence for this job only: the dispatcher's
+        // standing key carried on the authenticated claim wins over
+        // the node's configured key (file grant or resolver); with no
+        // claim key the configured token applies, and with neither the
+        // launch stays bearer-free. The value reaches the child env
+        // only (AGENT_DECK_RUN_TOKEN via the launch spec's run token)
+        // and joins failureSecrets below for tail scrubbing; it is
+        // never written to disk, argv, MCP config or the grant file.
+        const configuredRunToken = typeof this.#deckRunToken === "function"
           ? this.#deckRunToken(job, skillCtx)
           : this.#deckRunToken;
+        const resolvedRunToken = claimDeckKey(claim) ?? configuredRunToken;
         // Effort pin: the job's own declared `effort` reaches every
         // runtime's launch spec as pins.effort (Claude --effort,
         // Codex -c model_reasoning_effort, Muse --reasoning-effort;

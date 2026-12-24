@@ -332,6 +332,7 @@ export {
   normalizeDeckMcpUrl,
   readDeckTokenFile,
   resolveNodeDeckEndpoint,
+  claimDeckKey,
   createDeckMcpClient,
   createLocalDeckPreflightClient,
 } from "./mcp-endpoint.js";

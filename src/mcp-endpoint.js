@@ -42,6 +42,22 @@ export class DeckMcpError extends Error {
 
 const isNonEmptyString = (v) => typeof v === "string" && v.length > 0;
 
+/**
+ * The standing Deck key carried on an authenticated claim, when the
+ * dispatcher attached one (`deckKey` on the claim return, or nested on
+ * the protocol claim as `claim.deckKey`). Only the documented
+ * `deckKey` field is read — no aliases. The key never rides the
+ * submitted/stored job, so a `job.deckKey` is deliberately not read.
+ * Returns null when the claim carries no key (older dispatcher, or a
+ * deck with no stored key) — the node then falls back to its key file.
+ */
+export function claimDeckKey(claim) {
+  for (const candidate of [claim?.deckKey, claim?.claim?.deckKey]) {
+    if (isNonEmptyString(candidate)) return candidate;
+  }
+  return null;
+}
+
 /** Strip IPv6 brackets and lowercase a URL hostname for class checks. */
 function bareHost(hostname) {
   return String(hostname ?? "").trim().toLowerCase().replace(/^\[|\]$/g, "");

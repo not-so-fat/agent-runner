@@ -198,7 +198,7 @@ import {
   sha256Hex,
 } from "./outbox.js";
 import { prepareJobSubmission } from "./contract.js";
-import { DeckKeyStore } from "./standing-keys.js";
+import { DECK_UUID_PATTERN, DeckKeyStore } from "./standing-keys.js";
 
 /** Refusal code when Runner holds no standing Deck key for a job's deck. */
 export const DECK_KEY_MISSING_CODE = "deck_key_missing";
@@ -447,6 +447,7 @@ export class JobDispatcher {
   #outbox = null;
   #outboxDestination = "briefs";
   #deckKeyStore = null;
+  #log = null;
 
   constructor({
     path = ":memory:",
@@ -467,6 +468,7 @@ export class JobDispatcher {
     outbox = null,
     outboxDestination = "briefs",
     deckKeyStore = null,
+    log = null,
   } = {}) {
     if (typeof now !== "function") throw new TypeError("now must be a function");
     if (!Number.isFinite(leaseMs) || leaseMs <= 0) throw new TypeError("leaseMs must be a positive finite number");
@@ -560,7 +562,10 @@ export class JobDispatcher {
     // with an empty key store refuses every submit until its keys are
     // set. There is no default key and no switch that turns the refusal
     // off; a caller may supply its own store (same `get({ deckId })`
-    // shape), which is then the store consulted.
+    // shape), which is then the store consulted. The claim path reads
+    // the same store fresh on every claim (see #deckKeyFor), so a
+    // `deck-key set` replacement applies to the next claimed job with
+    // no restart.
     if (deckKeyStore !== null && deckKeyStore !== undefined) {
       if (typeof deckKeyStore.get !== "function") {
         throw new TypeError("deckKeyStore must provide get({ deckId }) (see DeckKeyStore)");
@@ -584,6 +589,10 @@ export class JobDispatcher {
     }
     this.#dispatcherHost = dispatcherHost;
     this.#minRunnerVersion = minRunnerVersion;
+    if (log !== null && log !== undefined && typeof log !== "function") {
+      throw new TypeError("log must be a function or null (disabled)");
+    }
+    this.#log = typeof log === "function" ? log : null;
   }
 
   /** The dispatcher host new work defaults to (the only default host). */
@@ -633,6 +642,30 @@ export class JobDispatcher {
   #requireDeckKey(deckId) {
     if (!this.hasDeckKey(deckId)) {
       fail(DECK_KEY_MISSING_CODE, deckKeyMissingMessage(deckId));
+    }
+  }
+
+  /**
+   * The standing Deck key stored for `deckId`, read fresh on every
+   * claim (so `deck-key set` replacements apply to the next job), or
+   * null when none is stored. Reads go through DeckKeyStore, which
+   * normalizes deck UUIDs to lowercase. A non-UUID deck id simply has
+   * no stored key. A lookup failure also yields null — the claim
+   * carries no key and the node falls back — but leaves one sanitized
+   * log line (error code only; never the deck id, key or error message,
+   * which an injected store could have polluted).
+   */
+  #deckKeyFor(deckId) {
+    if (typeof deckId !== "string" || !DECK_UUID_PATTERN.test(deckId)) return null;
+    try {
+      const key = this.#deckKeyStore.get({ deckId });
+      return typeof key === "string" && key.length > 0 ? key : null;
+    } catch (error) {
+      const code = typeof error?.code === "string" && /^[a-z_]+$/.test(error.code) ? error.code : "error";
+      try {
+        this.#log?.(`agent-runner dispatcher: deck key lookup failed (${code}); claim carries no key`);
+      } catch { /* logging must never fail a claim */ }
+      return null;
     }
   }
 
@@ -1803,6 +1836,7 @@ export class JobDispatcher {
       grant: effectiveGrant ?? undefined,
       wakeTarget,
       now: this.#now,
+      host: this.#dispatcherHost,
     });
     if (!door.ok) fail(door.code, door.message);
     // Grant/deck authorization has passed (the door above). Runner must
@@ -1922,6 +1956,7 @@ export class JobDispatcher {
       grant: effectiveGrant ?? undefined,
       wakeTarget,
       now: this.#now,
+      host: this.#dispatcherHost,
     });
     if (!door.ok) return { accept: false, code: door.code, message: door.message };
     // Same order as submit: grant/deck authorization first (the door),
@@ -2585,6 +2620,7 @@ export class JobDispatcher {
     if (typeof nodeId !== "string" || nodeId.length === 0) fail("validation", "nodeId must be a non-empty string");
     let appended = null;
     let claimOut = null;
+    let deckKey = null;
     const record = this.#tx(() => {
       const node = this.#requireClaimableNode(nodeId, credential, peerId);
       const capabilities = new Set(JSON.parse(node.capabilities_json));
@@ -2634,13 +2670,26 @@ export class JobDispatcher {
           claimId: this.#generateId("claim"), nodeId, jobId: row.job_id,
           lease,
         }, { job, node: enrol, now: this.#now });
+        // The job's standing Deck key rides the claim to this
+        // authenticated node only: it is never added to the stored
+        // job, events, status/list/wait snapshots or the admin
+        // job-status answer (all built from the row/record above,
+        // which carry no key), and it is read fresh here so a
+        // `deck-key set` replacement applies to the next claim.
+        deckKey = this.#deckKeyFor(job?.deckId);
         return this.#record(row);
       }
       return null;
     });
     if (!record) return null;
     if (appended) this.#notify(record.jobId);
-    return { ...record, claim: claimOut, lease: claimOut.lease, snapshot: this.#statusSnapshot(this.#requireJob(record.jobId)) };
+    return {
+      ...record,
+      claim: claimOut,
+      lease: claimOut.lease,
+      snapshot: this.#statusSnapshot(this.#requireJob(record.jobId)),
+      ...(deckKey ? { deckKey } : {}),
+    };
   }
 
   // -- worker write hooks (fenced) ----------------------------------------------

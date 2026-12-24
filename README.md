@@ -868,6 +868,26 @@ AGENT_RUNNER_DECK_MCP_TOKEN_FILE=$HOME/.config/agent-runner/deck-grant \
   records or retained workspace files. Deck binds the job's deck only when
   the grant lists it. Unset: no `Authorization` header, exactly the
   loopback behaviour.
+- The dispatcher sends each job's own standing Deck key with the job:
+  when an authenticated node claims work (over either the HTTP or the
+  tailnet transport), the claim carries the stored key (`deck-key set`,
+  below) for the job's `deckId`, and the node uses that claim key for
+  that job only — the `agent-deck` entry of every runtime and the
+  pre-launch bind check — on every node, a loopback node on the Deck
+  host included. The key is never added to the stored job, events,
+  `status`, `list`, `wait` or the admin job-status answer, and the
+  node never writes it to disk, argv, MCP config, logs, job records or
+  retained workspace files. Precedence for one job, first match wins:
+  (1) the claim key, (2) the node's key file
+  (`AGENT_RUNNER_DECK_MCP_TOKEN_FILE`) when configured, (3) bearer-free,
+  exactly today's loopback behaviour. A claim without a key (older
+  dispatcher, or a deck with no stored key) falls back in that order.
+  The key is read fresh at claim time, so `deck-key set` replacing a
+  deck's key applies to the next claimed job with no node restart.
+- The clear-text rule below applies to a claim key too: when the node's
+  Deck endpoint would carry it over plain `http` to a host that is
+  neither loopback nor a tailnet address, the job fails
+  `deck_bind_failed` before any CLI starts and the key is not sent.
 - Node startup fails, sanitized and with no fallback, on a token file
   without an endpoint, a missing, empty or group/other-readable token file,
   or a grant that would cross the network in clear text: with plain `http`
@@ -888,7 +908,10 @@ database (`src/standing-keys.js`, table `deck_keys`), so a key does not have to
 be delivered to a machine by hand: the operator stores it once on the
 dispatcher and at most one key exists for any deck. The raw key is stored
 as-is in the dispatcher database — whose file mode stays as it is — because
-the dispatcher reads it back to send with the job. It is a Deck agent grant
+the dispatcher reads it back to send with the job: on `claimNext` it
+attaches the key stored for the claimed job's `deckId` to the claim
+returned to that authenticated node (both transports), and to nothing
+else. It is a Deck agent grant
 (`adg_...`), not a Runner grant (`rgr_...`, see `grant issue` above), and it
 never appears in stdout, stderr, logs, job records or events. Commands
 (next to `grant`, on the dispatcher database given by `--db` or the default
@@ -940,7 +963,13 @@ bearer-gated Deck (loopback) through the production node service and the
 worker — endpoint and token-file validation, the bearer template for all
 four runtimes, a playbook read through the grant, an out-of-grant deck
 failing `deck_bind_failed` before the CLI, wrong-grant / redirect /
-unavailable fail-closed cases, and session cleanup.
+unavailable fail-closed cases, session cleanup, and the claim-carried
+Deck key: two decks each binding with their own dispatcher key and no
+node key file, the claim-key > key-file > bearer-free fallback order,
+`deck-key set` rotation applying to the next job with no node restart,
+the key's absence from status/list/events/admin/logs/argv/MCP
+config/workspace files, and a clear-text claim key failing
+`deck_bind_failed` before the CLI with nothing sent.
 `test/adapters.test.mjs` covers the per-runtime template encodings.
 
 Focused evidence: `node --test test/http.test.mjs` starts both daemons
