@@ -39,11 +39,11 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { GOLDEN_VECTORS, validateEventSequence } from "../src/protocol.js";
+import { GOLDEN_VECTORS, PROTOCOL_VERSION, validateEventSequence } from "../src/protocol.js";
 import { createJobDispatcher } from "../src/jobs.js";
 import { createPullNode } from "../src/leases.js";
 import { createLocalWorker } from "../src/node.js";
-import { createLaunchAdapter } from "../src/adapters.js";
+import { createLaunchAdapter, discoverLocalCapabilities } from "../src/adapters.js";
 import { createLinuxBudget, unitNameForJobId } from "../src/linux-budget.js";
 import {
   OutboxError, RESULT_KIND, TRANSCRIPT_KIND,
@@ -54,6 +54,18 @@ const NOW = 1_700_000_000_000;
 const LEADER = "owner-deck-1";
 const OWNER = { ownerId: LEADER };
 const PARENT_ENV = { PATH: "/usr/bin:/bin", HOME: "/home/fixture" };
+// Compatible node report (see jobs.test.mjs): fixture nodes enrol
+// with a capability report and the current runnerVersion.
+const ALL_RUNTIME_CAPABILITIES = discoverLocalCapabilities({
+  env: {
+    ...PARENT_ENV,
+    ANTHROPIC_API_KEY: "fixture-anthropic-key",
+    OPENAI_API_KEY: "fixture-openai-key",
+    CURSOR_API_KEY: "fixture-cursor-key",
+  },
+  binaryAvailable: () => true,
+  fileExists: () => false,
+});
 const RESULT_BYTES = '{  "ok" : true,\n  "note" : "déjà vu — verbatim" }\n';
 const isOutboxCode = (code) => (error) => error instanceof OutboxError && error.code === code;
 
@@ -164,6 +176,8 @@ async function setupWorker({ dispatcher, intervals, cli, budget, outbox, root })
       capacity: { totalWeight: 10, availableWeight: 10 },
       labels: { host: "vps" },
       os: "linux/x64",
+      runnerVersion: PROTOCOL_VERSION,
+      runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
     },
     snapshot: () => ({ capacity: { totalWeight: 10, availableWeight: 10 } }),
     setIntervalFn: intervals.setIntervalFn,

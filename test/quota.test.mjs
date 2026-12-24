@@ -21,6 +21,22 @@ import {
   QUOTA_FRESH_AFTER_MS,
   createAccountQuotaRegistry,
 } from "../src/quota.js";
+import { PROTOCOL_VERSION } from "../src/protocol.js";
+import { discoverLocalCapabilities } from "../src/adapters.js";
+
+// Compatible node report (see jobs.test.mjs): fixture nodes enrol
+// with a capability report and the current runnerVersion.
+const ALL_RUNTIME_CAPABILITIES = discoverLocalCapabilities({
+  env: {
+    PATH: "/usr/bin:/bin",
+    HOME: "/home/fixture",
+    ANTHROPIC_API_KEY: "fixture-anthropic-key",
+    OPENAI_API_KEY: "fixture-openai-key",
+    CURSOR_API_KEY: "fixture-cursor-key",
+  },
+  binaryAvailable: () => true,
+  fileExists: () => false,
+});
 
 const NOW = 1_700_000_000_000;
 const CLIENT = "client-deck-1";
@@ -182,6 +198,8 @@ test("dispatcher: fleet account status follows the quota registry; a cap does no
         enrolmentToken: token.enrolmentToken,
         nodeId,
         ...NODE_SNAPSHOT,
+        runnerVersion: PROTOCOL_VERSION,
+        runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
       });
     };
     const node1 = await enrol("node-vps-1");

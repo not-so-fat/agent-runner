@@ -666,6 +666,15 @@ async function runNodeCommand(rest, flags) {
         capabilities: ["read", "write"],
         labels: { host: "vps" },
         os: "linux/x64",
+        runnerVersion: VERSION,
+        runtimeCapabilities: discoverLocalCapabilities({
+          env: {
+            ...process.env,
+            ANTHROPIC_API_KEY: "fixture-anthropic-key",
+            OPENAI_API_KEY: "fixture-openai-key",
+            CURSOR_API_KEY: "fixture-cursor-key",
+          },
+        }),
       },
     });
     await pull.enrol();
