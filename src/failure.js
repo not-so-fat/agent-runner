@@ -143,6 +143,226 @@ export function runtimeAuthFailureLine(text) {
   return found;
 }
 
+/** Failure code for a run that ended on the provider's usage limit. */
+export const USAGE_LIMIT_FAILURE_CODE = "usage_limited";
+/** Cap applied when a usage-limit error carries no reset time (1h). */
+export const USAGE_LIMIT_DEFAULT_BACKOFF_MS = 3_600_000;
+
+/**
+ * Usage/rate-limit shapes the CLIs print when the account quota is
+ * exhausted ("You've hit your usage limit…", `rate_limit_exceeded`,
+ * HTTP 429 quota errors). Matched only on already-failed runs, so a
+ * passing mention in successful output never classifies anything.
+ */
+const USAGE_LIMIT_PATTERNS = [
+  /\bhit (?:your|the) usage limit\b/i,
+  /\breached (?:your|the) usage limit\b/i,
+  /\busage limit\b[^.\n]*(?:reached|exceeded|exhausted|hit|reset)/i,
+  /\busage[_ -]?(?:limit|quota)[_ -]?(?:reached|exceeded|exhausted)\b/i,
+  /\brate[_ -]?limit(?:ed|_exceeded| exceeded)?\b/i,
+  /\btoo many requests\b/i,
+  /\b429\b[^.\n]*(?:rate|limit|quota|too many)/i,
+  /\bquota (?:exceeded|exhausted|reached)\b/i,
+  /\blimit (?:reached|exceeded)\b[^.\n]*(?:usage|quota|rate)?/i,
+];
+
+/**
+ * The human-readable message carried by one output line: for a JSON
+ * line, its structured error/message text when present; otherwise the
+ * line itself. Lets a Codex `{"type":"error","message":"…"}` event be
+ * quoted in a failure reason instead of the raw JSON (or, worse, the
+ * systemd footer that followed it on stderr).
+ */
+export function structuredErrorText(line) {
+  if (typeof line !== "string") return null;
+  const trimmed = line.trim();
+  if (trimmed.length === 0) return null;
+  if (trimmed.startsWith("{")) {
+    try {
+      const obj = JSON.parse(trimmed);
+      if (obj !== null && typeof obj === "object") {
+        const candidates = [
+          obj.error?.message,
+          typeof obj.error === "string" ? obj.error : null,
+          obj.message,
+          typeof obj.result === "string" ? obj.result : null,
+        ];
+        for (const candidate of candidates) {
+          if (typeof candidate === "string" && candidate.trim().length > 0) return candidate.trim();
+        }
+      }
+    } catch {
+      // Not JSON after all: fall through to the raw line.
+    }
+  }
+  return trimmed;
+}
+
+const CLOCK_TIME_RE = /(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AaPp]\.?[Mm]\.?)?\b/;
+const ISO_DATETIME_RE = /(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?/;
+const RELATIVE_RESET_RE = /(?:\bafter\b|\bin\b|\bagain\b)[^.\n]{0,24}?(\d+(?:\.\d+)?)\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?)\b/i;
+const EPOCH_RESET_RE = /\b(?:resetat|resetsat|reset_at|retryafter|retry_after)\s*[:=]?\s*(\d{10,})\b/i;
+
+/**
+ * Parse the reset time a usage-limit error announces, relative to
+ * `now` (ms epoch, function, or Date). Handles an ISO datetime
+ * ("resets at 2026-12-24T06:43:00Z"), a same-day clock time ("try
+ * again at 10:43 PM" — a time already past today rolls to tomorrow),
+ * a relative delay ("retry in 2 hours"), and epoch `resetAt` values.
+ * Returns ms epoch or null when the text carries no usable reset; a
+ * parsed time in the past is never returned (the caller applies its
+ * default backoff instead).
+ */
+export function parseUsageLimitReset(text, now = Date.now()) {
+  if (typeof text !== "string" || text.length === 0) return null;
+  const nowMs = typeof now === "function" ? now() : now instanceof Date ? now.getTime() : now;
+  if (!Number.isFinite(nowMs)) return null;
+
+  const iso = ISO_DATETIME_RE.exec(text);
+  if (iso) {
+    let candidate;
+    if (iso[7]) {
+      candidate = Date.parse(iso[0].replace(/([+-]\d{2})(\d{2})$/, "$1:$2"));
+    } else {
+      candidate = new Date(
+        Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]),
+        Number(iso[4]), Number(iso[5]), Number(iso[6] ?? 0),
+      ).getTime();
+    }
+    if (Number.isFinite(candidate) && candidate > nowMs) return candidate;
+    return null;
+  }
+
+  const epoch = EPOCH_RESET_RE.exec(text);
+  if (epoch) {
+    const value = Number(epoch[1]);
+    const candidate = epoch[1].length >= 13 ? value : value * 1_000;
+    if (Number.isFinite(candidate) && candidate > nowMs) return candidate;
+    return null;
+  }
+
+  const relative = RELATIVE_RESET_RE.exec(text);
+  if (relative) {
+    const amount = Number(relative[1]);
+    const unit = relative[2].toLowerCase();
+    const factor = unit.startsWith("h") ? 3_600_000 : unit.startsWith("m") ? 60_000 : 1_000;
+    if (Number.isFinite(amount) && amount > 0) return Math.round(nowMs + amount * factor);
+    return null;
+  }
+
+  // "try again at 10:43 PM" / "resets at 22:43": require reset context
+  // shortly before the clock time so an unrelated time never parses.
+  const clock = CLOCK_TIME_RE.exec(text);
+  if (clock) {
+    const context = text.slice(Math.max(0, clock.index - 40), clock.index);
+    if (/\b(?:again|retry|reset(?:s)?|available|back|until|at)\b[^.\n]*$/i.test(context)) {
+      let hour = Number(clock[1]);
+      const minute = Number(clock[2]);
+      const second = Number(clock[3] ?? 0);
+      const meridiem = clock[4]?.toLowerCase().replace(".", "");
+      if (meridiem === "pm" && hour < 12) hour += 12;
+      if (meridiem === "am" && hour === 12) hour = 0;
+      if (hour <= 23 && minute <= 59 && second <= 59) {
+        const base = new Date(nowMs);
+        let candidate = new Date(
+          base.getFullYear(), base.getMonth(), base.getDate(), hour, minute, second,
+        ).getTime();
+        if (candidate <= nowMs) candidate += 24 * 3_600_000;
+        return candidate;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Find the last usage/rate-limit error in `text` (raw stdout/stderr or
+ * parsed event texts), returning `{ text, resetAt }` with the client's
+ * own wording (structured message extracted from JSON lines) and the
+ * parsed reset time or null. Null when no line matches.
+ */
+export function usageLimitFromText(text, { now = Date.now() } = {}) {
+  if (typeof text !== "string" || text.length === 0) return null;
+  let found = null;
+  for (const line of text.split("\n")) {
+    const candidate = structuredErrorText(line);
+    if (candidate === null) continue;
+    if (USAGE_LIMIT_PATTERNS.some((pattern) => pattern.test(candidate))) {
+      found = { text: candidate, resetAt: parseUsageLimitReset(candidate, now) };
+    }
+  }
+  return found;
+}
+
+/**
+ * systemd-run / `/usr/bin/time`-style footer lines appended to stderr
+ * after the child exits ("Memory swap peak: 0B", "Elapsed time: …").
+ * They describe the containment unit, never the failure, so they must
+ * never become a job's failure reason.
+ */
+const ADAPTER_FOOTER_PATTERNS = [
+  /^memory (?:swap )?peak\b/i,
+  /^maximum resident set size\b/i,
+  /^(?:user|system|elapsed|cpu) time\b/i,
+  /^percent of cpu\b/i,
+  /^average (?:total|user|system)\b/i,
+  /^major \(page\) faults\b/i,
+  /^minor \(page\) faults\b/i,
+  /^(?:voluntary|involuntary) context switches\b/i,
+  /^exit status\s*:/i,
+  /^main process exited\b/i,
+  /^consumed [\d.]+[a-z%]* (?:cpu time|memory)/i,
+];
+
+/** Whether `line` is containment/systemd footer noise, not an error. */
+export function isAdapterFooterLine(line) {
+  if (typeof line !== "string") return false;
+  const trimmed = line.trim();
+  return ADAPTER_FOOTER_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
+/**
+ * The last meaningful failure line in `text`: structured message for
+ * JSON lines, skipping blank, redacted-only and footer lines. Null
+ * when nothing meaningful remains.
+ */
+export function lastFailureLine(text) {
+  if (typeof text !== "string" || text.length === 0) return null;
+  const lines = text.split("\n");
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const candidate = structuredErrorText(lines[i]);
+    if (candidate === null || candidate === "[redacted]") continue;
+    if (isAdapterFooterLine(candidate)) continue;
+    return candidate;
+  }
+  return null;
+}
+
+/**
+ * The last structured error message in `text`: the message of the last
+ * JSON line that is an error event (`type` mentioning error/failed or
+ * carrying an `error` field/string). Falls back to null — plain-text
+ * lines are `lastFailureLine`'s job, this is only for structured ones.
+ */
+export function lastStructuredErrorText(text) {
+  if (typeof text !== "string" || text.length === 0) return null;
+  let found = null;
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    let obj;
+    try { obj = JSON.parse(trimmed); } catch { continue; }
+    if (obj === null || typeof obj !== "object") continue;
+    const type = typeof obj.type === "string" ? obj.type : "";
+    const isErrorShape = /error|failed/i.test(type) || "error" in obj;
+    if (!isErrorShape) continue;
+    const message = structuredErrorText(trimmed);
+    if (message !== null && message !== trimmed) found = message;
+    else if (message !== null) found = message;
+  }
+  return found;
+}
+
 /** Scrub then cap one stream tail. */
 export function sanitizeFailureTail(text, secretValues = []) {
   return capFailureTail(scrubFailureSecrets(text, secretValues));
@@ -182,9 +402,13 @@ export function normalizeFailure(input, secretValues = []) {
   const reason = typeof input.reason === "string" && input.reason.length > 0
     ? capFailureTail(scrubFailureSecrets(input.reason, secretValues))
     : null;
+  // Provider reset time for a usage-limit failure (ms epoch): the one
+  // numeric passthrough, kept only when it is a real timestamp.
+  const resetAt = Number.isFinite(input.resetAt) && input.resetAt >= 0 ? input.resetAt : null;
   const shaped = {
     ...(code ? { code } : {}),
     ...(reason ? { reason } : {}),
+    ...(resetAt !== null ? { resetAt } : {}),
     exitCode, signal, stderrTail, stdoutTail,
   };
   if (code || reason) return shaped;
@@ -205,7 +429,7 @@ export function normalizeFailure(input, secretValues = []) {
  * caller has already classified the run as failed, so a failure is
  * always returned (possibly with empty tails).
  */
-export function buildFailure({ exitCode = null, signal = null, stderrTail = "", stdoutTail = "", code = null, reason = null } = {}, secretValues = []) {
+export function buildFailure({ exitCode = null, signal = null, stderrTail = "", stdoutTail = "", code = null, reason = null, resetAt = null } = {}, secretValues = []) {
   const shaped = {
     exitCode: Number.isInteger(exitCode) ? exitCode : null,
     signal: typeof signal === "string" && signal.length > 0 ? signal : null,
@@ -217,6 +441,9 @@ export function buildFailure({ exitCode = null, signal = null, stderrTail = "", 
   }
   if (typeof reason === "string" && reason.length > 0) {
     shaped.reason = capFailureTail(scrubFailureSecrets(reason, secretValues));
+  }
+  if (Number.isFinite(resetAt) && resetAt >= 0) {
+    shaped.resetAt = resetAt;
   }
   return shaped;
 }

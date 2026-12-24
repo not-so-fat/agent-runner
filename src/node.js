@@ -23,7 +23,7 @@ import {
 import { unitNameForJobId } from "./linux-budget.js";
 import { sanitizeRuntimeCapabilities } from "./adapters.js";
 import { RESULT_KIND, TRANSCRIPT_KIND } from "./outbox.js";
-import { buildFailure, runtimeAuthFailureLine } from "./failure.js";
+import { USAGE_LIMIT_DEFAULT_BACKOFF_MS, USAGE_LIMIT_FAILURE_CODE, buildFailure, lastFailureLine, lastStructuredErrorText, parseUsageLimitReset, runtimeAuthFailureLine, usageLimitFromText } from "./failure.js";
 import { WorkspaceError } from "./workspace.js";
 
 /** Default heartbeat cadence for worker nodes (15s). */
@@ -426,6 +426,15 @@ export class LocalWorker {
   #actorForJob;
   #capabilityCheck;
   #onRuntimeAuthFailed;
+  #onRuntimeUsageLimited;
+  #now;
+  // Runtime -> usage-limit reset time (ms epoch) learned from a launch
+  // that ended `usage_limited` on this worker. While the reset is in
+  // the future the runtime is capped locally: claimNext refuses and a
+  // claimed job for it is released back to the queue unlaunched, so a
+  // stale dispatcher report can never re-dispatch into the same
+  // exhausted quota inside the window.
+  #cappedRuntimes = new Map();
   #setIntervalFn;
   #clearIntervalFn;
   #cancelPollMs;
@@ -445,7 +454,8 @@ export class LocalWorker {
     workspaces = [], workspacePreparer = null, scratchRoot = tmpdir(), deck, skillServers = [],
     deckRunToken = null, skillPreflightFor = null, deckPreflightFor = null,
     grantReferences = {}, grantRef, actorForJob: actorFn,
-    capabilityCheck = null, onRuntimeAuthFailed = null,
+    capabilityCheck = null, onRuntimeAuthFailed = null, onRuntimeUsageLimited = null,
+    now = Date.now,
     setIntervalFn = setInterval, clearIntervalFn = clearInterval,
     cancelPollMs = 1_000, resultFileName = "result.json", outbox = null,
   } = {}) {
@@ -480,6 +490,12 @@ export class LocalWorker {
     if (onRuntimeAuthFailed !== null && onRuntimeAuthFailed !== undefined && typeof onRuntimeAuthFailed !== "function") {
       throw new TypeError("onRuntimeAuthFailed must be a function (runtime, reason) when present");
     }
+    if (onRuntimeUsageLimited !== null && onRuntimeUsageLimited !== undefined && typeof onRuntimeUsageLimited !== "function") {
+      throw new TypeError("onRuntimeUsageLimited must be a function (runtime, resetAt, reason) when present");
+    }
+    if (typeof now !== "function") {
+      throw new TypeError("now must be a function returning ms epoch when present");
+    }
     this.#pull = pullNode;
     this.#adapter = adapter;
     this.#dispatcher = dispatcher;
@@ -504,6 +520,8 @@ export class LocalWorker {
     this.#actorForJob = typeof actorFn === "function" ? actorFn : actorForJob;
     this.#capabilityCheck = typeof capabilityCheck === "function" ? capabilityCheck : null;
     this.#onRuntimeAuthFailed = typeof onRuntimeAuthFailed === "function" ? onRuntimeAuthFailed : null;
+    this.#onRuntimeUsageLimited = typeof onRuntimeUsageLimited === "function" ? onRuntimeUsageLimited : null;
+    this.#now = now;
     this.#setIntervalFn = setIntervalFn;
     this.#clearIntervalFn = clearIntervalFn;
     this.#cancelPollMs = cancelPollMs;
@@ -561,6 +579,18 @@ export class LocalWorker {
     return true;
   }
 
+  // The active usage-limit cap on `runtime` at the worker clock: the
+  // reset time while it is still in the future, else null (expired
+  // entries are dropped — the cap lifts on its own at the reset).
+  #activeCap(runtime) {
+    if (typeof runtime !== "string" || runtime.length === 0) return null;
+    const resetAt = this.#cappedRuntimes.get(runtime);
+    if (resetAt === undefined) return null;
+    if (resetAt > this.#now()) return resetAt;
+    this.#cappedRuntimes.delete(runtime);
+    return null;
+  }
+
   claimNext() {
     if (this.draining) {
       throw new WorkerError("node_unavailable", `node ${this.nodeId} is draining; it accepts no new claims`);
@@ -569,6 +599,12 @@ export class LocalWorker {
       if (this.#budgetMemoryWait()) return null;
       this.#waitingForMemory = null;
     }
+    // This worker's runtime is inside a usage-limit window learned
+    // from its own last launch: claim nothing until the reset (the
+    // dispatcher's eligibility verdict says the same from the marked
+    // node report; this covers the stale-report window between the
+    // two).
+    if (this.#activeCap(this.#adapter.runtime) !== null) return null;
     return this.#pull.claimNext();
   }
 
@@ -693,6 +729,8 @@ export class LocalWorker {
       skillPreflight: null,
       deckPreflight: null,
       memoryWait: null,
+      usageWait: null,
+      usageLimited: null,
     };
 
     // A launch that fails on sign-in (the CLI itself reports no login,
@@ -712,12 +750,47 @@ export class LocalWorker {
       return null;
     };
 
+    // A launch that ends on the provider's usage limit ends the job
+    // `failed: usage_limited` with the client's own error text as the
+    // reason, and caps this runtime locally (and on the node report,
+    // via the observer) until the parsed reset — or the default
+    // backoff when the error carries no reset time. `usageLimitResetAt`
+    // rides the structured failure so the dispatcher marks the same
+    // window on the stored node report.
+    let usageLimitResetAt = null;
+    const noteRuntimeUsageLimited = (runtime, resetAt, failureReason) => {
+      const at = Number.isFinite(resetAt) && resetAt > 0
+        ? resetAt
+        : this.#now() + USAGE_LIMIT_DEFAULT_BACKOFF_MS;
+      usageLimitResetAt = at;
+      if (typeof runtime === "string" && runtime.length > 0) {
+        this.#cappedRuntimes.set(runtime, at);
+      }
+      outcome.usageLimited = { runtime: runtime ?? null, resetAt: at, reason: failureReason ?? null };
+      try { this.#onRuntimeUsageLimited?.(runtime, at, failureReason); } catch { /* observer errors never fail the run */ }
+      return at;
+    };
+    // First usage-limit hit across candidate texts, in the given
+    // priority order (parsed error events, raw stdout, raw stderr).
+    const usageLimitFrom = (...texts) => {
+      for (const text of texts) {
+        const hit = usageLimitFromText(typeof text === "string" ? text : "", { now: () => this.#now() });
+        if (hit !== null) return hit;
+      }
+      return null;
+    };
+
     let handle = null;
     let reservation = null;
     // Set only when the claim was refused solely for insufficient
     // memory before anything launched: instead of completing failed,
     // the job is released back to queued with this wait reason.
     let memoryWait = null;
+    // Set only when this worker's runtime is inside a usage-limit
+    // window learned from an earlier launch on this worker: like a
+    // memory wait, nothing launches and the claim is released back to
+    // the queue (eligible elsewhere, or here after the reset).
+    let usageWait = null;
     let status = "failed";
     let reason = null;
     let exitCode = 1;
@@ -915,11 +988,19 @@ export class LocalWorker {
         // the adapter run (see spawnViaLauncher below): the contained
         // process IS the adapter process, launched exactly once.
         if (typeof this.#adapter.buildLaunch === "function") this.#adapter.buildLaunch(spec);
+        // Usage-limit window learned from an earlier launch on this
+        // worker: never spawn into the same exhausted quota. The job
+        // is released back to queued below (like a memory wait) and
+        // becomes eligible elsewhere or here after the reset.
+        const activeCap = this.#activeCap(spec.runtime);
+        if (activeCap !== null) {
+          usageWait = `awaiting usage limit reset: ${spec.runtime} capped until ${new Date(activeCap).toISOString()}`;
+        }
         // Capability re-check at setup, sharing discovery's resolver: a
         // binary/auth/model capability lost since the claim fails the run
         // setup closed (naming the missing capability) before any spawn,
         // instead of launching into a setup error.
-        if (this.#capabilityCheck) {
+        if (usageWait === null && this.#capabilityCheck) {
           const check = this.#capabilityCheck(spec);
           const missing = check === false
             ? ["runtime-capability"]
@@ -935,7 +1016,7 @@ export class LocalWorker {
             );
           }
         }
-        if (!this.#launcher && this.#budget) {
+        if (usageWait === null && !this.#launcher && this.#budget) {
           reservation = this.#budget.reserve({ jobId });
         }
       } catch (error) {
@@ -961,7 +1042,7 @@ export class LocalWorker {
     }
     outcome.reservation = reservation;
 
-    if (reason === null && memoryWait === null) {
+    if (reason === null && memoryWait === null && usageWait === null) {
       let eventChain = Promise.resolve();
       let seen = 0;
       // Sequenced transcript lines, in append order, for the outbox
@@ -1218,11 +1299,33 @@ export class LocalWorker {
         reason = (runError?.message ?? String(runError)).slice(0, 500);
         exitCode = Number.isInteger(runResult?.exitCode) ? runResult.exitCode : 1;
         adapterFailure = buildAdapterFailure();
-        // A real launch that reached the CLI and failed on sign-in
-        // (adapter throw or captured output) is a runtime auth
-        // failure, not a generic adapter failure: the job ends
-        // `runtime_auth_failed` and the node marks the runtime `no`.
-        if (adapterAttempted) {
+        // A real launch that ended on the provider's usage limit is
+        // `usage_limited`, with the client's own error text as the
+        // reason (structured error event first, never the stderr
+        // footer that followed it), and caps the runtime on this
+        // node until the parsed reset.
+        const limit = adapterAttempted
+          ? (usageLimitFrom(
+            eventStderr.join("\n"),
+            adapterFailure?.stdoutTail,
+            adapterFailure?.stderrTail,
+            runError?.message,
+          ) ?? (runError?.code === USAGE_LIMIT_FAILURE_CODE
+            ? {
+              text: String(runError?.message ?? "").replace(/^usage_limited:\s*/, ""),
+              resetAt: Number.isFinite(runError?.resetAt) ? runError.resetAt : parseUsageLimitReset(String(runError?.message ?? ""), this.#now()),
+            }
+            : null))
+          : null;
+        if (limit !== null && limit.text.length > 0) {
+          reason = `usage_limited: ${limit.text}`.slice(0, 500);
+          failureCode = USAGE_LIMIT_FAILURE_CODE;
+          noteRuntimeUsageLimited(spec?.runtime, limit.resetAt, reason);
+        } else if (adapterAttempted) {
+          // A real launch that reached the CLI and failed on sign-in
+          // (adapter throw or captured output) is a runtime auth
+          // failure, not a generic adapter failure: the job ends
+          // `runtime_auth_failed` and the node marks the runtime `no`.
           const authLine = runError?.code === "runtime_auth_failed"
             ? (runError?.message ?? String(runError))
             : authFailureLineFrom(
@@ -1252,28 +1355,49 @@ export class LocalWorker {
         status = "failed";
         exitCode = Number.isInteger(runResult?.exitCode) ? runResult.exitCode : 1;
         adapterFailure = buildAdapterFailure();
-        const lastStderrLine = adapterFailure.stderrTail
-          .split("\n")
-          .map((line) => line.trim())
-          .filter((line) => line.length > 0 && line !== "[redacted]")
-          .at(-1);
         const signalNote = adapterFailure.signal ? ` (signal ${adapterFailure.signal})` : "";
-        reason = `adapter exited ${exitCode}${signalNote}${lastStderrLine ? `: ${lastStderrLine}` : ""}`.slice(0, 500);
+        // The CLI ran and ended on the provider's usage limit (the
+        // structured error event, which raw stderr may have buried
+        // under a systemd footer): classify `usage_limited` with the
+        // client's own text and cap the runtime until the reset.
+        const limit = usageLimitFrom(
+          eventStderr.join("\n"),
+          adapterFailure.stdoutTail,
+          adapterFailure.stderrTail,
+          runResult?.reason,
+        );
         // The CLI ran and exited for missing authentication: classify
         // as a sign-in failure (job `failed: runtime_auth_failed`,
         // runtime marked `no` on this node) rather than a generic
         // adapter exit.
-        const authLine = authFailureLineFrom(
-          adapterFailure.stderrTail,
-          adapterFailure.stdoutTail,
-          runResult?.reason,
-        );
-        if (authLine !== null) {
+        const authLine = limit === null
+          ? authFailureLineFrom(
+            adapterFailure.stderrTail,
+            adapterFailure.stdoutTail,
+            runResult?.reason,
+          )
+          : null;
+        if (limit !== null) {
+          reason = `usage_limited: ${limit.text}`.slice(0, 500);
+          failureCode = USAGE_LIMIT_FAILURE_CODE;
+          noteRuntimeUsageLimited(spec?.runtime, limit.resetAt, reason);
+        } else if (authLine !== null) {
           reason = `runtime_auth_failed: ${authLine}`.slice(0, 500);
           failureCode = "runtime_auth_failed";
           noteRuntimeAuthFailed(spec?.runtime, reason);
         } else {
           failureCode = "adapter_exit";
+          // Prefer the last structured error event (parsed event
+          // text, then raw JSON error lines), then the last
+          // meaningful raw line — footer lines such as
+          // "Memory swap peak: 0B" are never the reason.
+          const structured = eventStderr.at(-1)
+            ?? lastStructuredErrorText(adapterFailure.stdoutTail)
+            ?? lastStructuredErrorText(adapterFailure.stderrTail);
+          const detail = structured
+            ?? lastFailureLine(adapterFailure.stderrTail)
+            ?? lastFailureLine(adapterFailure.stdoutTail);
+          reason = `adapter exited ${exitCode}${signalNote}${detail ? `: ${detail}` : ""}`.slice(0, 500);
         }
       }
 
@@ -1325,7 +1449,7 @@ export class LocalWorker {
       activeOutbox = this.#outbox && typeof this.#outbox.appliesToJob === "function"
         ? (this.#outbox.appliesToJob(job) ? this.#outbox : null)
         : this.#outbox;
-      if (activeOutbox && memoryWait === null) {
+      if (activeOutbox && memoryWait === null && usageWait === null) {
         // Fenced outbox return path: stage the transcript (always, so a
         // failed/lost run's partials stay inspectable) and the result
         // (the exact submitted path, bytes verbatim) under the claim
@@ -1500,6 +1624,7 @@ export class LocalWorker {
         (prepared.kind === "github" || prepared.repository) &&
         (job.mode ?? "readonly") === "edit" &&
         memoryWait === null &&
+        usageWait === null &&
         (status === "completed" || status === "failed" || status === "canceled")
       ) {
         if (status === "completed") {
@@ -1582,22 +1707,23 @@ export class LocalWorker {
 
     outcome.sessionId = sessionId;
     outcome.resumeId = sessionId;
-    if (memoryWait !== null) {
+    if (memoryWait !== null || usageWait !== null) {
       // Nothing launched: the intended outcome is the queue, not a
       // terminal record. Cleanup below still runs first (grant file,
       // scratch, any prepared checkout), then the claim is released.
       status = "queued";
-      reason = memoryWait;
+      reason = memoryWait ?? usageWait;
       exitCode = null;
       adapterFailure = null;
     }
     outcome.memoryWait = memoryWait;
+    outcome.usageWait = usageWait;
     outcome.intendedStatus = status;
     // One shape on every terminal job: a failed job carries
     // `failure: { code, reason, … }` (adapter tails/exit kept alongside)
     // in the outcome, the dispatcher's status snapshot and the terminal
     // event. Completed/canceled jobs carry no failure.
-    if (status === "failed" && memoryWait === null) {
+    if (status === "failed" && memoryWait === null && usageWait === null) {
       if (typeof reason !== "string" || reason.length === 0) {
         reason = failureCode ?? "worker_failed";
       }
@@ -1610,6 +1736,12 @@ export class LocalWorker {
         ...(adapterFailure ?? buildFailure({ exitCode, signal: null }, failureSecrets)),
         code: derivedCode,
         reason,
+        // The provider reset rides the structured failure so the
+        // dispatcher's cap on the node report uses the same instant
+        // this worker observed.
+        ...(derivedCode === USAGE_LIMIT_FAILURE_CODE && Number.isFinite(usageLimitResetAt)
+          ? { resetAt: usageLimitResetAt }
+          : {}),
       };
       failureCode = derivedCode;
     } else if (status !== "failed") {
@@ -1707,23 +1839,26 @@ export class LocalWorker {
       return outcome;
     }
 
-    // Memory wait: no terminal completion. Release the claim back to
-    // the dispatcher queue with the awaiting-memory reason (no failed
-    // event, no wake), remember the refusal so claimNext re-checks
-    // headroom on its bounded poll / completion wake instead of
-    // claiming into the same refusal, and report the queued outcome.
-    if (memoryWait !== null) {
+    // Memory / usage-limit wait: no terminal completion. Release the
+    // claim back to the dispatcher queue with the wait reason (no
+    // failed event, no wake), remember a memory refusal so claimNext
+    // re-checks headroom on its bounded poll / completion wake
+    // instead of claiming into the same refusal (a usage-limit cap
+    // gates claimNext via #cappedRuntimes until its reset), and
+    // report the queued outcome.
+    if (memoryWait !== null || usageWait !== null) {
+      const waitReason = memoryWait ?? usageWait;
       outcome.completedAfterCleanup = true;
       try {
         if (typeof this.#pull.releaseClaim !== "function") {
-          const unavailable = new TypeError("pull node does not support releaseClaim; withholding completion so the job is not failed for memory");
+          const unavailable = new TypeError("pull node does not support releaseClaim; withholding completion so the job is not failed for a wait that never launched");
           unavailable.code = "release_claim_unavailable";
           throw unavailable;
         }
-        const record = await this.#pull.releaseClaim({ ...fence, reason: memoryWait });
+        const record = await this.#pull.releaseClaim({ ...fence, reason: waitReason });
         outcome.status = record?.status ?? "queued";
         outcome.seq = record?.seq ?? record?.lastSeq ?? null;
-        this.#waitingForMemory = true;
+        if (memoryWait !== null) this.#waitingForMemory = true;
       } catch (error) {
         outcome.completionError = { code: error?.code ?? "error", message: error?.message ?? String(error) };
         if (STALE_CODES.has(error?.code)) {

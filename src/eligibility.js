@@ -11,6 +11,8 @@
 //   2. host (`job.placement.host`, else the dispatcher's default host)
 //   3. remote opt-in for a node that is not on the dispatcher's host
 //   4. runtime sign-in state (`unknown` is schedulable; only `no` blocks)
+//   4b. runtime usage-limit cap (`cappedUntil` in the future waits
+//       until the provider reset, then lifts on its own)   -> not_now
 //   5. Ember models need the Meta key on that node
 //   6. resume only on the node that ran the session
 //   7. node online and not draining
@@ -30,6 +32,7 @@
 
 import {
   LAUNCH_RUNTIMES,
+  activeCappedUntil,
   capabilityStringsForView,
   isMetaClaudeModel,
   missingCapabilities,
@@ -150,6 +153,7 @@ function notNow(reason) { return { ok: false, kind: "not_now", reason }; }
 export function eligibility(job, node, {
   dispatcherHost = DISPATCHER_DEFAULT_HOST,
   minRunnerVersion = MIN_RUNNER_VERSION,
+  now = Date.now,
 } = {}) {
   const report = isObject(node?.runtimeCapabilities) ? node.runtimeCapabilities : null;
   const runtime = runtimeOfJob(job);
@@ -203,6 +207,15 @@ export function eligibility(job, node, {
   const client = report && runtime ? report.clients?.[runtime] : null;
   const state = client?.state ?? null;
   if (runtime !== null && report !== null) {
+    // 4b. Usage-limit cap: the client reported its provider quota
+    // exhausted with a reset time. It waits (`not_now`, never
+    // `blocked`) until that reset, then is eligible again on its own;
+    // another node may still take the job meanwhile. An Ember launch
+    // on the Meta key is exempt, exactly as for sign-in state below.
+    const cappedUntil = activeCappedUntil(client, now);
+    if (cappedUntil !== null && !(ember && report.meta?.available === true)) {
+      return notNow(`${runtime}: usage limited (capped) until ${new Date(cappedUntil).toISOString()}`);
+    }
     if (state === "no" && !(ember && report.meta?.available === true)) {
       const reason = isNonEmptyString(client.reason) ? client.reason : "no: not signed in";
       return never(`${runtime}: ${reason}`);
@@ -210,7 +223,7 @@ export function eligibility(job, node, {
     if (state !== "unknown") {
       const offered = new Set([
         ...(Array.isArray(node?.capabilities) ? node.capabilities : []),
-        ...capabilityStringsForView(report),
+        ...capabilityStringsForView(report, { now }),
       ]);
       const missing = missingCapabilities(offered, requiredRuntimeCaps);
       // Legacy tolerance: a hand-built/report view with `available`
@@ -243,7 +256,7 @@ export function eligibility(job, node, {
   if (genericCaps.length > 0) {
     const offered = new Set([
       ...(Array.isArray(node?.capabilities) ? node.capabilities : []),
-      ...capabilityStringsForView(report),
+      ...capabilityStringsForView(report, { now }),
     ]);
     const missing = missingCapabilities(offered, genericCaps);
     if (missing.length > 0) {
