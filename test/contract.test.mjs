@@ -140,6 +140,47 @@ test("every golden vector job validates against the schema and the v2 validator"
   }
 });
 
+test("a Mac repository checkout needs no outboxReturn; a Mac local folder still does", () => {
+  // Dealer's developer attempt on a Mac (agent-dealer 1.7.2 wire shape):
+  // the work returns through the fenced publish of workspace.ref, so no
+  // outbox is declared. Refusing it failed every Ember Dev start with
+  // invalid_argument (2026-12-23).
+  const dealerMac = {
+    contractVersion: JOB_CONTRACT_VERSION,
+    id: "dealer:33333333-3333-4333-8333-333333333333",
+    clientId: "claude",
+    mode: "edit",
+    deckId: DECK,
+    workspace: {
+      repository: "not-so-fat/orchard",
+      ref: "runner/issue/33333333-3333-4333-8333-333333333333",
+      sha: "a".repeat(40),
+    },
+    prompt: "Implement the ticket.",
+    model: "muse-ember-1.1",
+    placement: { host: "mac", remote: true },
+    audit: { role: "developer", issueId: "issue", attemptId: "33333333-3333-4333-8333-333333333333" },
+  };
+  assert.deepEqual(schemaErrors(dealerMac, schema), []);
+  assert.deepEqual(validateJobV2(dealerMac), { ok: true, errors: [], code: null });
+
+  const leaderMac = {
+    contractVersion: JOB_CONTRACT_VERSION,
+    id: "leader-portable-mac-2",
+    clientId: "claude",
+    mode: "edit",
+    deckId: DECK,
+    workspace: { path: "/workspaces/leader-portable" },
+    prompt: "Edit the README on the Mac.",
+    placement: { host: "mac", remote: true },
+  };
+  const verdict = validateJobV2(leaderMac);
+  assert.equal(verdict.ok, false);
+  assert.equal(verdict.code, "invalid_job");
+  assert.ok(verdict.errors.some((e) => e.includes("outboxReturn is required")), verdict.errors.join("; "));
+  assert.equal(validateJobV2({ ...leaderMac, outboxReturn: { destination: "briefs" } }).ok, true);
+});
+
 test("every reject vector fails with its named code, by field name where required", () => {
   assert.ok(rejectFiles.includes("labels.json"), "reject vectors include top-level labels");
   assert.ok(rejectFiles.includes("deck-name.json"), "reject vectors include a deck name deckId");

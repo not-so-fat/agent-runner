@@ -146,8 +146,10 @@ A v2 job carries only what the caller decides:
   `wakeTarget`, `result` (`{path}` — the worker result file whose fenced
   `agent-result` outcome decides completion; see contract/agent-result.md),
   `placement`
-  (`{host, remote}`; absent means Runner's default host, and a non-default
-  host requires `outboxReturn`), `outboxReturn` (unchanged from v1),
+  (`{host, remote}`; absent means Runner's default host; a local-folder
+  `{path}` job on a non-default host requires `outboxReturn`, while a
+  `{repository, ref, sha}` checkout returns its work through the fenced
+  publish of `workspace.ref` and needs none), `outboxReturn` (unchanged from v1),
   `resumeSessionId` (pins the job to the node that ran the session) and
   `audit` (a free object, stored and never read).
 

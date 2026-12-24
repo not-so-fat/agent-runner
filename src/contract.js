@@ -115,6 +115,10 @@ function checkEffortV2(value, clientId, errors) {
   }
 }
 
+function isRepositoryCheckout(workspace) {
+  return isObject(workspace) && isNonEmptyString(workspace.repository) && workspace.path === undefined;
+}
+
 function checkWorkspaceV2(workspace, errors) {
   if (!isObject(workspace)) {
     errors.push("workspace must be an object ({path} for a local folder or {repository, ref, sha} for a checkout)");
@@ -158,7 +162,11 @@ function isRetiredContractVersion(version) {
  * Validate a v2 job against the published contract (contract/job.schema.json).
  * Returns `{ ok, errors, code }`; every rejection carries code
  * `invalid_job` and names the offending field. `host` is the dispatcher's
- * own host: a placement on any other host requires `outboxReturn`.
+ * own host: a local-folder (`{path}`) job placed on any other host requires
+ * `outboxReturn`, its only way to return a result file. A repository
+ * checkout (`{repository, ref, sha}`) returns its work through the fenced
+ * publish of `workspace.ref`, so it needs no outbox (Dealer developer
+ * attempts on a Mac).
  */
 export function validateJobV2(job, { host = DEFAULT_HOST } = {}) {
   if (!isObject(job)) return resultOf(["job must be an object"]);
@@ -249,8 +257,9 @@ export function validateJobV2(job, { host = DEFAULT_HOST } = {}) {
     && isNonEmptyString(job.placement.host)
     && job.placement.host !== host
     && job.outboxReturn === undefined
+    && !isRepositoryCheckout(job.workspace)
   ) {
-    errors.push("outboxReturn is required when placement.host is not the dispatcher's host");
+    errors.push("outboxReturn is required when a local-folder job's placement.host is not the dispatcher's host");
   }
   if (job.resumeSessionId !== undefined && !isNonEmptyString(job.resumeSessionId)) {
     errors.push("resumeSessionId must be a non-empty string when present");
