@@ -557,6 +557,10 @@ test("production node service with a standing Deck grant: launch carries the bea
     // A deck the node grant does not list: Deck's own refusal fails the
     // job deck_bind_failed and the CLI never starts.
     const otherDeck = "99999999-9999-4999-8999-999999999999";
+    // Seed Runner's standing key for the out-of-grant deck too, so the
+    // submit passes the dispatcher's deck_key_missing check and the job
+    // reaches the node, where Deck's own grant refusal fails it.
+    seedDeckKey(service.dispatcher, otherDeck);
     const job2 = { ...makeJob("job-node-grant-2", grant.id, workspace), deckId: otherDeck };
     await service.dispatcher.submit({ principal: { ownerId: "owner-deck-1" }, job: job2, grant });
     statuses = await waitForTerminalStatuses(service, [job2]);
