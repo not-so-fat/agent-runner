@@ -198,10 +198,7 @@ import {
   sha256Hex,
 } from "./outbox.js";
 import { prepareJobSubmission } from "./contract.js";
-<<<<<<< HEAD
 import { DECK_UUID_PATTERN, DeckKeyStore } from "./standing-keys.js";
-=======
-import { DeckKeyStore } from "./standing-keys.js";
 
 /** Refusal code when Runner holds no standing Deck key for a job's deck. */
 export const DECK_KEY_MISSING_CODE = "deck_key_missing";
@@ -210,7 +207,6 @@ export const DECK_KEY_MISSING_CODE = "deck_key_missing";
 export function deckKeyMissingMessage(deckId) {
   return `Runner holds no Deck key for deck ${deckId}; run box setup or: agent-runner deck-key set --deck ${deckId}`;
 }
->>>>>>> origin/main
 
 /** Pull-node heartbeat cadence in milliseconds (15s). */
 export const HEARTBEAT_INTERVAL_MS = 15_000;
@@ -451,10 +447,7 @@ export class JobDispatcher {
   #outbox = null;
   #outboxDestination = "briefs";
   #deckKeyStore = null;
-<<<<<<< HEAD
   #log = null;
-=======
->>>>>>> origin/main
 
   constructor({
     path = ":memory:",
@@ -475,10 +468,7 @@ export class JobDispatcher {
     outbox = null,
     outboxDestination = "briefs",
     deckKeyStore = null,
-<<<<<<< HEAD
     log = null,
-=======
->>>>>>> origin/main
   } = {}) {
     if (typeof now !== "function") throw new TypeError("now must be a function");
     if (!Number.isFinite(leaseMs) || leaseMs <= 0) throw new TypeError("leaseMs must be a positive finite number");
@@ -572,7 +562,10 @@ export class JobDispatcher {
     // with an empty key store refuses every submit until its keys are
     // set. There is no default key and no switch that turns the refusal
     // off; a caller may supply its own store (same `get({ deckId })`
-    // shape), which is then the store consulted.
+    // shape), which is then the store consulted. The claim path reads
+    // the same store fresh on every claim (see #deckKeyFor), so a
+    // `deck-key set` replacement applies to the next claimed job with
+    // no restart.
     if (deckKeyStore !== null && deckKeyStore !== undefined) {
       if (typeof deckKeyStore.get !== "function") {
         throw new TypeError("deckKeyStore must provide get({ deckId }) (see DeckKeyStore)");
@@ -600,20 +593,6 @@ export class JobDispatcher {
       throw new TypeError("log must be a function or null (disabled)");
     }
     this.#log = typeof log === "function" ? log : null;
-    // Standing Deck keys (src/standing-keys.js, DeckKeyStore): by
-    // default the claim path reads through a DeckKeyStore over this
-    // dispatcher's own database (the same file `deck-key set` writes,
-    // the store's own schema and normalization), so a replacement
-    // applies to the next claim with no restart. An injected store
-    // with `get({ deckId })` may supply keys instead.
-    if (deckKeyStore !== null && deckKeyStore !== undefined) {
-      if (typeof deckKeyStore.get !== "function") {
-        throw new TypeError("deckKeyStore must provide get({ deckId }) (see DeckKeyStore)");
-      }
-      this.#deckKeyStore = deckKeyStore;
-    } else {
-      this.#deckKeyStore = new DeckKeyStore({ db: this.#db });
-    }
   }
 
   /** The dispatcher host new work defaults to (the only default host). */
@@ -637,32 +616,6 @@ export class JobDispatcher {
   /** Resolved tailnet listener config, or null when remote access is off. */
   get tailnet() { return this.#tailnet; }
 
-<<<<<<< HEAD
-  /** Standing Deck-key store used at claim time (never null). */
-  get deckKeyStore() { return this.#deckKeyStore; }
-
-  /**
-   * The standing Deck key stored for `deckId`, read fresh on every
-   * claim (so `deck-key set` replacements apply to the next job), or
-   * null when none is stored. Reads go through DeckKeyStore, which
-   * normalizes deck UUIDs to lowercase. A non-UUID deck id simply has
-   * no stored key. A lookup failure also yields null — the claim
-   * carries no key and the node falls back — but leaves one sanitized
-   * log line (error code only; never the deck id, key or error message,
-   * which an injected store could have polluted).
-   */
-  #deckKeyFor(deckId) {
-    if (typeof deckId !== "string" || !DECK_UUID_PATTERN.test(deckId)) return null;
-    try {
-      const key = this.#deckKeyStore.get({ deckId });
-      return typeof key === "string" && key.length > 0 ? key : null;
-    } catch (error) {
-      const code = typeof error?.code === "string" && /^[a-z_]+$/.test(error.code) ? error.code : "error";
-      try {
-        this.#log?.(`agent-runner dispatcher: deck key lookup failed (${code}); claim carries no key`);
-      } catch { /* logging must never fail a claim */ }
-      return null;
-=======
   // True when the store holds a standing Deck key for `deckId`. Presence
   // only — the key itself never leaves the store here, and its validity
   // against Deck is Deck's own pre-launch bind check, not a submit check.
@@ -689,7 +642,30 @@ export class JobDispatcher {
   #requireDeckKey(deckId) {
     if (!this.hasDeckKey(deckId)) {
       fail(DECK_KEY_MISSING_CODE, deckKeyMissingMessage(deckId));
->>>>>>> origin/main
+    }
+  }
+
+  /**
+   * The standing Deck key stored for `deckId`, read fresh on every
+   * claim (so `deck-key set` replacements apply to the next job), or
+   * null when none is stored. Reads go through DeckKeyStore, which
+   * normalizes deck UUIDs to lowercase. A non-UUID deck id simply has
+   * no stored key. A lookup failure also yields null — the claim
+   * carries no key and the node falls back — but leaves one sanitized
+   * log line (error code only; never the deck id, key or error message,
+   * which an injected store could have polluted).
+   */
+  #deckKeyFor(deckId) {
+    if (typeof deckId !== "string" || !DECK_UUID_PATTERN.test(deckId)) return null;
+    try {
+      const key = this.#deckKeyStore.get({ deckId });
+      return typeof key === "string" && key.length > 0 ? key : null;
+    } catch (error) {
+      const code = typeof error?.code === "string" && /^[a-z_]+$/.test(error.code) ? error.code : "error";
+      try {
+        this.#log?.(`agent-runner dispatcher: deck key lookup failed (${code}); claim carries no key`);
+      } catch { /* logging must never fail a claim */ }
+      return null;
     }
   }
 

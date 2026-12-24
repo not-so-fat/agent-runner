@@ -833,8 +833,11 @@ function claimJob(id, grantId, workspacePath, deckId = DECK_ID) {
  * Submit one job and run it through a fresh production node service
  * (node stopped again before returning), returning its status record.
  */
-async function runJobThroughNodeService({ root, service, job, grant, deckEnv, spawnFn, logs = [], name = "node-mac-1" }) {
+async function runJobThroughNodeService({ root, service, job, grant, deckEnv, spawnFn, logs = [], name = "node-mac-1", afterSubmit = null }) {
   await service.dispatcher.submit({ principal: { ownerId: "owner-deck-1" }, job, grant });
+  // Runs after submit, before the node starts (so it can change what the
+  // claim will carry, e.g. removing the stored key the submit required).
+  if (afterSubmit) await afterSubmit();
   const controller = new AbortController();
   const nodePromise = runNodeService({
     name,
@@ -987,10 +990,15 @@ test("claim key fallback: no claim key uses the key file, then bearer-free; a cl
     onPlan: (plan) => plans.push(plan),
   });
   try {
-    // No stored key, key file configured: the file key binds.
+    // No stored key at claim time, key file configured: the file key binds.
+    // (Submit still requires a stored key — NOT-1433 — so one is seeded
+    // for the submit and removed before the node claims, leaving a claim
+    // that carries no key, as an older dispatcher or a keyless deck would.)
+    setDispatcherDeckKey(root, DECK_ID, CLAIM_KEY_WINS);
     const jobFile = claimJob("job-fallback-file", grant.id, workspace);
     let status = await runJobThroughNodeService({
       root, service, job: jobFile, grant, logs, spawnFn,
+      afterSubmit: () => removeDispatcherDeckKey(root, DECK_ID),
       deckEnv: { AGENT_RUNNER_DECK_MCP_URL: fixture.url, AGENT_RUNNER_DECK_MCP_TOKEN_FILE: tokenFile },
     });
     assert.equal(status.status, "completed", JSON.stringify(status.failure ?? {}));
@@ -1022,13 +1030,15 @@ test("claim key fallback: no claim key uses the key file, then bearer-free; a cl
     assert.ok(!dispatcherLogs.join("\n").includes(CLAIM_KEY_WINS)
       && !dispatcherLogs.join("\n").includes(TOKEN_A), "no claim or file key in dispatcher logs");
 
-    // No stored key and no key file: bearer-free, exactly as today.
-    removeDispatcherDeckKey(root, DECK_ID);
+    // No stored key at claim time and no key file: bearer-free, exactly
+    // as today. (Seeded for submit, removed before the claim, as above.)
+    setDispatcherDeckKey(root, DECK_ID, CLAIM_KEY_WINS);
     localDeck.mode = "ok";
     const jobBare = claimJob("job-bearer-free", grant.id, workspace);
     const barePlans = [];
     status = await runJobThroughNodeService({
       root, service, job: jobBare, grant, logs,
+      afterSubmit: () => removeDispatcherDeckKey(root, DECK_ID),
       spawnFn: async (plan) => {
         barePlans.push(plan);
         return { exitCode: 0, lines: [`{"type":"system","subtype":"init","session_id":"session-bare-1"}\n{"type":"result","subtype":"success","result":"Done.","session_id":"session-bare-1"}\n`] };
