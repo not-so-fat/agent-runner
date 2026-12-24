@@ -387,11 +387,12 @@ test("SCHEMAS.job lists model, effort and resumeAffinity", () => {
   assert.ok(api.SCHEMAS.job.fields.includes("effort"));
   assert.ok(api.SCHEMAS.job.fields.includes("resumeAffinity"));
   // The published descriptor is coherent, not just inclusive: the
-  // declared dealerJob exception is listed as optional, `fields` is
+  // retired dealerJob field is not listed at all, `fields` is
   // exactly contractVersion + required + optional with no duplicates,
   // and no field is both required and optional — so the closed
   // schema validateJob enforces is the schema SCHEMAS.job publishes.
-  assert.ok(api.SCHEMAS.job.optional.includes("dealerJob"));
+  assert.equal(api.SCHEMAS.job.optional.includes("dealerJob"), false, "dealerJob is retired");
+  assert.equal(api.SCHEMAS.dealerJob, undefined, "no dealerJob schema remains");
   assert.deepEqual(
     api.SCHEMAS.job.fields,
     ["contractVersion", ...api.SCHEMAS.job.required, ...api.SCHEMAS.job.optional],
@@ -403,18 +404,19 @@ test("SCHEMAS.job lists model, effort and resumeAffinity", () => {
   );
 });
 
-test("validateJob rejects an unknown top-level field by name but retains declared dealerJob", () => {
+test("validateJob rejects an unknown top-level field by name and refuses the retired dealerJob field", () => {
   const typo = validateJob({ ...roundTrip(GOLDEN_VECTORS.deckEditJob), effrot: "high" });
   assert.equal(typo.ok, false);
   assert.match(typo.errors.join("; "), /unknown top-level job field: effrot/);
-  // Declared dealerJob is retained (on the runtime it names: claude).
+  // dealerJob is retired: Runner no longer reads or retains it, so it
+  // is refused by name like any other unknown field.
   const withDealer = {
     ...roundTrip(GOLDEN_VECTORS.deckEditJob),
     clientId: "claude",
     dealerJob: { effort: "high", permissionPolicy: { worktreeWrite: true, outboundMutation: false } },
   };
-  assert.deepEqual(validateJob(withDealer), { ok: true, errors: [] });
-  assert.match(validateJob({ ...withDealer, dealerJob: { effrot: "high" } }).errors.join("; "), /dealerJob\.effrot/);
+  assert.equal(validateJob(withDealer).ok, false);
+  assert.match(validateJob(withDealer).errors.join("; "), /unknown top-level job field: dealerJob/);
   // The typed constructor enforces the same closed schema by name, so
   // a typo cannot be queued through createJob either.
   assert.throws(
@@ -455,15 +457,14 @@ test("validateJob rejects effort when clientId names no launch runtime (aliased 
   assert.match(aliased.errors.join("; "), /effort/);
   assert.match(aliased.errors.join("; "), /client-deck-1/);
   assert.match(aliased.errors.join("; "), /no launch runtime|cannot.*determin|must name a launch runtime|unsupported/);
-  // Same for the retained dealerJob.effort pin.
+  // A retired dealerJob effort pin is refused by name, not read.
   const aliasedDealer = validateJob({
     ...roundTrip(GOLDEN_VECTORS.deckEditJob),
     clientId: "client-deck-1",
     dealerJob: { effort: "high" },
   });
   assert.equal(aliasedDealer.ok, false);
-  assert.match(aliasedDealer.errors.join("; "), /dealerJob\.effort/);
-  assert.match(aliasedDealer.errors.join("; "), /client-deck-1/);
+  assert.match(aliasedDealer.errors.join("; "), /unknown top-level job field: dealerJob/);
   // Without any effort pin, an aliased clientId remains valid (the node
   // default-runtime mapping for ordinary jobs is unchanged).
   assert.deepEqual(
@@ -474,6 +475,8 @@ test("validateJob rejects effort when clientId names no launch runtime (aliased 
 
 test("leader grant deckIds: one grant covers the leader deck and listed workers only; legacy deckId normalizes", () => {
   const v = GOLDEN_VECTORS;
+  const LEADER_DECK = "7eb62206-f3a3-44d1-99e5-8f40b39be084";
+  const PLANNER_DECK = "11111111-2222-4333-8444-555555555555";
   const leaderJobOn = (deckId, suffix) => ({
     ...roundTrip(v.deckEditJob),
     id: `job-leader-personal-${suffix}`,
@@ -487,7 +490,7 @@ test("leader grant deckIds: one grant covers the leader deck and listed workers 
   // owner-approved worker deck second.
   const personalGrant = createLeaderGrant("personal", {
     reference: "grant-ref-leader-personal-edit-1",
-    deckIds: ["leader", "planner"],
+    deckIds: [LEADER_DECK, PLANNER_DECK],
     issuedAt: NOW,
     expiresAt: NOW + 3_600_000,
     now,
@@ -495,15 +498,15 @@ test("leader grant deckIds: one grant covers the leader deck and listed workers 
   assert.equal(personalGrant.id, "grant-leader-personal-edit-1", "grant id is unchanged");
   assert.deepEqual(personalGrant.subject, { kind: "leader", id: "leader:personal" });
   assert.deepEqual(personalGrant.scopes, ["job.edit", "job.readonly"]);
-  assert.deepEqual(personalGrant.deckIds, ["leader", "planner"]);
-  assert.equal(personalGrant.deckId, "leader", "deckId keeps the leader's own deck for legacy readers");
+  assert.deepEqual(personalGrant.deckIds, [LEADER_DECK, PLANNER_DECK]);
+  assert.equal(personalGrant.deckId, LEADER_DECK, "deckId keeps the leader's own deck for legacy readers");
   assert.deepEqual(validateGrantShape(personalGrant), { ok: true, errors: [] });
   assert.deepEqual(validateGrant(personalGrant, { now }), { ok: true, errors: [] });
-  assert.deepEqual(grantDeckIds(personalGrant), ["leader", "planner"]);
+  assert.deepEqual(grantDeckIds(personalGrant), [LEADER_DECK, PLANNER_DECK]);
 
   // Both the leader's own deck and the listed worker deck are admitted
   // under the same grant, retaining the leader identity.
-  for (const deckId of ["leader", "planner"]) {
+  for (const deckId of [LEADER_DECK, PLANNER_DECK]) {
     const job = leaderJobOn(deckId, deckId);
     assert.deepEqual(validateJobForGrant(job, roundTrip(personalGrant), { now }), { ok: true, errors: [] }, deckId);
     assert.equal(job.owner.id, "leader:personal");
@@ -519,17 +522,17 @@ test("leader grant deckIds: one grant covers the leader deck and listed workers 
   // deckIds list and keeps the old behavior exactly.
   const legacyGrant = createLeaderGrant("personal", {
     reference: "grant-ref-leader-personal-edit-1",
-    deckId: "leader",
+    deckId: LEADER_DECK,
     issuedAt: NOW,
     expiresAt: NOW + 3_600_000,
     now,
   });
-  assert.deepEqual(legacyGrant.deckIds, ["leader"]);
-  assert.equal(legacyGrant.deckId, "leader");
-  assert.deepEqual(grantDeckIds(legacyGrant), ["leader"]);
-  assert.equal(validateJobForGrant(leaderJobOn("leader", "legacy-leader"), roundTrip(legacyGrant), { now }).ok, true);
+  assert.deepEqual(legacyGrant.deckIds, [LEADER_DECK]);
+  assert.equal(legacyGrant.deckId, LEADER_DECK);
+  assert.deepEqual(grantDeckIds(legacyGrant), [LEADER_DECK]);
+  assert.equal(validateJobForGrant(leaderJobOn(LEADER_DECK, "legacy-leader"), roundTrip(legacyGrant), { now }).ok, true);
   assert.equal(
-    validateJobForGrant(leaderJobOn("planner", "legacy-planner"), roundTrip(legacyGrant), { now }).ok,
+    validateJobForGrant(leaderJobOn(PLANNER_DECK, "legacy-planner"), roundTrip(legacyGrant), { now }).ok,
     false,
     "legacy grant denies the worker deck it does not list",
   );
@@ -538,14 +541,14 @@ test("leader grant deckIds: one grant covers the leader deck and listed workers 
   // normalizes the same way; a deckIds-only grant validates too.
   const legacyShape = roundTrip(personalGrant);
   delete legacyShape.deckIds;
-  legacyShape.deckId = "leader";
+  legacyShape.deckId = LEADER_DECK;
   assert.deepEqual(validateGrantShape(legacyShape), { ok: true, errors: [] });
-  assert.equal(validateJobForGrant(leaderJobOn("leader", "shape-leader"), legacyShape, { now }).ok, true);
-  assert.equal(validateJobForGrant(leaderJobOn("planner", "shape-planner"), legacyShape, { now }).ok, false);
+  assert.equal(validateJobForGrant(leaderJobOn(LEADER_DECK, "shape-leader"), legacyShape, { now }).ok, true);
+  assert.equal(validateJobForGrant(leaderJobOn(PLANNER_DECK, "shape-planner"), legacyShape, { now }).ok, false);
   const deckIdsOnly = roundTrip(personalGrant);
   delete deckIdsOnly.deckId;
   assert.deepEqual(validateGrantShape(deckIdsOnly), { ok: true, errors: [] });
-  assert.equal(validateJobForGrant(leaderJobOn("planner", "ids-planner"), deckIdsOnly, { now }).ok, true);
+  assert.equal(validateJobForGrant(leaderJobOn(PLANNER_DECK, "ids-planner"), deckIdsOnly, { now }).ok, true);
   assert.equal(validateJobForGrant(leaderJobOn("unlisted", "ids-unlisted"), deckIdsOnly, { now }).ok, false);
   assert.deepEqual(grantDeckIds({}), []);
   assert.deepEqual(grantDeckIds(null), []);
@@ -591,12 +594,12 @@ test("leader grant deckIds: one grant covers the leader deck and listed workers 
   // Reference, owner, scope and revocation checks are intact: renewing
   // keeps the deck list, revoking denies every listed deck.
   const renewed = renewGrant(roundTrip(personalGrant), { expiresAt: NOW + 7_200_000, now });
-  assert.deepEqual(renewed.deckIds, ["leader", "planner"]);
-  assert.equal(validateJobForGrant(leaderJobOn("planner", "renewed"), renewed, { now }).ok, true);
+  assert.deepEqual(renewed.deckIds, [LEADER_DECK, PLANNER_DECK]);
+  assert.equal(validateJobForGrant(leaderJobOn(PLANNER_DECK, "renewed"), renewed, { now }).ok, true);
   const revoked = revokeGrant(roundTrip(personalGrant), { now });
   assert.deepEqual(validateGrantShape(revoked), { ok: true, errors: [] });
   assert.equal(validateGrant(revoked, { now }).ok, false);
-  assert.equal(validateJobForGrant(leaderJobOn("leader", "revoked"), revoked, { now }).ok, false);
+  assert.equal(validateJobForGrant(leaderJobOn(LEADER_DECK, "revoked"), revoked, { now }).ok, false);
   assert.equal(validateJobForGrant(leaderJobOn("planner", "revoked-worker"), revoked, { now }).ok, false);
 });
 

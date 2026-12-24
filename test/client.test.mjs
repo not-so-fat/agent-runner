@@ -63,13 +63,31 @@ function readonlyClient(transport, options = {}) {
   return createSubmitClient({ transport, now, grant: clone(v.deckReadonlyGrant), ...options });
 }
 
-function customJob(overrides = {}) {
+// A golden internal job as a v2 caller job: runtime clientId, deck UUID,
+// workspace {path}, wakeTarget from the callback ref, resumeSessionId
+// from the resume affinity. Retired v1 fields are dropped.
+function goldenV2(job) {
   return {
+    contractVersion: "2.0.0",
+    id: job.id,
+    clientId: job.clientId === "client-deck-1" ? "claude" : job.clientId,
+    mode: job.mode,
+    deckId: job.deckId.replace(/^deck-/, ""),
+    workspace: { path: job.workspace.path },
+    prompt: job.prompt,
+    ...(job.model !== undefined ? { model: job.model } : {}),
+    ...(job.effort !== undefined ? { effort: job.effort } : {}),
+    wakeTarget: job.callback.ref,
+    ...(job.resumeAffinity ? { resumeSessionId: job.resumeAffinity } : {}),
+  };
+}
+
+function customJob(overrides = {}) {
+  return goldenV2({
     ...clone(v.deckReadonlyJob),
     id: "job-custom-1",
-    idempotencyKey: "idem-custom-1",
     ...overrides,
-  };
+  });
 }
 
 const flush = async (turns = 4) => {
@@ -90,7 +108,7 @@ test("CLI and MCP submit the same fixture to one job; wait blocks without pollin
   // Library: submit the golden edit fixture; re-submit dedupes to one job.
   const fx = createFixtureTransport({ now });
   const client = editClient(fx);
-  const submitted = await client.submit(clone(v.deckEditJob), { wakeTarget: "wake-leader-1" });
+  const submitted = await client.submit(goldenV2(v.deckEditJob), { wakeTarget: "wake-leader-1" });
   assert.equal(submitted.runId, "job-deck-edit-1");
   assert.equal(submitted.jobId, "job-deck-edit-1");
   assert.equal(submitted.status, "queued");
@@ -102,7 +120,7 @@ test("CLI and MCP submit the same fixture to one job; wait blocks without pollin
     jobId: "job-deck-edit-1",
     afterSeq: 1,
   });
-  const again = await client.submit(clone(v.deckEditJob));
+  const again = await client.submit(goldenV2(v.deckEditJob));
   assert.equal(again.runId, submitted.runId);
   assert.equal(fx.jobCount, 1, "same fixture submits to one job");
 
@@ -133,7 +151,7 @@ test("CLI and MCP submit the same fixture to one job; wait blocks without pollin
   );
   const mcpSubmit = await handler.handle({
     jsonrpc: "2.0", id: 3, method: "tools/call",
-    params: { name: "submit_job", arguments: { job: clone(v.deckEditJob) } },
+    params: { name: "submit_job", arguments: { job: goldenV2(v.deckEditJob) } },
   });
   assert.equal(mcpSubmit.result.isError, false);
   assert.equal(mcpSubmit.result.structuredContent.runId, submitted.runId);
@@ -195,7 +213,7 @@ test("CLI and MCP submit the same fixture to one job; wait blocks without pollin
   // The spawned `mcp` stdio server submits the same fixture to the same run.
   const stdioRequest = `${JSON.stringify({
     jsonrpc: "2.0", id: 1, method: "tools/call",
-    params: { name: "submit_job", arguments: { job: clone(v.deckEditJob) } },
+    params: { name: "submit_job", arguments: { job: goldenV2(v.deckEditJob) } },
   })}\n`;
   const cliMcp = runCli(["mcp", "--fixture"], { input: stdioRequest });
   assert.equal(cliMcp.status, 0, cliMcp.stderr);
@@ -315,7 +333,7 @@ test("cancellation surfaces the terminal result; unavailable resume node is a ty
     grantId: "grant-deck-edit-1",
     authReference: sentinel,
   });
-  await assert.rejects(badClient.submit(clone(v.deckEditJob)), (error) => {
+  await assert.rejects(badClient.submit(goldenV2(v.deckEditJob)), (error) => {
     assert.ok(error instanceof OwnerAuthError);
     assert.equal(error.code, "owner_unauthorized");
     assert.ok(!error.message.includes(sentinel));
@@ -367,7 +385,7 @@ test("cancellation surfaces the terminal result; unavailable resume node is a ty
   for (const attempt of [
     () => bareClient.status(v.deckEditJob.id),
     () => bareClient.list(),
-    () => bareClient.submit(clone(v.deckEditJob)),
+    () => bareClient.submit(goldenV2(v.deckEditJob)),
     () => bareClient.cancel(v.deckEditJob.id),
     () => bareClient.resume(v.deckEditJob.id),
     () => bareClient.capacity(),
@@ -460,11 +478,7 @@ test("status/list/capacity/drain and Dealer stream/completion share one transpor
   // List isolation: a second owner's job is visible only to that owner,
   // and this owner cannot read it by id either.
   const otherClient = createSubmitClient({ transport: fx, now, grant: clone(otherGrant) });
-  const otherJob = {
-    ...customJob({ id: "job-other", idempotencyKey: "idem-other-1" }),
-    owner: { kind: "deck", id: "owner-other" },
-    grantId: otherGrant.id,
-  };
+  const otherJob = customJob({ id: "job-other" });
   await otherClient.submit(otherJob);
   assert.deepEqual(
     (await client.list()).map((s) => s.jobId),
@@ -480,11 +494,7 @@ test("status/list/capacity/drain and Dealer stream/completion share one transpor
 
   // Idempotency scope: a second owner reusing the golden key gets its
   // own job — the golden record is neither disclosed nor mutated.
-  const collideJob = {
-    ...customJob({ id: "job-other-collide", idempotencyKey: v.deckEditJob.idempotencyKey }),
-    owner: { kind: "deck", id: "owner-other" },
-    grantId: otherGrant.id,
-  };
+  const collideJob = customJob({ id: "job-other-collide" });
   const collide = await otherClient.submit(collideJob, { wakeTarget: "other-wake" });
   assert.equal(collide.jobId, "job-other-collide");
   assert.equal(collide.runId, "job-other-collide");
@@ -507,7 +517,7 @@ test("status/list/capacity/drain and Dealer stream/completion share one transpor
 
   // A legitimate re-submit by the same owner+grant still dedupes to the
   // one job and may update its own wakeTarget.
-  const deduped = await client.submit(clone(v.deckEditJob), { wakeTarget: "wake-leader-1" });
+  const deduped = await client.submit(goldenV2(v.deckEditJob), { wakeTarget: "wake-leader-1" });
   assert.equal(deduped.runId, v.deckEditJob.id);
   assert.equal(deduped.wakeTarget, "wake-leader-1");
   otherClient.close();
@@ -587,7 +597,7 @@ test("status/list/capacity/drain and Dealer stream/completion share one transpor
   const wrongOwner = createSubmitClient({
     transport: fx, now, grant: clone(v.deckEditGrant), ownerId: "owner-other",
   });
-  await assert.rejects(wrongOwner.submit(clone(v.deckEditJob)), OwnerAuthError);
+  await assert.rejects(wrongOwner.submit(goldenV2(v.deckEditJob)), OwnerAuthError);
 
   // A cursor minted for another job is rejected before anything is sent.
   const sentBefore = fx.sent.length;
@@ -605,7 +615,7 @@ test("leader grant: configured leader submits as itself to its bound deck; unkno
   // Provisioning contract: one distinct grant per configured leader,
   // subject leader:<name>, limited to edit and readonly jobs and
   // bound to that leader's provisioned deck from trusted configuration.
-  const aliceDeckId = v.deckEditJob.deckId;
+  const aliceDeckId = v.deckEditJob.deckId.replace(/^deck-/, "");
   const leaderGrant = createLeaderGrant("alice", {
     reference: "grant-ref-leader-alice-edit-1",
     deckId: aliceDeckId,
@@ -632,11 +642,8 @@ test("leader grant: configured leader submits as itself to its bound deck; unkno
   // subject/reference/scope check as the golden deck grants.
   const fx = createFixtureTransport({ now, additionalGrants: [leaderGrant] });
   const leaderJob = {
-    ...clone(v.deckEditJob),
+    ...goldenV2(v.deckEditJob),
     id: "job-leader-alice-1",
-    idempotencyKey: "idem-leader-alice-1",
-    owner: { kind: "leader", id: "leader:alice" },
-    grantId: leaderGrant.id,
   };
 
   // Positive: with its matching grant, the configured leader submits
@@ -648,7 +655,7 @@ test("leader grant: configured leader submits as itself to its bound deck; unkno
   const stored = fx.jobs().find((job) => job.id === leaderJob.id);
   assert.deepEqual(stored.owner, { kind: "leader", id: "leader:alice" });
   assert.equal(stored.grantId, leaderGrant.id);
-  assert.equal(stored.deckId, v.deckEditJob.deckId, "leader job targets the existing deck");
+  assert.equal(stored.deckId, aliceDeckId, "leader job targets the existing deck");
   leaderClient.close();
 
   // Negative: the same valid grant credentials presented by an unknown
@@ -661,12 +668,7 @@ test("leader grant: configured leader submits as itself to its bound deck; unkno
     grantId: leaderGrant.id,
     authReference: leaderGrant.reference,
   });
-  const malloryJob = {
-    ...leaderJob,
-    id: "job-leader-mallory-1",
-    idempotencyKey: "idem-leader-mallory-1",
-    owner: { kind: "leader", id: "leader:mallory" },
-  };
+  const malloryJob = { ...leaderJob, id: "job-leader-mallory-1" };
   await assert.rejects(impostor.submit(malloryJob), (error) => {
     assert.ok(error instanceof OwnerAuthError);
     assert.equal(error.code, "owner_unauthorized");
@@ -684,8 +686,7 @@ test("leader grant: configured leader submits as itself to its bound deck; unkno
   const wrongDeckJob = {
     ...leaderJob,
     id: "job-leader-alice-wrong-deck",
-    idempotencyKey: "idem-leader-alice-wrong-deck",
-    deckId: "deck-not-alices",
+    deckId: "33333333-4444-4555-8666-777777777777",
   };
   const deckClient = createSubmitClient({ transport: fx, now, grant: clone(leaderGrant) });
   await assert.rejects(deckClient.submit(wrongDeckJob), (error) => {
@@ -721,14 +722,14 @@ test("leader grant: configured leader submits as itself to its bound deck; unkno
         grant: clone(leaderGrant),
       }),
       (error) => {
-        assert.equal(error.code, "validation");
+        assert.equal(error.code, "invalid_job");
         assert.match(error.message, /deckId must match the deck bound to the grant/);
         return true;
       },
     );
     const dispatched = await dispatcher.submit({
       principal: { ownerId: "leader:alice" },
-      job: { ...clone(leaderJob), id: "job-leader-alice-dispatch", idempotencyKey: "idem-leader-alice-dispatch" },
+      job: { ...clone(leaderJob), id: "job-leader-alice-dispatch" },
       grant: clone(leaderGrant),
     });
     assert.equal(dispatched.status, "queued", "bound-deck job queues at the dispatcher");
@@ -792,31 +793,32 @@ test("leader grant: configured leader submits as itself to its bound deck; unkno
 test("leader grant deckIds: personal grant admits leader and listed planner worker, denies unlisted; CLI pipes and legacy", async () => {
   // One valid personal grant bound to its own deck first and an
   // owner-approved worker deck second, from trusted configuration.
+  const LEADER_DECK = "7eb62206-f3a3-44d1-99e5-8f40b39be084";
+  const PLANNER_DECK = "11111111-2222-4333-8444-555555555555";
+  const OTHER_DECK = "22222222-3333-4444-8555-666666666666";
+  const UNLISTED_DECK = "33333333-4444-4555-8666-777777777777";
   const personalGrant = createLeaderGrant("personal", {
     reference: "grant-ref-leader-personal-edit-1",
-    deckIds: ["leader", "planner"],
+    deckIds: [LEADER_DECK, PLANNER_DECK],
     issuedAt: NOW,
     expiresAt: NOW + 3_600_000,
     now,
   });
   assert.equal(personalGrant.id, "grant-leader-personal-edit-1");
-  assert.deepEqual(personalGrant.deckIds, ["leader", "planner"]);
-  assert.equal(personalGrant.deckId, "leader");
+  assert.deepEqual(personalGrant.deckIds, [LEADER_DECK, PLANNER_DECK]);
+  assert.equal(personalGrant.deckId, LEADER_DECK);
 
   const fx = createFixtureTransport({ now, additionalGrants: [personalGrant] });
   const personalJobOn = (deckId, suffix) => ({
-    ...clone(v.deckEditJob),
+    ...goldenV2(v.deckEditJob),
     id: `job-leader-personal-${suffix}`,
-    idempotencyKey: `idem-leader-personal-${suffix}`,
-    owner: { kind: "leader", id: "leader:personal" },
-    grantId: personalGrant.id,
     deckId,
   });
 
   // Jobs on the leader's own deck and on the listed worker planner deck
   // both succeed under the same grant and retain leader:personal.
   const client = createSubmitClient({ transport: fx, now, grant: clone(personalGrant) });
-  for (const deckId of ["leader", "planner"]) {
+  for (const deckId of [LEADER_DECK, PLANNER_DECK]) {
     const job = personalJobOn(deckId, deckId);
     const ack = await client.submit(job);
     assert.equal(ack.status, "queued", deckId);
@@ -832,7 +834,7 @@ test("leader grant deckIds: personal grant admits leader and listed planner work
   // owner_unauthorized and admits no job — at the typed client, at the
   // Runner authentication path (opaque credentials), and at the dispatcher.
   const jobsBefore = fx.jobCount;
-  const unlistedJob = personalJobOn("unlisted", "unlisted");
+  const unlistedJob = personalJobOn(UNLISTED_DECK, "unlisted");
   const fullClient = createSubmitClient({ transport: fx, now, grant: clone(personalGrant) });
   await assert.rejects(fullClient.submit(unlistedJob), (error) => {
     assert.ok(error instanceof OwnerAuthError);
@@ -862,7 +864,7 @@ test("leader grant deckIds: personal grant admits leader and listed planner work
   try {
     const dispatched = await dispatcher.submit({
       principal: { ownerId: "leader:personal" },
-      job: { ...personalJobOn("planner", "dispatch"), id: "job-leader-personal-dispatch", idempotencyKey: "idem-leader-personal-dispatch" },
+      job: { ...personalJobOn(PLANNER_DECK, "dispatch"), id: "job-leader-personal-dispatch" },
       grant: clone(personalGrant),
     });
     assert.equal(dispatched.status, "queued", "listed worker-deck job queues at the dispatcher");
@@ -873,7 +875,7 @@ test("leader grant deckIds: personal grant admits leader and listed planner work
         grant: clone(personalGrant),
       }),
       (error) => {
-        assert.equal(error.code, "validation");
+        assert.equal(error.code, "invalid_job");
         assert.match(error.message, /deckId must match the deck bound to the grant/);
         return true;
       },
@@ -893,14 +895,10 @@ test("leader grant deckIds: personal grant admits leader and listed planner work
       writeFileSync(path, JSON.stringify(job));
       return path;
     };
-    const leaderPath = writeJob("leader.json", personalJobOn("leader", "cli-leader"));
-    const plannerPath = writeJob("planner.json", personalJobOn("planner", "cli-planner"));
+    const leaderPath = writeJob("leader.json", personalJobOn(LEADER_DECK, "cli-leader"));
+    const plannerPath = writeJob("planner.json", personalJobOn(PLANNER_DECK, "cli-planner"));
     const unlistedPath = writeJob("unlisted.json", unlistedJob);
-    const otherJob = {
-      ...personalJobOn("second", "cli-other"),
-      owner: { kind: "leader", id: "leader:other" },
-      grantId: "grant-leader-other-edit-1",
-    };
+    const otherJob = personalJobOn(OTHER_DECK, "cli-other");
     const otherPath = writeJob("other.json", otherJob);
     const cliReference = "leader-cli-provisioned-reference";
     const cliSubmit = (path, leaders, owner = "leader:personal") => runCli(
@@ -908,7 +906,7 @@ test("leader grant deckIds: personal grant admits leader and listed planner work
       { env: { AGENT_RUNNER_LEADERS: leaders, AGENT_RUNNER_GRANT_REFERENCE: cliReference } },
     );
 
-    const multiLeaders = "personal:leader|planner,other:second";
+    const multiLeaders = `personal:${LEADER_DECK}|${PLANNER_DECK},other:${OTHER_DECK}`;
     for (const path of [leaderPath, plannerPath]) {
       const ok = cliSubmit(path, multiLeaders);
       assert.equal(ok.status, 0, ok.stderr);
@@ -923,15 +921,15 @@ test("leader grant deckIds: personal grant admits leader and listed planner work
     assert.ok(!`${cliUnlisted.stdout}\n${cliUnlisted.stderr}`.includes(cliReference));
 
     // Legacy single-deck configuration: accepts the leader deck, denies planner.
-    const legacyOk = cliSubmit(leaderPath, "personal:leader");
+    const legacyOk = cliSubmit(leaderPath, `personal:${LEADER_DECK}`);
     assert.equal(legacyOk.status, 0, legacyOk.stderr);
-    const legacyPlanner = cliSubmit(plannerPath, "personal:leader");
+    const legacyPlanner = cliSubmit(plannerPath, `personal:${LEADER_DECK}`);
     assert.equal(legacyPlanner.status, 1);
     assert.equal(JSON.parse(legacyPlanner.stderr.trim()).error.code, "owner_unauthorized");
     assert.ok(!`${legacyPlanner.stdout}\n${legacyPlanner.stderr}`.includes(cliReference));
 
     // Empty deck entries and duplicate leader names fail closed.
-    for (const leaders of ["personal:leader|", "personal:leader||planner", "personal:leader,personal:planner"]) {
+    for (const leaders of [`personal:${LEADER_DECK}|`, `personal:${LEADER_DECK}||${PLANNER_DECK}`, `personal:${LEADER_DECK},personal:${PLANNER_DECK}`]) {
       const bad = cliSubmit(leaderPath, leaders);
       assert.equal(bad.status, 1, leaders);
       assert.ok(!`${bad.stdout}\n${bad.stderr}`.includes(cliReference));
