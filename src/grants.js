@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS runner_grants (
   issued_at INTEGER NOT NULL
 );`;
 
-const DECK = /^[A-Za-z0-9._-]+$/;
+const DECK = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
 export class GrantError extends Error {
   constructor(code, message) {
@@ -78,7 +78,7 @@ export class GrantStore {
   issue({ ownerId, deckIds }) {
     const name = leaderName(ownerId);
     if (!Array.isArray(deckIds) || deckIds.length === 0 || deckIds.some((d) => typeof d !== "string" || !DECK.test(d))) {
-      throw new GrantError("validation", "grant needs at least one deck (--deck <deck>), each [A-Za-z0-9._-]+");
+      throw new GrantError("validation", "grant needs at least one deck (--deck <deck>), each a deck UUID");
     }
     const decks = [...new Set(deckIds)];
     const reference = `rgr-${randomBytes(32).toString("base64url")}`;

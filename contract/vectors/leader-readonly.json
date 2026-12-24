@@ -1,40 +1,4 @@
 {
-  "input": {
-    "contractVersion": "1.0.0",
-    "owner": {
-      "kind": "leader",
-      "id": "leader:personal"
-    },
-    "clientId": "codex",
-    "accountId": "acct-leader-1",
-    "deckId": "7eb62206-f3a3-44d1-99e5-8f40b39be084",
-    "profileId": "profile-readonly",
-    "constraints": {
-      "capabilities": [
-        "read"
-      ]
-    },
-    "resumeAffinity": null,
-    "requiredScopes": [
-      "job.readonly"
-    ],
-    "grantId": "grant-leader-personal-edit-1",
-    "createdAt": 1700000000000,
-    "id": "leader-readonly-1",
-    "prompt": "Summarize the workspace README (read only).",
-    "mode": "readonly",
-    "workspace": {
-      "path": "/workspaces/leader-readonly",
-      "ref": "main"
-    },
-    "outbox": [
-      "job-events:leader-readonly-1"
-    ],
-    "callback": {
-      "ref": "leader:leader-readonly-1"
-    },
-    "idempotencyKey": "leader-readonly-1"
-  },
   "job": {
     "contractVersion": "2.0.0",
     "id": "leader-readonly-1",

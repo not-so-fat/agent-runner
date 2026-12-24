@@ -1,43 +1,4 @@
 {
-  "input": {
-    "contractVersion": "1.0.0",
-    "owner": {
-      "kind": "leader",
-      "id": "leader:personal"
-    },
-    "clientId": "claude",
-    "accountId": "acct-leader-1",
-    "deckId": "7eb62206-f3a3-44d1-99e5-8f40b39be084",
-    "profileId": "profile-edit",
-    "constraints": {
-      "capabilities": [
-        "read",
-        "write"
-      ]
-    },
-    "resumeAffinity": null,
-    "requiredScopes": [
-      "job.edit"
-    ],
-    "grantId": "grant-leader-personal-edit-1",
-    "createdAt": 1700000000000,
-    "id": "leader-edit-1",
-    "prompt": "Edit the README and run the focused tests.",
-    "mode": "edit",
-    "workspace": {
-      "path": "/workspaces/leader-edit",
-      "ref": "main"
-    },
-    "model": "claude-opus-5-5",
-    "effort": "high",
-    "outbox": [
-      "job-events:leader-edit-1"
-    ],
-    "callback": {
-      "ref": "leader:leader-edit-1"
-    },
-    "idempotencyKey": "leader-edit-1"
-  },
   "job": {
     "contractVersion": "2.0.0",
     "id": "leader-edit-1",

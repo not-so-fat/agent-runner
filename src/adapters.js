@@ -712,7 +712,7 @@ export function requiredCapabilitiesForLaunch(runtime, model) {
  * Capability strings a job needs, derived from `clientId` and `model`
  * only: after the submit door (src/contract.js) the stored job's runtime
  * is its clientId and its model is its model — the eight-place
- * runtime/model lookup across job/constraints/dealerJob/launch fields is
+ * runtime/model lookup across job/constraints/launch fields is
  * gone, so a Dealer runtime name or a constraints model can no longer
  * steer eligibility. An Ember model with no runtime implies the Claude
  * runtime. Jobs naming no launch runtime and no Ember model need no

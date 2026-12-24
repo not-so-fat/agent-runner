@@ -1,42 +1,35 @@
-// Job contract v2: the published schema's validator, the v1 -> v2 converter,
-// and the one submit door both versions pass through.
+// Job contract v2: the published schema's validator and the one submit
+// door. Runner accepts only contract v2 (`contractVersion "2.0.0"`); a v1
+// job is rejected at the door with `invalid_job: contractVersion 1 is
+// retired; send 2.0.0` and nothing is stored.
 //
 // The schema at contract/job.schema.json is the contract the box and Dealer
 // test against; this module is its executable twin (zero dependencies, so
-// the validator is hand-written to the same closed shape). A caller sends
-// either a v2 job (contractVersion "2.0.0") or a v1 job exactly as today:
+// the validator is hand-written to the same closed shape):
 //
 // - v2 jobs are validated by `validateJobV2`. An unknown field is rejected
 //   by name with code `invalid_job`; `deckId` must be a deck UUID (a deck
 //   name fails with `deckId must be a deck UUID`); `model`/`effort` are
-//   omitted when unset and `null`/`""` are rejected at submit.
-// - v1 jobs keep today's validation and name-or-UUID deck handling, because
-//   leader grants hold names until ticket 5. The door converts them with
-//   `convertV1JobToV2` and expands the result back to the internal stored
-//   job, retaining the v1-only fields Runner already knows (accountId,
-//   profileId, constraints, callback, and the retained dealerJob record).
-//   On this path the stored top-level `model`/`effort` are exactly the
-//   v1-submitted ones — a dealerJob-only model/effort is never promoted
-//   to the top level, so v1 launch behaviour is unchanged. (The pure
-//   converter does surface them in the converted v2 job it returns.)
+//   omitted when unset and `null`/`""` are rejected at submit. A grant's
+//   deck list is matched by UUID only: a grant holding only deck names
+//   authorizes nothing.
+// - The door expands a validated v2 job to the internal stored job the
+//   rest of Runner reads. Runner-known facts are never taken from the job:
+//   owner and grant binding come from the authenticated grant (the
+//   principal's owner when no grant object is supplied), the stored
+//   account binding falls back to that owner, createdAt comes from the
+//   door clock, the stored outbox is always `job-events:<id>`, and the
+//   dedupe key is the job `id` — a repeat submit with the same owner and
+//   id returns the first job with no second row (the dispatcher's
+//   (owner, key) uniqueness). The v2-only fields (result, placement,
+//   audit, resumeSessionId, wakeTarget) are carried on the stored job,
+//   derived into the internal fields placement and the launcher read
+//   (constraints.labels/remote, the resume affinity).
 //
-// Everything after the door uses the expanded internal job: runtime and
-// model are read from `clientId` and `model` only, and the v2-only fields
-// (result, placement, audit, resumeSessionId, wakeTarget) are carried on
-// the stored job, derived into the internal fields placement and the
-// launcher already read (constraints.labels/remote, resumeAffinity).
-//
-// Runner-known facts are never taken from a v2 job: owner and grantId come
-// from the authenticated grant (the principal's owner when no grant object
-// is supplied), accountId from the grant/v1 source, createdAt from the
-// door clock, outbox is always `job-events:<id>`, and idempotencyKey is
-// the job `id` — a repeat submit with the same owner and id returns the
-// first job with no second row (the dispatcher's (owner, key) uniqueness).
-
 import {
   CONTRACT_VERSION,
   RUNTIME_EFFORTS,
-  cleanJob,
+  grantDeckEntries,
   grantDeckIds,
   requiredScopeForMode,
   validateGrant,
@@ -46,7 +39,7 @@ import {
 
 /** The v2 job contract version this build accepts at the submit door. */
 export const JOB_CONTRACT_VERSION = "2.0.0";
-/** Contract majors the submit door understands: 1 (legacy) and 2 (current). */
+/** Current contract major the submit door accepts (2; major 1 is retired). */
 export const JOB_CONTRACT_MAJOR = 2;
 /** Error code every v2 door rejection carries. */
 export const INVALID_JOB_CODE = "invalid_job";
@@ -80,6 +73,7 @@ const FORBIDDEN_SECRET_KEYS = new Set([
 
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const isNonEmptyString = (v) => typeof v === "string" && v.length > 0;
+const firstNonEmptyString = (...values) => values.find((v) => isNonEmptyString(v));
 const resultOf = (errors) =>
   errors.length > 0
     ? { ok: false, errors, code: INVALID_JOB_CODE }
@@ -153,6 +147,9 @@ function checkWorkspaceV2(workspace, errors) {
  */
 export function validateJobV2(job, { host = DEFAULT_HOST } = {}) {
   if (!isObject(job)) return resultOf(["job must be an object"]);
+  if (typeof job.contractVersion === "string" && /^1(\.|$)/.test(job.contractVersion)) {
+    return resultOf(["contractVersion 1 is retired; send 2.0.0"]);
+  }
   const errors = [];
   collectSecretKeys(job, "job", errors);
   // Closed schema: an unknown top-level field is rejected by name, so a
@@ -249,128 +246,21 @@ export function validateJobV2(job, { host = DEFAULT_HOST } = {}) {
   return resultOf(errors);
 }
 
-// -- v1 -> v2 converter --------------------------------------------------------
-
-// Dealer runtime names mapped to the launch runtime a v2 job names. A v1
-// clientId that already names a launch runtime wins; otherwise the retained
-// dealerJob runtime is mapped; anything else passes through unchanged (the
-// v1 door keeps today's alias handling, and such a converted job is only
-// ever an intermediate on the way to the internal stored job).
-const RUNTIME_NAME_MAP = Object.freeze({
-  claude_code: "claude",
-  codex_local: "codex",
-  claude: "claude",
-  codex: "codex",
-  cursor: "cursor",
-  muse: "muse",
-});
-
-function runtimeClientId(job) {
-  const candidates = [job?.clientId, job?.dealerJob?.runtime];
-  for (const candidate of candidates) {
-    if (typeof candidate === "string" && RUNTIME_NAME_MAP[candidate.toLowerCase()]) {
-      return RUNTIME_NAME_MAP[candidate.toLowerCase()];
-    }
-  }
-  for (const candidate of candidates) {
-    if (isNonEmptyString(candidate)) return candidate;
-  }
-  return undefined;
-}
-
-function firstNonEmptyString(...values) {
-  for (const value of values) {
-    if (isNonEmptyString(value)) return value;
-  }
-  return undefined;
-}
-
-/**
- * Convert a v1 job (today's box or Dealer wire shape) to the exact v2 job
- * the same caller would send natively. Runner-known v1 fields (owner,
- * grantId, accountId, createdAt, outbox, idempotencyKey, profileId,
- * requiredScopes) are dropped; the retained dealerJob record is carried
- * under `audit.dealerJob` (stored, never read after the door); a null or
- * empty dealer effort/model is omitted rather than carried as null.
- * Pure: the input is not mutated.
- */
-export function convertV1JobToV2(job) {
-  if (!isObject(job)) throw new TypeError("convertV1JobToV2 requires a job object");
-  const dealerJob = isObject(job.dealerJob) ? job.dealerJob : undefined;
-  const model = firstNonEmptyString(job.model, dealerJob?.model);
-  const effort = firstNonEmptyString(job.effort, dealerJob?.effort);
-  const clientId = runtimeClientId(job);
-
-  const ws = isObject(job.workspace) ? job.workspace : {};
-  let workspace;
-  if (isNonEmptyString(ws.repository)) {
-    workspace = { repository: ws.repository };
-    const ref = firstNonEmptyString(ws.ref, ws.sha);
-    const sha = firstNonEmptyString(ws.sha, ws.ref);
-    if (ref !== undefined) workspace.ref = ref;
-    if (sha !== undefined) workspace.sha = sha;
-  } else if (isNonEmptyString(ws.path)) {
-    workspace = { path: ws.path };
-  } else {
-    workspace = {};
-  }
-
-  const labels = isObject(job.constraints?.labels) ? job.constraints.labels
-    : isObject(job.labels) ? job.labels
-    : undefined;
-  const remote = job.constraints?.remote === true || job.constraints?.allowRemote === true
-    || job.remote === true || job.allowRemote === true;
-  const placement = {};
-  if (isNonEmptyString(labels?.host)) placement.host = labels.host;
-  if (remote) placement.remote = true;
-
-  const wakeTarget = job.wakeTarget !== undefined ? job.wakeTarget : job.callback?.ref;
-  const resumeSessionId = firstNonEmptyString(job.resumeSessionId, job.resumeAffinity);
-
-  let audit = isObject(job.audit) ? structuredClone(job.audit) : undefined;
-  if (dealerJob !== undefined) {
-    (audit ??= {}).dealerJob = structuredClone(dealerJob);
-  }
-
-  const converted = {
-    contractVersion: JOB_CONTRACT_VERSION,
-    id: job.id,
-    ...(clientId !== undefined ? { clientId } : {}),
-    mode: job.mode,
-    deckId: job.deckId,
-    workspace,
-    prompt: job.prompt,
-    ...(model !== undefined ? { model } : {}),
-    ...(effort !== undefined ? { effort } : {}),
-    ...(wakeTarget !== undefined ? { wakeTarget: structuredClone(wakeTarget) } : {}),
-    ...(isObject(job.result) ? { result: structuredClone(job.result) } : {}),
-    ...(Object.keys(placement).length > 0 ? { placement } : {}),
-    ...(isObject(job.outboxReturn) ? { outboxReturn: structuredClone(job.outboxReturn) } : {}),
-    ...(resumeSessionId !== undefined ? { resumeSessionId } : {}),
-    ...(audit !== undefined ? { audit } : {}),
-  };
-  return converted;
-}
-
 // -- v2 -> internal stored job (expansion at the door) ------------------------
 
 /**
  * Expand a validated v2 job into the internal stored job the rest of the
  * Runner reads. Runner-known facts come from the authenticated grant /
  * principal (`ownerId`, `grant`) and the door clock (`now`), never from
- * the job. `v1Source` (the cleaned v1 job, on the legacy path) retains
- * the v1-only fields a v2 job deliberately does not carry: accountId,
- * profileId, constraints beyond placement, callback, workspace ref, and
- * the retained dealerJob the launcher still reads.
+ * the submitted job: the job carries no retired v1 fields, so nothing is
+ * read from them here.
  */
-export function expandJobV2(job, { ownerId, grant, grantId, now = Date.now, v1Source } = {}) {
+export function expandJobV2(job, { ownerId, grant, grantId, now = Date.now } = {}) {
   const mode = job.mode;
-  const constraints = v1Source && isObject(v1Source.constraints)
-    ? structuredClone(v1Source.constraints)
-    : { capabilities: [] };
+  const constraints = { capabilities: [] };
   if (isObject(job.placement)) {
     if (isNonEmptyString(job.placement.host)) {
-      constraints.labels = { ...(isObject(constraints.labels) ? constraints.labels : {}), host: job.placement.host };
+      constraints.labels = { host: job.placement.host };
     }
     if (job.placement.remote === true) constraints.remote = true;
   }
@@ -378,77 +268,45 @@ export function expandJobV2(job, { ownerId, grant, grantId, now = Date.now, v1So
   const expanded = {
     contractVersion: CONTRACT_VERSION,
     id: job.id,
-    idempotencyKey: v1Source?.idempotencyKey ?? job.id,
+    idempotencyKey: job.id,
     owner: {
       id: ownerId,
-      ...(((grant?.subject?.kind) ?? v1Source?.owner?.kind) !== undefined
-        ? { kind: grant?.subject?.kind ?? v1Source.owner.kind }
-        : {}),
+      ...(grant?.subject?.kind !== undefined ? { kind: grant.subject.kind } : {}),
     },
-    clientId: v1Source?.clientId ?? job.clientId,
-    accountId: v1Source?.accountId ?? grant?.accountId ?? ownerId,
+    clientId: job.clientId,
+    accountId: grant?.accountId ?? ownerId,
     prompt: job.prompt,
     mode,
     deckId: job.deckId,
-    profileId: v1Source?.profileId ?? (mode === "edit" ? "profile-edit" : "profile-readonly"),
-    workspace: v1Source?.workspace !== undefined
-      ? structuredClone(v1Source.workspace)
-      : job.workspace?.repository !== undefined
-        ? { ...structuredClone(job.workspace) }
-        : { path: job.workspace.path, ref: "local" },
+    profileId: mode === "edit" ? "profile-edit" : "profile-readonly",
+    workspace: job.workspace?.repository !== undefined
+      ? { ...structuredClone(job.workspace) }
+      : { path: job.workspace.path, ref: "local" },
     constraints,
-    resumeAffinity: job.resumeSessionId ?? v1Source?.resumeAffinity ?? null,
-    outbox: v1Source?.outbox !== undefined ? structuredClone(v1Source.outbox) : [`job-events:${job.id}`],
-    callback: v1Source?.callback?.ref !== undefined
-      ? structuredClone(v1Source.callback)
-      : { ref: typeof wakeTarget === "string" ? wakeTarget : `job-events:${job.id}` },
-    requiredScopes: v1Source?.requiredScopes !== undefined && Array.isArray(v1Source.requiredScopes)
-      ? [...v1Source.requiredScopes]
-      : [requiredScopeForMode(mode)],
+    resumeAffinity: job.resumeSessionId ?? null,
+    outbox: [`job-events:${job.id}`],
+    callback: { ref: typeof wakeTarget === "string" ? wakeTarget : `job-events:${job.id}` },
+    requiredScopes: [requiredScopeForMode(mode)],
     // From the authenticated grant; an in-process submit with no grant
     // object records the owner as the binding identity (production
     // submits always carry the grant rebuilt from the registry).
-    grantId: grant?.id ?? grantId ?? v1Source?.grantId ?? ownerId,
-    createdAt: Number.isFinite(v1Source?.createdAt) ? v1Source.createdAt : now(),
+    grantId: grant?.id ?? grantId ?? ownerId,
+    createdAt: now(),
   };
-  // Model/effort are taken from the job itself only. On the legacy v1
-  // path they stay exactly as in v1Source: the converted job's
-  // dealerJob-derived model/effort must NOT be promoted to top-level, or
-  // a v1 Dealer job that carried only dealerJob.effort/model would gain
-  // a top-level pin and launch differently than it did on v1 (e.g. a
-  // Codex reviewer would newly get -c model_reasoning_effort=...,
-  // because node.js reads dealerJob.effort only on Claude nodes).
-  if (v1Source) {
-    if (v1Source.model !== undefined) expanded.model = v1Source.model;
-    if (v1Source.effort !== undefined) expanded.effort = v1Source.effort;
-  } else {
-    const model = firstNonEmptyString(job.model);
-    if (model !== undefined) expanded.model = model;
-    const effort = firstNonEmptyString(job.effort);
-    if (effort !== undefined) expanded.effort = effort;
-  }
-  if (v1Source?.dealerJob !== undefined) expanded.dealerJob = structuredClone(v1Source.dealerJob);
+  const model = firstNonEmptyString(job.model);
+  if (model !== undefined) expanded.model = model;
+  const effort = firstNonEmptyString(job.effort);
+  if (effort !== undefined) expanded.effort = effort;
   if (job.outboxReturn !== undefined) expanded.outboxReturn = structuredClone(job.outboxReturn);
   // v2-only fields are carried on the stored job (validated by validateJob):
   // result is stored only (enforcement is a later ticket), placement and
   // resumeSessionId mirror their derived internal fields, audit is stored
-  // and never read, wakeTarget mirrors the callback/wake column. On the
-  // legacy v1 path the stored job stays exactly the cleaned v1 job (its
-  // constraints/callback/resumeAffinity already carry these facts).
-  if (!v1Source) {
-    if (job.result !== undefined) expanded.result = structuredClone(job.result);
-    if (job.placement !== undefined) expanded.placement = structuredClone(job.placement);
-    if (job.audit !== undefined) expanded.audit = structuredClone(job.audit);
-    if (job.resumeSessionId !== undefined) expanded.resumeSessionId = job.resumeSessionId;
-    if (job.wakeTarget !== undefined) expanded.wakeTarget = structuredClone(job.wakeTarget);
-  } else {
-    for (const field of ["result", "placement", "audit", "resumeSessionId", "wakeTarget"]) {
-      if (v1Source[field] !== undefined) expanded[field] = structuredClone(v1Source[field]);
-    }
-  }
-  if (v1Source?.outboxReturn !== undefined && expanded.outboxReturn === undefined) {
-    expanded.outboxReturn = structuredClone(v1Source.outboxReturn);
-  }
+  // and never read, wakeTarget mirrors the callback/wake column.
+  if (job.result !== undefined) expanded.result = structuredClone(job.result);
+  if (job.placement !== undefined) expanded.placement = structuredClone(job.placement);
+  if (job.audit !== undefined) expanded.audit = structuredClone(job.audit);
+  if (job.resumeSessionId !== undefined) expanded.resumeSessionId = job.resumeSessionId;
+  if (job.wakeTarget !== undefined) expanded.wakeTarget = structuredClone(job.wakeTarget);
   return expanded;
 }
 
@@ -465,60 +323,43 @@ function doorFailure(code, errors) {
 }
 
 /**
- * The one submit door. Validates a caller job (v2 natively, v1 exactly as
- * today), applies the grant and deck checks, and returns the internal
- * stored job plus the resolved wake target — or a rejection carrying the
- * stable code (`invalid_job` for v2, `validation` for legacy v1, matching
- * the dispatcher's long-standing v1 submit failures). Pure: stores
- * nothing, so `submit --dry-run` and the dispatcher dry-run share it.
+ * The one submit door — the only place a caller job enters Runner, and it
+ * accepts only contract v2. A v1 job (`contractVersion` major 1) is
+ * rejected with code `invalid_job` and the single message
+ * `contractVersion 1 is retired; send 2.0.0`; nothing is stored. Applies
+ * the grant and deck checks and returns the internal stored job plus the
+ * resolved wake target. Pure: stores nothing, so `submit --dry-run` and
+ * the dispatcher dry-run share it.
  */
 export function prepareJobSubmission(job, { ownerId, grant, wakeTarget, now = Date.now, host = DEFAULT_HOST } = {}) {
   if (!isObject(job)) return doorFailure("validation", ["job must be an object"]);
   const version = typeof job.contractVersion === "string" ? job.contractVersion : "";
-  const isV2 = version === JOB_CONTRACT_VERSION || /^2\./.test(version);
-
-  if (isV2) {
-    const check = validateJobV2(job, { host });
-    if (!check.ok) return doorFailure(INVALID_JOB_CODE, check.errors);
-    if (!isNonEmptyString(ownerId)) {
-      return doorFailure("owner_unauthorized", ["an authenticated owner is required to submit a v2 job"]);
-    }
-    const expanded = expandJobV2(job, { ownerId, grant, now });
-    if (grant !== undefined && grant !== null) {
-      const forGrant = validateJobForGrant(expanded, grant, { now });
-      if (!forGrant.ok) {
-        // Keep the existing grant/deck messages verbatim (including
-        // "job.deckId must match the deck bound to the grant ...");
-        // a v2 rejection carries the invalid_job code.
-        return doorFailure(INVALID_JOB_CODE, forGrant.errors);
-      }
-    } else {
-      const own = validateJob(expanded);
-      if (!own.ok) return doorFailure(INVALID_JOB_CODE, own.errors);
-    }
-    return {
-      ok: true,
-      version: 2,
-      job: expanded,
-      wakeTarget: wakeTarget !== undefined ? structuredClone(wakeTarget) : job.wakeTarget,
-    };
+  if (/^1(\.|$)/.test(version)) {
+    return doorFailure(INVALID_JOB_CODE, ["contractVersion 1 is retired; send 2.0.0"]);
   }
-
-  // Legacy v1: today's validation, grant and name-or-UUID deck handling.
-  const cleaned = cleanJob(job);
-  const check = grant !== undefined && grant !== null
-    ? validateJobForGrant(cleaned, grant, { now })
-    : validateJob(cleaned);
-  if (!check.ok) return doorFailure("validation", check.errors);
-  const converted = convertV1JobToV2(cleaned);
-  const expanded = expandJobV2(converted, { ownerId, grant, now, v1Source: cleaned });
-  const own = validateJob(expanded);
-  if (!own.ok) return doorFailure("validation", own.errors);
+  const check = validateJobV2(job, { host });
+  if (!check.ok) return doorFailure(INVALID_JOB_CODE, check.errors);
+  if (!isNonEmptyString(ownerId)) {
+    return doorFailure("owner_unauthorized", ["an authenticated owner is required to submit a v2 job"]);
+  }
+  const expanded = expandJobV2(job, { ownerId, grant, now });
+  if (grant !== undefined && grant !== null) {
+    const forGrant = validateJobForGrant(expanded, grant, { now });
+    if (!forGrant.ok) {
+      // Keep the existing grant/deck messages verbatim (including
+      // "job.deckId must match the deck bound to the grant ...");
+      // a v2 rejection carries the invalid_job code.
+      return doorFailure(INVALID_JOB_CODE, forGrant.errors);
+    }
+  } else {
+    const own = validateJob(expanded);
+    if (!own.ok) return doorFailure(INVALID_JOB_CODE, own.errors);
+  }
   return {
     ok: true,
-    version: 1,
+    version: 2,
     job: expanded,
-    wakeTarget: wakeTarget !== undefined ? structuredClone(wakeTarget) : converted.wakeTarget,
+    wakeTarget: wakeTarget !== undefined ? structuredClone(wakeTarget) : job.wakeTarget,
   };
 }
 
@@ -536,7 +377,9 @@ export function grantDeckErrorsForV2(job, grant) {
     errors.push(`grant is missing required scope: ${scope}`);
   }
   const boundDeckIds = grantDeckIds(grant);
-  if (boundDeckIds.length > 0 && !boundDeckIds.includes(job?.deckId)) {
+  if (grantDeckEntries(grant).length > 0 && boundDeckIds.length === 0) {
+    errors.push("grant deckIds must be deck UUIDs (deck names are not matched)");
+  } else if (boundDeckIds.length > 0 && !boundDeckIds.includes(job?.deckId)) {
     errors.push("job.deckId must match the deck bound to the grant (one of its provisioned deckIds)");
   }
   return errors;

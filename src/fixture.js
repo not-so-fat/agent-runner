@@ -1,4 +1,4 @@
-// In-memory v1 fixture transport: a deterministic service double built from
+// In-memory fixture transport: a deterministic service double built from
 // the golden consumer vectors in protocol.js.
 //
 // It implements the server side of the typed submit protocol (submit,
@@ -25,7 +25,7 @@ import {
   validateJob,
 } from "./protocol.js";
 import { SUBMIT_TYPES } from "./client.js";
-import { JOB_CONTRACT_VERSION, expandJobV2, validateJobV2 } from "./contract.js";
+import { expandJobV2, validateJobV2 } from "./contract.js";
 import {
   FleetHealthLog,
   buildFleetSnapshot,
@@ -414,11 +414,11 @@ export class FixtureTransport {
     switch (request.type) {
       case SUBMIT_TYPES.SUBMIT: {
         const { auth, wakeTarget } = payload;
-        // v2 jobs pass the same door as the durable dispatcher (owner and
-        // grantId from the authenticated grant); v1 jobs keep the legacy
-        // strip-then-validate path below.
+        // Only v2 jobs are accepted, through the same door validation as
+        // the durable dispatcher (owner and grant binding from the
+        // authenticated grant); a v1 job is rejected here by name.
         let job = payload.job;
-        if (isObject(job) && job.contractVersion === JOB_CONTRACT_VERSION) {
+        {
           const v2check = validateJobV2(job);
           if (!v2check.ok) return this.#fail(request, "invalid_job", `invalid_job: ${v2check.errors.join("; ")}`);
           job = expandJobV2(job, {
@@ -427,12 +427,6 @@ export class FixtureTransport {
             grantId: auth?.grantId,
             now: this.#now,
           });
-        } else {
-          // Strip legacy fields before validation, as createJob, the
-          // typed client and the dispatcher do at admission.
-          job = isObject(job) ? cleanJob(job) : job;
-          const check = validateJob(job);
-          if (!check.ok) return this.#fail(request, "invalid_job", check.errors.join("; "));
         }
         const authError = this.#authError(auth, job);
         if (authError) return this.#fail(request, authError.code, authError.message, { jobId: job.id });

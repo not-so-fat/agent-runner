@@ -213,7 +213,7 @@ const JOB_REQUIRED_FIELDS = Object.freeze([
   "createdAt",
 ]);
 const JOB_OPTIONAL_FIELDS = Object.freeze([
-  "model", "effort", "outboxReturn", "dealerJob",
+  "model", "effort", "outboxReturn",
   // v2 fields carried on the expanded internal job after the submit door
   // (src/contract.js): a v2-native submit's result/placement/audit/
   // resumeSessionId/wakeTarget are stored here alongside the derived
@@ -225,29 +225,6 @@ const JOB_FIELDS = Object.freeze([
 ]);
 const KNOWN_JOB_FIELDS = new Set(JOB_FIELDS);
 
-/**
- * The declared `dealerJob` shape: the fields agent-dealer sends on every
- * attempt job (see agent-dealer `toRunnerWireJob`). The node acts on
- * `effort` and `permissionPolicy.worktreeWrite|outboundMutation`; the
- * eligibility capability check reads `runtime` and `model`; the rest is
- * the Dealer attempt record (role, ids, its full role ceiling) kept on
- * the stored job for audit. Each field has a type; any other field is
- * refused by name. `effort` is omitted when unset — never null.
- */
-const DEALER_JOB_FIELDS = Object.freeze({
-  role: "string",
-  runtime: "string",
-  model: "string|null",
-  effort: "effort",
-  permissionPolicy: "object",
-  issueId: "string",
-  attemptId: "string",
-  deckCorrelationId: "string|null",
-});
-const DEALER_PERMISSION_POLICY_FIELDS = Object.freeze([
-  "worktreeWrite", "outboundMutation", "publishReview", "resolveHumanAction",
-]);
-
 /** Published schema descriptors: required fields per v1 contract object. */
 export const SCHEMAS = Object.freeze({
   job: Object.freeze({
@@ -255,15 +232,6 @@ export const SCHEMAS = Object.freeze({
     required: JOB_REQUIRED_FIELDS,
     optional: JOB_OPTIONAL_FIELDS,
     fields: JOB_FIELDS,
-  }),
-  dealerJob: Object.freeze({
-    contractVersion: CONTRACT_VERSION,
-    fields: Object.freeze(Object.keys(DEALER_JOB_FIELDS)),
-    types: DEALER_JOB_FIELDS,
-    permissionPolicy: Object.freeze({
-      fields: DEALER_PERMISSION_POLICY_FIELDS,
-      types: Object.freeze(Object.fromEntries(DEALER_PERMISSION_POLICY_FIELDS.map((f) => [f, "boolean"]))),
-    }),
   }),
   grant: Object.freeze({
     contractVersion: CONTRACT_VERSION,
@@ -400,51 +368,21 @@ function checkEffort(value, label, clientId, errors) {
   }
 }
 
-/** Validate a declared `dealerJob` against SCHEMAS.dealerJob (closed, typed). */
-function checkDealerJob(dealerJob, clientId, errors) {
-  if (!isObject(dealerJob)) {
-    errors.push("dealerJob must be an object when present");
-    return;
-  }
-  for (const [field, value] of Object.entries(dealerJob)) {
-    const type = Object.hasOwn(DEALER_JOB_FIELDS, field) ? DEALER_JOB_FIELDS[field] : undefined;
-    if (type === undefined) {
-      errors.push(`dealerJob.${field} is not a supported dealerJob field`);
-    } else if (type === "effort") {
-      // Omitted when unset: null is refused like any other non-string.
-      checkEffort(value, "dealerJob.effort", clientId, errors);
-    } else if (type === "string" && !isNonEmptyString(value)) {
-      errors.push(`dealerJob.${field} must be a non-empty string when present`);
-    } else if (type === "string|null" && !(value === null || isNonEmptyString(value))) {
-      errors.push(`dealerJob.${field} must be a non-empty string or null when present`);
-    } else if (type === "object") {
-      checkDealerPermissionPolicy(value, errors);
-    }
-  }
-}
+const DECK_UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
-function checkDealerPermissionPolicy(policy, errors) {
-  if (!isObject(policy)) {
-    errors.push("dealerJob.permissionPolicy must be an object when present");
-    return;
-  }
-  for (const [field, value] of Object.entries(policy)) {
-    if (!DEALER_PERMISSION_POLICY_FIELDS.includes(field)) {
-      errors.push(`dealerJob.permissionPolicy.${field} is not a supported permissionPolicy field`);
-    } else if (typeof value !== "boolean") {
-      errors.push(`dealerJob.permissionPolicy.${field} must be a boolean when present`);
-    }
-  }
+/** True when `value` is a deck UUID (the only deck identifier a grant matches on). */
+export function isDeckUUIDValue(value) {
+  return typeof value === "string" && DECK_UUID_RE.test(value);
 }
 
 /**
- * The decks a grant is provisioned for, normalized to a list: the
- * provisioned `deckIds` when it is a valid non-empty list, else the
- * legacy singleton `[deckId]`, else `[]` (unbound). The binding always
- * comes from the grant record — trusted provisioning configuration —
- * never from the job being submitted.
+ * Every deck entry a grant carries, unfiltered: the provisioned
+ * `deckIds` when it is a valid non-empty list, else the legacy singleton
+ * `[deckId]`, else `[]` (unbound). The binding always comes from the
+ * grant record — trusted provisioning configuration — never from the
+ * job being submitted.
  */
-export function grantDeckIds(grant) {
+export function grantDeckEntries(grant) {
   if (!isObject(grant)) return [];
   if (
     Array.isArray(grant.deckIds) &&
@@ -455,6 +393,16 @@ export function grantDeckIds(grant) {
   }
   if (isNonEmptyString(grant.deckId)) return [grant.deckId];
   return [];
+}
+
+/**
+ * The decks a grant is provisioned for, matched by UUID only: deck
+ * *names* and any other non-UUID entries never match a job's `deckId`
+ * (which must itself be a UUID). A grant whose deck list holds only
+ * names therefore authorizes no deck.
+ */
+export function grantDeckIds(grant) {
+  return grantDeckEntries(grant).filter((v) => DECK_UUID_RE.test(v));
 }
 
 function stamp(options) {
@@ -484,7 +432,7 @@ export function validateJob(job) {
   // The published job schema is closed: an unknown top-level field is
   // rejected by name (a typo must not queue a job whose setting is
   // silently ignored), except the declared optional fields — model,
-  // effort, outboxReturn and the retained dealerJob. Legacy fields
+  // effort and outboxReturn. Legacy fields
   // such as `weight` are stripped by cleanJob before admission, so
   // they never reach this validator on a stored job.
   for (const field of Object.keys(job)) {
@@ -530,12 +478,6 @@ export function validateJob(job) {
     errors.push("model must be a non-empty string when present");
   }
   if (job.effort !== undefined) checkEffort(job.effort, "effort", job.clientId, errors);
-  // Declared dealerJob is retained on the stored job (SCHEMAS.dealerJob):
-  // the node reads its `effort` pin and `permissionPolicy` narrowing,
-  // eligibility reads `runtime`/`model`, and the rest is Dealer's attempt
-  // record. Its shape is closed and typed the same way, so a typo or a
-  // wrong type inside it is rejected by name too.
-  if (job.dealerJob !== undefined) checkDealerJob(job.dealerJob, job.clientId, errors);
   // v2 fields carried on an expanded internal job (see src/contract.js):
   // validated with the same shapes the v2 validator enforces, so a stored
   // job never carries a malformed result/placement/audit/resumeSessionId.
@@ -642,7 +584,9 @@ export function validateJobForGrant(job, grant, { now = Date.now } = {}) {
   // provisioning configuration, never from the job being submitted.
   if (isObject(job) && isObject(grant)) {
     const boundDeckIds = grantDeckIds(grant);
-    if (boundDeckIds.length > 0 && !boundDeckIds.includes(job.deckId)) {
+    if (grantDeckEntries(grant).length > 0 && boundDeckIds.length === 0) {
+      errors.push("grant deckIds must be deck UUIDs (deck names are not matched)");
+    } else if (boundDeckIds.length > 0 && !boundDeckIds.includes(job.deckId)) {
       errors.push("job.deckId must match the deck bound to the grant (one of its provisioned deckIds)");
     }
   }

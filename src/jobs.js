@@ -1665,11 +1665,11 @@ export class JobDispatcher {
   // -- submit / status / list --------------------------------------------------
 
   /**
-   * Submit a job through the one submit door (src/contract.js): a v2 job
-   * (`contractVersion "2.0.0"`) is validated against the published v2
-   * contract and expanded with owner/grantId taken from the grant, while
-   * a v1 job keeps today's validation and name-or-UUID deck handling and
-   * is converted at the door. Idempotent by (owner, idempotencyKey) —
+   * Submit a job through the one submit door (src/contract.js): only a
+   * v2 job (`contractVersion "2.0.0"`) is accepted — validated against
+   * the published v2 contract and expanded with owner/grantId taken from
+   * the grant; a v1 job is rejected `invalid_job` naming the retired
+   * contract version and nothing is stored. Idempotent by (owner, idempotencyKey) —
    * for v2 jobs the key is the job `id`, so a repeat submit with the same
    * owner and id returns the first job with no second row. An optional
    * opaque `wakeTarget` is persisted as the job's callback target (default:
@@ -1681,13 +1681,9 @@ export class JobDispatcher {
     const effectiveGrant = grant ?? principal?.grant;
     if (wakeTarget !== undefined) this.#validateWakeTarget(wakeTarget);
     if (job === null || typeof job !== "object") fail("validation", "job must be an object");
-    const ownerFromJob = job.owner?.id;
-    if (ownerFromJob && ownerFromJob !== ownerId) {
-      fail("forbidden", `principal owner ${ownerId} may not submit a job owned by ${ownerFromJob}`);
-    }
-    // The submit door: v2 validation/expansion or the v1 converter, then
-    // the grant/deck check with today's messages. Everything after this
-    // point reads the expanded internal job only.
+    // The submit door: v2 validation/expansion (v1 is rejected there),
+    // then the grant/deck check with today's messages. Everything after
+    // this point reads the expanded internal job only.
     const door = prepareJobSubmission(job, {
       ownerId,
       grant: effectiveGrant ?? undefined,
@@ -1795,14 +1791,6 @@ export class JobDispatcher {
     const effectiveGrant = grant ?? principal?.grant;
     if (job === null || typeof job !== "object") {
       return { accept: false, code: "validation", message: "invalid job: job must be an object" };
-    }
-    const ownerFromJob = job.owner?.id;
-    if (ownerFromJob && ownerFromJob !== ownerId) {
-      return {
-        accept: false,
-        code: "forbidden",
-        message: `principal owner ${ownerId} may not submit a job owned by ${ownerFromJob}`,
-      };
     }
     const door = prepareJobSubmission(job, {
       ownerId,
