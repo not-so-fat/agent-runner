@@ -1282,9 +1282,11 @@ export class JobDispatcher {
   // `never` for, continuously for BLOCKED_EXPIRY_MS, ends
   // `failed: unschedulable` with the per-node reasons — the terminal
   // commit inserts the one outbox delivery that wakes the owner.
-  // `blocked_since` is stamped at submit (candidate start), cleared
-  // when a sweep observes the job unblocked, and stamped on the first
-  // blocked observation after that. Returns expired job ids; callers
+  // `blocked_since` starts null for every queued job (submit and
+  // release-to-queued), is stamped by the first sweep that observes
+  // the job blocked, and is cleared when a sweep observes the job
+  // unblocked. Expiry is therefore measured from the transition to
+  // blocked, never from submission. Returns expired job ids; callers
   // notify waiters. Runs inside its own transaction.
   #sweepBlockedJobs() {
     const expired = [];
@@ -1680,7 +1682,12 @@ export class JobDispatcher {
         job_json: JSON.stringify(job),
         status: "queued",
         status_reason: queuedReason,
-        blocked_since: at,
+        // Null at submit: an accepted job is eligible or waiting, never
+        // blocked (all-never submits are rejected above). The first
+        // sweep that observes it blocked stamps blocked_since, so the
+        // 10-minute expiry is measured from the transition to blocked,
+        // not from submission.
+        blocked_since: null,
         original_node_id: null,
         current_node_id: null,
         attempt_id: this.#generateId("attempt"),
@@ -2826,7 +2833,9 @@ export class JobDispatcher {
       row.fencing_token += 1;
         row.status = "queued";
       row.status_reason = waitReason;
-      row.blocked_since = this.#now();
+      // Back to queued, not necessarily blocked: clear the stamp so
+      // the first sweep observing blocked stamps the transition time.
+      row.blocked_since = null;
       row.current_node_id = null;
       row.lease_id = null;
       row.lease_acquired_at = null;

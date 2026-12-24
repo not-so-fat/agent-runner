@@ -407,6 +407,47 @@ test("blocked for 10 minutes (fake clock) ends failed: unschedulable with reason
   } finally { d.close(); }
 });
 
+test("blocked expiry is measured from the transition to blocked, not from submission (fake clock)", async () => {
+  let now = 1_700_000_000_000;
+  const d = createJobDispatcher({ path: ":memory:", now: () => now });
+  try {
+    await enroll(d);
+    await d.setNodeAvailable("node-1", false);
+    const j = submitJob({ id: "job-1410-blocked-late", idempotencyKey: "idem-blocked-late" });
+    await d.submit({ principal: { ownerId: "owner-1" }, job: j });
+    // More than 10 minutes pass while the job is merely waiting
+    // (node offline, not_now). No sweep-triggering read or heartbeat
+    // happens in between, so nothing observes the unblocked state.
+    now += 11 * 60_000;
+    // A heartbeat now flips the only node to a never verdict
+    // (signed out): this is the transition to blocked. The job has
+    // not been blocked for 10 minutes, so it must survive.
+    await d.heartbeatNode({
+      nodeId: "node-1", runtimeCapabilities: runtimeReport({ claude: "no" }),
+      runnerVersion: PROTOCOL_VERSION,
+    });
+    const justBlocked = await d.status({ principal: { ownerId: "owner-1" }, jobId: j.id });
+    assert.equal(justBlocked.status, "queued", "newly blocked job is not expired on submission age");
+    assert.match(justBlocked.snapshot.reason, /^blocked: /);
+
+    // Nine minutes after the transition: still queued.
+    now += 9 * 60_000;
+    const stillBlocked = await d.status({ principal: { ownerId: "owner-1" }, jobId: j.id });
+    assert.equal(stillBlocked.status, "queued");
+    assert.match(stillBlocked.snapshot.reason, /^blocked: /);
+
+    // Eleven minutes after the transition: blocked continuously for
+    // over 10 minutes, so it ends failed: unschedulable.
+    now += 2 * 60_000;
+    const after = await d.status({ principal: { ownerId: "owner-1" }, jobId: j.id });
+    assert.equal(after.status, "failed");
+    assert.match(after.reason, /^unschedulable:/);
+    assert.match(after.reason, /claude: no:/);
+    const { events } = await d.readEvents({ principal: { ownerId: "owner-1" }, jobId: j.id });
+    assert.ok(events.some((e) => e.kind === "terminal" && e.payload.status === "failed"), "terminal event emitted");
+  } finally { d.close(); }
+});
+
 test("heartbeat carries runnerVersion and capability report; no-report/old node is incompatible in fleet and claims nothing", async () => {
   const d = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
   try {
