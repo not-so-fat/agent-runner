@@ -6,7 +6,7 @@
 // retarget, capacity, drain, fleet)
 // and the `mcp` stdio server all run through the typed SubmitClient over
 // an injected transport: the loopback HTTP transport to the dispatcher
-// daemon (`dispatcher --bind`, src/http.js) by default, or the v1 fixture
+// daemon (`dispatcher --bind`, src/http.js) by default, or the fixture
 // transport (`--fixture`, built from the golden consumer vectors); owner
 // authentication comes from AGENT_RUNNER_GRANT_REFERENCE /
 // AGENT_RUNNER_OWNER_ID (or --owner) and is never printed.
@@ -112,7 +112,7 @@ and authenticate with AGENT_RUNNER_OWNER_ID + AGENT_RUNNER_GRANT_REFERENCE
 (+ AGENT_RUNNER_GRANT_ID / AGENT_RUNNER_LEADERS).
 
 Submit options:
-  --fixture                     Use the in-memory v1 fixture transport
+  --fixture                     Use the in-memory fixture transport
   --fixture-resume-unavailable  (fixture) mark every resume node unavailable
   --job <path|->                Job JSON file (default: golden edit fixture)
   --dry-run                      (submit) validate and apply the grant/deck check,

@@ -578,7 +578,7 @@ export function createJob(fields, { now = Date.now } = {}) {
   return deepFreeze(job);
 }
 
-/** Wrap a v1 job in a `job.request` message. Throws TypeError when invalid. */
+/** Wrap a stored job in a `job.request` message. Throws TypeError when invalid. */
 export function createJobMessage(job, options = {}) {
   const check = validateJob(job);
   if (!check.ok) throw fail(check.errors.map((e) => `invalid job: ${e}`));

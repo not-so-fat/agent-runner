@@ -1,8 +1,7 @@
 // Durable, fenced job queue with a resumable event stream (loopback dispatcher).
 //
 // Jobs and sequenced events persist in SQLite (node:sqlite), so a repeat
-// submit across a restart yields the one queued job for its owner/idempotency
-// key. This module opens no sockets: the "loopback" dispatcher is an
+// submit across a restart yields the one queued job for its owner and job id. This module opens no sockets: the "loopback" dispatcher is an
 // in-process handler (`handle`) plus direct async methods, which keeps tests
 // on doubles and virtual time with no live service calls. `listen` is never
 // called here. `node:sqlite` (added in Node 22.5.0) is loaded lazily at
@@ -13,7 +12,7 @@
 // Authorization is by owner, not by session: any authenticated session whose
 // principal owner matches the job owner may read/cancel/resume it, and a
 // different owner fails with `forbidden`. Submit additionally validates the
-// v1 job contract (and, when a grant is supplied, the job against it).
+// v2 job contract at the door (and, when a grant is supplied, the job against it).
 //
 // Fencing: every claim bumps the job's fencing token. Worker writes
 // (log/artifact/completion) must present the current token, node and attempt
