@@ -56,6 +56,7 @@
     },
     "result": {
       "type": "object",
+      "description": "Worker result file for this job: path relative to the workspace of a fenced agent-result JSON block (schema agent-result/1; outcome done|partial|blocked|failed plus summary — see contract/agent-result.md). When present, completion is decided by that outcome read on the running node, not by CLI exit code alone.",
       "additionalProperties": false,
       "required": ["path"],
       "properties": {

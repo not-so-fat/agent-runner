@@ -19,6 +19,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { createServer } from "node:http";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -878,20 +879,49 @@ if (args.includes("stop")) process.exit(0);
 process.exit(1);
 `);
     chmodSync(fakeSystemdPath, 0o755);
-    const prodBin = spawnSync(
-      process.execPath,
-      [BIN, "node", "run-one", "--db", dbFile, "--node", "node-cli-1", "--credential", enrolled.credential, "--workspace", cliWorkspace, "--systemd-runner", fakeSystemdPath],
-      {
-        encoding: "utf8",
-        timeout: 10_000,
-        env: {
-          ...process.env,
-          AGENT_RUNNER_DECK_MCP_URL: "http://127.0.0.1:1110/mcp",
-          AGENT_RUNNER_GRANT_REFERENCE: "grant-ref-deck-edit-1",
-          AGENT_RUNNER_FAKE_SYSTEMD_LOG: fakeSystemdLog,
+    // Local-mode Deck endpoint double for the run-one preflight bind.
+    const deckServer = createServer(async (req, res) => {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      let body = null;
+      try { body = raw ? JSON.parse(raw) : null; } catch { body = null; }
+      if (req.method === "DELETE") { res.writeHead(200, { "Content-Type": "application/json" }); return res.end("{}"); }
+      if (body?.method === "initialize") {
+        res.writeHead(200, { "Content-Type": "application/json", "mcp-session-id": "sess-bin-local" });
+        return res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} } } }));
+      }
+      if (body?.method === "notifications/initialized") { res.writeHead(202); return res.end(); }
+      res.writeHead(400, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ jsonrpc: "2.0", id: body?.id ?? null, error: { code: -32000, message: "BAD_REQUEST" } }));
+    });
+    await new Promise((resolve) => deckServer.listen(0, "127.0.0.1", resolve));
+    const deckUrl = `http://127.0.0.1:${deckServer.address().port}/mcp`;
+    // Async spawn (not spawnSync): the event loop must stay free to
+    // answer the run-one preflight's Deck initialize requests.
+    const prodBin = await new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [BIN, "node", "run-one", "--db", dbFile, "--node", "node-cli-1", "--credential", enrolled.credential, "--workspace", cliWorkspace, "--systemd-runner", fakeSystemdPath],
+        {
+          timeout: 10_000,
+          env: {
+            ...process.env,
+            AGENT_RUNNER_DECK_MCP_URL: deckUrl,
+            AGENT_RUNNER_GRANT_REFERENCE: "grant-ref-deck-edit-1",
+            AGENT_RUNNER_FAKE_SYSTEMD_LOG: fakeSystemdLog,
+          },
         },
-      },
-    );
+      );
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => { stdout += chunk; });
+      child.stderr.on("data", (chunk) => { stderr += chunk; });
+      child.on("error", reject);
+      child.on("close", (status) => resolve({ status, stdout, stderr }));
+    });
+    await new Promise((resolve) => deckServer.close(resolve));
     assert.equal(prodBin.status, 0, prodBin.stderr);
     const prodBinOutcome = JSON.parse(prodBin.stdout.trim().split("\n")[0]);
     assert.equal(prodBinOutcome.jobId, "job-prod-bin-1", "production run-one claimed the queued production job");
@@ -904,7 +934,7 @@ process.exit(1);
       // The single local HTTP endpoint carries header templates only: no
       // stdio env (hence no skill grant ref) and no credential material.
       skillGrantRef: null,
-      skillUrl: "http://127.0.0.1:1110/mcp",
+      skillUrl: deckUrl,
       skillDeckHeader: "${AGENT_DECK_ID}",
       workingDirectory: cliWorkspace,
     });

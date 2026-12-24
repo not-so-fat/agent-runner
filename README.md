@@ -149,7 +149,9 @@ A v2 job carries only what the caller decides:
   a checkout) and `prompt`.
 - **Optional:** `model` and `effort` (omitted when unset — `null` or `""`
   is rejected at submit; effort is checked against the named runtime),
-  `wakeTarget`, `result` (`{path}`; stored only), `placement`
+  `wakeTarget`, `result` (`{path}` — the worker result file whose fenced
+  `agent-result` outcome decides completion; see contract/agent-result.md),
+  `placement`
   (`{host, remote}`; absent means Runner's default host, and a non-default
   host requires `outboxReturn`), `outboxReturn` (unchanged from v1),
   `resumeSessionId` (pins the job to the node that ran the session) and
@@ -190,6 +192,21 @@ leader (`AGENT_RUNNER_LEADERS`), the fixture grant under `--fixture`, or
 — for an opaque grant id — the local grant registry when the dispatcher
 database is present locally; otherwise the door validates the job alone
 and the dispatcher applies the deck binding at real submit. No eligibility/capability step runs yet.
+
+**Result-based completion and the failure shape.** A job carrying
+`result.path` completes by the worker's own verdict, read on the node
+that ran it: the file at that workspace-relative path must contain a
+fenced `agent-result` JSON block (schema `agent-result/1`, named in
+`contract/agent-result.md`) whose `outcome` is `done|partial|blocked|failed`.
+Exit 0 with `done`/`partial` completes; `blocked` fails
+`worker_blocked` and `failed` fails `worker_failed`, each with the
+block's `summary` as the reason; a missing file fails `result_missing`,
+an unreadable outcome `result_invalid`, and a nonzero CLI exit
+`adapter_exit` (the result is not read). A job with no `result` keeps
+the exit-code rule — Dealer jobs set none and are unchanged. Every
+failed terminal job carries one shape in its status snapshot and its
+terminal event: `{ status, failure: { code, reason } }` (adapter exit
+code/signal and capped tails ride alongside `code`/`reason`).
 
 Focused evidence: `node --test test/contract.test.mjs` — every golden
 vector validates against the schema and converts from its v1 input,
@@ -493,6 +510,15 @@ const { events, exitCode, sessionId } = await adapter.run(spec);
 A spec preserves model, resume ID, sandbox (`read-only` / `workspace-write` /
 `danger-full-access`, derived from mode when omitted), scratch, pins, extra
 MCP servers and the Deck URL/workspace/run-token binding for every runtime.
+Read-only Claude launches with `--tools Read,Glob,Grep,Skill,Bash` and
+`--permission-mode dontAsk`, pre-approving exactly nine read-only git
+prefixes for Bash (`git status`, `git rev-parse`, `git merge-base`,
+`git diff`, `git show`, `git log`, `git cat-file`, `git ls-files`,
+`git blame`) — so reviewers can run checks such as
+`git diff --no-ext-diff --no-textconv -M <base> <head>` while every
+other Bash command (including `git commit`) stays denied. The same
+profile serves reviewers and leaders' read-only lookups; edit-mode
+Claude argv is unchanged.
 `buildLaunchPlan(spec)` is pure and throws `LaunchAdapterError` before any
 spawn on an unsupported combination — readonly with a writable sandbox,
 Codex `exec resume` with a sandbox/scratch/profile override or a readonly
@@ -796,14 +822,18 @@ AGENT_DECK_WORKER_MCP_URL=http://100.64.1.2:2211/mcp agent-runner node --name vp
   `AGENT_RUNNER_DECK_MCP_URL=http://127.0.0.1:1110/mcp`. Every runtime —
   Claude, Codex, Cursor and Muse — launches against that endpoint with
   the job's assigned deck always bound: `x-agent-deck-deck-id` carries the
-  job's deck name or UUID (via the `AGENT_DECK_ID` env template; Codex
+  job's deckId (via the `AGENT_DECK_ID` env template; Codex
   sends it, and `x-agent-deck-workspace`, as `env_http_headers` naming the
   child-env variables), and `x-agent-deck-workspace` carries the job
-  workspace. A named deck such as `planner` binds exactly like a UUID
-  deck — the header is never omitted, so a run can never fall back to the
+  workspace. The header is never omitted, so a run can never fall back to the
   node's inherited default deck. The local binding carries no
   `Authorization`/admin header, no per-run grant or token, and does not
-  use port 2211. When no local endpoint is configured, no Deck MCP server
+  use port 2211. Before the CLI starts, the node preflights this bind in
+  local mode too: it opens the endpoint with the job's deck/workspace
+  headers and calls `initialize` (session closed afterwards). A Deck
+  rejection fails the job `deck_bind_failed` with Deck's own message as
+  the reason (e.g. `LAUNCH_DECK_INVALID: Deck not found`) and no CLI is
+  started; a passing preflight launches with the same headers as before. When no local endpoint is configured, no Deck MCP server
   is launched: the former stdio `agent-deck` command fallback behind
   `AGENT_DECK_URL`/`AGENT_DECK_MCP_COMMAND` is gone.
 - Authentication is per run, and HTTP mode accepts ONLY a credential
