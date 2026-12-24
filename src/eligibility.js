@@ -98,7 +98,7 @@ function labelsOf(node) {
 }
 
 function hostOf(node) {
-  const host = labelsOf(node).host;
+  const host = labelsOf(node).host ?? node?.host;
   return isNonEmptyString(host) ? host : null;
 }
 
@@ -157,13 +157,18 @@ export function eligibility(job, node, {
   const gatesRuntimeWork = runtime !== null || requiredRuntimeCaps.length > 0;
 
   // 1. Node compatible.
-  if (gatesRuntimeWork || report !== null) {
+  {
     const compatibility = nodeCompatibility(node, { minRunnerVersion });
     if (compatibility !== "compatible") {
-      // A legacy node with no report may still do generic (non-runtime)
-      // work; runtime work needs a current report + version.
+      // Runtime work always needs a current report + version. Generic
+      // work is still blocked for a node that reports its version but
+      // no capability report (a modern node that claims nothing until
+      // it reports), and for any explicit below-minimum version. A
+      // legacy node with neither report nor version may still claim
+      // generic work, exactly as before capability reports existed.
       if (gatesRuntimeWork) return never(compatibility);
       if (compatibilitylabelIsVersion(compatibility)) return never(compatibility);
+      if (report === null && isNonEmptyString(node?.runnerVersion)) return never(compatibility);
     }
   }
   if (report === null && gatesRuntimeWork) {
@@ -261,7 +266,8 @@ export function eligibility(job, node, {
   }
 
   // 6. Resume only on the node that ran the session.
-  const affinityNodeId = job?.originalNodeId ?? job?.affinityNodeId ?? job?.resumeNodeId ?? null;
+  const affinityNodeId = job?.originalNodeId ?? job?.affinityNodeId ?? job?.resumeNodeId
+    ?? job?.constraints?.affinityNodeId ?? job?.constraints?.nodeId ?? null;
   if (affinityNodeId && affinityNodeId !== nodeId) {
     return never(`resume session only on node ${affinityNodeId}, not node ${nodeId}`);
   }

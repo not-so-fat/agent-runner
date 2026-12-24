@@ -229,7 +229,7 @@ const KNOWN_JOB_FIELDS = new Set(JOB_FIELDS);
  * The declared `dealerJob` shape: the fields agent-dealer sends on every
  * attempt job (see agent-dealer `toRunnerWireJob`). The node acts on
  * `effort` and `permissionPolicy.worktreeWrite|outboundMutation`; the
- * placement capability check reads `runtime` and `model`; the rest is
+ * eligibility capability check reads `runtime` and `model`; the rest is
  * the Dealer attempt record (role, ids, its full role ceiling) kept on
  * the stored job for audit. Each field has a type; any other field is
  * refused by name. `effort` is omitted when unset — never null.
@@ -532,7 +532,7 @@ export function validateJob(job) {
   if (job.effort !== undefined) checkEffort(job.effort, "effort", job.clientId, errors);
   // Declared dealerJob is retained on the stored job (SCHEMAS.dealerJob):
   // the node reads its `effort` pin and `permissionPolicy` narrowing,
-  // placement reads `runtime`/`model`, and the rest is Dealer's attempt
+  // eligibility reads `runtime`/`model`, and the rest is Dealer's attempt
   // record. Its shape is closed and typed the same way, so a typo or a
   // wrong type inside it is rejected by name too.
   if (job.dealerJob !== undefined) checkDealerJob(job.dealerJob, job.clientId, errors);

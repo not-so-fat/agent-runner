@@ -76,12 +76,10 @@
 // enrolment must present a peer-bound token (an unbound token is
 // refused for remote enrolment; local enrolment retains unbound
 // tokens) plus that peer and a configured worker MCP endpoint, both
-// stored on the node row. Remote claims enforce explicit opt-in on
-// the legacy claim path, and every claim path enforces explicit job
-// label matching for every node kind; the placed path follows the
-// placement pool (see below): unlabelled fleet work may land on a Mac
-// only after a remote rehearsal is attested in the placement config,
-// while explicit labels always pin. Every
+// stored on the node row. Remote claims enforce explicit opt-in, and
+// every claim enforces explicit job label matching for every node kind
+// (the eligibility host/remote checks): unlabelled work defaults to
+// the dispatcher's host, explicit labels always pin. Every
 // later credential call (heartbeat, claim, fenced writes, drain) must
 // present the same
 // verified peer (`peerId`) as the enrolment — a replay from another
@@ -188,8 +186,11 @@ import {
   DISPATCHER_DEFAULT_HOST,
   eligibility,
   eligibilityAcrossNodes,
+  nodeCompatibility,
   runtimeOfJob,
 } from "./eligibility.js";
+
+export { eligibility, eligibilityAcrossNodes, nodeCompatibility, runtimeOfJob };
 import {
   RESULT_KIND,
   TRANSCRIPT_KIND,
@@ -1423,7 +1424,7 @@ export class JobDispatcher {
   // account status from the stored rows: job JSON is narrowed to
   // client/account before it reaches the builder, so prompts,
   // wake targets and grant references never enter a snapshot. Accounts
-  // are resolved once per (client, account) through placement.
+  // are resolved once per (client, account) through the quota registry.
 
   #buildFleetSnapshot() {
     const at = this.#now();
@@ -2799,8 +2800,7 @@ export class JobDispatcher {
    * so the job must wait, never fail. Under the current fence + node
    * credential the claim is unwound in one transaction — fencing token
    * bumped (late worker writes fail `stale_fence`), lease and holding
-   * node cleared, any placement reservation released exactly
-   * as a terminal commit would — and the job returns to `queued` with
+   * node cleared — and the job returns to `queued` with
    * the caller's wait reason (e.g. "awaiting memory: slice headroom …
    * below the …-byte floor"), preserving its queue position. No
    * terminal event is appended, no callback outbox row is inserted (no

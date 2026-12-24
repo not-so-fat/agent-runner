@@ -393,12 +393,14 @@ export function resolveLaunchParentEnv(runtime, spec, parentEnv = process.env, o
 
 // -- local capability discovery (shared by run setup and node reports) -------
 //
-// The same facts launch setup resolves here — installed binaries and usable
-// auth per runtime, with Meta resolved through `META_API_KEY` or the Muse
-// login fallback — are published as a safe capability view so node discovery
-// (registration, heartbeat, node listing) and placement agree with what a
-// launch on this node would actually do. The view carries booleans and
-// provider names only: no credential value, path or env content ever enters
+// The same facts launch setup resolves here — installed binaries, each
+// CLI's own sign-in verdict, and Meta resolved through `META_API_KEY`
+// or the Muse login fallback — are published as a safe capability view
+// so node discovery
+// (registration, heartbeat, node listing) and eligibility agree with what a
+// launch on this node would actually do. The view carries booleans,
+// provider names and sign-in state/reason strings only: no credential
+// value, path, probe output or env content ever enters
 // it, and `sanitizeRuntimeCapabilities` re-derives it from untrusted input
 // before anything is stored or reported.
 
@@ -424,30 +426,6 @@ export function binaryOnPath(binary, env = process.env) {
   return false;
 }
 
-const usableCredentialString = (value) => typeof value === "string" && value.trim().length > 0;
-
-/** Credential-file contents as text, or null when missing/unreadable. Never throws. */
-function readCredentialText(path, readFile) {
-  try {
-    const value = readFile(path, "utf8");
-    if (typeof value === "string") return value;
-    if (Buffer.isBuffer(value)) return value.toString("utf8");
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Whether a Codex `auth.json` contains usable authentication: a parseable
- * JSON object carrying a non-empty API key (`OPENAI_API_KEY` /
- * `openai_api_key`) or OAuth tokens (`tokens.access_token` /
- * `refresh_token` / `id_token`, also under a `providers.openai` entry).
- * An empty, whitespace-only, malformed, credential-less (e.g. `{}` or
- * null-valued keys), missing or unreadable file is not auth — merely
- * existing on disk must never advertise a runnable Codex client. The
- * file contents themselves are never returned, logged or published.
- */
 /**
  * The one sign-in probe table: one row per runtime, naming the binary
  * and the CLI's own status command. Exit 0 means signed in; the probe's
@@ -700,7 +678,7 @@ export function sanitizeRuntimeCapabilities(view) {
  * an Anthropic Claude model, `provider:anthropic`; Codex/Cursor launches
  * need their own provider. These are the exact strings discovery
  * advertises back (see `capabilityStringsForView`), so setup, discovery
- * and placement cannot drift apart.
+ * and eligibility cannot drift apart.
  */
 export function requiredCapabilitiesForLaunch(runtime, model) {
   if (!RUNTIME_INFO[runtime]) return [];
@@ -728,11 +706,11 @@ export function requiredCapabilitiesForLaunch(runtime, model) {
  * is its clientId and its model is its model — the eight-place
  * runtime/model lookup across job/constraints/dealerJob/launch fields is
  * gone, so a Dealer runtime name or a constraints model can no longer
- * steer placement. An Ember model with no runtime implies the Claude
+ * steer eligibility. An Ember model with no runtime implies the Claude
  * runtime. Jobs naming no launch runtime and no Ember model need no
  * runtime capability, except any they state explicitly: `runtime:`/
  * `model:`/`provider:` entries in `constraints.capabilities` are merged
- * exactly as before (placement adds the same entries, and the admission
+ * exactly as before (eligibility adds the same entries, and the admission
  * check must not skip a job that carries only an explicit entry).
  */
 export function requiredCapabilitiesForJob(job) {

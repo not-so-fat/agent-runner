@@ -1,3 +1,11 @@
+## Unreleased
+
+One eligibility rule for submit, claim and status; CLI sign-in probes replace hand-written login detection; a fleet feasibility read
+
+- NOT-1410: `eligibility(job, node)` is the only admission rule (compatibility, host, remote opt-in, runtime sign-in state, Ember Meta key, resume affinity, online/draining, memory). Submit rejects `unschedulable` with per-node reasons when every node answers `never`; queued jobs show `waiting:`/`blocked:` reasons computed at read time and expire to `failed: unschedulable` after 10 minutes blocked. The Placement engine and its placed claim path are deleted.
+- NOT-1410: nodes probe `claude auth status` / `codex login status` / `cursor-agent status` (env keys count without probing; Muse keeps its auth-file check), cache the report for 5 minutes and carry it with `runnerVersion` on heartbeats. No-report or old-version nodes show `incompatible: <reason>` in `fleet` and claim no runtime work; a sign-in launch failure ends `failed: runtime_auth_failed` and marks the runtime `no` until a probe passes.
+- NOT-1410: `agent-runner fleet --json` shows per-node host, online/draining state, version, compatibility, each client's sign-in state/reason and the Ember model constraint; `submit --dry-run` prints the eligibility verdict. No secrets or probe output in either.
+
 ## v0.6.1
 
 Count Claude and Cursor CLI login files as client auth, and let read-only Claude reviewers run read-only git

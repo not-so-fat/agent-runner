@@ -26,7 +26,7 @@ requires SQLite).
 | `@not-so-fat/agent-runner/leases` | Pull-node client: single-use enrol, identity-bound credential, outbound claim, 15s heartbeat snapshot, 60s fenced lease. |
 | `@not-so-fat/agent-runner/linux-budget` | Linux worker units with no local throttle: running-job ledger advertising unbounded capacity, worker units as first OOM victims, systemd slice/unit properties, fail-closed transient-unit launcher over an injected runner. |
 | `@not-so-fat/agent-runner/darwin` | Mac process groups, pressure telemetry and shared caffeinate leases. |
-| `@not-so-fat/agent-runner/placement` | Fleet placement, account status and Deck grants. |
+| `@not-so-fat/agent-runner/eligibility` | The one eligibility rule (`eligibility(job, node)`) deciding submit, claim and status, plus node compatibility and version comparison. |
 | `@not-so-fat/agent-runner/quota` | Centralized runtime quota probes by provider account: one deduplicated allowance per (client, account) across every machine sharing it, 60s freshness, reset propagation, `unknown` on stale/failed probes, credentials kept local and out of diagnostics. |
 | `@not-so-fat/agent-runner/fleet` | Fleet snapshot projection (healthy/drained nodes, running jobs, queue reasons, per-account quota counted once) and the deduplicated health-event log (`node_lost` / `login_expired` / `account_capped`) with cursor replay. |
 | `@not-so-fat/agent-runner/outbox` | Fenced node outbox: stage a run's result + transcript under the claim lease with recorded length/SHA-256, then atomically publish to the authorized VPS briefs destination through the dispatcher's pre-terminal hook before any success callback. |
@@ -68,8 +68,8 @@ accepted, any other major fails validation):
   declared `dealerJob` exception is likewise closed and typed
   (`SCHEMAS.dealerJob`). Its accepted fields, every one optional:
   `role` (non-empty string), `runtime` (non-empty string, Dealer's
-  runtime name, read by the placement capability check), `model`
-  (non-empty string or null, also read by placement), `effort` (an
+  runtime name, read by the eligibility capability check), `model`
+  (non-empty string or null, also read by eligibility), `effort` (an
   effort pin, see below; omitted when unset — `null` is refused),
   `permissionPolicy` (object), `issueId` and `attemptId` (non-empty
   strings) and `deckCorrelationId` (non-empty string or null).
@@ -109,8 +109,10 @@ accepted, any other major fails validation):
   remote Mac pull nodes, admitted only through the authenticated
   tailnet transport and only for explicitly remote-opted-in work).
   `runtimeCapabilities` is the node's live client/model capability view
-  (see "Runtime capabilities" under Placement below): booleans and
-  provider names only, never a credential value.
+  (see "Eligibility and runtime capabilities" below): per-client sign-in
+  state/reason strings, booleans and provider names only, never a
+  credential value or probe output. Enrol/heartbeat also carry
+  `runnerVersion`.
 - **Events** — sequenced log/artifact/status/terminal events per job with
   cursor encoding and replay (`createCursor`, `replayEvents`). Statuses are
   `queued` (reason required), `running`, `completed`, `failed`, `canceled`
@@ -571,134 +573,92 @@ handle (`done`/`wait()`/`stop()`), so `LocalWorker` drives it unchanged;
 `node run-one` selects the Darwin backend automatically on macOS. See
 `test/darwin.test.mjs`.
 
-## Placement, account quota and Deck grants
+## Eligibility and runtime capabilities
 
-`createPlacement` (`@not-so-fat/agent-runner/placement`) answers
-`capacity(client, account, labels)` — also as one query object or
-derived from a job — over a registered node snapshot (`setNodes`), and
-`reserve(job, nodes)` records the fitting reservation synchronously: the
-check and the ledger update have no `await` between them, so contending
-claims cannot start the same job. `release(jobId)` clears its record.
+One rule, `eligibility(job, node)` (`@not-so-fat/agent-runner/eligibility`,
+also exported from the package root), decides submit, claim and status.
+It returns `{ ok: true }` or `{ ok: false, kind: "never" | "not_now", reason }`
+and checks, in order, each with its own reason text:
 
-A node fits only when every known dimension fits: health (active, not
-draining/offline, heartbeat within 60s), a signed-in CLI
-(`cliLogin` present, `cliAccount` matching the job account), capabilities,
-labels (unlabelled work defaults to `host:vps` in the default
-`legacy` pool, and explicit labels override defaults), resume/affinity node, CPU (`freeCpu` cores against
-`constraints.minFreeCpu`/`cpuMilliCores`), memory (`freeRamMb` against
-`minRamMb`). Reported free slots are diagnostic only.
+1. **Node compatible** — a capability report is present and
+   `runnerVersion` is not below the dispatcher's minimum
+   (`incompatible: capability report missing`,
+   `incompatible: runnerVersion X below minimum Y`; `never`).
+2. **Host** — `job.placement.host`, else the job's host label, else the
+   dispatcher's default host (`vps`, the only default host;
+   `host mismatch: ...`). A node with no host label (legacy enrolment)
+   passes, and other explicit labels must match.
+3. **Remote opt-in** — a node that is not on the dispatcher's host (or a
+   tailnet node) needs `placement.remote` / `constraints.remote`.
+4. **Runtime sign-in state** — `yes` passes, `unknown` is schedulable,
+   only `no` blocks (`<runtime>: no: ...`). Every non-Ember Claude
+   launch needs Anthropic auth (probe or env key); the Meta key alone
+   never satisfies it.
+5. **Ember Meta key** — a `muse-ember-*` model needs the Meta key on
+   that node (`meta: no` otherwise).
+6. **Resume affinity** — a session resumes only on the node that ran it.
+7. **Online / draining** — offline and draining nodes answer `not_now`.
+8. **Memory headroom** — a stated `minRamMb` the node's reported free
+   RAM cannot meet waits (`not_now`); unknown free RAM does not block.
 
-### Runtime capabilities (client binary/auth and model)
+Compatibility gates runtime work: a node with no capability report
+(or an old `runnerVersion`) claims no runtime/model job (legacy nodes
+with neither report nor version may still claim generic work, as
+before). The three uses:
 
-Nodes report a live `runtimeCapabilities` view at registration and on
-every heartbeat: for each launch runtime (`claude`, `codex`, `cursor`,
-`muse`) whether its binary is installed and usable auth is present, and
-whether Meta is usable for Ember (`muse-ember-*` on the Claude runtime)
-via either supported source — `META_API_KEY` in the node environment or
-the operator's Muse login (`providers.meta.api_key` in
-`~/.config/muse/auth.json`). This is the same resolver launch setup uses
-(`discoverLocalCapabilities` / `checkLaunchCapability` in
-`src/adapters.js`), so discovery and setup agree: a missing binary or
-missing auth removes that client, and either Meta source enables Ember.
-File-backed credentials must contain usable auth, not merely exist: the
-Codex login (`$CODEX_HOME/auth.json`, or `~/.codex/auth.json`) counts only
-when it parses as JSON carrying a non-empty API key or OAuth tokens, and
-the Cursor key file (`CURSOR_API_KEY_FILE`) counts only when it holds one
-non-empty credential token (or a JSON object with a key field). An empty,
-whitespace-only, malformed, credential-less, missing or unreadable file
-leaves that client unavailable — at registration, heartbeat, node
-listing, admission, claim and launch setup alike — instead of letting a
-job through to fail at the CLI for missing authentication. File contents
-are only ever inspected locally to answer that boolean; they are never
-published.
-The view carries booleans and provider names only (`binary`, `auth`,
-`available`, `provider(s)`, Meta `source` name) — credential values are
-never stored, listed, logged or echoed in errors, and reports are
-re-sanitized on receipt. The same view appears in the node listing
-(`getNode`/`listNodes`), fleet snapshots and capacity evaluations.
+- **Submit** runs the rule against every enrolled node. When every node
+  answers `never`, submit rejects `unschedulable` with the per-node
+  reasons and stores nothing. With no enrolled nodes the job queues.
+- **Claim** takes the oldest queued job for which the claiming node
+  answers ok.
+- **Status** is computed at read time: a queued job shows
+  `waiting: <not_now reasons>` or `blocked: <never reasons>`.
 
-Placement applies its constraints (labels, affinity, health, quota)
-first, then checks the job's required runtime capabilities
-(`runtime:<client>`, `model:muse-ember-*`, `provider:<name>`, derived
-from the job's client/runtime and model) against the node's current
-reported view; a node lacking the client or model reports
-`runtime_capability_missing` and cannot claim. Every non-Ember Claude
-launch requires `provider:anthropic` — including a launch with no
-explicit model (the client's default model) — so a Meta-only node
-(`META_API_KEY` but no Anthropic credential) can run Ember work but
-not default-model Claude work: the Meta key is never routed into a
-non-Ember launch. The same rule applies at launch setup, admission
-and claim. A node that has never reported a capability view (for
-example a migrated node whose stored view is still empty until its
-next registration or heartbeat) fails closed for runtime/model work
-on the legacy claim path: it cannot claim such jobs until it reports
-a current view. The claim transaction
-re-checks the current view, and the worker re-checks at run setup
-before spawning. With placement enabled, submitting a runtime/model job
-that no eligible live node can run fails immediately with
-`missing_capability`, naming the missing capability (a capable node
-outside the job's host label does not count). A Mac without Meta
-credentials therefore stays available for the work it can run instead
-of claiming Ember jobs and failing at setup.
-Leaders (`leader: true`, `role: "leader"`, or a `role=leader` label) rank
-first. Waiting Dealer and pinned jobs do not hold slots.
+A queued job that stays `blocked` (every node `never`) for 10 minutes
+ends `failed: unschedulable` with the reasons; the terminal commit
+emits the outbox delivery that wakes the owner. The dispatcher's
+sweep (`expireStaleNodes`, run on its timer by the production service)
+owns this expiry. `dispatcher.capacity(...)` reports the same per-node
+verdicts (also `GET /capacity`).
 
-Set `pool: "fleet"` to allow unlabelled work on any eligible local
-node. In that pool, tailnet Mac nodes become eligible for
-unlabelled work only once a successful remote rehearsal has been
-attested (`remoteRehearsal: true` in the placement config; without it
-they report `remote_rehearsal_required`).
-Explicit `host:vps`/`host:mac` labels pin in both pools, a Mac-labelled
-job without the remote flag still fits no Mac, account quota gates
-every pool identically (a capped account admits nothing anywhere), and
-same-node resume affinity is honoured without re-opt-in.
+### Sign-in probes
 
-Account status comes from a configured account map (entries such as
-`{ status: "capped" }`) or the synchronous provider backed by
-`createAccountQuotaRegistry`. The registry deduplicates probes by
-client and account. A fresh provider cap blocks new claims across
-nodes until reset or supersession. Running jobs continue. Stale
-readings (60 seconds) and failed probes report `unknown`. Only
-`capped` blocks on quota grounds. Deck authorization still fails
-closed on a denial or outage.
+Each node asks its CLIs whether they are signed in. One table
+(`RUNTIME_PROBES` in `src/adapters.js`) names each runtime's binary and
+status command; exit 0 means signed in:
 
-Deck is reached only through grants. `DeckGrantManager` wraps an injected
-grant client — `check({ jobId, grantId, job, grant })`,
-`renew(grant, { expiresAt })`, `revoke(grant, { jobId, status })` — and
-normalizes results to `allowed` / `denied` / `unknown`. An explicit denial
-fails closed; a thrown error is an outage: admission reports `unknown`,
-the manager flips `degraded: true`, and nothing throws into the caller, so
-work stays queued and the process lives. `renewDue()` renews at exactly
-half a grant's TTL, only while the tracked lease is live (heartbeat and
-resume renewals update it via `updateLease`); an outage backs the entry
-off exponentially instead of killing anything. On terminal or lost,
-`revokeForJob` enqueues a durable pending revoke and attempts it;
-`retryRevokes()` retries due entries with backoff. The store is injected
-(`{ listPending, putPending, deletePending }`); with none, the queue is
-in-memory only.
+| runtime | probe | env key (counts as `yes` without probing) |
+| --- | --- | --- |
+| claude | `claude auth status` | `ANTHROPIC_API_KEY` (or `CLAUDE_CODE_OAUTH_TOKEN`) |
+| codex | `codex login status` | `OPENAI_API_KEY` |
+| cursor | `cursor-agent status` | `CURSOR_API_KEY` |
+| muse | — (auth-file check, unchanged) | `META_API_KEY` counts for Ember via the Meta source |
 
-In `JobDispatcher` placement is opt-in — pass a `Placement` instance or
-config as `placement`, manual caps as `accountCaps`/`manualCaps`, a live
-quota registry as `quotaRegistry` (consumed as the placement account
-provider unless an explicit `accountProvider` is given), and/or a
-Deck client as `deckGrants`. Without placement, explicit job labels
-(`constraints.labels`, else top-level `labels`) must match for every node
-kind. New unlabelled jobs default to `host:vps` even when both hosts
-enrol as `local-vps`. Older local nodes without a host label remain
-eligible for unlabelled work. When enabled, `claimNext` checks Deck grants only for jobs
-that already fit the claiming node, then re-evaluates inside the
-serialized claim transaction: placement fit, the running transition and
-the job ID reservation prevent duplicate claims. The reservation and tracked grant
-(`grantId`, lease bounds) are recorded after the commit. Every terminal
-commit (complete, cancel, lost sweeps, node removal) releases
-the placement reservation and revokes the Deck grant
-after the commit. An outage leaves a pending revoke in the
-SQLite `pending_grant_revokes` table (reloaded on reopen, so the retry is
-durable) while capacity is already free. `dispatcher.capacity(...)` runs
-the same evaluation over the enrolled nodes
-(also `GET /capacity` in the loopback handler), folding in a live Deck
-check when a job is named.
+State per runtime is `yes`, `no` or `unknown` with a short templated
+reason (`no: binary not found`, `no: claude auth status exited 1`,
+`unknown: probe timed out`). Probe output is discarded and never
+stored or reported; reports are re-sanitized on receipt so a smuggled
+secret in a reason is re-derived generically. The node probes at start
+and every 5 minutes and sends the report plus `runnerVersion` with
+every heartbeat. A launch that fails on sign-in ends
+`failed: runtime_auth_failed` and marks that runtime `no` on the node
+until the next probe passes. Ember availability still resolves
+through `META_API_KEY` or the Muse login (`providers.meta.api_key`).
 
+`agent-runner fleet --json` is the feasibility read a leader uses
+before choosing a client: per node its host, online/draining state,
+`runnerVersion`, `compatible` or `incompatible: <reason>`, each
+client's sign-in state and reason, and the model constraints the node
+meets (today: Ember models need the Meta key). No secrets and no
+probe output. `agent-runner submit --dry-run` prints the same
+eligibility verdict with per-node reasons alongside the door verdict.
+
+Account quota (`createAccountQuotaRegistry`, `@not-so-fat/agent-runner/quota`)
+still deduplicates probes by client and account and feeds the fleet
+snapshot's per-account status when a dispatcher is constructed with
+`quotaRegistry`; it no longer gates claims. The former Placement
+engine (`src/placement.js`), its separate placed claim path, manual
+account caps and the Deck grant manager are gone.
 
 ## Local pull worker
 
@@ -1113,19 +1073,17 @@ hosting server from the verified connection peer): a body-claimed
 RPCs without that context fail closed — they belong on the fenced
 tailnet transport, which talks only to the node-RPC allowlist
 (submit, enrolment issuance, node removal and fleet traffic are
-refused there before dispatch). Placement completes the boundary: a `tailnet-mac`
+refused there before dispatch). Eligibility completes the boundary: a `tailnet-mac`
 node fits work with `constraints.remote`/`allowRemote` whose
-labels match (e.g. `host:mac`), and — in the opt-in fleet pool, after
-a remote rehearsal is attested in the placement config — unlabelled
-work as well. `host:vps` work stays pinned to the VPS. The legacy claim path
-keeps the explicit opt-in boundary, and lease renewal after a
+labels match (e.g. `host:mac`); unlabelled and `host:vps` work stays
+pinned to the VPS. Lease renewal after a
 reconnect (same peer, same credential) extends the running job's
 lease without a second claim.
 
 Focused evidence: `node --test test/tailnet.test.mjs` (three
 deterministic cases on doubles and virtual time, no live sockets) —
 replay/revoked/wrong-server/missing-config fail-closed with no worker
-listener; the labelled-Mac placement boundary; and reconnect lease
+listener; the labelled-Mac eligibility boundary; and reconnect lease
 renewal without a second claim.
 
 ## Disposable GitHub workspaces
@@ -1291,7 +1249,8 @@ node --test test/adapters.test.mjs  # launch-adapter snapshot / boundary checks
 node --test test/linux-budget.test.mjs  # Linux budget / transient-unit checks
 node --test test/darwin.test.mjs        # Darwin telemetry / keep-awake checks
 node --test test/callback.test.mjs      # durable callbacks / owner transfer checks
-node --test test/placement.test.mjs     # placement / quota / Deck-grant checks
+node --test test/eligibility.test.mjs   # eligibility / sign-in probes / blocked expiry checks
+node --test test/quota.test.mjs          # account quota registry checks
 node --test test/node.test.mjs          # local pull worker claim→cleanup checks
 node --test test/fleet.test.mjs         # fleet snapshot / health-event checks
 node --test test/outbox.test.mjs        # fenced outbox result/transcript return checks
