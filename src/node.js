@@ -940,12 +940,13 @@ export class LocalWorker {
           const server = typeof entry === "function" ? await entry(skillCtx) : entry;
           if (server) resolvedSkillServers.push(server);
         }
-        // Deck key precedence for this job only: the dispatcher's
-        // standing key carried on the authenticated claim wins over
-        // the node's configured key (file grant or resolver); with no
-        // claim key the configured token applies, and with neither the
-        // launch stays bearer-free. The value reaches the child env
-        // only (AGENT_DECK_RUN_TOKEN via the launch spec's run token)
+        // Deck key for this job only: the dispatcher's standing key
+        // carried on the authenticated claim. (A worker-level configured
+        // token, when a caller sets `deckRunToken` directly, applies
+        // only with no claim key; the production node wiring sets none —
+        // there is no per-node key file.) With neither, the launch stays
+        // bearer-free. The value reaches the child env only
+        // (AGENT_DECK_RUN_TOKEN via the launch spec's run token)
         // and joins failureSecrets below for tail scrubbing; it is
         // never written to disk, argv, MCP config or the grant file.
         const configuredRunToken = typeof this.#deckRunToken === "function"
@@ -1176,8 +1177,8 @@ export class LocalWorker {
       let runError = null;
       let adapterAttempted = false;
       // Deck bind preflight: initialize the node's Deck endpoint with
-      // this run's scope headers (and the node's standing Deck grant, when
-      // configured) BEFORE any spawn; the session is closed on every path.
+      // this run's scope headers (and the claim key, when the claim
+      // carries one) BEFORE any spawn; the session is closed on every path.
       // A failed bind ends the job `deck_bind_failed` with Deck's own
       // message as the reason, and no CLI starts.
       let deckClient = null;

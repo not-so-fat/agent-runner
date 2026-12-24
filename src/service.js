@@ -40,7 +40,7 @@ import { createLocalWorker } from "./node.js";
 import { USAGE_LIMIT_DEFAULT_BACKOFF_MS } from "./failure.js";
 import { LAUNCH_RUNTIMES, activeCappedUntil, capabilityStringsForView, createLaunchAdapter, discoverLocalCapabilities, localDeckMcpServer, missingCapabilities, requiredCapabilitiesForLaunch, sanitizeRuntimeCapabilities } from "./adapters.js";
 import { PROTOCOL_VERSION } from "./protocol.js";
-import { DECK_TOKEN_TEMPLATE, claimDeckKey, createLocalDeckPreflightClient, normalizeDeckMcpUrl, resolveNodeDeckEndpoint } from "./mcp-endpoint.js";
+import { DECK_TOKEN_TEMPLATE, claimDeckKey, createLocalDeckPreflightClient, ignoredDeckTokenFileNotice, normalizeDeckMcpUrl, resolveNodeDeckEndpoint } from "./mcp-endpoint.js";
 import { createFencedOutbox, sha256Hex, stagedArtifactRef } from "./outbox.js";
 
 /**
@@ -56,22 +56,20 @@ export function resolveLocalDeckMcpUrl(env = process.env) {
 }
 
 // Every runtime launches against the node's one Deck endpoint (loopback,
-// or remote with a standing Deck grant) with the job's deck and
-// workspace as scope headers. With a grant (AGENT_RUNNER_DECK_MCP_TOKEN_FILE)
-// the entry also carries `Authorization: Bearer ${AGENT_DECK_RUN_TOKEN}`,
-// an env template the runtime expands from its child env; the secret never
-// enters argv or MCP config. Before launch the node preflights that bind
-// (initialize with the same headers, session closed) so an unbindable deck
-// fails the job instead of stranding the worker at its Deck gate.
-// A Deck key carried on the claim (the dispatcher's standing key for
-// the job's deck) wins for that job over the node's key file; with no
-// claim key the file key applies, and with neither the entry stays
-// bearer-free.
+// or remote over Tailscale) with the job's deck and workspace as scope
+// headers. The node's Deck key comes only from the claim: when a claim
+// carries a key, the entry also carries
+// `Authorization: Bearer ${AGENT_DECK_RUN_TOKEN}`, an env template the
+// runtime expands from its child env; the secret never enters argv or
+// MCP config. A claim with no key gives a bearer-free entry. Before
+// launch the node preflights that bind (initialize with the same
+// headers, session closed) so an unbindable deck fails the job instead
+// of stranding the worker at its Deck gate.
 export function nodeSkillServers(runtime, env, endpoint = resolveNodeDeckEndpoint(env)) {
   if (!endpoint) return [];
   return [({ deckId, workspaceRoot, job, claim }) => {
     const server = localDeckMcpServer(endpoint.url, { deckId: deckId ?? job?.deckId, workspaceRoot });
-    const token = claimDeckKey(claim) ?? endpoint.token ?? null;
+    const token = claimDeckKey(claim);
     if (!token) return server;
     return { ...server, headers: { Authorization: DECK_TOKEN_TEMPLATE, ...(server.headers ?? {}) } };
   }];
@@ -80,11 +78,10 @@ export function nodeSkillServers(runtime, env, endpoint = resolveNodeDeckEndpoin
 /**
  * LocalWorker Deck options for the node's endpoint (shared by the node
  * daemon and `agent-runner node --once`): the Deck binding, the launch
- * entry, the node grant handed to each child env as AGENT_DECK_RUN_TOKEN,
- * and the pre-launch bind check. Empty when no endpoint is configured.
- * Per job, a Deck key carried on the claim wins over the node's key
- * file in both the entry and the bind check (LocalWorker applies the
- * same precedence to the child-env token); the clear-text rule is
+ * entry, and the pre-launch bind check. Empty when no endpoint is
+ * configured. Per job, the Deck key carried on the claim is the only
+ * key — in both the entry and the bind check (LocalWorker likewise
+ * takes the child-env token from the claim); the clear-text rule is
  * enforced for a claim key before any request is sent.
  */
 export function nodeDeckOptions(runtime, endpoint) {
@@ -92,12 +89,11 @@ export function nodeDeckOptions(runtime, endpoint) {
   return {
     deck: { url: endpoint.url },
     skillServers: nodeSkillServers(runtime, null, endpoint),
-    ...(endpoint.token ? { deckRunToken: endpoint.token } : {}),
     deckPreflightFor: (ctx) => {
-      const token = claimDeckKey(ctx.claim) ?? endpoint.token ?? null;
-      // A bearer (file or claim key alike) never crosses plain http to
-      // a host that is neither loopback nor tailnet: normalize throws
-      // here, before any request, and the job fails deck_bind_failed.
+      const token = claimDeckKey(ctx.claim);
+      // A claim key never crosses plain http to a host that is neither
+      // loopback nor tailnet: normalize throws here, before any
+      // request, and the job fails deck_bind_failed.
       if (token) normalizeDeckMcpUrl(endpoint.url);
       return createLocalDeckPreflightClient({
         url: endpoint.url,
@@ -109,7 +105,7 @@ export function nodeDeckOptions(runtime, endpoint) {
   };
 }
 
-export { resolveNodeDeckEndpoint } from "./mcp-endpoint.js";
+export { resolveNodeDeckEndpoint, ignoredDeckTokenFileNotice } from "./mcp-endpoint.js";
 
 /**
  * Per-grant credential map for the node daemon: grantId -> scoped grant
@@ -1050,14 +1046,15 @@ export async function runNodeService({
     throw new TypeError("node --name must match [A-Za-z0-9][A-Za-z0-9_-]*");
   }
   ensurePrivateDir(stateDir);
-  // The node's one Deck MCP endpoint (AGENT_RUNNER_DECK_MCP_URL), with
-  // the node's standing Deck grant when AGENT_RUNNER_DECK_MCP_TOKEN_FILE
-  // is set. A bad endpoint or token file fails node startup here,
-  // sanitized, with no fallback.
+  // The node's one Deck MCP endpoint (AGENT_RUNNER_DECK_MCP_URL). The
+  // node's Deck key comes only from each job's claim; the retired
+  // per-node key-file variable, when set, is ignored (its file is
+  // never opened) and noted once here at startup. An invalid endpoint
+  // shape fails node startup here, sanitized, with no fallback; the
+  // plain-http clear-text rule applies per job to a claim key.
   const deckEndpoint = resolveNodeDeckEndpoint(env);
-  if (deckEndpoint?.token) {
-    log(`agent-runner node ${name}: Deck MCP at ${new URL(deckEndpoint.url).origin}/mcp with the node's standing Deck grant`);
-  }
+  const ignoredNotice = ignoredDeckTokenFileNotice(env);
+  if (ignoredNotice) log(ignoredNotice);
   // Per-grant scoped credentials for default local mode: job contracts
   // carry only grantId, so the daemon resolves each claim's grant
   // reference from this map (option, else AGENT_RUNNER_GRANT_REFERENCES)
@@ -1212,7 +1209,7 @@ export async function runNodeService({
     // on the authenticated claim/job, or supplied by the node's
     // `runGrantCredentialFor(claim)` provider, else the per-grant map.
     // This is Runner's execution credential, never a Deck credential:
-    // Deck access comes only from the node's endpoint and standing grant.
+    // Deck access comes only from the node's endpoint and the key on the claim.
     let claimCredential = claimGrantCredential(claim);
     if (!claimCredential && typeof runGrantCredentialFor === "function") {
       try {
@@ -1233,9 +1230,9 @@ export async function runNodeService({
     launcher,
     workspaces: roots,
     workspacePreparer: nodeWorkspacePreparer(env),
-    // The node's one Deck endpoint serves every runtime (with the node's
-    // standing Deck grant when configured), and the Deck bind is
-    // preflighted with this job's scope headers before any CLI starts.
+    // The node's one Deck endpoint serves every runtime (the Deck key
+    // comes only from the claim), and the Deck bind is preflighted
+    // with this job's scope headers before any CLI starts.
     ...nodeDeckOptions(runtime, deckEndpoint),
     outbox: remoteOutbox,
     // Setup capability re-check through the shared discovery resolver
