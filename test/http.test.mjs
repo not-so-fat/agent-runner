@@ -523,6 +523,53 @@ test("submit is refused deck_key_missing when Runner holds no key for the deck, 
   }
 });
 
+test("submit --dry-run without a local dispatcher database does not invent deck_key_missing for a remote dispatcher holding the key", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-deck-key-remote-dryrun-"));
+  const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir: join(root, "state"), log: () => {} });
+  const endpoint = `127.0.0.1:${service.address.port}`;
+  const issued = service.grants.issue({ ownerId: "leader:personal", deckIds: [LEADER_DECK] });
+  seedDeckKey(service.dispatcher, LEADER_DECK);
+  const client = createSubmitClient({
+    transport: createHttpTransport({ endpoint }),
+    ownerId: "leader:personal",
+    grantId: "grant-leader-personal-edit-1",
+    authReference: issued.reference,
+  });
+  try {
+    const jobFile = join(root, "job.json");
+    writeFileSync(jobFile, JSON.stringify(makeJob("rrun-remote-dryrun-1")));
+    // No local dispatcher database (empty state dir, no --db) and a
+    // non-fixture HTTP transport to a dispatcher that does hold the key:
+    // the CLI cannot see the remote key store, so it must not invent a
+    // deck_key_missing refusal — it accepts with a note that key presence
+    // is checked at the dispatcher, and stores nothing.
+    const dryEnv = {
+      ...process.env,
+      NODE_NO_WARNINGS: "1",
+      AGENT_RUNNER_STATE_DIR: join(root, "elsewhere"),
+      AGENT_RUNNER_DISPATCHER: endpoint,
+      AGENT_RUNNER_LEADERS: `personal:${LEADER_DECK}`,
+      AGENT_RUNNER_OWNER_ID: "leader:personal",
+      AGENT_RUNNER_GRANT_REFERENCE: issued.reference,
+    };
+    delete dryEnv.AGENT_RUNNER_TRANSPORT;
+    const dryRun = await run(["submit", "--dry-run", "--job", jobFile], { env: dryEnv });
+    assert.equal(dryRun.status, 0, dryRun.stderr);
+    const verdict = lastJson(dryRun.stdout);
+    assert.equal(verdict.accept, true);
+    assert.match(verdict.note ?? "", /checked at the dispatcher/);
+    assert.equal(`${dryRun.stdout}\n${dryRun.stderr}`.includes("deck_key_missing"), false);
+    assert.deepEqual(await client.list(), [], "remote dry-run stored nothing");
+    // The real submit over HTTP is accepted too, so the dry-run verdict
+    // matches the verdict a real submit gets.
+    assert.equal((await client.submit(makeJob("rrun-remote-dryrun-1"))).status, "queued");
+  } finally {
+    client.close();
+    await service.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a deck outside the submitter's grant gets the grant refusal, not deck_key_missing, with or without a stored key", async () => {
   const root = mkdtempSync(join(tmpdir(), "agent-runner-deck-key-order-"));
   const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir: join(root, "state"), log: () => {} });

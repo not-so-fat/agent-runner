@@ -183,11 +183,15 @@ fields is gone.
 
 **Dry run.** `agent-runner submit --dry-run --job <file>` runs the job
 through the same door — validation, the grant check, the deck check and
-the standing Deck key check (`deck_key_missing` when the dispatcher
+(when a local dispatcher database is present to read) the standing Deck
+key check (`deck_key_missing` when the dispatcher
 holds no key for the job's deck; see "The node's Deck MCP endpoint" below) —
 prints `{ "accept": true, ... }` or the reject code, exits nonzero on
 reject, and stores nothing (also available in-process as
-`JobDispatcher.dryRunSubmit`). The grant is resolved from a configured
+`JobDispatcher.dryRunSubmit`). Without a local dispatcher database the
+CLI cannot see a remote dispatcher's key store, so it does not invent a
+`deck_key_missing` verdict: it accepts with a `note` that standing Deck
+key presence is checked at the dispatcher at real submit. The grant is resolved from a configured
 leader (`AGENT_RUNNER_LEADERS`), the fixture grant under `--fixture`, or
 — for an opaque grant id — the local grant registry when the dispatcher
 database is present locally; otherwise the door validates the job alone
@@ -914,7 +918,11 @@ dispatcher refuses a job whose `deckId` has no stored Deck key with code
 <uuid>; run box setup or: agent-runner deck-key set --deck <uuid>` —
 nothing is stored and no job is created, instead of starting a job that
 would die at Deck's pre-launch bind check. `agent-runner submit --dry-run`
-reports the same verdict. The order matters: a submitter whose Runner
+reports the same verdict when it can read the local dispatcher database;
+without one (a remote dispatcher over HTTP, the fixture transport) it
+cannot see the key store, so it does not invent a `deck_key_missing`
+refusal and instead accepts with a note that key presence is checked at
+the dispatcher at submit. The order matters: a submitter whose Runner
 grant does not list the deck gets the existing grant refusal, so it
 learns nothing about which decks have keys. A dispatcher that starts
 with an empty key store therefore refuses every submit until its keys

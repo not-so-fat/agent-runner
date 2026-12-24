@@ -1,9 +1,10 @@
 // Shared test helper: seed a standing Deck key into a dispatcher's key
 // store so submits for that deck pass the `deck_key_missing` check.
 //
-// Accepts a JobDispatcher (its `deckKeyStore` is used), a DeckKeyStore
-// directly, or a dispatcher database path (a store is opened, seeded and
-// closed). `deckIdOrIds` is one deck UUID or a list of them. There is no
+// Accepts a JobDispatcher (its `setDeckKey` seam is used — the raw key
+// store stays private to the dispatcher), a DeckKeyStore directly, or a
+// dispatcher database path (a store is opened, seeded and closed).
+// `deckIdOrIds` is one deck UUID or a list of them. There is no
 // production default key: every suite that submits seeds explicitly here.
 
 import { createDeckKeyStore } from "../src/standing-keys.js";
@@ -21,9 +22,13 @@ export function seedDeckKey(target, deckIdOrIds, key = SEEDED_DECK_KEY) {
     }
     return;
   }
-  const store = target?.deckKeyStore ?? target;
-  if (typeof store?.set !== "function") {
-    throw new TypeError("seedDeckKey requires a dispatcher, a DeckKeyStore, or a database path");
+  if (typeof target?.setDeckKey === "function") {
+    for (const deckId of deckIds) target.setDeckKey({ deckId, key });
+    return;
   }
-  for (const deckId of deckIds) store.set({ deckId, key });
+  if (typeof target?.set === "function") {
+    for (const deckId of deckIds) target.set({ deckId, key });
+    return;
+  }
+  throw new TypeError("seedDeckKey requires a dispatcher, a DeckKeyStore, or a database path");
 }

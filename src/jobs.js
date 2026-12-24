@@ -607,15 +607,23 @@ export class JobDispatcher {
   /** Resolved tailnet listener config, or null when remote access is off. */
   get tailnet() { return this.#tailnet; }
 
-  /** The standing Deck key store consulted at submit (src/standing-keys.js). */
-  get deckKeyStore() { return this.#deckKeyStore; }
-
   // True when the store holds a standing Deck key for `deckId`. Presence
   // only — the key itself never leaves the store here, and its validity
   // against Deck is Deck's own pre-launch bind check, not a submit check.
-  #hasDeckKey(deckId) {
+  // This (and setDeckKey below) is the dispatcher's public seam for key
+  // presence/writes; the raw store — and its key-returning get() — stays
+  // private so key material is not handed to every dispatcher holder.
+  hasDeckKey(deckId) {
     const key = this.#deckKeyStore.get({ deckId });
     return key !== null && key !== undefined;
+  }
+
+  /** Store `key` as the standing Deck key for `deckId` (see DeckKeyStore.set). */
+  setDeckKey({ deckId, key } = {}) {
+    if (typeof this.#deckKeyStore.set !== "function") {
+      throw new TypeError("the configured deckKeyStore does not support set({ deckId, key })");
+    }
+    return this.#deckKeyStore.set({ deckId, key });
   }
 
   // Refuse (throw) when no standing Deck key is stored for `deckId`.
@@ -623,7 +631,7 @@ export class JobDispatcher {
   // authorization has passed, so a submitter whose grant does not list
   // the deck gets the grant refusal and learns nothing about keys.
   #requireDeckKey(deckId) {
-    if (!this.#hasDeckKey(deckId)) {
+    if (!this.hasDeckKey(deckId)) {
       fail(DECK_KEY_MISSING_CODE, deckKeyMissingMessage(deckId));
     }
   }
@@ -1919,7 +1927,7 @@ export class JobDispatcher {
     // Same order as submit: grant/deck authorization first (the door),
     // then the standing Deck key presence check — the dry-run verdict is
     // the verdict a real submit would get, and still stores nothing.
-    if (!this.#hasDeckKey(door.job.deckId)) {
+    if (!this.hasDeckKey(door.job.deckId)) {
       return { accept: false, code: DECK_KEY_MISSING_CODE, message: deckKeyMissingMessage(door.job.deckId) };
     }
     const aggregate = eligibilityAcrossNodes(door.job, this.#nodeRecords(), this.#eligibilityOptions());
