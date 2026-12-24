@@ -1,3 +1,9 @@
+## v0.7.1
+
+A Mac repository-checkout job needs no outboxReturn
+
+- agent-runner: a Mac repository-checkout job needs no outboxReturn (#84)
+
 ## v0.7.0
 
 Contract v2 only: job contract v1, its converter and the retired stored-job fields are gone
