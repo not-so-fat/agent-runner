@@ -1055,12 +1055,32 @@ test("Dealer readonly reviewer receives the full prompt via stdin on direct and 
   }
 });
 
-test("claude: the node's CLAUDE_CONFIG_DIR reaches the child, like CODEX_HOME for codex", () => {
-  const parentEnv = { PATH: "/usr/bin:/bin", HOME: "/home/fixture", CLAUDE_CONFIG_DIR: "/home/fixture/.claude-worker", CODEX_HOME: "/home/fixture/.codex-worker" };
-  assert.equal(buildChildEnv("claude", baseSpec({ runtime: "claude" }), parentEnv).CLAUDE_CONFIG_DIR, "/home/fixture/.claude-worker");
-  assert.equal(buildChildEnv("codex", baseSpec({ runtime: "codex" }), parentEnv).CODEX_HOME, "/home/fixture/.codex-worker");
-  // Only the Claude runtime receives it.
-  assert.ok(!("CLAUDE_CONFIG_DIR" in buildChildEnv("codex", baseSpec({ runtime: "codex" }), parentEnv)));
-  // Unset on the node: the child falls back to the account under HOME.
+test("claude: AGENT_RUNNER_CLAUDE_CONFIG_DIR on the node becomes the job's CLAUDE_CONFIG_DIR", () => {
+  const worker = "/home/fixture/.claude-worker";
+  const parentEnv = { PATH: "/usr/bin:/bin", HOME: "/home/fixture", AGENT_RUNNER_CLAUDE_CONFIG_DIR: worker };
+  const env = buildChildEnv("claude", baseSpec({ runtime: "claude" }), parentEnv);
+  assert.equal(env.CLAUDE_CONFIG_DIR, worker);
+  assert.ok(!("AGENT_RUNNER_CLAUDE_CONFIG_DIR" in env), "the node setting itself is not copied");
+  // The launch plan carries the same env.
+  assert.equal(buildLaunchPlan(baseSpec({ runtime: "claude" }), { parentEnv }).env.CLAUDE_CONFIG_DIR, worker);
+  // Other runtimes never get it.
+  for (const runtime of ["codex", "cursor"]) {
+    assert.ok(!("CLAUDE_CONFIG_DIR" in buildChildEnv(runtime, baseSpec({ runtime }), parentEnv)), runtime);
+  }
+  // A plain CLAUDE_CONFIG_DIR in the node env is still not copied: only the
+  // node setting chooses the jobs' account.
+  assert.ok(!("CLAUDE_CONFIG_DIR" in buildChildEnv("claude", baseSpec({ runtime: "claude" }), { PATH: "/usr/bin", CLAUDE_CONFIG_DIR: "/x" })));
+  // Unset: the CLI default under HOME.
   assert.ok(!("CLAUDE_CONFIG_DIR" in buildChildEnv("claude", baseSpec({ runtime: "claude" }), { PATH: "/usr/bin" })));
+  // A relative path fails before spawn.
+  assert.throws(() => buildChildEnv("claude", baseSpec({ runtime: "claude" }), { PATH: "/usr/bin", AGENT_RUNNER_CLAUDE_CONFIG_DIR: "rel/dir" }), /AGENT_RUNNER_CLAUDE_CONFIG_DIR/);
+});
+
+test("claude: the sign-in probe checks the account AGENT_RUNNER_CLAUDE_CONFIG_DIR names", () => {
+  const seen = [];
+  const execFileSyncFn = (_bin, _args, opts) => { seen.push(opts.env.CLAUDE_CONFIG_DIR); };
+  const env = { PATH: "/usr/bin", AGENT_RUNNER_CLAUDE_CONFIG_DIR: "/home/fixture/.claude-worker" };
+  assert.equal(adaptersModule.probeRuntimeSignIn("claude", { env, binaryAvailable: () => true, execFileSyncFn }).state, "yes");
+  adaptersModule.probeRuntimeSignIn("codex", { env, binaryAvailable: () => true, execFileSyncFn });
+  assert.deepEqual(seen, ["/home/fixture/.claude-worker", undefined]);
 });

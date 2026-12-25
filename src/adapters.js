@@ -16,7 +16,7 @@ import { spawn, execFile, execFileSync } from "node:child_process";
 import { accessSync, constants as fsConstants } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { JOB_MODES, RUNTIME_EFFORTS } from "./protocol.js";
 import { FAILURE_TAIL_MAX_BYTES, buildFailure, capFailureTail, sanitizeFailureTail, scrubFailureSecrets } from "./failure.js";
 
@@ -167,10 +167,8 @@ function deepFreeze(value) {
 // Per-runtime facts, grounded in each CLI's own --help:
 // - binary: the non-interactive entry point (`codex exec`, `muse exec`,
 //   `claude --print`, `cursor-agent --print`).
-// - authEnv: the runtime's own provider credential variables and its
-//   account/config dir (CLAUDE_CONFIG_DIR, CODEX_HOME), so a node can run
-//   its jobs on a dedicated worker login. These are the only secret-shaped
-//   parent variables ever copied to the child.
+// - authEnv: the runtime's own provider credential variables. These are
+//   the only secret-shaped parent variables ever copied to the child.
 // - efforts: valid pins.effort values (RUNTIME_EFFORTS in protocol.js,
 //   the same table submit-time validation uses); null means the CLI
 //   has no effort flag (Cursor takes effort inside the model string
@@ -179,7 +177,7 @@ function deepFreeze(value) {
 const RUNTIME_INFO = Object.freeze({
   claude: {
     binary: "claude",
-    authEnv: ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR"],
+    authEnv: ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
     efforts: RUNTIME_EFFORTS.claude,
     profile: false,
   },
@@ -272,6 +270,24 @@ export const META_API_KEY_ENV = "META_API_KEY";
 const META_CLAUDE_MODEL_RE = /^muse-ember-[A-Za-z0-9._-]+$/;
 // Subdirectory of the run's scratch dir used as CLAUDE_CONFIG_DIR.
 export const META_CLAUDE_CONFIG_SUBDIR = ".claude-meta";
+
+// -- Node Claude account ------------------------------------------------------
+//
+// AGENT_RUNNER_CLAUDE_CONFIG_DIR names the Claude config dir (the login) this
+// node runs its Claude jobs on, so a host can keep jobs off the operator's
+// own account under HOME. The node maps it to CLAUDE_CONFIG_DIR for Claude
+// jobs and for its own Claude sign-in probe only. A plain CLAUDE_CONFIG_DIR
+// is never copied from the node env: the dispatcher and its hooks share the
+// same env file and must not switch account by accident.
+export const NODE_CLAUDE_CONFIG_DIR_ENV = "AGENT_RUNNER_CLAUDE_CONFIG_DIR";
+
+/** The node's Claude config dir for jobs, or null when unset. Fails when not absolute. */
+export function nodeClaudeConfigDir(env = process.env) {
+  const value = env?.[NODE_CLAUDE_CONFIG_DIR_ENV]?.trim();
+  if (!value) return null;
+  if (!isAbsolute(value)) fail([`${NODE_CLAUDE_CONFIG_DIR_ENV} must be an absolute path`]);
+  return value;
+}
 
 /** True when a Claude launch names a Meta-served model. */
 export function isMetaClaudeModel(runtime, model) {
@@ -470,9 +486,19 @@ export function probeRuntimeSignIn(runtime, {
     return { state: "no", reason: "no: binary not found" };
   }
   const command = `${spec.binary} ${spec.args.join(" ")}`;
+  let probeEnv = env;
+  if (runtime === "claude") {
+    let claudeConfigDir = null;
+    try {
+      claudeConfigDir = nodeClaudeConfigDir(env);
+    } catch {
+      return { state: "no", reason: "no: not signed in" };
+    }
+    if (claudeConfigDir) probeEnv = { ...env, CLAUDE_CONFIG_DIR: claudeConfigDir };
+  }
   try {
     execFileSyncFn(spec.binary, spec.args, {
-      env, timeout: probeTimeoutMs, stdio: "ignore", windowHide: true,
+      env: probeEnv, timeout: probeTimeoutMs, stdio: "ignore", windowHide: true,
     });
     return { state: "yes", reason: `yes: signed in via ${command}` };
   } catch (error) {
@@ -856,6 +882,10 @@ export function buildChildEnv(runtime, spec, parentEnv = process.env) {
   const env = {};
   for (const key of [...BASE_ENV_ALLOWLIST, ...RUNTIME_INFO[runtime].authEnv]) {
     if (isNonEmptyString(parentEnv?.[key])) env[key] = parentEnv[key];
+  }
+  if (runtime === "claude") {
+    const claudeConfigDir = nodeClaudeConfigDir(parentEnv);
+    if (claudeConfigDir) env.CLAUDE_CONFIG_DIR = claudeConfigDir;
   }
   for (const [key, value] of Object.entries(spec?.env ?? {})) {
     if (RESERVED_ENV_KEYS.has(key)) fail([`env.${key} is reserved for the launch binding`]);
