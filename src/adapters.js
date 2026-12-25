@@ -1361,6 +1361,7 @@ const CLAUDE_READONLY_BUILTINS = "Read,Glob,Grep,Skill,Bash";
 const CLAUDE_READONLY_GIT = CLAUDE_READONLY_GIT_PREFIXES.map((sub) => `Bash(git ${sub}:*)`).join(",");
 const CLAUDE_DECK_READ = ["bind_workspace", "get_playbook", "get_bound_deck", "list_service_tools", "get_session_context"]
   .map(tool => "mcp__agent-deck__" + tool).join(",");
+const CLAUDE_DECK_CALL = "mcp__agent-deck__call_service_tool";
 
 function argsForClaude(n) {
   const args = ["--print", "--output-format", "stream-json", "--verbose"];
@@ -1381,8 +1382,13 @@ function argsForClaude(n) {
   } else {
     args.push("--permission-mode", "acceptEdits");
     // Ember has an isolated config. Grant the same tools even without user settings.
-    args.push("--tools", CLAUDE_EDIT_TOOLS, "--allowedTools", CLAUDE_EDIT_TOOLS + "," + CLAUDE_DECK_READ);
-    if (n.denyDeckMutation) args.push("--disallowedTools", "mcp__agent-deck__call_service_tool");
+    // --print cannot answer a prompt, so a Deck tool that is neither allowed
+    // nor disallowed is refused. Edit workers pre-approve call_service_tool
+    // (the Deck grant still scopes which deck and services it reaches)
+    // unless the job denies Deck mutation.
+    const deckTools = n.denyDeckMutation ? CLAUDE_DECK_READ : CLAUDE_DECK_READ + "," + CLAUDE_DECK_CALL;
+    args.push("--tools", CLAUDE_EDIT_TOOLS, "--allowedTools", CLAUDE_EDIT_TOOLS + "," + deckTools);
+    if (n.denyDeckMutation) args.push("--disallowedTools", CLAUDE_DECK_CALL);
   }
   if (n.scratchDir) args.push(`--add-dir=${n.scratchDir}`);
   if (n.extraMcpServers.length) {

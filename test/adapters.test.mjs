@@ -73,12 +73,26 @@ function baseSpec(overrides = {}) {
 }
 
 const builtins = "Read,Write,Edit,Glob,Grep,Bash,Skill";
-const developerTools = [builtins, "mcp__agent-deck__bind_workspace", "mcp__agent-deck__get_playbook",
-  "mcp__agent-deck__get_bound_deck", "mcp__agent-deck__list_service_tools", "mcp__agent-deck__get_session_context"].join(",");
+const deckReadTools = ["mcp__agent-deck__bind_workspace", "mcp__agent-deck__get_playbook",
+  "mcp__agent-deck__get_bound_deck", "mcp__agent-deck__list_service_tools", "mcp__agent-deck__get_session_context"];
+const deckCall = "mcp__agent-deck__call_service_tool";
+const developerTools = [builtins, ...deckReadTools, deckCall].join(",");
 const readonlyBuiltins = "Read,Glob,Grep,Skill,Bash";
 const readonlyGit = ["status", "rev-parse", "merge-base", "diff", "show", "log", "cat-file", "ls-files",
   "blame"].map((sub) => `Bash(git ${sub}:*)`).join(",");
-const reviewerTools = ["Read,Glob,Grep,Skill", readonlyGit, ...developerTools.split(",").slice(builtins.split(",").length)].join(",");
+const reviewerTools = ["Read,Glob,Grep,Skill", readonlyGit, ...deckReadTools].join(",");
+
+test("claude edit pre-approves call_service_tool unless the job denies Deck mutation", () => {
+  const allowed = buildLaunchPlan(baseSpec({ runtime: "claude", model: "claude-sonnet-fixture" }),
+    { parentEnv: PARENT_ENV }).argv;
+  // --print refuses any tool that is neither allowed nor disallowed.
+  assert.ok(allowed[allowed.indexOf("--allowedTools") + 1].split(",").includes(deckCall));
+  assert.ok(!allowed.includes("--disallowedTools"));
+  const denied = buildLaunchPlan(baseSpec({ runtime: "claude", model: "claude-sonnet-fixture", denyDeckMutation: true }),
+    { parentEnv: PARENT_ENV }).argv;
+  assert.equal(denied[denied.indexOf("--allowedTools") + 1], [builtins, ...deckReadTools].join(","));
+  assert.equal(denied[denied.indexOf("--disallowedTools") + 1], deckCall);
+});
 
 for (const model of ["muse-ember-1.1", "claude-sonnet-fixture"]) {
   test(model + " has explicit developer grants only in edit mode and Deck in both modes", () => {

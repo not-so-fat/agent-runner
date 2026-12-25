@@ -1425,7 +1425,9 @@ intended repositories. Edit jobs need Contents write permission and an
 attempt branch named `runner/<issue>/<session>` already pointing at the
 submitted SHA. The agent commits its edits before exit. Claude edit sessions
 (including isolated Ember and local workspaces) preapprove Bash, file tools,
-Skill and Deck reads. Bash can run arbitrary shell commands. Dealer
+Skill, Deck reads and Deck `call_service_tool` (scoped by the job's Deck
+grant; a job with `denyDeckMutation` disallows it, and readonly sessions
+never get it). Bash can run arbitrary shell commands. Dealer
 encodes its permission ceiling in the v2 job it sends (`mode` and the
 top-level `effort` pin); Runner no longer reads a `dealerJob` record
 off a job. A job's own top-level `effort` reaches every CLI as its
