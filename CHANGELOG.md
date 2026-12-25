@@ -1,3 +1,9 @@
+## v0.11.2
+
+Clears a node's stale usage cap once live client usage shows it usable again.
+
+- Clear a node's usage cap when live usage shows the client usable (#109)
+
 ## v0.11.1
 
 Claude edit workers can call Deck service tools without a permission denial
