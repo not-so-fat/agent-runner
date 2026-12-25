@@ -101,7 +101,12 @@ Commands:
                     (--dispatcher, AGENT_RUNNER_DISPATCHER,
                     RUNNER_DISPATCHER_ENDPOINT or RUNNER_DISPATCHER_BIND;
                     default 127.0.0.1:2210); enrols once via the local
-                    admin token and keeps its credential in the state dir
+                    admin token and keeps its credential in the state dir.
+                    On SIGTERM/SIGINT it stops claiming new work, keeps
+                    heartbeating while in-flight runs finish (up to
+                    AGENT_RUNNER_NODE_STOP_GRACE_MS, default 600000 ms),
+                    then terminates any remaining runs and exits; a
+                    second SIGTERM/SIGINT skips the remaining grace
   grant issue --owner leader:<name> --deck <deck> [--deck <worker>...] [--out <file>]
                     Mint (or rotate) a leader grant on the dispatcher
                     database; --out writes {"deckId","reference"} (0600)
@@ -351,6 +356,28 @@ function untilSignal() {
   return controller.signal;
 }
 
+// Two-stage stop signals for the pull-node daemon: the first
+// SIGTERM/SIGINT aborts `signal` (stop claiming; drain in-flight runs
+// within the stop grace), the second aborts `forceSignal` (skip the
+// grace and terminate now), and any further signal exits the process
+// outright. The listeners stay installed (process.on, not once) so the
+// default exit-on-signal behaviour never fires mid-drain — shutdown is
+// owned by runNodeService, and runNodeDaemon exits explicitly when it
+// returns, so this process is never alive but heartbeat-less.
+function nodeStopSignals() {
+  const signal = new AbortController();
+  const forceSignal = new AbortController();
+  let received = 0;
+  const handler = () => {
+    received += 1;
+    if (received === 1) signal.abort();
+    else if (received === 2) forceSignal.abort();
+    else process.exit(143);
+  };
+  for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, handler);
+  return { signal: signal.signal, forceSignal: forceSignal.signal };
+}
+
 async function runDispatcherDaemon(flags) {
   let service;
   try {
@@ -370,7 +397,7 @@ async function runDispatcherDaemon(flags) {
 }
 
 async function runNodeDaemon(flags) {
-  const signal = untilSignal();
+  const { signal, forceSignal } = nodeStopSignals();
   try {
     await runNodeService({
       name: flags.name,
@@ -383,12 +410,17 @@ async function runNodeDaemon(flags) {
       workspaces: flags.workspace ? [resolve(flags.workspace)] : undefined,
       defaultRuntime: flags.runtime ?? "claude",
       signal,
+      forceSignal,
     });
   } catch (error) {
     if (error instanceof TypeError) throw new CliError(error.message);
     throw error;
   }
-  return 0;
+  // Explicit exit once the node service has returned (heartbeats stop
+  // only immediately before this): lingering handles or detached run
+  // children must never keep a stopped node process alive-and-silent,
+  // so launchd KeepAlive can start a fresh node.
+  process.exit(0);
 }
 
 // Operator grant registry on the dispatcher database.
