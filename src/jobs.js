@@ -205,6 +205,16 @@ import {
 } from "./outbox.js";
 import { prepareJobSubmission } from "./contract.js";
 import { DECK_UUID_PATTERN, DeckKeyStore } from "./standing-keys.js";
+import {
+  WORKER_DECK_SCHEMA,
+  WorkerDeckStore,
+  normalizeDeckId,
+  readWorkerDeckPolicy,
+  scopedWorkerDecks,
+  workerDeckMigrationComplete,
+  workerDeckPolicyVerdict,
+} from "./worker-decks.js";
+import { grantDeckIds } from "./protocol.js";
 
 /** Refusal code when Runner holds no standing Deck key for a job's deck. */
 export const DECK_KEY_MISSING_CODE = "deck_key_missing";
@@ -328,6 +338,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   lease_acquired_at INTEGER,
   lease_expires_at INTEGER,
   fencing_token INTEGER NOT NULL,
+  caller_deck_id TEXT,
   next_seq INTEGER NOT NULL DEFAULT 1,
   wake_target_json TEXT,
   failure_json TEXT,
@@ -481,6 +492,7 @@ export class JobDispatcher {
   #outbox = null;
   #outboxDestination = "briefs";
   #deckKeyStore = null;
+  #workerDecks = null;
   #log = null;
   #inputFilesDir = null;
   #inputFilesDirIsTemp = false;
@@ -598,8 +610,15 @@ export class JobDispatcher {
     try { chmodSync(this.#inputFilesDir, 0o700); } catch { /* best effort */ }
     mkdirSync(join(this.#inputFilesDir, ".staging"), { recursive: true, mode: 0o700 });
     this.#db.exec("PRAGMA journal_mode = WAL");
+    this.#db.exec("PRAGMA busy_timeout = 5000");
     this.#db.exec("PRAGMA foreign_keys = ON");
     this.#db.exec(SCHEMA);
+    this.#db.exec(WORKER_DECK_SCHEMA);
+    // Shared worker-deck approvals (NOT-1485) live in this dispatcher's
+    // own database so admission/claim policy checks run inside the same
+    // transactions as the job writes. The CLI opens its own store on the
+    // same file; both connections share these tables.
+    this.#workerDecks = new WorkerDeckStore({ db: this.#db, now });
     this.#ensureLeaseColumns();
     this.#ensureCallbackArtifacts();
     this.#ensureJobBindingColumns();
@@ -664,6 +683,9 @@ export class JobDispatcher {
   /** The configured VPS fenced outbox (portable staging receiver), or null. */
   get outbox() { return this.#outbox; }
 
+  /** The shared worker-deck policy store on this dispatcher's database. */
+  get workerDecks() { return this.#workerDecks; }
+
   /** Resolved tailnet listener config, or null when remote access is off. */
   get tailnet() { return this.#tailnet; }
 
@@ -693,6 +715,61 @@ export class JobDispatcher {
   #requireDeckKey(deckId) {
     if (!this.hasDeckKey(deckId)) {
       fail(DECK_KEY_MISSING_CODE, deckKeyMissingMessage(deckId));
+    }
+  }
+
+  // Shared worker-deck policy context for a submission (NOT-1485). The
+  // caller is derived from the grant registration: a managed grant's
+  // bound `callerDeckId` first; otherwise, for a leader grant, the
+  // grant's first provisioned deck when a policy row exists for it (or
+  // migration has completed, in which case a missing row fails closed).
+  // Standalone grants and pre-activation legacy grants (no row, no
+  // migration, no binding) are not policy-enforced and keep the legacy
+  // grant-membership behaviour exactly.
+  #workerDeckContext(grant, ownerId) {
+    const bound = normalizeDeckId(grant?.callerDeckId);
+    if (bound) return { callerId: bound, bound: true, enforced: true };
+    const isLeader = grant?.subject?.kind === "leader"
+      || (typeof ownerId === "string" && ownerId.startsWith("leader:"));
+    const derived = grantDeckIds(grant).length > 0 ? normalizeDeckId(grantDeckIds(grant)[0]) : null;
+    if (!isLeader || !derived) return { callerId: null, bound: false, enforced: false };
+    if (readWorkerDeckPolicy(this.#db, derived) || workerDeckMigrationComplete(this.#db)) {
+      return { callerId: derived, bound: false, enforced: true };
+    }
+    return { callerId: derived, bound: false, enforced: false };
+  }
+
+  // Throwing current-policy check for a caller/target pair. Call inside
+  // the admission transaction so the verdict and the job write commit
+  // (or roll back) together: a removal committed by the admin CLI is
+  // visible to the very next admission even with a stale grant.
+  #requireWorkerDeckApproved(callerId, targetDeckId) {
+    const verdict = workerDeckPolicyVerdict(this.#db, callerId, targetDeckId);
+    if (!verdict.ok) fail(verdict.code, verdict.message);
+    return verdict;
+  }
+
+  /**
+   * Authenticated scoped read of the caller-first worker-deck array for
+   * the presenting grant (NOT-1485): the caller is derived from the
+   * grant registration, and only the intersection of the caller's
+   * current policy and the grant's provisioned decks is returned, in
+   * policy order. Workers approved for the caller but not provisioned
+   * on this grant are excluded. A bound caller (or any leader caller
+   * after migration) with no policy row fails
+   * `worker_deck_policy_missing`.
+   */
+  async listWorkerDecks({ principal, grant } = {}) {
+    const ownerId = requirePrincipal(principal);
+    const effectiveGrant = grant ?? principal?.grant;
+    if (!effectiveGrant || typeof effectiveGrant !== "object") {
+      fail("unauthenticated", "an authenticated leader grant is required to list worker decks");
+    }
+    try {
+      return scopedWorkerDecks(this.#db, effectiveGrant);
+    } catch (error) {
+      if (error && typeof error.code === "string") fail(error.code, error.message);
+      throw error;
     }
   }
 
@@ -869,6 +946,10 @@ export class JobDispatcher {
     );
     if (!columns.has("grant_id")) this.#db.exec("ALTER TABLE jobs ADD COLUMN grant_id TEXT");
     if (!columns.has("account_id")) this.#db.exec("ALTER TABLE jobs ADD COLUMN account_id TEXT");
+    // The caller deck whose shared worker-deck policy governed admission
+    // (NOT-1485); null for legacy/standalone admissions. The claim path
+    // rechecks current policy for jobs admitted under a caller.
+    if (!columns.has("caller_deck_id")) this.#db.exec("ALTER TABLE jobs ADD COLUMN caller_deck_id TEXT");
     const retired = [
       "idempotencyKey", "owner", "accountId", "profileId", "requiredScopes",
       "constraints", "outbox", "callback", "createdAt", "resumeAffinity", "grantId",
@@ -1393,12 +1474,12 @@ export class JobDispatcher {
 
   #persistJob(row) {
     this.#db.prepare(
-      `UPDATE jobs SET owner_id = ?, grant_id = ?, account_id = ?, job_json = ?, status = ?, status_reason = ?, original_node_id = ?,
+      `UPDATE jobs SET owner_id = ?, grant_id = ?, account_id = ?, caller_deck_id = ?, job_json = ?, status = ?, status_reason = ?, original_node_id = ?,
          current_node_id = ?, attempt_id = ?, lease_id = ?,
          lease_acquired_at = ?, lease_expires_at = ?,
          fencing_token = ?, next_seq = ?, wake_target_json = ?, failure_json = ?, updated_at = ?, blocked_since = ? WHERE job_id = ?`,
     ).run(
-      row.owner_id, row.grant_id ?? null, row.account_id ?? null, row.job_json,
+      row.owner_id, row.grant_id ?? null, row.account_id ?? null, row.caller_deck_id ?? null, row.job_json,
       row.status, row.status_reason ?? null, row.original_node_id ?? null,
       row.current_node_id ?? null, row.attempt_id ?? null, row.lease_id ?? null,
       row.lease_acquired_at ?? null, row.lease_expires_at ?? null,
@@ -1574,7 +1655,7 @@ export class JobDispatcher {
   // A memory-released claim keeps its awaiting-memory reason (the node
   // budget, not the dispatcher snapshot, owns that wait).
   #effectiveQueuedReason(row) {
-    if (typeof row.status_reason === "string" && (row.status_reason.startsWith("awaiting memory") || row.status_reason.startsWith("awaiting usage limit"))) {
+    if (typeof row.status_reason === "string" && (row.status_reason.startsWith("awaiting memory") || row.status_reason.startsWith("awaiting usage limit") || row.status_reason.startsWith("blocked: worker_deck_"))) {
       return row.status_reason;
     }
     try {
@@ -1992,6 +2073,12 @@ export class JobDispatcher {
     wakeTarget = door.wakeTarget;
     const grantId = door.grantId ?? null;
     const accountId = door.accountId ?? ownerId;
+    // Shared worker-deck policy (NOT-1485): the caller is derived from
+    // the grant registration (bound caller first) inside the admission
+    // transaction below, so the enforcement decision and the job write
+    // read the same policy state and commit together; the caller id is
+    // persisted on the record so the claim path can recheck current
+    // policy for queued work.
     let createdEvent = null;
     const record = this.#tx(() => {
       const existing = this.#db.prepare(
@@ -2005,6 +2092,22 @@ export class JobDispatcher {
           return this.#record(row, { deduplicated: true });
         }
         return this.#record(existing, { deduplicated: true });
+      }
+
+      // Shared worker-deck policy, checked in this admission transaction
+      // against the *current* policy (NOT-1485): a stale grant that still
+      // lists the target deck cannot admit work the caller no longer
+      // approves, and a missing row for an enforced caller fails closed.
+      // Grant membership was already checked by the submit door; this is
+      // the intersection with current caller policy. The context itself
+      // is derived here, inside the transaction: deciding enforcement
+      // from row/migration state read before the transaction could admit
+      // a job unenforced (caller_deck_id null, never rechecked at claim)
+      // when a policy row lands in between.
+      const policyContext = this.#workerDeckContext(effectiveGrant, ownerId);
+      const admittedCallerId = policyContext.enforced ? policyContext.callerId : null;
+      if (policyContext.enforced) {
+        this.#requireWorkerDeckApproved(policyContext.callerId, job.deckId);
       }
 
       // Input files (NOT-1456): every declared file must already be held
@@ -2051,6 +2154,7 @@ export class JobDispatcher {
         idempotency_key: job.id,
         grant_id: grantId,
         account_id: accountId,
+        caller_deck_id: admittedCallerId,
         job_json: JSON.stringify(job),
         status: "queued",
         status_reason: queuedReason,
@@ -2073,11 +2177,11 @@ export class JobDispatcher {
         updated_at: at,
       };
       this.#db.prepare(
-        `INSERT INTO jobs (job_id, owner_id, idempotency_key, grant_id, account_id, job_json, status, status_reason,
+        `INSERT INTO jobs (job_id, owner_id, idempotency_key, grant_id, account_id, caller_deck_id, job_json, status, status_reason,
            original_node_id, current_node_id, attempt_id, lease_id, lease_acquired_at, lease_expires_at,
            fencing_token, next_seq, wake_target_json, created_at, updated_at, blocked_since)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(row.job_id, row.owner_id, row.idempotency_key, row.grant_id, row.account_id, row.job_json, row.status, row.status_reason,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(row.job_id, row.owner_id, row.idempotency_key, row.grant_id, row.account_id, row.caller_deck_id, row.job_json, row.status, row.status_reason,
         null, null, row.attempt_id, null, null, null, row.fencing_token, 1, row.wake_target_json,
         row.created_at, row.updated_at, row.blocked_since);
       createdEvent = this.#insertEvent(row, {
@@ -2132,6 +2236,13 @@ export class JobDispatcher {
     // the verdict a real submit would get, and still stores nothing.
     if (!this.hasDeckKey(door.job.deckId)) {
       return { accept: false, code: DECK_KEY_MISSING_CODE, message: deckKeyMissingMessage(door.job.deckId) };
+    }
+    // Same shared worker-deck policy verdict a real admission applies in
+    // its transaction (NOT-1485), read-only here.
+    const policyContext = this.#workerDeckContext(effectiveGrant, ownerId);
+    if (policyContext.enforced) {
+      const verdict = workerDeckPolicyVerdict(this.#db, policyContext.callerId, door.job.deckId);
+      if (!verdict.ok) return { accept: false, code: verdict.code, message: verdict.message };
     }
     if (Array.isArray(door.job.inputFiles)) {
       for (const file of door.job.inputFiles) {
@@ -2879,6 +2990,28 @@ export class JobDispatcher {
       const eligibilityOptions = this.#eligibilityOptions();
       for (const candidate of candidates) {
         const job = JSON.parse(candidate.job_json);
+        // Shared worker-deck policy recheck at claim (NOT-1485): a job
+        // admitted under a caller is claimed only while the caller's
+        // *current* policy still approves its deck. A removal blocks the
+        // queued job here (it stays queued, unclaimed); jobs already
+        // running are never rechecked and finish under their fence. The
+        // block is recorded as the job's status_reason (only when it
+        // changes, so claim polls do not churn the row) so the leader can
+        // tell a policy block from a capacity wait; a later re-approval
+        // clears it and the job claims normally.
+        if (candidate.caller_deck_id) {
+          const verdict = workerDeckPolicyVerdict(this.#db, candidate.caller_deck_id, job?.deckId);
+          if (!verdict.ok) {
+            const blockedReason = `blocked: ${verdict.code}: ${verdict.message}`;
+            if (candidate.status_reason !== blockedReason) {
+              this.#db.prepare("UPDATE jobs SET status_reason = ? WHERE job_id = ?").run(blockedReason, candidate.job_id);
+            }
+            continue;
+          }
+          if (typeof candidate.status_reason === "string" && candidate.status_reason.startsWith("blocked: worker_deck_")) {
+            this.#db.prepare("UPDATE jobs SET status_reason = NULL WHERE job_id = ?").run(candidate.job_id);
+          }
+        }
         // The one eligibility rule at claim: this node takes the oldest
         // queued job for which it answers ok (compatibility, host,
         // remote opt-in, runtime sign-in, Ember Meta key, resume

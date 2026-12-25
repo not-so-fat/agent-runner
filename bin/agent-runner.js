@@ -35,6 +35,12 @@ import { createLinuxBudget, createLinuxUnitLauncher, createSpawnRunner } from ".
 import { createDarwinBudget, createDarwinLauncher, createMemoryPressureSampler } from "../src/darwin.js";
 import { DEFAULT_DISPATCHER_ENDPOINT, createHttpNodeDispatcher, createHttpTransport } from "../src/http.js";
 import { DECK_UUID_PATTERN, createGrantStore } from "../src/grants.js";
+import {
+  WorkerDeckError,
+  createWorkerDeckStore,
+  parseDeckCatalog,
+  resolveDeckToken,
+} from "../src/worker-decks.js";
 import { createDeckKeyStore } from "../src/standing-keys.js";
 import { prepareJobSubmission } from "../src/contract.js";
 import {
@@ -110,7 +116,26 @@ Commands:
   grant issue --owner leader:<name> --deck <deck> [--deck <worker>...] [--out <file>]
                     Mint (or rotate) a leader grant on the dispatcher
                     database; --out writes {"deckId","reference"} (0600)
+                    --caller <deck> [--caller-name <name>] binds the grant
+                    as a managed grant to its caller deck (NOT-1485)
+                    --keep-if-unchanged keeps the existing reference when
+                    the deck list and caller binding already match
   grant list | grant revoke --owner leader:<name>
+  worker-decks <caller> [<worker>... | --clear] [--json] [--db <file>]
+                    Show/replace/clear the shared worker-deck policy for
+                    a caller deck on the dispatcher database. Output is
+                    the caller-first [{id,name}...] array. Deck refs are
+                    UUIDs, name=uuid / uuid=name pairs, or plain names
+                    resolved via --catalog <file>. --init creates a
+                    self-only row; --expected-revision <n> is a CAS write;
+                    --meta wraps output as {revision, decks}
+  worker-decks --export [--out <file>]
+                    Export every caller policy (versioned contract)
+  worker-decks --import <file|-> [--catalog <file>]
+                    Atomically import a migration export (one transaction;
+                    identical reruns are inert, conflicts roll back)
+  worker-decks <caller> --refresh --catalog <file>
+                    Refresh display names from the catalog by UUID
   deck-key set --deck <uuid>
                     Store the one standing Deck key for a deck UUID on the
                     dispatcher database; the key is read from stdin (never
@@ -185,7 +210,7 @@ class CliError extends Error {
 function parseArgs(argv) {
   const positionals = [];
   const flags = {};
-  const valueFlags = new Set(["--cursor", "--job", "--wake-target", "--owner", "--node", "--to", "--expected-owner", "--db", "--runtime", "--workspace", "--credential", "--systemd-runner", "--bind", "--name", "--dispatcher", "--out"]);
+  const valueFlags = new Set(["--cursor", "--job", "--wake-target", "--owner", "--node", "--to", "--expected-owner", "--db", "--runtime", "--workspace", "--credential", "--systemd-runner", "--bind", "--name", "--dispatcher", "--out", "--caller", "--caller-name", "--expected-revision", "--catalog", "--import"]);
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--deck") {
@@ -205,6 +230,18 @@ function parseArgs(argv) {
       i += 1;
     } else if (arg === "--json") {
       flags.json = true;
+    } else if (arg === "--clear") {
+      flags.clear = true;
+    } else if (arg === "--init") {
+      flags.init = true;
+    } else if (arg === "--refresh") {
+      flags.refresh = true;
+    } else if (arg === "--export") {
+      flags.export = true;
+    } else if (arg === "--meta") {
+      flags.meta = true;
+    } else if (arg === "--keep-if-unchanged") {
+      flags.keepIfUnchanged = true;
     } else if (arg === "--events") {
       flags.events = true;
     } else if (arg === "--fixture") {
@@ -432,17 +469,34 @@ function runGrantCommand(rest, flags) {
       case "issue": {
         if (!flags.owner) throw new CliError("grant issue requires --owner leader:<name>");
         let issued;
+        const binding = {
+          ownerId: flags.owner,
+          deckIds: flags.deck ?? [],
+          ...(flags.caller ? { callerId: flags.caller, ...(flags["caller-name"] ? { callerName: flags["caller-name"] } : {}) } : {}),
+        };
         try {
-          issued = store.issue({ ownerId: flags.owner, deckIds: flags.deck ?? [] });
+          issued = flags.keepIfUnchanged ? store.ensure(binding) : store.issue(binding);
         } catch (error) {
-          throw new CliError(error.message);
+          throw new CliError(error.message, error?.code ?? "invalid_argument");
+        }
+        if (flags.keepIfUnchanged && issued.unchanged) {
+          const kept = {
+            ownerId: issued.ownerId, grantId: issued.grantId, deckIds: issued.deckIds,
+            ...(issued.callerId ? { callerId: issued.callerId } : {}), unchanged: true,
+          };
+          if (flags.out) {
+            print({ ...kept, out: resolve(flags.out) });
+          } else {
+            print(kept);
+          }
+          return 0;
         }
         const config = { deckId: issued.deckId, reference: issued.reference };
         if (flags.out) {
           writePrivateFile(resolve(flags.out), `${JSON.stringify(config)}\n`);
-          print({ ownerId: issued.ownerId, grantId: issued.grantId, deckIds: issued.deckIds, out: resolve(flags.out) });
+          print({ ownerId: issued.ownerId, grantId: issued.grantId, deckIds: issued.deckIds, ...(issued.callerId ? { callerId: issued.callerId } : {}), out: resolve(flags.out) });
         } else {
-          print({ ownerId: issued.ownerId, grantId: issued.grantId, deckIds: issued.deckIds, ...config });
+          print({ ownerId: issued.ownerId, grantId: issued.grantId, deckIds: issued.deckIds, ...(issued.callerId ? { callerId: issued.callerId } : {}), ...config });
         }
         return 0;
       }
@@ -455,6 +509,144 @@ function runGrantCommand(rest, flags) {
         return 0;
       default:
         throw new CliError("grant requires one of: issue, list, revoke");
+    }
+  } finally {
+    store.close();
+  }
+}
+
+// Local worker-deck policy administration on the dispatcher database
+// (NOT-1485). Names are resolved only from validated pairs or the
+// supplied versioned catalog — box's admin integration resolves names
+// through the authenticated Deck catalog and invokes this CLI with the
+// results; Runner itself never looks names up. Show/replace/clear print
+// the caller-first [{id, name}...] JSON array (the legacy Deck CLI
+// shape); --meta wraps it with the revision for CAS reconciliation.
+function runWorkerDecksCommand(rest, flags) {
+  const loadCatalog = () => {
+    if (!flags.catalog) return null;
+    const text = readFileSync(resolve(flags.catalog), "utf8");
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new CliError(`deck catalog ${flags.catalog} is not valid JSON`);
+    }
+    try {
+      return parseDeckCatalog(parsed);
+    } catch (error) {
+      throw new CliError(error.message, error?.code ?? "validation");
+    }
+  };
+  const expectedRevision = () => {
+    if (flags["expected-revision"] === undefined) return undefined;
+    const value = Number(flags["expected-revision"]);
+    if (!Number.isInteger(value) || value < 0) {
+      throw new CliError("--expected-revision must be a non-negative integer");
+    }
+    return value;
+  };
+  const store = createWorkerDeckStore({ path: flags.db ?? dispatcherDbPath(stateDir()) });
+  try {
+    const printPolicy = (record) => {
+      if (flags.meta) {
+        print({ caller: record.caller, revision: record.revision, decks: record.decks });
+      } else {
+        print(record.decks);
+      }
+    };
+    if (flags.export) {
+      if (rest.length > 0) throw new CliError("worker-decks --export takes no caller argument");
+      const exported = store.exportAll();
+      if (flags.out) {
+        writePrivateFile(resolve(flags.out), `${JSON.stringify(exported, null, 2)}\n`);
+        print({ out: resolve(flags.out), callers: exported.callers.length });
+      } else {
+        print(exported);
+      }
+      return 0;
+    }
+    if (flags.import !== undefined) {
+      if (rest.length > 0) throw new CliError("worker-decks --import takes no caller argument (the file carries every caller)");
+      const text = flags.import === "-" ? readFileSync(0, "utf8") : readFileSync(resolve(flags.import), "utf8");
+      let payload;
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        throw new CliError("worker-deck import file is not valid JSON");
+      }
+      let result;
+      try {
+        result = store.importAll(payload, { catalog: loadCatalog() });
+      } catch (error) {
+        if (error instanceof WorkerDeckError) throw new CliError(error.message, error.code);
+        throw error;
+      }
+      print(result);
+      return 0;
+    }
+    const [callerToken, ...workerTokens] = rest;
+    if (!callerToken) {
+      throw new CliError("worker-decks requires a caller deck (UUID, name=uuid, uuid=name, or catalog name), or --export/--import");
+    }
+    const catalog = loadCatalog();
+    const resolveRef = (token) => {
+      try {
+        return resolveDeckToken(token, catalog);
+      } catch (error) {
+        if (error instanceof WorkerDeckError) throw new CliError(error.message, error.code);
+        throw error;
+      }
+    };
+    // A bare-UUID worker with no catalog is an unvalidated target: the
+    // UUID might not exist (orphan), and the contract rejects missing
+    // targets before writing. Writes must therefore carry either a
+    // catalog (which validates the UUID) or a validated name=uuid pair.
+    const resolveWorker = (token) => {
+      if (!catalog && typeof token === "string" && DECK_UUID_PATTERN.test(token.trim())) {
+        throw new CliError(
+          `worker deck ${token.trim()} is a bare UUID with no deck catalog; supply --catalog <file> or a validated name=uuid pair before writing policy`,
+          "worker_deck_unvalidated_target",
+        );
+      }
+      return resolveRef(token);
+    };
+    const caller = resolveRef(callerToken);
+    const revision = expectedRevision();
+    try {
+      if (flags.refresh) {
+        if (workerTokens.length > 0 || flags.clear || flags.init) {
+          throw new CliError("worker-decks --refresh takes only a caller (plus --catalog)");
+        }
+        if (!catalog) throw new CliError("worker-decks --refresh requires --catalog <file> with refreshed deck names");
+        const [record] = store.refreshNames({ callerId: caller.id, catalog });
+        printPolicy(record);
+        return 0;
+      }
+      if (flags.init) {
+        if (workerTokens.length > 0 || flags.clear) {
+          throw new CliError("worker-decks --init creates a self-only row; combine it with no workers and no --clear");
+        }
+        printPolicy(store.init({ caller, expectedRevision: revision }));
+        return 0;
+      }
+      if (flags.clear) {
+        if (workerTokens.length > 0) throw new CliError("worker-decks --clear cannot be combined with worker arguments");
+        printPolicy(store.replace({ caller, workers: [], expectedRevision: revision }));
+        return 0;
+      }
+      if (workerTokens.length > 0) {
+        printPolicy(store.replace({ caller, workers: workerTokens.map(resolveWorker), expectedRevision: revision }));
+        return 0;
+      }
+      if (revision !== undefined) {
+        throw new CliError("--expected-revision applies to writes (--init, replace, --clear), not show");
+      }
+      printPolicy(store.show({ callerId: caller.id }));
+      return 0;
+    } catch (error) {
+      if (error instanceof WorkerDeckError) throw new CliError(error.message, error.code);
+      throw error;
     }
   } finally {
     store.close();
@@ -993,6 +1185,7 @@ async function main() {
   if (command === "dispatcher" && rest.length === 0 && flags.bind !== undefined) return runDispatcherDaemon(flags);
   if (command === "dispatcher") return runDispatcherCommand(rest, flags);
   if (command === "grant") return runGrantCommand(rest, flags);
+  if (command === "worker-decks") return runWorkerDecksCommand(rest, flags);
   if (command === "deck-key") return runDeckKeyCommand(rest, flags);
   if (command === "admin") return runAdminCommand(rest, flags);
   if (command === "submit" && flags.dryRun) {

@@ -225,6 +225,30 @@ export {
 } from "./jobs.js";
 export { PullNode, createPullNode } from "./leases.js";
 export {
+  WORKER_DECKS_CONTRACT,
+  WORKER_DECKS_CATALOG_CONTRACT,
+  WORKER_DECKS_VERSION,
+  WORKER_DECK_SCHEMA,
+  WORKER_DECK_POLICY_MISSING_CODE,
+  WORKER_DECK_NOT_APPROVED_CODE,
+  WORKER_DECK_REVISION_CONFLICT_CODE,
+  WORKER_DECK_IMPORT_CONFLICT_CODE,
+  WORKER_DECK_AMBIGUOUS_CODE,
+  WORKER_DECK_SELF_TARGET_CODE,
+  WorkerDeckError,
+  WorkerDeckStore,
+  createWorkerDeckStore,
+  normalizeDeckId,
+  validateDeckPair,
+  parseDeckCatalog,
+  resolveDeckToken,
+  normalizeWorkerDeckImport,
+  readWorkerDeckPolicy,
+  workerDeckMigrationComplete,
+  workerDeckPolicyVerdict,
+  scopedWorkerDecks,
+} from "./worker-decks.js";
+export {
   CALLBACK_RETRY_EXIT_CODE,
   computeCallbackBackoffMs,
   callbackArgv,
