@@ -121,6 +121,11 @@ provisioned on this grant are excluded — box surfaces an addition
 only after grant reconciliation. A bound caller with no policy row
 (or any leader caller after migration completes) fails
 `worker_deck_policy_missing` rather than returning an empty list.
+From the CLI, `agent-runner worker-decks [--json]` with no caller, under
+the same owner environment as submit (`AGENT_RUNNER_OWNER_ID`,
+`AGENT_RUNNER_GRANT_REFERENCE`, optional `AGENT_RUNNER_GRANT_ID`,
+`AGENT_RUNNER_DISPATCHER`), prints the `decks` array; `--meta` prints
+`{callerId, revision, decks}` (the RPC shape). Write flags are refused there.
 Workers get no policy write interface: the write surface is the local
 CLI on the dispatcher host only.
 

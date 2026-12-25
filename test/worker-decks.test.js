@@ -7,7 +7,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,7 +26,7 @@ import {
   parseDeckCatalog,
 } from "../src/worker-decks.js";
 import { createGrantStore } from "../src/grants.js";
-import { createOwnerRpcHandler } from "../src/http.js";
+import { createOwnerRpcHandler, createRunnerHttpServer } from "../src/http.js";
 import { seedDeckKey } from "./seed-deck-key.mjs";
 import { discoverLocalCapabilities } from "../src/adapters.js";
 
@@ -517,6 +517,68 @@ test("scoped reads return only the intersection of policy and grant, over HTTP a
     });
     assert.deepEqual(scoped.decks, [LEADER, PLANNER]);
   } finally {
+    grants.close();
+    dispatcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("agent-runner worker-decks CLI with owner credentials and no caller is the leader's scoped read", async () => {
+  const dir = tempDir();
+  const dbPath = join(dir, "dispatcher.db");
+  const bin = fileURLToPath(new URL("../bin/agent-runner.js", import.meta.url));
+  const dispatcher = harness(dbPath);
+  const grants = createGrantStore({ path: dbPath, now: () => NOW });
+  const http = createRunnerHttpServer({ dispatcher, grants });
+  const cli = (args, env) => new Promise((resolve) => {
+    execFile(process.execPath, [bin, "worker-decks", ...args], { encoding: "utf8", env }, (error, stdout, stderr) => {
+      resolve({ status: error ? error.code : 0, stdout, stderr });
+    });
+  });
+  try {
+    dispatcher.workerDecks.replace({ caller: LEADER, workers: [PLANNER, EXTRA] });
+    // An unbound leader grant (box's `grant issue` without --caller): the
+    // caller is the grant's first deck, and extra is outside the grant.
+    const issued = grants.issue({ ownerId: "leader:personal", deckIds: [LEADER.id, PLANNER.id] });
+    const { port } = await http.listen("127.0.0.1:0");
+    const base = { ...process.env, NODE_NO_WARNINGS: "1", AGENT_RUNNER_STATE_DIR: dir, AGENT_RUNNER_DISPATCHER: `127.0.0.1:${port}` };
+    delete base.AGENT_RUNNER_LEADERS;
+    delete base.AGENT_RUNNER_TRANSPORT;
+    delete base.AGENT_RUNNER_GRANT_REFERENCE;
+    delete base.AGENT_RUNNER_GRANT_ID;
+    delete base.AGENT_RUNNER_OWNER_ID;
+    const leaderEnv = {
+      ...base,
+      AGENT_RUNNER_OWNER_ID: "leader:personal",
+      AGENT_RUNNER_GRANT_ID: issued.grantId,
+      AGENT_RUNNER_GRANT_REFERENCE: issued.reference,
+    };
+
+    const read = await cli(["--json"], leaderEnv);
+    assert.equal(read.status, 0, read.stderr);
+    assert.deepEqual(JSON.parse(read.stdout), [LEADER, PLANNER]);
+
+    const meta = await cli(["--meta"], leaderEnv);
+    assert.equal(meta.status, 0, meta.stderr);
+    const parsed = JSON.parse(meta.stdout);
+    assert.equal(parsed.callerId, LEADER.id);
+    assert.equal(typeof parsed.revision, "number");
+    assert.deepEqual(parsed.decks, [LEADER, PLANNER]);
+
+    // A wrong reference is refused by the dispatcher, not answered.
+    const forged = await cli(["--json"], { ...leaderEnv, AGENT_RUNNER_GRANT_REFERENCE: "not-the-reference" });
+    assert.notEqual(forged.status, 0);
+    assert.equal(forged.stdout, "");
+
+    // Write flags need a caller; without owner credentials the caller is still required.
+    const write = await cli(["--clear", "--json"], leaderEnv);
+    assert.notEqual(write.status, 0);
+    assert.match(write.stderr, /needs a caller deck/);
+    const anonymous = await cli(["--json"], base);
+    assert.notEqual(anonymous.status, 0);
+    assert.match(anonymous.stderr, /requires a caller deck/);
+  } finally {
+    await http.close();
     grants.close();
     dispatcher.close();
     rmSync(dir, { recursive: true, force: true });
