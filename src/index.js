@@ -216,6 +216,7 @@ export {
   STALE_AFTER_MS,
   LEASE_MS,
   ENROLMENT_TOKEN_TTL_MS,
+  CLAIM_YIELD_WINDOW_MS,
 } from "./jobs.js";
 export { PullNode, createPullNode } from "./leases.js";
 export {

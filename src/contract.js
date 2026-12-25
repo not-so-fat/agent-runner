@@ -162,8 +162,10 @@ function isRetiredContractVersion(version) {
  * Validate a v2 job against the published contract (contract/job.schema.json).
  * Returns `{ ok, errors, code }`; every rejection carries code
  * `invalid_job` and names the offending field. `host` is the dispatcher's
- * own host: a local-folder (`{path}`) job placed on any other host requires
- * `outboxReturn`, its only way to return a result file. A repository
+ * own host: a local-folder (`{path}`) job that may run off that host —
+ * placed on another host, or declared `placement: {remote: true}` with no
+ * host so any capable node may run it — requires `outboxReturn`, its only
+ * way to return a result file. A repository
  * checkout (`{repository, ref, sha}`) returns its work through the fenced
  * publish of `workspace.ref`, so it needs no outbox (Dealer developer
  * attempts on a Mac).
@@ -219,13 +221,17 @@ export function validateJobV2(job, { host = DEFAULT_HOST } = {}) {
       errors.push("placement must be an object ({host, remote}) when present");
     } else {
       checkUnknownFields(job.placement, new Set(["host", "remote"]), "placement", errors);
-      if (job.placement.host === undefined) {
-        errors.push("placement.host is required when placement is present");
-      } else if (!["vps", "mac"].includes(job.placement.host)) {
+      if (job.placement.host !== undefined && !["vps", "mac"].includes(job.placement.host)) {
         errors.push("placement.host must be one of vps, mac");
       }
       if (job.placement.remote !== undefined && typeof job.placement.remote !== "boolean") {
         errors.push("placement.remote must be a boolean when present");
+      }
+      // `host` is optional, but a placement must declare something: a host,
+      // `remote: true` (run on any capable node), or both. An empty
+      // placement (or `remote: false` with no host) declares nothing.
+      if (job.placement.host === undefined && job.placement.remote !== true) {
+        errors.push("placement must declare host, remote: true, or both");
       }
     }
   }
@@ -254,12 +260,12 @@ export function validateJobV2(job, { host = DEFAULT_HOST } = {}) {
   }
   if (
     isObject(job.placement)
-    && isNonEmptyString(job.placement.host)
-    && job.placement.host !== host
     && job.outboxReturn === undefined
     && !isRepositoryCheckout(job.workspace)
+    && ((isNonEmptyString(job.placement.host) && job.placement.host !== host)
+      || (job.placement.remote === true && !isNonEmptyString(job.placement.host)))
   ) {
-    errors.push("outboxReturn is required when a local-folder job's placement.host is not the dispatcher's host");
+    errors.push("outboxReturn is required when a local-folder job may run off the dispatcher's host (placement.host is not the dispatcher's host, or placement.remote is true with no host)");
   }
   if (job.resumeSessionId !== undefined && !isNonEmptyString(job.resumeSessionId)) {
     errors.push("resumeSessionId must be a non-empty string when present");

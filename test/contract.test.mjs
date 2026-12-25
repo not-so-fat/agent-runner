@@ -126,8 +126,7 @@ test("the v2 schema is closed and names the v2 fields", () => {
 
 test("every golden vector job validates against the schema and the v2 validator", () => {
   assert.deepEqual(vectorFiles, [
-    "dealer-developer-mac.json",
-    "dealer-developer-vps.json",
+    "dealer-developer.json",
     "dealer-reviewer.json",
     "leader-edit.json",
     "leader-portable-mac.json",
@@ -184,11 +183,46 @@ test("a Mac repository checkout needs no outboxReturn; a Mac local folder still 
   assert.equal(validateJobV2({ ...leaderMac, outboxReturn: { destination: "briefs" } }).ok, true);
 });
 
+test("placement host is optional with remote:true; empty placement and a remote local-folder job without outboxReturn are rejected", () => {
+  const base = {
+    contractVersion: JOB_CONTRACT_VERSION,
+    id: "portable-remote-1",
+    clientId: "claude",
+    mode: "edit",
+    deckId: DECK,
+    workspace: {
+      repository: "not-so-fat/agent-runner",
+      ref: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    },
+    prompt: "Implement the ticket on any capable node.",
+    model: "muse-ember-1.1",
+    placement: { remote: true },
+  };
+  assert.deepEqual(schemaErrors(base, schema), [], "remote-only placement validates against the schema");
+  assert.deepEqual(validateJobV2(base), { ok: true, errors: [], code: null }, "a repository job with placement {remote:true} validates");
+
+  const empty = { ...base, id: "portable-remote-empty", placement: {} };
+  const emptyVerdict = validateJobV2(empty);
+  assert.equal(emptyVerdict.ok, false, "an empty placement object is rejected");
+  assert.equal(emptyVerdict.code, "invalid_job");
+  assert.ok(emptyVerdict.errors.some((e) => e.includes("placement")), emptyVerdict.errors.join("; "));
+  assert.ok(schemaErrors(empty, schema).length > 0, "empty placement also fails the published schema");
+
+  const localRemote = { ...base, id: "portable-remote-local", workspace: { path: "/workspaces/portable" } };
+  const localVerdict = validateJobV2(localRemote);
+  assert.equal(localVerdict.ok, false, "a {path} job with {remote:true} and no outboxReturn is rejected");
+  assert.equal(localVerdict.code, "invalid_job");
+  assert.ok(localVerdict.errors.some((e) => e.includes("outboxReturn")), localVerdict.errors.join("; "));
+  assert.equal(validateJobV2({ ...localRemote, outboxReturn: { destination: "briefs" } }).ok, true, "the same job with outboxReturn validates");
+});
+
 test("every reject vector fails with its named code, by field name where required", () => {
   assert.ok(rejectFiles.includes("labels.json"), "reject vectors include top-level labels");
   assert.ok(rejectFiles.includes("deck-name.json"), "reject vectors include a deck name deckId");
   assert.ok(rejectFiles.includes("model-null.json"), "reject vectors include model: null");
   assert.ok(rejectFiles.includes("model-empty.json"), "reject vectors include model: empty string");
+  assert.ok(rejectFiles.includes("placement-empty.json"), "reject vectors include an empty placement object");
   assert.ok(rejectFiles.includes("v1-box.json"), "reject vectors include today's v1 box shape");
   assert.ok(rejectFiles.includes("v1-dealer.json"), "reject vectors include today's v1 Dealer shape");
   for (const file of rejectFiles) {

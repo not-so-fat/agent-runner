@@ -489,3 +489,119 @@ test("upgrade removes legacy node columns and job limits without losing queued w
     reopened.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+// -- least-busy claim assignment (NOT-1451) ---------------------------------
+
+function portableJob(id, placement = { remote: true }) {
+  return {
+    contractVersion: "2.0.0",
+    id,
+    clientId: "claude",
+    mode: "edit",
+    deckId: GOLDEN_VECTORS.deckEditJob.deckId,
+    workspace: {
+      repository: "not-so-fat/agent-runner",
+      ref: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    },
+    prompt: "Run on any capable node.",
+    wakeTarget: `wake-${id}`,
+    placement,
+  };
+}
+
+async function enrollVpsAndMac(d) {
+  await d.enrollNode({
+    nodeId: "node-vps", capabilities: ["read", "write"], labels: { host: "vps" },
+    runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+  });
+  await d.enrollNode({
+    nodeId: "node-mac", capabilities: ["read", "write"], labels: { host: "mac" },
+    runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+  });
+}
+
+test("least busy first: a busier VPS node skips a portable job its idle Mac node can run", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    await enrollVpsAndMac(d);
+    // Two VPS-pinned fillers give the VPS node two running jobs (a
+    // portable filler could not be claimed by the VPS first: the idle
+    // Mac would win it, which is the behaviour under test).
+    for (const id of ["filler-vps-1", "filler-vps-2"]) {
+      await d.submit({ principal: owner, job: portableJob(id, { host: "vps" }) });
+      tick();
+      const filler = await d.claimNext({ nodeId: "node-vps" });
+      assert.equal(filler.jobId, id, `${id} runs on the VPS node`);
+    }
+    const target = portableJob("portable-least-busy");
+    await d.submit({ principal: owner, job: target });
+    tick();
+    assert.equal(await d.claimNext({ nodeId: "node-vps" }), null, "the VPS node (2 running) skips to the idle Mac node");
+    const claimed = await d.claimNext({ nodeId: "node-mac" });
+    assert.equal(claimed.jobId, target.id, "the Mac node (0 running) gets the job");
+  } finally { d.close(); }
+});
+
+test("tie-break: with equal running counts the non-dispatcher-host node gets the job", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    await enrollVpsAndMac(d);
+    const target = portableJob("portable-tie");
+    await d.submit({ principal: owner, job: target });
+    tick();
+    assert.equal(await d.claimNext({ nodeId: "node-vps" }), null, "equal counts: the dispatcher-host node yields");
+    const claimed = await d.claimNext({ nodeId: "node-mac" });
+    assert.equal(claimed.jobId, target.id, "equal counts: the non-dispatcher-host node wins");
+  } finally { d.close(); }
+});
+
+test("tie-break: with equal counts on the dispatcher host the lowest node ID gets the job", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    for (const nodeId of ["node-b", "node-a"]) {
+      await d.enrollNode({
+        nodeId, capabilities: ["read", "write"], labels: { host: "vps" },
+        runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+      });
+    }
+    const target = portableJob("portable-tie-id", { host: "vps" });
+    await d.submit({ principal: owner, job: target });
+    tick();
+    assert.equal(await d.claimNext({ nodeId: "node-b" }), null, "equal counts: the higher node ID yields");
+    const claimed = await d.claimNext({ nodeId: "node-a" });
+    assert.equal(claimed.jobId, target.id, "equal counts: the lowest node ID wins");
+  } finally { d.close(); }
+});
+
+test("least busy first: with the Mac node offline the VPS node gets the portable job at once", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    await enrollVpsAndMac(d);
+    const target = portableJob("portable-mac-offline");
+    await d.submit({ principal: owner, job: target });
+    await d.setNodeAvailable("node-mac", false);
+    tick();
+    const claimed = await d.claimNext({ nodeId: "node-vps" });
+    assert.equal(claimed.jobId, target.id, "an offline Mac node does not hold the job back");
+  } finally { d.close(); }
+});
+
+test("least busy first: after 30000 ms queued the comparison is skipped and the VPS node gets the job", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    await enrollVpsAndMac(d);
+    const target = portableJob("portable-aged");
+    await d.submit({ principal: owner, job: target });
+    tick();
+    assert.equal(await d.claimNext({ nodeId: "node-vps" }), null, "fresh job: the idle Mac node wins the tie");
+    tick(30_000);
+    const claimed = await d.claimNext({ nodeId: "node-vps" });
+    assert.equal(claimed.jobId, target.id, "queued 30000 ms: the VPS node no longer yields");
+  } finally { d.close(); }
+});

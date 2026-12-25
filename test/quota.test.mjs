@@ -218,7 +218,9 @@ test("dispatcher: fleet account status follows the quota registry; a cap does no
     const claimed = await d.claimNext({ nodeId: "node-vps-1", credential: node1.credential });
     assert.equal(claimed.status, "running");
     await d.submit({ principal: OWNER_A, grant: grantWithAccount(), job: makeJob("job-quota-2", { weight: 1 }) });
-    const claimedFinalUnit = await d.claimNext({ nodeId: "node-vps-1", credential: node1.credential });
+    // Least-busy assignment: node-vps-1 is running one job and
+    // node-vps-2 none, so the second job goes to node-vps-2.
+    const claimedFinalUnit = await d.claimNext({ nodeId: "node-vps-2", credential: node2.credential });
     assert.equal(claimedFinalUnit.jobId, "job-quota-2");
 
     // The second machine observes the account capped (fake reset 30s
@@ -236,7 +238,8 @@ test("dispatcher: fleet account status follows the quota registry; a cap does no
     assert.equal(evaluation.account.status, "capped");
     assert.equal(evaluation.status, "ok", "eligible nodes exist; quota does not gate eligibility");
     await d.submit({ principal: OWNER_A, grant: grantWithAccount(), job: makeJob("job-quota-3", { weight: 1 }) });
-    const claimedWhileCapped = await d.claimNext({ nodeId: "node-vps-2", credential: node2.credential });
+    // Both nodes run one job; the tie goes to the lowest node ID.
+    const claimedWhileCapped = await d.claimNext({ nodeId: "node-vps-1", credential: node1.credential });
     assert.equal(claimedWhileCapped.jobId, "job-quota-3");
     assert.equal(claimedWhileCapped.status, "running");
 
