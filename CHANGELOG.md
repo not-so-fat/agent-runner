@@ -1,3 +1,9 @@
+## v0.11.0
+
+A leader reads its approved worker decks from the CLI with its grant
+
+- agent-runner: worker-decks with owner credentials and no caller is the leader's scoped read (#105)
+
 ## v0.10.0
 
 Runner holds the shared worker-deck approvals and enforces them at admission and claim
