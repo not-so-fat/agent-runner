@@ -15,7 +15,7 @@
     "effort": "medium",
     "wakeTarget": "dealer:dealer:2d8495ab-458f-4241-875f-e2518c74010d",
     "placement": {
-      "host": "vps"
+      "remote": true
     },
     "audit": {
       "dealerJob": {

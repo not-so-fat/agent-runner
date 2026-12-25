@@ -65,8 +65,18 @@
     },
     "placement": {
       "type": "object",
+      "description": "Where the job may run. Carries host, remote: true, or both: host pins the job to that host; remote: true with no host makes the job eligible on any capable node (including nodes not on the dispatcher's host). An empty placement object is not allowed.",
       "additionalProperties": false,
-      "required": ["host"],
+      "anyOf": [
+        { "type": "object", "required": ["host"] },
+        {
+          "type": "object",
+          "required": ["remote"],
+          "properties": {
+            "remote": { "const": true }
+          }
+        }
+      ],
       "properties": {
         "host": { "enum": ["vps", "mac"] },
         "remote": { "type": "boolean" }

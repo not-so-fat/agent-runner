@@ -217,6 +217,13 @@ export const STALE_AFTER_MS = 60_000;
 export const LEASE_MS = 60_000;
 /** Default single-use enrolment token lifetime in milliseconds (10m). */
 export const ENROLMENT_TOKEN_TTL_MS = 600_000;
+/**
+ * How long a queued job yields to a less busy eligible node before any
+ * eligible claiming node may take it (30s): the least-busy comparison in
+ * `#claimNextTx` is skipped once a job has been queued this long, so a
+ * job never waits indefinitely for the busiest node's rival to poll.
+ */
+export const CLAIM_YIELD_WINDOW_MS = 30_000;
 
 export class JobError extends Error {
   constructor(code, message) {
@@ -2576,8 +2583,10 @@ export class JobDispatcher {
 
   /**
    * Atomic claim hook: serialized on a promise chain + BEGIN IMMEDIATE.
-   * Picks the oldest queued job whose required capabilities the node has
-   *. Records the original node on first claim.
+   * Picks the oldest queued job the claiming node is eligible for and
+   * is not beaten to by a less busy eligible rival (least-busy
+   * assignment; see `#claimNextTx`). Records the original node on first
+   * claim.
    */
   async claimNext({ nodeId, credential, peerId } = {}) {
     const run = async () => {
@@ -2630,18 +2639,50 @@ export class JobDispatcher {
         "SELECT * FROM jobs WHERE status = 'queued' ORDER BY created_at ASC, job_id ASC",
       ).all();
       const nodeRecord = this.#nodeRecord(node);
+      // Least-busy assignment: a job goes to the eligible node with the
+      // fewest running jobs (on a tie, a node not on the
+      // dispatcher's host first, then the lowest node ID), not to whichever
+      // eligible node polls first. The claiming node therefore skips a
+      // job when another node answering ok for it would win that
+      // ordering; running jobs are the `running` rows held by each node.
+      // A job queued CLAIM_YIELD_WINDOW_MS or longer skips the comparison
+      // entirely, so it is taken by the next eligible node to poll.
+      const runningCounts = new Map();
+      for (const countRow of this.#db.prepare(
+        "SELECT current_node_id, COUNT(*) AS n FROM jobs WHERE status = 'running' AND current_node_id IS NOT NULL GROUP BY current_node_id",
+      ).all()) {
+        runningCounts.set(countRow.current_node_id, Number(countRow.n));
+      }
+      const runningCountOf = (id) => runningCounts.get(id) ?? 0;
+      const isOffDispatcherHost = (record) =>
+        (typeof record?.host === "string" && record.host.length > 0 && record.host !== this.#dispatcherHost)
+        || record?.kind === TAILNET_NODE_KIND;
+      const claimantOffDispatcher = isOffDispatcherHost(nodeRecord);
+      const claimantBeatenBy = (other) => {
+        const otherCount = runningCountOf(other.nodeId);
+        const claimantCount = runningCountOf(nodeId);
+        if (otherCount !== claimantCount) return otherCount < claimantCount;
+        const otherOffDispatcher = isOffDispatcherHost(other);
+        if (otherOffDispatcher !== claimantOffDispatcher) return otherOffDispatcher;
+        return String(other.nodeId) < String(nodeId);
+      };
+      const otherNodes = this.#nodeRecords().filter((record) => record.nodeId !== nodeId);
+      const eligibilityOptions = this.#eligibilityOptions();
       for (const candidate of candidates) {
         const job = JSON.parse(candidate.job_json);
         // The one eligibility rule at claim: this node takes the oldest
         // queued job for which it answers ok (compatibility, host,
         // remote opt-in, runtime sign-in, Ember Meta key, resume
-        // affinity, online/draining, memory headroom).
-        const verdict = eligibility(
-          { ...job, originalNodeId: candidate.original_node_id ?? undefined },
-          nodeRecord,
-          this.#eligibilityOptions(),
-        );
+        // affinity, online/draining, memory headroom) and, within the
+        // yield window, no less busy eligible rival beats it to.
+        const claimJob = { ...job, originalNodeId: candidate.original_node_id ?? undefined };
+        const verdict = eligibility(claimJob, nodeRecord, eligibilityOptions);
         if (!verdict.ok) continue;
+        if (this.#now() - candidate.created_at < CLAIM_YIELD_WINDOW_MS) {
+          const beaten = otherNodes.some((other) =>
+            claimantBeatenBy(other) && eligibility(claimJob, other, eligibilityOptions).ok);
+          if (beaten) continue;
+        }
         const row = { ...candidate };
         row.fencing_token += 1;
         row.attempt_id = this.#generateId("attempt");

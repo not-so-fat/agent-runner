@@ -128,10 +128,11 @@ against: `contract/job.schema.json` (a closed JSON Schema, shipped in the
 npm package), its executable twin in `@not-so-fat/agent-runner/contract`
 (`validateJobV2`), and golden examples in `contract/vectors/` — each file
 carries the exact v2 `job` to send, for leader edit, leader read-only,
-leader portable (Mac), leader resume, Dealer developer (VPS), Dealer
-developer (Mac) and Dealer reviewer. `contract/vectors/reject/*.json`
+leader portable (Mac), leader resume, Dealer developer (any capable node)
+and Dealer reviewer. `contract/vectors/reject/*.json`
 carry the expected error code for jobs the door refuses (a top-level
-`labels`, a deck-name `deckId`, `model: null`, `model: ""`, and the
+`labels`, a deck-name `deckId`, `model: null`, `model: ""`, an empty
+`placement` object, and the
 retired v1 box and Dealer shapes).
 
 A v2 job carries only what the caller decides:
@@ -147,8 +148,16 @@ A v2 job carries only what the caller decides:
   `wakeTarget`, `result` (`{path}` — the worker result file whose fenced
   `agent-result` outcome decides completion; see contract/agent-result.md),
   `placement`
-  (`{host, remote}`; absent means Runner's default host; a local-folder
-  `{path}` job on a non-default host requires `outboxReturn`, while a
+  (`{host, remote}`; must carry `host`, `remote: true`, or both — an empty
+  `placement` object is rejected `invalid_job` naming `placement`. A
+  `host` pins the job to that host. `remote: true` with **no** host makes
+  a self-contained job eligible on any capable node, including nodes not
+  on the dispatcher's host — Runner then picks the least busy one (see
+  "Eligibility and runtime capabilities"). Absent placement means
+  Runner's default host only; a local-folder
+  `{path}` job that may run off the dispatcher's host — a non-default
+  `placement.host`, or `placement: {remote: true}` with no host —
+  requires `outboxReturn`, while a
   `{repository, ref, sha}` checkout returns its work through the fenced
   publish of `workspace.ref` and needs none), `outboxReturn` (unchanged from v1),
   `resumeSessionId` (pins the job to the node that ran the session) and
@@ -619,7 +628,10 @@ and checks, in order, each with its own reason text:
    `runnerVersion` is not below the dispatcher's minimum
    (`incompatible: capability report missing`,
    `incompatible: runnerVersion X below minimum Y`; `never`).
-2. **Host** — `job.placement.host`, else the job's host label, else the
+2. **Host** — `job.placement.host` when present; **none** when the job
+   declares `placement: {remote: true}` with no host (a self-contained
+   job may run on any capable node, on the dispatcher's host or not);
+   else the job's host label, else the
    dispatcher's default host (`vps`, the only default host;
    `host mismatch: ...`). A node with no host label (legacy enrolment)
    passes, and other explicit labels must match.
@@ -648,7 +660,14 @@ Runner enrols it with a fresh report. The three uses:
   answers `never`, submit rejects `unschedulable` with the per-node
   reasons and stores nothing. With no enrolled nodes the job queues.
 - **Claim** takes the oldest queued job for which the claiming node
-  answers ok.
+  answers ok — subject to least-busy assignment: the claiming node
+  skips a job when another node that also answers ok for it has fewer
+  running jobs, or the same number and wins the tie-break (a node not
+  on the dispatcher's host first, then the lowest node ID). Running
+  jobs are the `running` rows held by each node. A job queued 30000 ms
+  or longer skips this comparison, so the next eligible node to poll
+  takes it — an offline or otherwise ineligible rival never holds a
+  job back.
 - **Status** is computed at read time: a queued job shows
   `waiting: <not_now reasons>` or `blocked: <never reasons>`.
 
@@ -1217,9 +1236,11 @@ hosting server from the verified connection peer): a body-claimed
 RPCs without that context fail closed — they belong on the fenced
 tailnet transport, which talks only to the node-RPC allowlist
 (submit, enrolment issuance, node removal and fleet traffic are
-refused there before dispatch). Eligibility completes the boundary: a `tailnet-mac`
-node fits work with `placement.remote` whose
-labels match (e.g. `host:mac`); unlabelled and `host:vps` work stays
+refused there before dispatch). Eligibility completes the boundary: a
+`tailnet-mac` node fits work declaring `placement.remote` — pinned with
+`placement: {host: "mac", remote: true}` or unpinned with
+`placement: {remote: true}`, which any capable node (VPS included) may
+run, least busy first; unlabelled and `host:vps` work stays
 pinned to the VPS. Lease renewal after a
 reconnect (same peer, same credential) extends the running job's
 lease without a second claim.

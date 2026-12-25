@@ -228,6 +228,50 @@ test("eligibility table: one case per ordered reason, plus missing report and un
   assert.match(eligibility(job({ placement: { host: "mac" } }), node({ runtimeCapabilities: null })).reason, /incompatible/);
 });
 
+test("placement {remote:true} with no host is eligible on the dispatcher host and on a remote Mac; no placement still pins to the dispatcher host", async () => {
+  const { eligibility } = await import("../src/eligibility.js");
+  const portable = job({ placement: { remote: true } });
+  assert.deepEqual(eligibility(portable, node({ labels: { host: "vps" } })), { ok: true }, "eligible on a host:vps node");
+  assert.deepEqual(
+    eligibility(portable, node({ labels: { host: "mac" }, kind: "tailnet-mac" })),
+    { ok: true },
+    "eligible on a tailnet-mac node",
+  );
+
+  // The same job with no placement never runs on the Mac: a tailnet-mac
+  // node answers with the existing remote opt-in reason, and a Mac-host
+  // node answers never at the host check.
+  const tailnetNoOpt = eligibility(job(), node({ labels: {}, host: null, kind: "tailnet-mac" }));
+  assert.equal(tailnetNoOpt.ok, false);
+  assert.equal(tailnetNoOpt.kind, "never");
+  assert.match(tailnetNoOpt.reason, /remote opt-in required/);
+  const macNoPlacement = eligibility(job(), node({ labels: { host: "mac" } }));
+  assert.equal(macNoPlacement.ok, false);
+  assert.equal(macNoPlacement.kind, "never");
+  assert.match(macNoPlacement.reason, /host mismatch: job requires host vps, node node-1 is on host mac/);
+
+  // A host-pinned job stays pinned.
+  const pinned = eligibility(job({ placement: { host: "mac", remote: true } }), node({ labels: { host: "vps" } }));
+  assert.equal(pinned.ok, false);
+  assert.equal(pinned.kind, "never");
+  assert.match(pinned.reason, /host mismatch: job requires host mac/);
+});
+
+test("an Ember job with placement {remote:true} is never claimed by a node reporting meta: no", async () => {
+  const { eligibility } = await import("../src/eligibility.js");
+  const verdict = eligibility(
+    job({ model: "muse-ember-1", placement: { remote: true } }),
+    node({
+      labels: { host: "mac" },
+      kind: "tailnet-mac",
+      runtimeCapabilities: report({ meta: { available: false, source: null, provider: null } }),
+    }),
+  );
+  assert.equal(verdict.ok, false);
+  assert.equal(verdict.kind, "never");
+  assert.match(verdict.reason, /ember model muse-ember-1 needs the Meta API key on node node-1 \(meta: no\)/);
+});
+
 test("nodeCompatibility: no report or old version is incompatible", async () => {
   const { nodeCompatibility } = await import("../src/eligibility.js");
   assert.match(nodeCompatibility(node({ runtimeCapabilities: null })), /^incompatible: capability report missing/);

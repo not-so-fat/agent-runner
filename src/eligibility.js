@@ -2,13 +2,16 @@
 // submit, claim and status alike. Submit runs it against every enrolled
 // node and rejects `unschedulable` when every node answers `never`;
 // claim takes the oldest queued job for which the claiming node answers
-// ok; status shows `waiting: <not_now reasons>` or
+// ok and no less busy eligible rival beats it (see CLAIM_YIELD_WINDOW_MS
+// in src/jobs.js); status shows `waiting: <not_now reasons>` or
 // `blocked: <never reasons>` computed at read time.
 //
 // Checks run in a fixed order, each with its own reason text:
 //   1. node compatible (capability report present, runnerVersion not
 //      below the dispatcher's minimum)         -> never, incompatible
-//   2. host (`job.placement.host`, else the dispatcher's default host)
+//   2. host (`job.placement.host` when present; none when the job declares
+//      `remote: true` without a host, so any capable node may run it;
+//      else the dispatcher's default host)
 //   3. remote opt-in for a node that is not on the dispatcher's host
 //   4. runtime sign-in state (`unknown` is schedulable; only `no` blocks)
 //   4b. runtime usage-limit cap (`cappedUntil` in the future waits
@@ -158,13 +161,16 @@ export function eligibility(job, node, {
   const nodeId = node?.nodeId ?? node?.id ?? "unknown";
   const nodeHost = hostOf(node);
 
-  // 2. Host: job.placement.host, else explicit host label, else the
+  // 2. Host: `placement.host` when present; no required host when the job
+  // declares `remote: true` without a host (a self-contained job runs on
+  // any capable node); else an explicit host label, else the
   // dispatcher's default host. A node with no host label (legacy
   // enrolment) passes, as the legacy claim path allowed. Explicit
   // labels can only come from the capacity read's synthetic job —
   // a stored job carries placement, never labels.
   const jobLabels = isObject(job?.labels) ? job.labels : {};
   const requiredHost = (isNonEmptyString(job?.placement?.host) ? job.placement.host
+    : job?.placement?.remote === true ? null
     : isNonEmptyString(jobLabels.host) ? jobLabels.host
     : dispatcherHost);
   if (requiredHost && nodeHost !== null && nodeHost !== requiredHost) {

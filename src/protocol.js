@@ -480,6 +480,9 @@ export function validateJob(job) {
       if (job.placement.remote !== undefined && typeof job.placement.remote !== "boolean") {
         errors.push("placement.remote must be a boolean when present");
       }
+      if (job.placement.host === undefined && job.placement.remote !== true) {
+        errors.push("placement must declare host, remote: true, or both");
+      }
     }
   }
   if (job.audit !== undefined && !isObject(job.audit)) {
