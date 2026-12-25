@@ -230,6 +230,70 @@ dedupes by owner+id with no second row, a v2 job submitted end to
 end is claimed and completes, and the CLI dry-run prints
 accept/reject without storing.
 
+## Input files
+
+A submitter with files the agent must read (for example Dealer's frozen
+ticket files) declares them on the job and stages their bytes with the
+dispatcher first; a node then reads them under its claim fence. This is
+the submitter-to-node direction of the fenced file transfer whose other
+direction is the outbox return. `contractVersion` stays `"2.0.0"`.
+
+**Contract.** `inputFiles` is an optional array of entries with exactly
+`{path, sha256, sizeBytes}` — no other keys. `path` is a relative POSIX
+path: each segment matches `^[A-Za-z0-9._-]+$`, no segment is `.` or
+`..`, the first segment is not `.git`, and no two entries share a path.
+`sha256` is 64 lower-case hex characters; `sizeBytes` is an integer from
+1 to 104857600 (100 MiB) per file, and the sum over entries is at most
+262144000 bytes (250 MiB). Violations are refused `invalid_job` naming
+`inputFiles`. `inputFiles` on a `{path}` local-folder workspace is
+rejected — input files are delivered into a repository
+(`{repository, ref, sha}`) checkout only. The golden vector
+`contract/vectors/dealer-developer-inputs.json` shows the shape.
+
+**Staging.** `stageInputFile({sha256, sizeBytes, offset, dataBase64})`
+on `JobDispatcher` (and over the HTTP door as the typed client's
+`stageInputFile`, authenticated exactly like submit) uploads bytes in
+pieces of at most 4194304 raw bytes (4 MiB) a call: `offset` must equal
+the bytes already held for that owner and file, and repeating the last
+accepted piece verbatim is a no-op. On the final piece the dispatcher
+checks the size and SHA-256 and keeps the file; a hash/size mismatch
+discards it with `input_file_integrity_mismatch`, and a piece at the
+wrong offset is refused `input_file_offset_mismatch` with the held
+bytes unchanged. Staging a file the owner already holds complete
+returns at once without needing bytes. `agent-runner submit --job
+<file> --input-file <path>=<local file>` (repeatable) stages each local
+file in 4 MiB pieces and then submits; a `--input-file` whose path is
+not in the job's `inputFiles`, or a declared entry with no
+`--input-file`, fails `invalid_job` before any request is sent.
+
+**Submit binding.** A job whose `inputFiles` names a file not staged,
+complete, by the same owner with the same `sha256` and `sizeBytes` is
+refused `input_file_missing` naming the path, and no job row is
+written. On accept the files are bound to the job in the same
+transaction as the job row.
+
+**Reading.** A node reads a bound file with
+`readInputFile({jobId, nodeId, credential, attemptId, fencingToken,
+sha256, offset, length})` returning `{dataBase64, eof}`, at most
+4194304 raw bytes a call, allowed only under the job's current claim
+fence and worker credential (the existing `stale_fence` /
+`already_terminal` / `unauthorized` refusals apply) — it is a
+`NODE_RPC_METHODS` entry on the node HTTP surface. Delivering the
+bytes into the checkout on the node is separate follow-up work; a node
+that cannot do it does not advertise the capability below.
+
+**Eligibility.** A job with a non-empty `inputFiles` is `never`
+(`incompatible: node cannot deliver input files`) on a node whose
+capability report lacks `inputFiles: true`; with no node reporting it,
+submit is refused `unschedulable` with that reason. Jobs without
+`inputFiles` are unaffected.
+
+**Storage and lifetime.** Staged bytes live in an `input-files/`
+directory beside the dispatcher database (mode 0700; no new setting).
+A job's files are deleted when the job reaches a terminal status
+(completed, failed, canceled or lost). A staged file never bound to a
+job is deleted 24 hours after staging.
+
 ## Typed submit client, CLI and MCP tools
 
 `createSubmitClient` (from `client`, and re-exported by the main entry)

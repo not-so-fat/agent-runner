@@ -272,6 +272,66 @@ test("an Ember job with placement {remote:true} is never claimed by a node repor
   assert.match(verdict.reason, /ember model muse-ember-1 needs the Meta API key on node node-1 \(meta: no\)/);
 });
 
+test("inputFiles: a job declaring input files is never on a node without inputFiles:true and eligible on one with it; no-input jobs unaffected", async () => {
+  const { eligibility } = await import("../src/eligibility.js");
+  const declared = [{ path: "ticket/a.txt", sha256: "a".repeat(64), sizeBytes: 1 }];
+  const withInputs = job({ inputFiles: declared });
+  const incapable = eligibility(withInputs, node());
+  assert.deepEqual(
+    { ok: capableOk(incapable), kind: incapable.kind, reason: incapable.reason },
+    { ok: false, kind: "never", reason: "incompatible: node cannot deliver input files" },
+  );
+  const capableNode = node({ runtimeCapabilities: { ...report(), inputFiles: true } });
+  assert.deepEqual(eligibility(withInputs, capableNode), { ok: true });
+  function capableOk(verdict) { return verdict.ok === true; }
+  // A job without inputFiles is unaffected on both nodes.
+  assert.deepEqual(eligibility(job(), node()), { ok: true });
+  assert.deepEqual(eligibility(job(), capableNode), { ok: true });
+  assert.deepEqual(eligibility(job({ inputFiles: [] }), node()), { ok: true }, "empty inputFiles needs no delivery capability");
+});
+
+test("inputFiles: with no node reporting inputFiles:true, submit is refused unschedulable naming the reason; a capable node accepts", async () => {
+  const { createHash } = await import("node:crypto");
+  const d = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
+  seedDeckKey(d, "7eb62206-f3a3-44d1-99e5-8f40b39be084");
+  try {
+    await enroll(d); // runtimeReport(): no inputFiles capability
+    const bytes = Buffer.from("deliver me");
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    await d.stageInputFile({
+      principal: { ownerId: "owner-1" }, sha256, sizeBytes: bytes.length, offset: 0,
+      dataBase64: bytes.toString("base64"),
+    });
+    const repoWorkspace = {
+      repository: "not-so-fat/agent-runner",
+      ref: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    };
+    const withInputs = () => submitJob({
+      workspace: repoWorkspace,
+      inputFiles: [{ path: "ticket/a.txt", sha256, sizeBytes: bytes.length }],
+    });
+    await assert.rejects(
+      d.submit({ principal: { ownerId: "owner-1" }, job: withInputs() }),
+      (error) => {
+        assert.equal(error.code, "unschedulable");
+        assert.match(error.message, /incompatible: node cannot deliver input files/);
+        return true;
+      },
+    );
+    assert.deepEqual(await d.list({ principal: { ownerId: "owner-1" } }), [], "nothing stored");
+    // A job without inputFiles is unaffected on the incapable node.
+    assert.equal((await d.submit({ principal: { ownerId: "owner-1" }, job: submitJob() })).status, "queued");
+
+    // A node reporting inputFiles:true makes the declaration submittable.
+    await enroll(d, {
+      nodeId: "node-2",
+      runtimeCapabilities: { ...runtimeReport(), inputFiles: true },
+    });
+    assert.equal((await d.submit({ principal: { ownerId: "owner-1" }, job: withInputs() })).status, "queued");
+  } finally { d.close(); }
+});
+
 test("nodeCompatibility: no report or old version is incompatible", async () => {
   const { nodeCompatibility } = await import("../src/eligibility.js");
   assert.match(nodeCompatibility(node({ runtimeCapabilities: null })), /^incompatible: capability report missing/);

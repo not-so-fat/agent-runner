@@ -13,7 +13,8 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -604,4 +605,311 @@ test("least busy first: after 30000 ms queued the comparison is skipped and the 
     const claimed = await d.claimNext({ nodeId: "node-vps" });
     assert.equal(claimed.jobId, target.id, "queued 30000 ms: the VPS node no longer yields");
   } finally { d.close(); }
+});
+
+// -- input files (NOT-1456) ---------------------------------------------------
+
+const sha256Of = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+function repoJobWithInputs(id, inputFiles) {
+  const g = GOLDEN_VECTORS.deckEditJob;
+  return {
+    contractVersion: "2.0.0",
+    id,
+    clientId: "claude",
+    mode: g.mode,
+    deckId: g.deckId.replace(/^deck-/, ""),
+    workspace: {
+      repository: "not-so-fat/agent-runner",
+      ref: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    },
+    prompt: g.prompt,
+    wakeTarget: g.wakeTarget,
+    inputFiles,
+  };
+}
+
+async function enrollInputNode(d, nodeId = "node-1") {
+  const token = await d.createEnrolmentToken({ nodeId });
+  const enrolled = await d.enrolNodeWithToken({
+    enrolmentToken: token.enrolmentToken,
+    nodeId,
+    capabilities: ["read", "write"],
+    labels: { host: "vps" },
+    runnerVersion: PROTOCOL_VERSION,
+    runtimeCapabilities: { ...ALL_RUNTIME_CAPABILITIES, inputFiles: true },
+  });
+  return enrolled.credential;
+}
+
+function listFilesRecursive(dir) {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
+    entry.isDirectory() ? listFilesRecursive(join(dir, entry.name)) : [join(dir, entry.name)]);
+}
+
+async function stageBytes(d, ownerId, bytes, sha256 = sha256Of(bytes)) {
+  const CHUNK = 4_194_304;
+  let last = null;
+  for (let offset = 0; offset < bytes.length; offset += CHUNK) {
+    const piece = bytes.subarray(offset, Math.min(bytes.length, offset + CHUNK));
+    // eslint-disable-next-line no-await-in-loop
+    last = await d.stageInputFile({
+      principal: { ownerId }, sha256, sizeBytes: bytes.length, offset,
+      dataBase64: piece.toString("base64"),
+    });
+  }
+  return last;
+}
+
+test("input files: a 9 MiB file staged in three calls is bound at submit and read back under the claim with its declared SHA-256", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-inputs-"));
+  const dbPath = join(dir, "jobs.sqlite");
+  const { dispatcher: d } = harness(dbPath);
+  const owner = { ownerId: "owner-a" };
+  try {
+    const bytes = Buffer.alloc(9 * 1024 * 1024);
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = i % 251;
+    const sha256 = sha256Of(bytes);
+    const staged = await stageBytes(d, "owner-a", bytes, sha256);
+    assert.equal(staged.complete, true);
+    assert.equal(staged.bytesReceived, bytes.length);
+
+    // Re-staging a held file returns at once, without bytes.
+    const again = await d.stageInputFile({
+      principal: owner, sha256, sizeBytes: bytes.length, offset: 0,
+      dataBase64: Buffer.from("x").toString("base64"),
+    });
+    assert.equal(again.alreadyHeld, true);
+    assert.equal(again.complete, true);
+
+    const credential = await enrollInputNode(d);
+    const job = repoJobWithInputs("job-inputs-big", [
+      { path: "ticket/big.bin", sha256, sizeBytes: bytes.length },
+    ]);
+    const submitted = await d.submit({ principal: owner, job });
+    assert.equal(submitted.status, "queued");
+    assert.deepEqual(submitted.job.inputFiles, job.inputFiles);
+
+    const claimed = await d.claimNext({ nodeId: "node-1", credential });
+    assert.ok(claimed, "the input-file job is claimable by a node reporting inputFiles");
+    const fence = {
+      jobId: job.id, nodeId: "node-1", credential,
+      attemptId: claimed.attemptId, fencingToken: claimed.fencingToken,
+    };
+    const parts = [];
+    let eof = false;
+    for (let offset = 0; !eof; offset += parts.at(-1).length) {
+      // eslint-disable-next-line no-await-in-loop
+      const read = await d.readInputFile({ ...fence, sha256, offset, length: 4_194_304 });
+      parts.push(Buffer.from(read.dataBase64, "base64"));
+      eof = read.eof;
+    }
+    assert.equal(parts.length, 3, "9 MiB reads in three 4 MiB-capped calls");
+    assert.equal(sha256Of(Buffer.concat(parts)), sha256);
+
+    await d.complete({ ...fence, status: "completed", exitCode: 0 });
+    assert.deepEqual(listFilesRecursive(join(dir, "input-files")), [], "the job's files are gone after completion");
+  } finally {
+    d.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("input files: unstaged, other-owner and wrong-size declarations are refused input_file_missing with no job row", async () => {
+  const { dispatcher: d } = harness();
+  const ownerA = { ownerId: "owner-a" };
+  try {
+    await enrollInputNode(d);
+    const isMissing = (path) => (error) => error instanceof JobError
+      && error.code === "input_file_missing"
+      && error.message.includes(path);
+
+    // Never staged at all.
+    const unstagedSha = sha256Of(Buffer.from("never staged"));
+    await assert.rejects(
+      d.submit({
+        principal: ownerA,
+        job: repoJobWithInputs("job-inputs-unstaged", [
+          { path: "a/unstaged.bin", sha256: unstagedSha, sizeBytes: 12 },
+        ]),
+      }),
+      isMissing("a/unstaged.bin"),
+    );
+
+    // Staged by a different owner.
+    const otherBytes = Buffer.from("staged by owner-b");
+    const otherSha = sha256Of(otherBytes);
+    await stageBytes(d, "owner-b", otherBytes, otherSha);
+    await assert.rejects(
+      d.submit({
+        principal: ownerA,
+        job: repoJobWithInputs("job-inputs-other-owner", [
+          { path: "a/other.bin", sha256: otherSha, sizeBytes: otherBytes.length },
+        ]),
+      }),
+      isMissing("a/other.bin"),
+    );
+
+    // Staged by this owner, but the job declares a different sizeBytes.
+    const mine = Buffer.from("hello world");
+    const mineSha = sha256Of(mine);
+    await stageBytes(d, "owner-a", mine, mineSha);
+    await assert.rejects(
+      d.submit({
+        principal: ownerA,
+        job: repoJobWithInputs("job-inputs-wrong-size", [
+          { path: "a/wrong-size.bin", sha256: mineSha, sizeBytes: mine.length + 1 },
+        ]),
+      }),
+      isMissing("a/wrong-size.bin"),
+    );
+
+    assert.deepEqual(await d.list({ principal: ownerA }), [], "no job row was written for any refused submit");
+  } finally {
+    d.close();
+  }
+});
+
+test("input files: final-piece integrity mismatch discards the file; wrong offset refuses and held bytes are unchanged; repeating the last piece is a no-op", async () => {
+  const { dispatcher: d } = harness();
+  const principal = { ownerId: "owner-a" };
+  try {
+    const content = Buffer.from("abcdefghij");
+    const sha256 = sha256Of(content);
+    const piece = (bytes, offset, declaredSha = sha256, sizeBytes = content.length) => d.stageInputFile({
+      principal, sha256: declaredSha, sizeBytes, offset, dataBase64: bytes.toString("base64"),
+    });
+
+    const first = await piece(content.subarray(0, 5), 0);
+    assert.equal(first.bytesReceived, 5);
+    assert.equal(first.complete, false);
+
+    // Repeating the last accepted piece verbatim changes nothing.
+    const repeated = await piece(content.subarray(0, 5), 0);
+    assert.equal(repeated.repeated, true);
+    assert.equal(repeated.bytesReceived, 5);
+
+    // A piece at the wrong offset is refused and held bytes unchanged:
+    // the correct next piece still completes the file afterwards.
+    await assert.rejects(piece(content.subarray(5), 3), isCode("input_file_offset_mismatch"));
+    const done = await piece(content.subarray(5), 5);
+    assert.equal(done.complete, true);
+    assert.equal(done.bytesReceived, content.length);
+
+    // A final piece whose bytes do not match the declared sha256 is
+    // refused input_file_integrity_mismatch and the file is not held:
+    // staging the correct bytes from offset 0 then succeeds.
+    const wrongSha = sha256Of(Buffer.from("ZZZZ"));
+    await assert.rejects(
+      piece(Buffer.from("aaaa"), 0, wrongSha, 4),
+      isCode("input_file_integrity_mismatch"),
+    );
+    const restaged = await piece(Buffer.from("ZZZZ"), 0, wrongSha, 4);
+    assert.equal(restaged.complete, true);
+  } finally {
+    d.close();
+  }
+});
+
+test("input files: readInputFile refuses stale fence, wrong credential and terminal jobs with the fence errors", async () => {
+  const { dispatcher: d } = harness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    const bytes = Buffer.from("fenced input bytes");
+    const sha256 = sha256Of(bytes);
+    await stageBytes(d, "owner-a", bytes, sha256);
+    const credential = await enrollInputNode(d);
+    const job = repoJobWithInputs("job-inputs-fence", [
+      { path: "ticket/fenced.txt", sha256, sizeBytes: bytes.length },
+    ]);
+    await d.submit({ principal: owner, job });
+    const claimed = await d.claimNext({ nodeId: "node-1", credential });
+    const fence = {
+      jobId: job.id, nodeId: "node-1",
+      attemptId: claimed.attemptId, fencingToken: claimed.fencingToken,
+    };
+    const read = (extra) => d.readInputFile({ ...fence, credential, sha256, offset: 0, length: 1024, ...extra });
+
+    assert.equal(Buffer.from((await read({})).dataBase64, "base64").toString(), "fenced input bytes");
+    await assert.rejects(read({ fencingToken: claimed.fencingToken + 9 }), isCode("stale_fence"));
+    await assert.rejects(read({ credential: "wrong-credential" }), isCode("unauthorized"));
+
+    await d.complete({ ...fence, credential, status: "completed", exitCode: 0 });
+    await assert.rejects(read({}), isCode("already_terminal"));
+  } finally {
+    d.close();
+  }
+});
+
+test("input files: a job's files are deleted when it fails, is canceled or is lost", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-inputs-terminal-"));
+  const dbPath = join(dir, "jobs.sqlite");
+  const { dispatcher: d, tick } = harness(dbPath);
+  const owner = { ownerId: "owner-a" };
+  const inputRoot = join(dir, "input-files");
+  try {
+    const credential = await enrollInputNode(d);
+    const stageAndSubmit = async (id, label) => {
+      const bytes = Buffer.from(`bytes for ${label}`);
+      const sha256 = sha256Of(bytes);
+      await stageBytes(d, "owner-a", bytes, sha256);
+      const job = repoJobWithInputs(id, [{ path: `ticket/${label}.txt`, sha256, sizeBytes: bytes.length }]);
+      await d.submit({ principal: owner, job });
+      assert.ok(listFilesRecursive(inputRoot).length > 0, `${label}: bytes held before terminal`);
+      return job;
+    };
+
+    // Canceled while queued.
+    const canceledJob = await stageAndSubmit("job-inputs-canceled", "canceled");
+    await d.cancel({ principal: owner, jobId: canceledJob.id });
+    assert.deepEqual(listFilesRecursive(inputRoot), [], "canceled: files gone");
+
+    // Failed by the worker.
+    const failedJob = await stageAndSubmit("job-inputs-failed", "failed");
+    const failedClaim = await d.claimNext({ nodeId: "node-1", credential });
+    await d.complete({
+      jobId: failedJob.id, nodeId: "node-1", credential,
+      attemptId: failedClaim.attemptId, fencingToken: failedClaim.fencingToken,
+      status: "failed", reason: "boom", exitCode: 1,
+    });
+    assert.deepEqual(listFilesRecursive(inputRoot), [], "failed: files gone");
+
+    // Lost when the lease expires unrefreshed.
+    const lostJob = await stageAndSubmit("job-inputs-lost", "lost");
+    const lostClaim = await d.claimNext({ nodeId: "node-1", credential });
+    assert.equal(lostClaim.jobId, lostJob.id);
+    tick(180_000);
+    await d.expireStaleNodes();
+    assert.equal((await d.status({ principal: owner, jobId: lostJob.id })).status, "lost");
+    assert.deepEqual(listFilesRecursive(inputRoot), [], "lost: files gone");
+  } finally {
+    d.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("input files: a staged file never bound is present at 23 hours and gone once 24 hours pass", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-inputs-expiry-"));
+  const dbPath = join(dir, "jobs.sqlite");
+  const { dispatcher: d, tick } = harness(dbPath);
+  const principal = { ownerId: "owner-a" };
+  try {
+    const bytes = Buffer.from("never bound");
+    await stageBytes(d, "owner-a", bytes);
+    const inputRoot = join(dir, "input-files");
+    assert.equal(listFilesRecursive(inputRoot).length, 1);
+
+    tick(23 * 3_600_000);
+    assert.deepEqual(await d.list({ principal }), [], "sweep runs at the head of list");
+    assert.equal(listFilesRecursive(inputRoot).length, 1, "still present at 23 hours");
+
+    tick(3_600_000);
+    await d.list({ principal });
+    assert.deepEqual(listFilesRecursive(inputRoot), [], "gone once 24 hours have passed");
+  } finally {
+    d.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

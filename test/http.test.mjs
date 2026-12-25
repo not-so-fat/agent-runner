@@ -600,3 +600,113 @@ test("a deck outside the submitter's grant gets the grant refusal, not deck_key_
   }
 });
 
+test("input files over the HTTP door: CLI submit --input-file stages then submits; missing/extra --input-file fails invalid_job and creates no job", async () => {
+  const { createHash } = await import("node:crypto");
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-http-inputs-"));
+  const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir: join(root, "state"), log: () => {} });
+  const endpoint = `127.0.0.1:${service.address.port}`;
+  const issued = service.grants.issue({ ownerId: "leader:personal", deckIds: [LEADER_DECK] });
+  seedDeckKey(service.dispatcher, LEADER_DECK);
+  const clients = [];
+  try {
+    // A node that can deliver input files, so the declared job is schedulable.
+    await service.dispatcher.enrollNode({
+      nodeId: "node-inputs",
+      capabilities: ["read", "write"],
+      labels: { host: "vps" },
+      runnerVersion: "0.8.0",
+      runtimeCapabilities: { ...CLAUDE_ANTHROPIC_CAPABILITIES, inputFiles: true },
+    });
+    const env = {
+      ...process.env,
+      NODE_NO_WARNINGS: "1",
+      AGENT_RUNNER_DISPATCHER: endpoint,
+      AGENT_RUNNER_OWNER_ID: "leader:personal",
+      AGENT_RUNNER_GRANT_ID: "grant-leader-personal-edit-1",
+      AGENT_RUNNER_GRANT_REFERENCE: issued.reference,
+    };
+    delete env.AGENT_RUNNER_TRANSPORT;
+    delete env.AGENT_RUNNER_LEADERS;
+    const bytes = Buffer.from("frozen ticket bytes over the HTTP door");
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const localFile = join(root, "local.bin");
+    writeFileSync(localFile, bytes);
+    const jobFor = (id) => ({
+      contractVersion: "2.0.0",
+      id,
+      clientId: "claude",
+      prompt: "Read the frozen ticket file.",
+      mode: "edit",
+      deckId: LEADER_DECK,
+      workspace: {
+        repository: "not-so-fat/agent-runner",
+        ref: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      },
+      inputFiles: [{ path: "a/b.bin", sha256, sizeBytes: bytes.length }],
+    });
+    const writeJob = (id) => {
+      const path = join(root, `${id}.json`);
+      writeFileSync(path, JSON.stringify(jobFor(id)));
+      return path;
+    };
+    const good = createSubmitClient({
+      transport: createHttpTransport({ endpoint }),
+      ownerId: "leader:personal",
+      grantId: "grant-leader-personal-edit-1",
+      authReference: issued.reference,
+    });
+    clients.push(good);
+
+    // Missing --input-file: invalid_job before any staging/submit.
+    const missing = await run(
+      ["submit", "--job", writeJob("rrun-inputs-missing"), "--owner", "leader:personal"],
+      { env },
+    );
+    assert.notEqual(missing.status, 0, missing.stdout);
+    assert.match(missing.stderr, /invalid_job/);
+    assert.match(missing.stderr, /inputFiles/);
+    assert.match(missing.stderr, /a\/b\.bin/);
+
+    // Extra --input-file the job does not declare: also invalid_job.
+    const extra = await run(
+      ["submit", "--job", writeJob("rrun-inputs-extra"), "--input-file", `a/other.bin=${localFile}`, "--owner", "leader:personal"],
+      { env },
+    );
+    assert.notEqual(extra.status, 0, extra.stdout);
+    assert.match(extra.stderr, /invalid_job/);
+    assert.match(extra.stderr, /inputFiles/);
+    assert.deepEqual(await good.list(), [], "neither refused submit created a job (and nothing was staged for the good id)");
+
+    // The typed client stages over the same HTTP door, authenticated
+    // exactly like submit, and a wrong-reference client is refused.
+    const staged = await good.stageInputFile({
+      sha256, sizeBytes: bytes.length, offset: 0, dataBase64: bytes.toString("base64"),
+    });
+    assert.equal(staged.complete, true);
+    const bad = createSubmitClient({
+      transport: createHttpTransport({ endpoint }),
+      ownerId: "leader:personal",
+      grantId: "grant-leader-personal-edit-1",
+      authReference: "not-the-reference",
+    });
+    clients.push(bad);
+    await assert.rejects(bad.stageInputFile({
+      sha256, sizeBytes: bytes.length, offset: 0, dataBase64: bytes.toString("base64"),
+    }), OwnerAuthError);
+
+    // CLI: stages the local file, then submits the job declaring it.
+    const submitted = await run(
+      ["submit", "--job", writeJob("rrun-inputs-1"), "--input-file", `a/b.bin=${localFile}`, "--owner", "leader:personal"],
+      { env },
+    );
+    assert.equal(submitted.status, 0, submitted.stderr);
+    assert.equal(lastJson(submitted.stdout).runId, "rrun-inputs-1");
+    assert.equal((await good.status("rrun-inputs-1")).status, "queued");
+  } finally {
+    for (const c of clients) c.close();
+    await service.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+

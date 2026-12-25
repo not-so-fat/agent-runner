@@ -943,3 +943,90 @@ test("leader grant deckIds: personal grant admits leader and listed planner work
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("input files: typed client stages one piece over the transport with the owner auth envelope; CLI missing/extra --input-file fails invalid_job before any submit", async () => {
+  // Typed client: stageInputFile sends exactly one authenticated
+  // staging request and parses the dispatcher's held-bytes verdict.
+  const sent = [];
+  const handlers = new Set();
+  const transport = {
+    send(message) {
+      sent.push(message);
+      const payload = message.payload ?? {};
+      const reply = {
+        ...message,
+        id: `reply-${sent.length}`,
+        payload: {
+          replyTo: message.id,
+          sha256: payload.sha256,
+          sizeBytes: payload.sizeBytes,
+          bytesReceived: payload.offset + 3,
+          offset: payload.offset + 3,
+          complete: false,
+        },
+      };
+      queueMicrotask(() => { for (const handler of handlers) handler(reply); });
+    },
+    onMessage(handler) {
+      handlers.add(handler);
+      return () => handlers.delete(handler);
+    },
+  };
+  const client = editClient(transport);
+  const staged = await client.stageInputFile({
+    sha256: "a".repeat(64), sizeBytes: 10, offset: 0,
+    dataBase64: Buffer.from("abc").toString("base64"),
+  });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].type, api.SUBMIT_TYPES.STAGE_INPUT_FILE);
+  assert.equal(sent[0].payload.auth.ownerId, "owner-deck-1");
+  assert.ok(sent[0].payload.auth.grantId, "the staging request carries the grant binding");
+  assert.equal(sent[0].payload.dataBase64, Buffer.from("abc").toString("base64"));
+  assert.deepEqual(
+    { bytesReceived: staged.bytesReceived, offset: staged.offset, complete: staged.complete },
+    { bytesReceived: 3, offset: 3, complete: false },
+  );
+  client.close();
+
+  // CLI (--fixture): a declared inputFiles entry with no --input-file,
+  // and an --input-file the job does not declare, both fail invalid_job
+  // naming inputFiles — before any staging or submit call is made.
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-client-inputs-"));
+  try {
+    const deckId = v.deckEditJob.deckId.replace(/^deck-/, "");
+    const job = {
+      contractVersion: "2.0.0",
+      id: "job-client-inputs-1",
+      clientId: "claude",
+      mode: "edit",
+      deckId,
+      workspace: {
+        repository: "not-so-fat/agent-runner",
+        ref: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      },
+      prompt: "Read the staged file.",
+      inputFiles: [{ path: "a/b.bin", sha256: "a".repeat(64), sizeBytes: 3 }],
+    };
+    const jobFile = join(dir, "job.json");
+    writeFileSync(jobFile, JSON.stringify(job));
+    const localFile = join(dir, "local.bin");
+    writeFileSync(localFile, Buffer.from("abc"));
+
+    const missing = runCli(["submit", "--fixture", "--job", jobFile]);
+    assert.equal(missing.status, 1, missing.stdout);
+    assert.match(missing.stderr, /invalid_job/);
+    assert.match(missing.stderr, /inputFiles/);
+    assert.match(missing.stderr, /a\/b\.bin/);
+    assert.ok(!missing.stdout.includes("job-client-inputs-1"), "nothing was submitted");
+
+    const extra = runCli(["submit", "--fixture", "--job", jobFile, "--input-file", `a/other.bin=${localFile}`]);
+    assert.equal(extra.status, 1, extra.stdout);
+    assert.match(extra.stderr, /invalid_job/);
+    assert.match(extra.stderr, /inputFiles/);
+    assert.match(extra.stderr, /a\/other\.bin/);
+    assert.ok(!extra.stdout.includes("job-client-inputs-1"), "nothing was submitted");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
