@@ -144,8 +144,9 @@
 
 import { createRequire } from "node:module";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 
 import {
   CONTRACT_VERSION,
@@ -163,6 +164,7 @@ import {
   createTerminalEvent,
   encodeCursor,
   parseCursor,
+  validateGrant,
   validateNodeEnrol,
 } from "./protocol.js";
 import { computeCallbackBackoffMs, invokeCallbackHook } from "./callback.js";
@@ -198,7 +200,11 @@ import {
   createOutboxPublicationRecoverer,
   sha256Hex,
 } from "./outbox.js";
-import { prepareJobSubmission } from "./contract.js";
+import {
+  INPUT_FILE_CHUNK_BYTES,
+  MAX_INPUT_FILE_BYTES,
+  prepareJobSubmission,
+} from "./contract.js";
 import { DECK_UUID_PATTERN, DeckKeyStore } from "./standing-keys.js";
 
 /** Refusal code when Runner holds no standing Deck key for a job's deck. */
@@ -224,6 +230,10 @@ export const ENROLMENT_TOKEN_TTL_MS = 600_000;
  * job never waits indefinitely for the busiest node's rival to poll.
  */
 export const CLAIM_YIELD_WINDOW_MS = 30_000;
+/** Raw bytes one input-file staging/read call may carry (4 MiB). */
+export const INPUT_FILE_CHUNK_MAX_BYTES = INPUT_FILE_CHUNK_BYTES;
+/** Lifetime of a staged input file never bound to a job (24h). */
+export const INPUT_FILE_STAGED_TTL_MS = 24 * 60 * 60_000;
 
 export class JobError extends Error {
   constructor(code, message) {
@@ -420,6 +430,27 @@ CREATE TABLE IF NOT EXISTS fleet_login_state (
   node_id TEXT PRIMARY KEY,
   signed_in INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS staged_input_files (
+  owner_id TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  bytes_received INTEGER NOT NULL DEFAULT 0,
+  complete INTEGER NOT NULL DEFAULT 0,
+  last_offset INTEGER,
+  last_length INTEGER,
+  last_piece_sha256 TEXT,
+  staged_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (owner_id, sha256)
+);
+CREATE TABLE IF NOT EXISTS job_input_files (
+  job_id TEXT NOT NULL,
+  owner_id TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  path TEXT NOT NULL,
+  PRIMARY KEY (job_id, path)
+);
 CREATE INDEX IF NOT EXISTS idx_jobs_owner_status ON jobs (owner_id, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs (status, created_at);
 CREATE INDEX IF NOT EXISTS idx_events_job_seq ON events (job_id, seq);
@@ -456,6 +487,8 @@ export class JobDispatcher {
   #outboxDestination = "briefs";
   #deckKeyStore = null;
   #log = null;
+  #inputFilesRoot = null;
+  #inputFilesRootIsTemp = false;
 
   constructor({
     path = ":memory:",
@@ -558,6 +591,16 @@ export class JobDispatcher {
     this.#db.exec("PRAGMA journal_mode = WAL");
     this.#db.exec("PRAGMA foreign_keys = ON");
     this.#db.exec(SCHEMA);
+    // Staged input files live beside the dispatcher database in
+    // `input-files/` (mode 0700), derived from the db path — no new
+    // setting. An in-memory dispatcher has no beside-the-db directory,
+    // so its root is a private temp directory created lazily on first
+    // staging and removed at close.
+    if (path !== ":memory:") {
+      this.#inputFilesRoot = join(dirname(resolve(path)), "input-files");
+      mkdirSync(this.#inputFilesRoot, { recursive: true, mode: 0o700 });
+      try { chmodSync(this.#inputFilesRoot, 0o700); } catch { /* best effort on exotic filesystems */ }
+    }
     this.#ensureLeaseColumns();
     this.#ensureCallbackArtifacts();
     this.#ensureJobBindingColumns();
@@ -621,6 +664,82 @@ export class JobDispatcher {
 
   /** The configured VPS fenced outbox (portable staging receiver), or null. */
   get outbox() { return this.#outbox; }
+
+  /** Directory holding staged input-file bytes (`input-files/` beside the db), or null until first use on an in-memory dispatcher. */
+  get inputFilesRoot() { return this.#inputFilesRoot; }
+
+  #ensureInputFilesRoot() {
+    if (this.#inputFilesRoot) return this.#inputFilesRoot;
+    this.#inputFilesRoot = mkdtempSync(join(tmpdir(), "agent-runner-input-files-"));
+    try { chmodSync(this.#inputFilesRoot, 0o700); } catch { /* best effort */ }
+    this.#inputFilesRootIsTemp = true;
+    return this.#inputFilesRoot;
+  }
+
+  // On-disk home of one owner's staged bytes: the owner id is hashed
+  // into a single safe segment (owner ids may contain ':' etc.), the
+  // file itself is named by its content SHA-256.
+  #inputFilePath(ownerId, sha256) {
+    const root = this.#ensureInputFilesRoot();
+    const ownerSegment = createHash("sha256").update(ownerId).digest("hex");
+    const dir = join(root, ownerSegment);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return join(dir, `${sha256}.bin`);
+  }
+
+  #stagedInputRow(ownerId, sha256) {
+    return this.#db.prepare(
+      "SELECT * FROM staged_input_files WHERE owner_id = ? AND sha256 = ?",
+    ).get(ownerId, sha256) ?? null;
+  }
+
+  #deleteStagedInputFile(ownerId, sha256) {
+    this.#db.prepare("DELETE FROM staged_input_files WHERE owner_id = ? AND sha256 = ?").run(ownerId, sha256);
+    if (this.#inputFilesRoot) {
+      const ownerSegment = createHash("sha256").update(ownerId).digest("hex");
+      try { rmSync(join(this.#inputFilesRoot, ownerSegment, `${sha256}.bin`), { force: true }); } catch { /* already gone */ }
+    }
+  }
+
+  // A staged file never bound to a job is deleted 24h after staging
+  // (measured from its first piece, on the injected/virtual clock).
+  // Bound files are owned by their jobs and deleted at the job's
+  // terminal status instead. Runs at the head of staging, submit and
+  // read paths and in the stale-lease sweep, so expiry is observable
+  // without a background timer.
+  #sweepExpiredInputFiles() {
+    const cutoff = this.#now() - INPUT_FILE_STAGED_TTL_MS;
+    let expired = [];
+    try {
+      expired = this.#db.prepare(
+        `SELECT owner_id, sha256 FROM staged_input_files s
+         WHERE s.staged_at <= ? AND NOT EXISTS (
+           SELECT 1 FROM job_input_files b WHERE b.owner_id = s.owner_id AND b.sha256 = s.sha256)`,
+      ).all(cutoff);
+    } catch { return 0; }
+    for (const row of expired) this.#deleteStagedInputFile(row.owner_id, row.sha256);
+    return expired.length;
+  }
+
+  // Delete a terminal job's input files. Runs inside the terminal
+  // transaction (see #commitTerminal / #markJobLostTx): the bindings
+  // go with the job, and the staged bytes are removed unless another
+  // live job still binds the same owner+file.
+  #deleteInputFilesForJobTx(jobId) {
+    const bindings = this.#db.prepare(
+      "SELECT owner_id, sha256 FROM job_input_files WHERE job_id = ?",
+    ).all(jobId);
+    if (bindings.length === 0) return;
+    this.#db.prepare("DELETE FROM job_input_files WHERE job_id = ?").run(jobId);
+    for (const { owner_id: ownerId, sha256 } of bindings) {
+      const remaining = this.#db.prepare(
+        "SELECT COUNT(*) AS n FROM job_input_files WHERE owner_id = ? AND sha256 = ?",
+      ).get(ownerId, sha256);
+      if (!remaining || Number(remaining.n) === 0) {
+        this.#deleteStagedInputFile(ownerId, sha256);
+      }
+    }
+  }
 
   /** Resolved tailnet listener config, or null when remote access is off. */
   get tailnet() { return this.#tailnet; }
@@ -847,6 +966,11 @@ export class JobDispatcher {
     if (this.#closed) return;
     this.#closed = true;
     this.#db.close();
+    if (this.#inputFilesRootIsTemp && this.#inputFilesRoot) {
+      try { rmSync(this.#inputFilesRoot, { recursive: true, force: true }); } catch { /* temp cleanup is best effort */ }
+      this.#inputFilesRoot = null;
+      this.#inputFilesRootIsTemp = false;
+    }
   }
 
   #generateId(hint) {
@@ -1048,6 +1172,7 @@ export class JobDispatcher {
     });
     this.#persistJob(row);
     this.#insertOutboxRow(row, { seq: event.seq, status: "lost" });
+    this.#deleteInputFilesForJobTx(row.job_id);
     return event;
   }
 
@@ -1345,6 +1470,8 @@ export class JobDispatcher {
            updated_at = excluded.updated_at`,
       ).run(row.job_id, JSON.stringify(descriptors), at, at);
     }
+    // The job is terminal: its input files are deleted with it.
+    this.#deleteInputFilesForJobTx(row.job_id);
     return event;
   }
 
@@ -1834,6 +1961,7 @@ export class JobDispatcher {
    */
   async submit({ principal, job, grant, wakeTarget } = {}) {
     const ownerId = requirePrincipal(principal);
+    this.#sweepExpiredInputFiles();
     const effectiveGrant = grant ?? principal?.grant;
     if (wakeTarget !== undefined) this.#validateWakeTarget(wakeTarget);
     if (job === null || typeof job !== "object") fail("validation", "job must be an object");
@@ -1872,6 +2000,21 @@ export class JobDispatcher {
           return this.#record(row, { deduplicated: true });
         }
         return this.#record(existing, { deduplicated: true });
+      }
+
+      // Declared input files must already be staged, complete, by this
+      // same owner with the declared sha256 and sizeBytes — otherwise
+      // the submit is refused `input_file_missing` naming the path and
+      // no job row is written. The binding itself lands below, in this
+      // same transaction as the job row.
+      for (const entry of job.inputFiles ?? []) {
+        const staged = this.#stagedInputRow(ownerId, entry.sha256);
+        if (!staged || staged.complete !== 1 || staged.size_bytes !== entry.sizeBytes) {
+          fail(
+            "input_file_missing",
+            `input_file_missing: input file ${entry.path} (${entry.sha256}) is not staged by this owner; stage it with stageInputFile before submitting`,
+          );
+        }
       }
 
       // The one eligibility rule at submit: verdicts against every
@@ -1939,6 +2082,14 @@ export class JobDispatcher {
         fencingToken: row.fencing_token,
       });
       this.#persistJob(row);
+      // Bind the declared input files to the job in the same
+      // transaction, so a node can read exactly these bytes under the
+      // claim fence and the bytes die with the job's terminal status.
+      for (const entry of job.inputFiles ?? []) {
+        this.#db.prepare(
+          "INSERT INTO job_input_files (job_id, owner_id, sha256, size_bytes, path) VALUES (?, ?, ?, ?, ?)",
+        ).run(jobId, ownerId, entry.sha256, entry.sizeBytes, entry.path);
+      }
       return this.#record(row, { deduplicated: false, event: createdEvent });
     });
     if (createdEvent) this.#notify(record.jobId);
@@ -1974,6 +2125,17 @@ export class JobDispatcher {
     if (!this.hasDeckKey(door.job.deckId)) {
       return { accept: false, code: DECK_KEY_MISSING_CODE, message: deckKeyMissingMessage(door.job.deckId) };
     }
+    this.#sweepExpiredInputFiles();
+    for (const entry of door.job.inputFiles ?? []) {
+      const staged = this.#stagedInputRow(ownerId, entry.sha256);
+      if (!staged || staged.complete !== 1 || staged.size_bytes !== entry.sizeBytes) {
+        return {
+          accept: false,
+          code: "input_file_missing",
+          message: `input_file_missing: input file ${entry.path} (${entry.sha256}) is not staged by this owner; stage it with stageInputFile before submitting`,
+        };
+      }
+    }
     const aggregate = eligibilityAcrossNodes(door.job, this.#nodeRecords(), this.#eligibilityOptions());
     return {
       accept: true,
@@ -1993,6 +2155,7 @@ export class JobDispatcher {
   /** Job + status snapshot for the owner; a different owner fails `forbidden`. */
   async status({ principal, jobId } = {}) {
     this.#expireBlockedJobs();
+    this.#sweepExpiredInputFiles();
     const row = this.#requireJob(jobId);
     requireOwner(row, principal);
     return { ...this.#record(row), snapshot: this.#statusSnapshot(row) };
@@ -2001,6 +2164,7 @@ export class JobDispatcher {
   /** Owner-scoped list, oldest first; other owners' jobs are never included. */
   async list({ principal, status } = {}) {
     this.#expireBlockedJobs();
+    this.#sweepExpiredInputFiles();
     const ownerId = requirePrincipal(principal);
     const sql = status
       ? "SELECT * FROM jobs WHERE owner_id = ? AND status = ? ORDER BY created_at ASC, job_id ASC"
@@ -2573,6 +2737,7 @@ export class JobDispatcher {
     // sweep while the node stays lost publishes nothing further. The
     // same sweep owns blocked-job expiry (the one timer).
     const blockedExpired = this.#expireBlockedJobs();
+    this.#sweepExpiredInputFiles();
     this.#publishFleetHealth();
     for (const jobId of lostJobIds) this.#notify(jobId);
     return { at, expiredAt: at, offlineNodeIds, lostJobIds, lostJobs, blockedExpiredJobIds: blockedExpired };
@@ -2864,6 +3029,194 @@ export class JobDispatcher {
     } finally {
       try { rmSync(tmpPath, { force: true }); } catch { /* temp retained under the outbox root for inspection */ }
     }
+  }
+
+  /**
+   * Stage one input file for later declaration on a submitted job,
+   * authenticated exactly like submit (an authenticated principal,
+   * plus grant validation when a grant is supplied). Bytes arrive in
+   * pieces of at most INPUT_FILE_CHUNK_BYTES raw bytes: `offset` must
+   * equal the bytes already held for this (owner, sha256), and
+   * repeating the last accepted piece verbatim is a no-op. On the
+   * final piece the dispatcher verifies the held bytes' SHA-256
+   * against the declared `sha256` and `sizeBytes`; a mismatch discards
+   * the file with `input_file_integrity_mismatch`. Staging a file
+   * already held complete by this owner returns at once, without
+   * needing (or reading) the piece's bytes.
+   */
+  async stageInputFile({ principal, ownerId: ownerArg, grant, sha256, sizeBytes, offset, dataBase64 } = {}) {
+    const ownerId = principalOwnerId(principal)
+      ?? (typeof ownerArg === "string" && ownerArg.length > 0 ? ownerArg : null);
+    if (!ownerId) fail("unauthenticated", "an authenticated principal with an owner id is required");
+    if (grant !== undefined && grant !== null) {
+      const check = validateGrant(grant, { now: this.#now });
+      if (!check.ok || (grant.subject?.id !== undefined && grant.subject.id !== ownerId)) {
+        fail("owner_unauthorized", "owner authentication failed");
+      }
+    }
+    this.#sweepExpiredInputFiles();
+    if (typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) {
+      fail("validation", "sha256 must be 64 lower-case hex characters");
+    }
+    if (!Number.isInteger(sizeBytes) || sizeBytes < 1 || sizeBytes > MAX_INPUT_FILE_BYTES) {
+      fail("validation", `sizeBytes must be an integer from 1 to ${MAX_INPUT_FILE_BYTES}`);
+    }
+    if (!Number.isInteger(offset) || offset < 0) {
+      fail("validation", "offset must be a non-negative integer");
+    }
+    if (typeof dataBase64 !== "string") {
+      fail("validation", "dataBase64 must be a base64 string");
+    }
+    const existing = this.#stagedInputRow(ownerId, sha256);
+    if (existing) {
+      if (existing.size_bytes !== sizeBytes) {
+        fail("validation", `sizeBytes ${sizeBytes} does not match the ${existing.size_bytes} bytes declared when staging ${sha256} began`);
+      }
+      if (existing.complete === 1) {
+        return {
+          sha256, sizeBytes, bytesReceived: existing.bytes_received,
+          offset: existing.bytes_received, complete: true, alreadyHeld: true,
+        };
+      }
+    }
+    const bytes = Buffer.from(dataBase64, "base64");
+    if (bytes.toString("base64").replace(/=+$/, "") !== dataBase64.replace(/=+$/, "")) {
+      fail("validation", "dataBase64 is not well-formed base64");
+    }
+    if (bytes.length === 0) {
+      fail("validation", "dataBase64 must carry at least one byte");
+    }
+    if (bytes.length > INPUT_FILE_CHUNK_BYTES) {
+      fail("validation", `one stageInputFile call carries at most ${INPUT_FILE_CHUNK_BYTES} raw bytes, got ${bytes.length}`);
+    }
+    if (offset + bytes.length > sizeBytes) {
+      fail("validation", `piece at offset ${offset} with ${bytes.length} bytes exceeds the declared sizeBytes ${sizeBytes}`);
+    }
+    const pieceSha256 = createHash("sha256").update(bytes).digest("hex");
+    const at = this.#now();
+    const filePath = this.#inputFilePath(ownerId, sha256);
+    let result = null;
+    this.#tx(() => {
+      const row = this.#stagedInputRow(ownerId, sha256);
+      const held = row?.bytes_received ?? 0;
+      // Repeating the last accepted piece verbatim is a no-op: its
+      // offset is behind `held`, so recognize it before the offset
+      // check (the piece hash proves it is the same bytes).
+      if (
+        row && row.last_offset === offset && row.last_length === bytes.length
+        && row.last_piece_sha256 === pieceSha256
+      ) {
+        result = {
+          sha256, sizeBytes, bytesReceived: held, offset: held,
+          complete: row.complete === 1, alreadyHeld: false, repeated: true,
+        };
+        return;
+      }
+      if (offset !== held) {
+        fail(
+          "input_file_offset_mismatch",
+          `offset ${offset} does not equal the ${held} bytes already held for ${sha256}; refusing the piece, held bytes unchanged`,
+        );
+      }
+      if (!row) {
+        writeFileSync(filePath, bytes, { flag: "w", mode: 0o600 });
+        this.#db.prepare(
+          `INSERT INTO staged_input_files (owner_id, sha256, size_bytes, bytes_received, complete,
+             last_offset, last_length, last_piece_sha256, staged_at, updated_at)
+           VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+        ).run(ownerId, sha256, sizeBytes, bytes.length, offset, bytes.length, pieceSha256, at, at);
+      } else {
+        writeFileSync(filePath, bytes, { flag: "a", mode: 0o600 });
+        this.#db.prepare(
+          `UPDATE staged_input_files SET bytes_received = ?, last_offset = ?, last_length = ?,
+             last_piece_sha256 = ?, updated_at = ? WHERE owner_id = ? AND sha256 = ?`,
+        ).run(held + bytes.length, offset, bytes.length, pieceSha256, at, ownerId, sha256);
+      }
+      const received = held + bytes.length;
+      let complete = false;
+      if (received === sizeBytes) {
+        const heldBytes = readFileSync(filePath);
+        const actualSha256 = createHash("sha256").update(heldBytes).digest("hex");
+        if (heldBytes.length !== sizeBytes || actualSha256 !== sha256) {
+          // Integrity failure discards the staged file outright: no
+          // row, no bytes, and the owner starts again from offset 0.
+          this.#db.prepare("DELETE FROM staged_input_files WHERE owner_id = ? AND sha256 = ?").run(ownerId, sha256);
+          try { rmSync(filePath, { force: true }); } catch { /* already gone */ }
+          fail(
+            "input_file_integrity_mismatch",
+            `staged bytes for ${sha256} do not match the declared sha256/sizeBytes; the file was discarded`,
+          );
+        }
+        complete = true;
+        this.#db.prepare(
+          "UPDATE staged_input_files SET complete = 1 WHERE owner_id = ? AND sha256 = ?",
+        ).run(ownerId, sha256);
+      }
+      result = {
+        sha256, sizeBytes, bytesReceived: received, offset: received,
+        complete, alreadyHeld: false,
+      };
+    });
+    return result;
+  }
+
+  /**
+   * Read back a slice of a job's declared input file under the job's
+   * current claim fence and worker credential — the same full fence
+   * every worker write carries (`#checkFence` + credential), so a
+   * stale token, wrong credential or terminal job is refused with
+   * the existing fence errors and no bytes. At most
+   * INPUT_FILE_CHUNK_BYTES raw bytes a call; `eof` reports whether
+   * the returned slice reaches the declared end of file.
+   */
+  async readInputFile({ jobId, nodeId, credential, peerId, attemptId, fencingToken, sha256, offset = 0, length } = {}) {
+    this.#sweepExpiredInputFiles();
+    if (typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) {
+      fail("validation", "sha256 must be 64 lower-case hex characters");
+    }
+    if (!Number.isInteger(offset) || offset < 0) {
+      fail("validation", "offset must be a non-negative integer");
+    }
+    const wanted = length === undefined ? INPUT_FILE_CHUNK_BYTES : length;
+    if (!Number.isInteger(wanted) || wanted < 1 || wanted > INPUT_FILE_CHUNK_BYTES) {
+      fail("validation", `length must be an integer from 1 to ${INPUT_FILE_CHUNK_BYTES}`);
+    }
+    const row = this.#requireJob(jobId);
+    this.#checkFence(row, { nodeId, attemptId, fencingToken });
+    this.#checkWorkerCredential(row, credential, peerId);
+    const binding = this.#db.prepare(
+      "SELECT * FROM job_input_files WHERE job_id = ? AND sha256 = ?",
+    ).get(jobId, sha256) ?? null;
+    if (!binding) {
+      fail("validation", `input file ${sha256} is not declared on job ${jobId}`);
+    }
+    const filePath = this.#inputFilePath(row.owner_id, sha256);
+    let dataBase64 = "";
+    let returned = 0;
+    try {
+      const fd = openSync(filePath, "r");
+      try {
+        const buffer = Buffer.alloc(wanted);
+        returned = readSync(fd, buffer, 0, wanted, offset);
+        dataBase64 = buffer.subarray(0, returned).toString("base64");
+      } finally {
+        closeSync(fd);
+      }
+    } catch (error) {
+      if (error?.code === "ENOENT") {
+        fail("validation", `input file ${sha256} staged bytes are missing for job ${jobId}`);
+      }
+      throw error;
+    }
+    return {
+      sha256,
+      path: binding.path,
+      sizeBytes: binding.size_bytes,
+      offset,
+      length: returned,
+      dataBase64,
+      eof: offset + returned >= binding.size_bytes,
+    };
   }
 
   // Worker writes are gated by the fence first (so terminal/stale error
@@ -3528,6 +3881,15 @@ export class JobDispatcher {
         const out = await this.submit({ principal, job: body.job, grant: body.grant, wakeTarget: body.wakeTarget });
         return { status: out.deduplicated ? 200 : 201, body: out };
       }
+      if (verb === "POST" && segments.length === 2 && segments[0] === "input-files" && segments[1] === "stage") {
+        return {
+          status: 200,
+          body: await this.stageInputFile({
+            principal, grant: body.grant,
+            sha256: body.sha256, sizeBytes: body.sizeBytes, offset: body.offset, dataBase64: body.dataBase64,
+          }),
+        };
+      }
       if (verb === "GET" && segments.length === 1 && segments[0] === "jobs") {
         return { status: 200, body: { jobs: await this.list({ principal, status: query.status }) } };
       }
@@ -3657,6 +4019,7 @@ export class JobDispatcher {
           missing_capability: 409, unschedulable: 409, deck_key_missing: 400,
           unauthorized: 401, enrolment_invalid: 401, enrolment_reused: 409,
           enrolment_expired: 409, already_enrolled: 409,
+          input_file_missing: 400, input_file_integrity_mismatch: 400, input_file_offset_mismatch: 409,
         };
         return { status: statusByCode[error.code] ?? 400, body: { error: error.code, message: error.message } };
       }

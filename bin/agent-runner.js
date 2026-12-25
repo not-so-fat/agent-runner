@@ -11,6 +11,7 @@
 // authentication comes from AGENT_RUNNER_GRANT_REFERENCE /
 // AGENT_RUNNER_OWNER_ID (or --owner) and is never printed.
 
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
@@ -123,6 +124,10 @@ Submit options:
   --fixture                     Use the in-memory fixture transport
   --fixture-resume-unavailable  (fixture) mark every resume node unavailable
   --job <path|->                Job JSON file (default: golden edit fixture)
+  --input-file <path>=<file>     (submit) stage the local <file> as the job's
+                                  inputFiles entry <path> before submitting
+                                  (repeatable; every declared inputFiles entry
+                                  needs one, and every --input-file must be declared)
   --dry-run                      (submit) validate and apply the grant/deck check,
                                   print accept or the reject code, store nothing
   --cursor <cursor>             Resume event reading from this cursor
@@ -170,6 +175,11 @@ function parseArgs(argv) {
       const value = argv[i + 1];
       if (value === undefined) throw new CliError(`missing value for ${arg}`);
       (flags.deck ??= []).push(value);
+      i += 1;
+    } else if (arg === "--input-file") {
+      const value = argv[i + 1];
+      if (value === undefined) throw new CliError(`missing value for ${arg}`);
+      (flags.inputFile ??= []).push(value);
       i += 1;
     } else if (valueFlags.has(arg)) {
       const value = argv[i + 1];
@@ -477,6 +487,80 @@ function loadJob(spec) {
   return JSON.parse(text);
 }
 
+// `submit --input-file <path>=<local file>` (repeatable): the local
+// files are matched against the job's declared `inputFiles` BEFORE any
+// request is sent — a --input-file whose path the job does not declare,
+// a declared entry with no --input-file, or a local file whose bytes do
+// not match the declared sha256/sizeBytes fails `invalid_job` naming
+// `inputFiles`, and nothing is staged or submitted. On a match each
+// local file is read, hashed and returned ready to stage in 4 MiB
+// pieces; staging itself happens in `stageDeclaredInputFiles`.
+const INPUT_FILE_CLI_CHUNK_BYTES = 4_194_304;
+
+function prepareInputFileStaging(job, flags) {
+  const specs = (flags.inputFile ?? []).map((raw) => {
+    const eq = raw.indexOf("=");
+    if (eq <= 0 || eq === raw.length - 1) {
+      throw new CliError(`invalid_job: --input-file must be <path>=<local file>, got ${JSON.stringify(raw)} (inputFiles)`, "invalid_job");
+    }
+    return { path: raw.slice(0, eq), local: raw.slice(eq + 1) };
+  });
+  const declared = job?.inputFiles ?? [];
+  if (specs.length === 0 && declared.length === 0) return [];
+  if (!Array.isArray(declared)) {
+    throw new CliError("invalid_job: inputFiles must be an array of {path, sha256, sizeBytes} entries", "invalid_job");
+  }
+  const declaredPaths = new Set(declared.map((entry) => entry?.path));
+  const specByPath = new Map();
+  for (const spec of specs) {
+    if (specByPath.has(spec.path)) {
+      throw new CliError(`invalid_job: --input-file ${spec.path} is given more than once (inputFiles)`, "invalid_job");
+    }
+    specByPath.set(spec.path, spec);
+    if (!declaredPaths.has(spec.path)) {
+      throw new CliError(`invalid_job: --input-file ${spec.path} is not declared in the job's inputFiles`, "invalid_job");
+    }
+  }
+  const prepared = [];
+  for (const entry of declared) {
+    const spec = specByPath.get(entry?.path);
+    if (!spec) {
+      throw new CliError(`invalid_job: inputFiles entry ${entry?.path} has no --input-file <path>=<local file>`, "invalid_job");
+    }
+    let bytes;
+    try {
+      bytes = readFileSync(spec.local);
+    } catch (error) {
+      throw new CliError(`cannot read --input-file ${spec.path} (${spec.local}): ${error.message}`);
+    }
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    if (sha256 !== entry.sha256 || bytes.length !== entry.sizeBytes) {
+      throw new CliError(
+        `invalid_job: inputFiles entry ${entry.path} declares sha256 ${entry.sha256} / ${entry.sizeBytes} bytes but ${spec.local} hashes to ${sha256} / ${bytes.length} bytes`,
+        "invalid_job",
+      );
+    }
+    prepared.push({ entry, bytes });
+  }
+  return prepared;
+}
+
+async function stageDeclaredInputFiles(client, job, flags) {
+  const prepared = prepareInputFileStaging(job, flags);
+  for (const { entry, bytes } of prepared) {
+    for (let offset = 0; offset < bytes.length; offset += INPUT_FILE_CLI_CHUNK_BYTES) {
+      const piece = bytes.subarray(offset, Math.min(bytes.length, offset + INPUT_FILE_CLI_CHUNK_BYTES));
+      // eslint-disable-next-line no-await-in-loop
+      await client.stageInputFile({
+        sha256: entry.sha256,
+        sizeBytes: entry.sizeBytes,
+        offset,
+        dataBase64: piece.toString("base64"),
+      });
+    }
+  }
+}
+
 // `submit --dry-run`: run the job through the submit door (validation,
 // the grant check and the deck check), then — when a local dispatcher
 // database is present — the dispatcher's standing Deck key presence
@@ -515,6 +599,7 @@ function registryGrantForDryRun(ownerId, flags, reference) {
 
 async function runSubmitDryRun(flags) {
   const job = loadJob(flags.job);
+  if (flags.inputFile) prepareInputFileStaging(job, flags);
   const envReference = process.env.AGENT_RUNNER_GRANT_REFERENCE;
   let ownerId = flags.owner ?? process.env.AGENT_RUNNER_OWNER_ID ?? undefined;
   let grant;
@@ -902,6 +987,10 @@ async function main() {
     switch (command) {
       case "submit": {
         const job = loadJob(flags.job);
+        // Stage every declared input file first (the mapping is
+        // validated before any request); a job with no inputFiles and
+        // no --input-file stages nothing.
+        await stageDeclaredInputFiles(client, job, flags);
         print(await client.submit(job, { wakeTarget: flags["wake-target"] }));
         return 0;
       }

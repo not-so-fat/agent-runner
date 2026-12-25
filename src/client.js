@@ -189,6 +189,7 @@ export const SUBMIT_TYPES = Object.freeze({
   DRAIN: "node.drain",
   FLEET_SNAPSHOT: "fleet.snapshot",
   FLEET_HEALTH: "fleet.health.read",
+  STAGE_INPUT_FILE: "job.inputFile.stage",
   COMPLETE_ATTEMPT: MESSAGE_TYPES.ATTEMPT_COMPLETE,
 });
 
@@ -384,6 +385,11 @@ export class SubmitClient {
       // (no key material): surface both rather than flattening the code.
       if (code === "deck_key_missing") {
         throw new SubmitError(String(error?.message ?? "deck_key_missing"), { code, jobId });
+      }
+      // Input-file staging/submit refusals carry the declared path and
+      // the integrity/offset detail (no file bytes): surface both.
+      if (code === "input_file_missing" || code === "input_file_integrity_mismatch" || code === "input_file_offset_mismatch") {
+        throw new SubmitError(String(error?.message ?? code), { code, jobId });
       }
       const safeCode = ["invalid_job", "job_terminal", "unsupported_type"].includes(code) ? code : "service_error";
       throw new SubmitError("service request failed", { code: safeCode, jobId });
@@ -754,6 +760,37 @@ export class SubmitClient {
     );
     if (p.event) return terminalResultOf(checkedEvent(p.event));
     return this.#snapshotResult(p.status ?? p);
+  }
+
+  /**
+   * Stage one piece of an input file the authenticated owner will
+   * later declare on a job (`stageInputFile` on the dispatcher,
+   * authenticated exactly like submit). One call carries at most
+   * 4 MiB of raw bytes; `offset` must equal the bytes already held,
+   * and the final piece is hash-checked by the dispatcher. Resolves
+   * with `{ sha256, sizeBytes, bytesReceived, offset, complete, ... }`.
+   */
+  async stageInputFile({ sha256, sizeBytes, offset, dataBase64 } = {}, { timeoutMs = 0 } = {}) {
+    if (typeof sha256 !== "string" || sha256.length === 0) throw new TypeError("sha256 must be a non-empty string");
+    if (!Number.isInteger(sizeBytes) || sizeBytes < 1) throw new TypeError("sizeBytes must be a positive integer");
+    if (!Number.isInteger(offset) || offset < 0) throw new TypeError("offset must be a non-negative integer");
+    if (typeof dataBase64 !== "string" || dataBase64.length === 0) throw new TypeError("dataBase64 must be a non-empty string");
+    const auth = this.#auth();
+    this.#assertGrantCurrent();
+    const p = await this.#request(
+      SUBMIT_TYPES.STAGE_INPUT_FILE,
+      { sha256, sizeBytes, offset, dataBase64, auth },
+      { timeoutMs },
+    );
+    return {
+      sha256: p.sha256 ?? sha256,
+      sizeBytes: p.sizeBytes ?? sizeBytes,
+      bytesReceived: p.bytesReceived ?? offset,
+      offset: p.offset ?? p.bytesReceived ?? offset,
+      complete: p.complete === true,
+      ...(p.alreadyHeld ? { alreadyHeld: true } : {}),
+      ...(p.repeated ? { repeated: true } : {}),
+    };
   }
 
   /**

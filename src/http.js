@@ -54,6 +54,7 @@ export const NODE_RPC_METHODS = Object.freeze([
   "appendLog",
   "appendArtifact",
   "stageOutboxArtifact",
+  "readInputFile",
   "complete",
   "releaseClaim",
   "drainNode",
@@ -108,6 +109,12 @@ function clientCode(code) {
       return "unschedulable";
     case "deck_key_missing":
       return "deck_key_missing";
+    case "input_file_missing":
+      return "input_file_missing";
+    case "input_file_integrity_mismatch":
+      return "input_file_integrity_mismatch";
+    case "input_file_offset_mismatch":
+      return "input_file_offset_mismatch";
     default:
       return "service_error";
   }
@@ -165,6 +172,20 @@ export function createOwnerRpcHandler({ dispatcher, grants }) {
         const out = await dispatcher.submit({ principal, job, grant, wakeTarget });
         const snap = snapshotOf(out);
         return { jobId: out.jobId, runId: out.jobId, status: snap.status, reason: snap.reason, seq: snap.seq, ts: snap.ts, wakeTarget: out.wakeTarget };
+      }
+      case SUBMIT_TYPES.STAGE_INPUT_FILE: {
+        // Authenticated exactly like submit above: the grant was
+        // authenticated against the registry and is rebuilt here,
+        // never taken from the request payload.
+        const out = await dispatcher.stageInputFile({
+          principal,
+          grant,
+          sha256: payload.sha256,
+          sizeBytes: payload.sizeBytes,
+          offset: payload.offset,
+          dataBase64: payload.dataBase64,
+        });
+        return { ...out };
       }
       case SUBMIT_TYPES.STATUS: {
         const out = await dispatcher.status({ principal, jobId: payload.jobId });
