@@ -5,6 +5,7 @@
 // correlated to requests by `payload.replyTo`. The client starts no timers
 // unless a request passes `timeoutMs`, and never opens sockets itself.
 
+import { createHash } from "node:crypto";
 import {
   CONTRACT_VERSION,
   MESSAGE_TYPES,
@@ -173,6 +174,7 @@ export function createClient(options) {
 // object) passed through to the service untouched; this library never
 // parses, dereferences or prints it beyond echoing the caller's own value
 // back in submit/status results.
+//
 // ---------------------------------------------------------------------------
 
 /** Wire types used by the typed submit client. */
@@ -190,6 +192,7 @@ export const SUBMIT_TYPES = Object.freeze({
   FLEET_SNAPSHOT: "fleet.snapshot",
   FLEET_HEALTH: "fleet.health.read",
   COMPLETE_ATTEMPT: MESSAGE_TYPES.ATTEMPT_COMPLETE,
+  STAGE_INPUT_FILE: "job.inputFile.stage",
 });
 
 /** Base error for typed submit operations. Carries a stable `code`. */
@@ -384,6 +387,10 @@ export class SubmitClient {
       // (no key material): surface both rather than flattening the code.
       if (code === "deck_key_missing") {
         throw new SubmitError(String(error?.message ?? "deck_key_missing"), { code, jobId });
+      }
+      // Input-file refusals name the path/offset (no bytes): surface them.
+      if (["input_file_missing", "input_file_integrity_mismatch", "input_file_offset_mismatch"].includes(code)) {
+        throw new SubmitError(String(error?.message ?? code), { code, jobId });
       }
       const safeCode = ["invalid_job", "job_terminal", "unsupported_type"].includes(code) ? code : "service_error";
       throw new SubmitError("service request failed", { code: safeCode, jobId });
@@ -755,6 +762,73 @@ export class SubmitClient {
     if (p.event) return terminalResultOf(checkedEvent(p.event));
     return this.#snapshotResult(p.status ?? p);
   }
+
+  /**
+   * Stage one piece of an input file with the dispatcher, under the same
+   * owner authentication as submit. `offset` must equal the bytes already
+   * held for this sha256; each piece carries at most 4194304 raw bytes.
+   * Resolves with `{ sha256, sizeBytes, heldBytes, offset, complete, eof,
+   * deduplicated }`. A final piece whose bytes do not match the declared
+   * sha256 rejects `input_file_integrity_mismatch`.
+   */
+  async stageInputFile({ sha256, sizeBytes, offset, dataBase64 } = {}, { timeoutMs = 0 } = {}) {
+    if (typeof sha256 !== "string" || sha256.length === 0) throw new TypeError("sha256 must be a non-empty string");
+    if (!Number.isInteger(sizeBytes) || sizeBytes < 1) throw new TypeError("sizeBytes must be a positive integer");
+    if (!Number.isInteger(offset) || offset < 0) throw new TypeError("offset must be a non-negative integer");
+    if (typeof dataBase64 !== "string") throw new TypeError("dataBase64 must be a string");
+    const auth = this.#auth();
+    this.#assertGrantCurrent();
+    const p = await this.#request(
+      SUBMIT_TYPES.STAGE_INPUT_FILE,
+      { sha256, sizeBytes, offset, dataBase64, auth },
+      { timeoutMs },
+    );
+    return {
+      sha256: p.sha256 ?? sha256,
+      sizeBytes: p.sizeBytes ?? sizeBytes,
+      heldBytes: p.heldBytes ?? offset,
+      offset: p.offset ?? p.heldBytes ?? offset,
+      complete: p.complete ?? false,
+      eof: p.eof ?? (p.complete ?? false),
+      deduplicated: p.deduplicated ?? false,
+    };
+  }
+
+  /**
+   * Stage a whole in-memory input file in 4 MiB pieces (the per-call
+   * limit), then resolve with the final piece's result. `sha256` and
+   * `sizeBytes` default to the bytes' own identity.
+   */
+  async stageInputFileBytes(bytesInput, { sha256, sizeBytes, chunkBytes = 4194304, timeoutMs = 0 } = {}) {
+    const bytes = Buffer.isBuffer(bytesInput)
+      ? bytesInput
+      : bytesInput instanceof Uint8Array
+        ? Buffer.from(bytesInput)
+        : typeof bytesInput === "string"
+          ? Buffer.from(bytesInput, "utf8")
+          : null;
+    if (bytes === null) throw new TypeError("input file bytes must be a Buffer, Uint8Array or string");
+    const declaredSha = sha256 ?? createHash("sha256").update(bytes).digest("hex");
+    const declaredSize = sizeBytes ?? bytes.length;
+    const chunk = Math.min(Math.max(1, chunkBytes), 4194304);
+    let last = {
+      sha256: declaredSha, sizeBytes: declaredSize, heldBytes: 0, offset: 0,
+      complete: false, eof: false, deduplicated: false,
+    };
+    for (let offset = 0; offset < bytes.length; offset += chunk) {
+      // eslint-disable-next-line no-await-in-loop
+      last = await this.stageInputFile({
+        sha256: declaredSha,
+        sizeBytes: declaredSize,
+        offset,
+        dataBase64: bytes.subarray(offset, offset + chunk).toString("base64"),
+      }, { timeoutMs });
+    }
+    return last;
+  }
+
+  /** Alias for stageInputFileBytes(). */
+  async stageInputFileData(bytes, options) { return this.stageInputFileBytes(bytes, options); }
 
   /**
    * Submit a v2 job (`contractVersion "2.0.0"` — the only contract this

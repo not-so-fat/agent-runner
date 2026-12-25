@@ -705,6 +705,10 @@ export function sanitizeRuntimeCapabilities(view) {
       provider: metaAvailable ? "meta" : null,
     },
     ember: clients.claude.binary === true && metaAvailable,
+    // Input-file delivery (NOT-1456): only an explicit `true` survives
+    // sanitization; absent/false reports stay absent so legacy views
+    // keep their exact shape.
+    ...(view.inputFiles === true ? { inputFiles: true } : {}),
   };
 }
 

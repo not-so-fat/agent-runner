@@ -776,3 +776,81 @@ test("CLI admin drain/undrain read the admin token from env and from the state d
   }
 });
 
+
+// -- input files over the HTTP door + CLI (NOT-1456) --------------------------
+
+import { createHash } from "node:crypto";
+
+test("HTTP door: CLI submit --input-file stages and submits; missing or extra --input-file fails invalid_job with no job stored", { timeout: 60_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-http-input-"));
+  const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir: join(root, "state"), log: () => {} });
+  const endpoint = `127.0.0.1:${service.address.port}`;
+  const issued = service.grants.issue({ ownerId: "leader:personal", deckIds: [LEADER_DECK] });
+  seedDeckKey(service.dispatcher, LEADER_DECK);
+  const client = createSubmitClient({
+    transport: createHttpTransport({ endpoint }),
+    ownerId: "leader:personal",
+    grantId: issued.grantId,
+    authReference: issued.reference,
+  });
+  try {
+    const buf = Buffer.from("over the http door");
+    const sha256 = createHash("sha256").update(buf).digest("hex");
+    const localFile = join(root, "local.bin");
+    writeFileSync(localFile, buf);
+    const repo = {
+      repository: "not-so-fat/agent-runner",
+      ref: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    };
+    const makeCliJob = (id) => ({
+      contractVersion: "2.0.0",
+      id,
+      clientId: "claude",
+      prompt: "Read the attachment.",
+      mode: "edit",
+      deckId: LEADER_DECK,
+      workspace: repo,
+      wakeTarget: id,
+      inputFiles: [{ path: "a/b.bin", sha256, sizeBytes: buf.length }],
+    });
+    const env = {
+      ...process.env,
+      AGENT_RUNNER_STATE_DIR: join(root, "state"),
+      AGENT_RUNNER_DISPATCHER: endpoint,
+      AGENT_RUNNER_OWNER_ID: "leader:personal",
+      AGENT_RUNNER_GRANT_ID: issued.grantId,
+      AGENT_RUNNER_GRANT_REFERENCE: issued.reference,
+    };
+    delete env.AGENT_RUNNER_TRANSPORT;
+    delete env.AGENT_RUNNER_FIXTURE;
+
+    const jobFile = join(root, "job.json");
+    writeFileSync(jobFile, JSON.stringify(makeCliJob("rrun-input-cli-1")));
+    const submitted = await run(["submit", "--job", jobFile, "--input-file", `a/b.bin=${localFile}`], { env });
+    assert.equal(submitted.status, 0, submitted.stderr);
+    assert.equal((await client.list()).length, 1, "the staged CLI submit stored one job");
+
+    // Missing --input-file: invalid_job before any request reaches the dispatcher.
+    const missingJob = join(root, "job-missing.json");
+    writeFileSync(missingJob, JSON.stringify(makeCliJob("rrun-input-cli-missing")));
+    const missing = await run(["submit", "--job", missingJob], { env });
+    assert.notEqual(missing.status, 0);
+    assert.match(missing.stderr, /invalid_job/);
+    assert.match(missing.stderr, /inputFiles/);
+    assert.equal((await client.list()).length, 1, "no job stored for the missing binding");
+
+    // Extra --input-file: also invalid_job, nothing stored.
+    const extraJob = join(root, "job-extra.json");
+    writeFileSync(extraJob, JSON.stringify(makeCliJob("rrun-input-cli-extra")));
+    const extra = await run(["submit", "--job", extraJob, "--input-file", `a/b.bin=${localFile}`, "--input-file", `c/d.bin=${localFile}`], { env });
+    assert.notEqual(extra.status, 0);
+    assert.match(extra.stderr, /invalid_job/);
+    assert.match(extra.stderr, /inputFiles/);
+    assert.equal((await client.list()).length, 1, "no job stored for the extra binding");
+  } finally {
+    client.close();
+    await service.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

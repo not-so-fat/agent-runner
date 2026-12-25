@@ -1,0 +1,22 @@
+{
+  "input": {
+    "contractVersion": "2.0.0",
+    "id": "input-files-path-1",
+    "clientId": "claude",
+    "mode": "edit",
+    "deckId": "7eb62206-f3a3-44d1-99e5-8f40b39be084",
+    "workspace": {
+      "path": "/workspaces/leader-edit"
+    },
+    "prompt": "Edit the README and run the focused tests.",
+    "inputFiles": [
+      {
+        "path": "a/b.bin",
+        "sha256": "0ee8925f3e551806d4f77df5c17be47bf9308d833894f8a3c0ec0993a48c23b7",
+        "sizeBytes": 25
+      }
+    ]
+  },
+  "code": "invalid_job",
+  "error": "inputFiles"
+}

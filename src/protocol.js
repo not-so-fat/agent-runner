@@ -218,7 +218,7 @@ const JOB_REQUIRED_FIELDS = Object.freeze([
 ]);
 const JOB_OPTIONAL_FIELDS = Object.freeze([
   "model", "effort", "outboxReturn",
-  "result", "placement", "audit", "resumeSessionId", "wakeTarget",
+  "result", "placement", "audit", "resumeSessionId", "wakeTarget", "inputFiles",
 ]);
 const JOB_FIELDS = Object.freeze([
   "contractVersion", ...JOB_REQUIRED_FIELDS, ...JOB_OPTIONAL_FIELDS,
@@ -424,6 +424,99 @@ export function requiredScopeForMode(mode) {
   return null;
 }
 
+// -- input files (NOT-1456) -----------------------------------------------------
+//
+// A v2 job may declare `inputFiles`: files the submitter staged with the
+// dispatcher (`stageInputFile`) whose bytes a node later reads under its
+// claim fence (`readInputFile`) and delivers into the checkout. The field
+// is only a declaration of identity (path + SHA-256 + size); no bytes ever
+// ride in the job itself.
+
+/** Largest single input file, in bytes (100 MiB). */
+export const INPUT_FILE_MAX_BYTES = 104857600;
+/** Largest combined declared input-file size per job, in bytes (250 MiB). */
+export const INPUT_FILES_MAX_TOTAL_BYTES = 262144000;
+/** Largest raw byte count one staging/read call may carry (4 MiB). */
+export const INPUT_FILE_CHUNK_BYTES = 4194304;
+/** How long a staged-but-unbound input file is kept, in milliseconds (24h). */
+export const INPUT_FILE_TTL_MS = 24 * 3600_000;
+
+const INPUT_FILE_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+const INPUT_FILE_SHA256_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * Validate a job's `inputFiles` declaration. Returns error strings (empty
+ * when valid), every one naming `inputFiles`. `localWorkspace` marks a
+ * `{path}` workspace, with which input files are refused outright.
+ */
+export function inputFilesErrors(inputFiles, { localWorkspace = false } = {}) {
+  if (inputFiles === undefined) return [];
+  const errors = [];
+  if (!Array.isArray(inputFiles)) {
+    return ["inputFiles must be an array of {path, sha256, sizeBytes} objects"];
+  }
+  if (localWorkspace) {
+    errors.push("inputFiles is not allowed with a {path} workspace (inputFiles requires a repository checkout workspace)");
+  }
+  const seenPaths = new Set();
+  let totalBytes = 0;
+  inputFiles.forEach((entry, index) => {
+    const label = `inputFiles[${index}]`;
+    if (!isObject(entry)) {
+      errors.push(`${label} must be an object ({path, sha256, sizeBytes})`);
+      return;
+    }
+    for (const field of Object.keys(entry)) {
+      if (!["path", "sha256", "sizeBytes"].includes(field)) {
+        errors.push(`${label} has unknown field: ${field} (inputFiles entries carry only path, sha256, sizeBytes)`);
+      }
+    }
+    for (const field of ["path", "sha256", "sizeBytes"]) {
+      if (!(field in entry)) errors.push(`${label}.${field} is required`);
+    }
+    if ("path" in entry) {
+      const path = entry.path;
+      if (!isNonEmptyString(path)) {
+        errors.push(`inputFiles[${index}].path must be a non-empty string`);
+      } else {
+        if (path.startsWith("/") || path.endsWith("/") || path.includes("\\") || path.includes("\0")) {
+          errors.push(`inputFiles[${index}].path must be a relative POSIX path: ${JSON.stringify(path)}`);
+        }
+        const segments = path.split("/");
+        segments.forEach((segment, segmentIndex) => {
+          if (!INPUT_FILE_SEGMENT_RE.test(segment)) {
+            errors.push(`inputFiles[${index}].path segment ${JSON.stringify(segment)} must match ^[A-Za-z0-9._-]+$`);
+          } else if (segment === "." || segment === "..") {
+            errors.push(`inputFiles[${index}].path must not contain a ${segment} segment: ${JSON.stringify(path)}`);
+          }
+        });
+        if (segments[0] === ".git") {
+          errors.push(`inputFiles[${index}].path must not start with a .git segment: ${JSON.stringify(path)}`);
+        }
+        if (seenPaths.has(path)) {
+          errors.push(`inputFiles[${index}].path duplicates an earlier inputFiles path: ${JSON.stringify(path)}`);
+        } else {
+          seenPaths.add(path);
+        }
+      }
+    }
+    if ("sha256" in entry && (typeof entry.sha256 !== "string" || !INPUT_FILE_SHA256_RE.test(entry.sha256))) {
+      errors.push(`inputFiles[${index}].sha256 must be 64 lower-case hex characters`);
+    }
+    if ("sizeBytes" in entry) {
+      if (!Number.isInteger(entry.sizeBytes) || entry.sizeBytes < 1 || entry.sizeBytes > INPUT_FILE_MAX_BYTES) {
+        errors.push(`inputFiles[${index}].sizeBytes must be an integer from 1 to ${INPUT_FILE_MAX_BYTES}`);
+      } else {
+        totalBytes += entry.sizeBytes;
+      }
+    }
+  });
+  if (totalBytes > INPUT_FILES_MAX_TOTAL_BYTES) {
+    errors.push(`inputFiles total sizeBytes ${totalBytes} exceeds the ${INPUT_FILES_MAX_TOTAL_BYTES}-byte limit`);
+  }
+  return errors;
+}
+
 export function validateJob(job) {
   if (!isObject(job)) return result(["job must be an object"]);
   const errors = [];
@@ -529,6 +622,9 @@ export function validateJob(job) {
       }
     }
   }
+  errors.push(...inputFilesErrors(job.inputFiles, {
+    localWorkspace: isObject(job.workspace) && job.workspace.repository === undefined,
+  }));
   return result(errors);
 }
 
@@ -993,6 +1089,9 @@ function checkNodeSnapshotFields(obj, errors) {
       }
       if (view.ember !== undefined && typeof view.ember !== "boolean") {
         errors.push("runtimeCapabilities.ember must be a boolean when present");
+      }
+      if (view.inputFiles !== undefined && typeof view.inputFiles !== "boolean") {
+        errors.push("runtimeCapabilities.inputFiles must be a boolean when present");
       }
     }
   }
