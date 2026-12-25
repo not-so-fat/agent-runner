@@ -683,13 +683,26 @@ export class LocalWorker {
    * so far (including a partly written current file). The caller
    * completes the job failed with that code, never launches the
    * client, and disposes the checkout as for any setup failure.
+   *
+   * A cancel arriving mid-delivery is checked between chunks (before
+   * each file and before each `readInputFile` fetch, and when a fetch
+   * fails under an aborted signal): it throws `workspace_aborted`
+   * naming the path — after the same partial-file cleanup — instead
+   * of grinding through up to 250 MiB and reporting a failure. The
+   * caller maps that code to the canceled path, exactly as a
+   * preparation abort is mapped.
    */
-  async #deliverInputFiles({ checkoutDir, entries, claim, fence }) {
+  async #deliverInputFiles({ checkoutDir, entries, claim, fence, signal }) {
     const INPUT_CHUNK_BYTES = 4_194_304;
     const written = [];
     let currentPath = entries[0]?.path ?? "unknown";
     const fail = (path, detail) =>
       new WorkerError("workspace_input_failed", `input file ${path}: ${detail}`);
+    const abortedError = (path) =>
+      new WorkerError("workspace_aborted", `input file ${path}: delivery canceled`);
+    const throwIfAborted = (path) => {
+      if (signal?.aborted) throw abortedError(path);
+    };
     try {
       const canonicalCheckout = canonicalPath(checkoutDir);
       if (canonicalCheckout === null) {
@@ -718,6 +731,7 @@ export class LocalWorker {
       for (const entry of entries) {
         const path = entry?.path;
         currentPath = typeof path === "string" && path.length > 0 ? path : "unknown";
+        throwIfAborted(currentPath);
         const segments = typeof path === "string" ? path.split("/") : [];
         const pathValid = typeof path === "string" && path.length > 0
           && !path.startsWith("/") && !path.includes("\\") && !path.includes("\0")
@@ -775,12 +789,14 @@ export class LocalWorker {
         written.push(target);
         try {
           while (received < entry.sizeBytes) {
+            throwIfAborted(path);
             const length = Math.min(INPUT_CHUNK_BYTES, entry.sizeBytes - received);
             let piece;
             try {
               // eslint-disable-next-line no-await-in-loop
               piece = await readChunk(entry, received, length);
             } catch (error) {
+              if (signal?.aborted) throw abortedError(path);
               throw fail(path, `read failed: ${error?.message ?? String(error)}`);
             }
             if (typeof piece?.dataBase64 !== "string") {
@@ -804,6 +820,7 @@ export class LocalWorker {
         } finally {
           closeSync(fd);
         }
+        throwIfAborted(path);
         if (received !== entry.sizeBytes) {
           throw fail(path, `size mismatch: expected ${entry.sizeBytes} bytes, received ${received}`);
         }
@@ -825,7 +842,7 @@ export class LocalWorker {
       for (const writtenPath of written) {
         try { rmSync(writtenPath, { force: true }); } catch { /* best-effort partial cleanup */ }
       }
-      if (error?.code === "workspace_input_failed") throw error;
+      if (error?.code === "workspace_input_failed" || error?.code === "workspace_aborted") throw error;
       throw fail(currentPath, error?.message ?? String(error));
     }
   }
@@ -1074,8 +1091,10 @@ export class LocalWorker {
     // failure completes the job `failed: workspace_input_failed`
     // naming the path — no launch, partly written files removed by
     // the delivery helper, and the prepared checkout disposed below
-    // exactly as for any other setup failure. Jobs with no declared
-    // input files make no read call and keep their event stream.
+    // exactly as for any other setup failure. A cancel arriving
+    // mid-delivery (checked between chunks) completes it `canceled`
+    // instead. Jobs with no declared input files make no read call
+    // and keep their event stream.
     if (
       reason === null &&
       Array.isArray(job?.inputFiles) &&
@@ -1093,6 +1112,7 @@ export class LocalWorker {
             entries: job.inputFiles,
             claim,
             fence,
+            signal: controller.signal,
           });
           earlyEvents.push({
             kind: "workspace",
@@ -1102,8 +1122,18 @@ export class LocalWorker {
           });
         } catch (error) {
           const message = error?.message ?? String(error);
-          outcome.workspaceError = { code: "workspace_input_failed", message };
-          reason = `workspace_input_failed: ${message}`;
+          if (error?.code === "workspace_aborted") {
+            // Canceled mid-delivery: the canceled path, exactly as for
+            // an aborted preparation above — never a failure, and the
+            // client is never launched either way.
+            outcome.workspaceError = { code: "workspace_aborted", message };
+            reason = `workspace_aborted: ${message}`;
+            status = "canceled";
+            exitCode = 130;
+          } else {
+            outcome.workspaceError = { code: "workspace_input_failed", message };
+            reason = `workspace_input_failed: ${message}`;
+          }
         }
       }
     }

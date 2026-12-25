@@ -294,7 +294,10 @@ directory that is a symlink or resolves outside the checkout, a read
 error, or a size or checksum mismatch — ends the job `failed` with
 `failure.code: workspace_input_failed` and a reason naming the path: the
 client is never launched, partly written files are removed, and the
-checkout is disposed exactly as for any other setup failure. A job with
+checkout is disposed exactly as for any other setup failure. A cancel
+arriving during delivery is checked between chunks and ends the job
+`canceled` (`workspace_aborted`) instead, with the same cleanup and no
+launch. A job with
 no `inputFiles` makes no `readInputFile` call and its event stream is
 unchanged, and there is no delivery into `{path}` workspaces. A node's
 capability report carries `inputFiles: true`

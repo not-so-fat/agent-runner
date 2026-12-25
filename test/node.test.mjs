@@ -1737,12 +1737,20 @@ test("input files: node delivers two staged files (9 MiB + nested) byte-identica
     // The checkout is clean before the client runs: every file beyond
     // the tracked README is exactly a delivered, excluded path —
     // nothing untracked-and-unexcluded can be committed by accident.
+    // (The fake git has no `status` command, so this case cannot run a
+    // literal `git status --porcelain`; the real-git case below asserts
+    // that output is "" in a real checkout. Here the equivalent fact is
+    // pinned directly: the untracked set and the excluded set are the
+    // same set, so `git status --porcelain` would be empty.)
     assert.deepEqual(captured.files, ["README.md", "inputs/big.bin", "nested/dir/small.txt"]);
     const excluded = captured.exclude.split("\n").filter(Boolean);
     assert.deepEqual(excluded, ["/inputs/big.bin", "/nested/dir/small.txt"]);
-    for (const file of captured.files.filter((f) => f !== "README.md")) {
-      assert.ok(excluded.includes(`/${file}`), `${file} is excluded, so git status stays clean`);
-    }
+    const untracked = captured.files.filter((f) => f !== "README.md").sort();
+    assert.deepEqual(
+      untracked,
+      excluded.map((line) => line.slice(1)).sort(),
+      "every untracked file is excluded and nothing else is excluded: git status --porcelain is empty",
+    );
     const events = await logEventsOf(d, "job-input-deliver");
     assert.deepEqual(
       events.filter((e) => e.kind === "workspace" && e.status === "inputs_ready"),
@@ -1973,6 +1981,56 @@ test("input files: a symlink parent out of the checkout fails workspace_input_fa
     assert.equal(runs, 0, "client never launched");
     assert.equal(existsSync(join(root, "outside/input.bin")), false, "nothing written outside the checkout");
     assert.equal(readFileSync(join(root, "outside/keep.txt"), "utf8"), "keep\n");
+    assert.deepEqual(readdirSync(wsScratch), []);
+    assert.deepEqual(readdirSync(workerScratch), []);
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("input files: canceling during delivery stops between chunks, ends canceled, never launches, leaves no scratch", async () => {
+  const root = tempRoot("input-cancel");
+  const wsScratch = join(root, "ws-scratch");
+  const workerScratch = join(root, "worker-scratch");
+  const { dispatcher: d, tick } = harness();
+  const intervals = intervalCapture();
+  const { preparer } = fakeInputPreparer(wsScratch);
+  const { adapter, state } = capturingAdapter(() => {});
+  try {
+    const { worker } = await setupWorker({
+      dispatcher: d, intervals, adapter, workspacePreparer: preparer,
+      workspaces: [root], scratchRoot: workerScratch,
+    });
+    // 9 MiB arrives as three 4 MiB chunks; cancel after the first chunk
+    // lands. Delivery must notice before fetching the next chunk —
+    // not after delivering all bytes and launching the client.
+    const big = Buffer.alloc(9 * 1024 * 1024, 3);
+    const entries = [await stageInputBytes(d, big, "inputs/big.bin")];
+    let readCalls = 0;
+    const originalRead = d.readInputFile.bind(d);
+    d.readInputFile = async (...args) => {
+      readCalls += 1;
+      const piece = await originalRead(...args);
+      if (readCalls === 1) worker.cancel("job-input-cancel");
+      return piece;
+    };
+    await d.submit({
+      principal: OWNER,
+      grant: structuredClone(GOLDEN_VECTORS.deckEditGrant),
+      job: repoInputJob("job-input-cancel", entries),
+    });
+    tick(1_000);
+    const outcome = await worker.runNext();
+
+    assert.equal(outcome.status, "canceled", outcome.reason);
+    assert.equal(outcome.failure, null, "a canceled job carries no failure");
+    assert.equal(outcome.workspaceError?.code, "workspace_aborted");
+    assert.ok(outcome.reason.includes("inputs/big.bin"), outcome.reason);
+    assert.equal(readCalls, 1, "delivery stopped between chunks instead of fetching the rest");
+    assert.equal(state.runs, 0, "client never launched");
+    const events = await logEventsOf(d, "job-input-cancel");
+    assert.ok(!events.some((e) => e.status === "inputs_ready"), "no inputs_ready event");
     assert.deepEqual(readdirSync(wsScratch), []);
     assert.deepEqual(readdirSync(workerScratch), []);
   } finally {
