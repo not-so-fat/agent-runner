@@ -921,6 +921,21 @@ agent-runner admin undrain macbook-pro-2021
   credential in `nodes/<name>.credential`. Remote tailnet nodes keep the
   signed tailnet transport. Set `AGENT_RUNNER_NODE_CREDENTIAL` or
   `AGENT_RUNNER_ENROLMENT_TOKEN` to skip the admin-token path.
+- Node shutdown: on the first `SIGTERM`/`SIGINT` (an upgrade restart, a
+  launchd unload, an operator kill) the pull node stops claiming new
+  work but keeps heartbeating and renewing leases while its claimed
+  runs are in flight. When the runs finish it stops heartbeats and
+  exits `0`. If they have not finished within the stop grace —
+  `AGENT_RUNNER_NODE_STOP_GRACE_MS` milliseconds, default `600000`
+  (10 minutes) — or a second `SIGTERM`/`SIGINT` arrives, the node
+  terminates the in-flight runs' process groups through the usual
+  abort path (SIGTERM, then SIGKILL after the launcher grace), reports
+  each run's terminal outcome where it can, and then exits. The daemon
+  exits explicitly once shutdown completes, and heartbeats stop only
+  immediately before that exit — so a restarting node is never alive
+  but heartbeat-less, and launchd `KeepAlive` can always start a fresh
+  process. `AGENT_RUNNER_NODE_HEARTBEAT_INTERVAL_MS` overrides the 15s
+  heartbeat cadence (tests scale it down).
 - Drain/undrain from the dispatcher host: `agent-runner admin drain
   <node-id>` and `agent-runner admin undrain <node-id>` (run them on the
   dispatcher host) apply the same persistent drain as the node's own

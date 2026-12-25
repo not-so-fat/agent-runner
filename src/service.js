@@ -36,7 +36,7 @@ import { createWorkspacePreparer, WorkspaceError } from "./workspace.js";
 import { createJobDispatcher } from "./jobs.js";
 import { createGrantStore } from "./grants.js";
 import { DEFAULT_DISPATCHER_ENDPOINT, createHttpNodeDispatcher, createRunnerHttpServer } from "./http.js";
-import { createPullNode } from "./leases.js";
+import { HEARTBEAT_INTERVAL_MS, createPullNode } from "./leases.js";
 import { createLocalWorker } from "./node.js";
 import { USAGE_LIMIT_DEFAULT_BACKOFF_MS } from "./failure.js";
 import { LAUNCH_RUNTIMES, activeCappedUntil, capabilityStringsForView, createLaunchAdapter, discoverLocalCapabilities, localDeckMcpServer, missingCapabilities, requiredCapabilitiesForLaunch, sanitizeRuntimeCapabilities } from "./adapters.js";
@@ -1015,10 +1015,70 @@ function nodeWorkspacePreparer(env) {
 }
 
 /**
+ * Default bounded drain on SIGTERM/SIGINT for the pull node: after the
+ * first signal the node claims nothing new but keeps heartbeating (and
+ * renewing leases) while in-flight runs finish, for up to this long;
+ * then it terminates the remaining runs. Ten minutes fits inside the
+ * dispatcher's 60s stale window many times over at the 15s heartbeat
+ * cadence, and inside a launchd KeepAlive restart cycle.
+ */
+export const DEFAULT_NODE_STOP_GRACE_MS = 600_000;
+
+/**
+ * Bound on waiting for terminated runs to report after the stop grace
+ * (or a second signal) cancels them: their process groups are already
+ * being SIGTERM/SIGKILL-terminated by the launch path, so this only
+ * covers cleanup and the fenced completion report. The daemon exits
+ * explicitly afterwards regardless — a lingering handle or detached
+ * child can never keep a stopped node alive (and silent).
+ */
+export const DEFAULT_NODE_TERMINATE_WAIT_MS = 30_000;
+
+function resolveNodeMsOption({ env = process.env, value, envName, fallback, allowZero }) {
+  const raw = value ?? env?.[envName];
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  const parsed = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0 || (!allowZero && parsed === 0)) {
+    throw new TypeError(`${envName} must be a ${allowZero ? "non-negative" : "positive"} finite number of milliseconds`);
+  }
+  return parsed;
+}
+
+/** Node stop grace: option, else AGENT_RUNNER_NODE_STOP_GRACE_MS, else 10 minutes. */
+export function resolveNodeStopGraceMs({ env = process.env, stopGraceMs } = {}) {
+  return resolveNodeMsOption({
+    env, value: stopGraceMs, envName: "AGENT_RUNNER_NODE_STOP_GRACE_MS",
+    fallback: DEFAULT_NODE_STOP_GRACE_MS, allowZero: true,
+  });
+}
+
+/** Node heartbeat cadence: option, else AGENT_RUNNER_NODE_HEARTBEAT_INTERVAL_MS, else 15s. */
+export function resolveNodeHeartbeatIntervalMs({ env = process.env, heartbeatIntervalMs } = {}) {
+  return resolveNodeMsOption({
+    env, value: heartbeatIntervalMs, envName: "AGENT_RUNNER_NODE_HEARTBEAT_INTERVAL_MS",
+    fallback: HEARTBEAT_INTERVAL_MS, allowZero: false,
+  });
+}
+
+/**
  * Run the pull-node daemon until `signal` aborts. Claims queued work
  * outbound and runs jobs concurrently (each through the real
  * launch adapter for the job's client and the platform launcher), and
  * heartbeats every 15s.
+ *
+ * Shutdown contract: on the first `signal` abort (the daemon's first
+ * SIGTERM/SIGINT) the node stops claiming new work but keeps
+ * heartbeating and renewing leases while claimed runs are in flight.
+ * When the runs finish it stops heartbeats and returns. If they have
+ * not finished within the stop grace (`stopGraceMs`, else
+ * AGENT_RUNNER_NODE_STOP_GRACE_MS, else 10 minutes) — or `forceSignal`
+ * aborts (the daemon's second SIGTERM/SIGINT) — it cancels the
+ * in-flight runs (the worker abort path terminates each run's process
+ * group: SIGTERM, then SIGKILL after the launcher grace), waits a
+ * bounded time for their terminal outcomes to be reported, then stops
+ * heartbeats immediately before returning. Heartbeats therefore only
+ * stop immediately before the daemon exits: the process is never
+ * alive but silent.
  */
 export async function runNodeService({
   name,
@@ -1029,6 +1089,10 @@ export async function runNodeService({
   defaultRuntime = "claude",
   env = process.env,
   signal,
+  forceSignal,
+  stopGraceMs,
+  terminateWaitMs,
+  heartbeatIntervalMs,
   budget,
   launcher,
   spawnFn,
@@ -1045,6 +1109,14 @@ export async function runNodeService({
   }
   if (typeof name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name)) {
     throw new TypeError("node --name must match [A-Za-z0-9][A-Za-z0-9_-]*");
+  }
+  const resolvedStopGraceMs = resolveNodeStopGraceMs({ env, stopGraceMs });
+  const resolvedHeartbeatIntervalMs = resolveNodeHeartbeatIntervalMs({ env, heartbeatIntervalMs });
+  const resolvedTerminateWaitMs = terminateWaitMs === undefined
+    ? DEFAULT_NODE_TERMINATE_WAIT_MS
+    : terminateWaitMs;
+  if (!Number.isFinite(resolvedTerminateWaitMs) || resolvedTerminateWaitMs < 0) {
+    throw new TypeError("terminateWaitMs must be a non-negative finite number");
   }
   ensurePrivateDir(stateDir);
   // The node's one Deck MCP endpoint (AGENT_RUNNER_DECK_MCP_URL). The
@@ -1195,6 +1267,7 @@ export async function runNodeService({
   const dispatcher = createHttpNodeDispatcher({ endpoint, adminToken });
   const pull = createPullNode({
     dispatcher, nodeId: name, credential, snapshot: liveSnapshot,
+    heartbeatIntervalMs: resolvedHeartbeatIntervalMs,
   });
   // Portable outbox return: jobs declaring `outboxReturn` stage their
   // result + transcript through this remote client over the
@@ -1292,6 +1365,38 @@ export async function runNodeService({
   };
 
   const running = new Map();
+  const drainWaiters = new Set();
+  const notifyDrain = () => {
+    for (const waiter of [...drainWaiters]) waiter();
+  };
+  // Resolves true when every in-flight run settled first, false on
+  // timeout (finite timeoutMs) or when `force` aborts.
+  const waitForRunningSettled = (timeoutMs, force) => {
+    if (running.size === 0) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) clearTimeout(timer);
+        drainWaiters.delete(check);
+        force?.removeEventListener?.("abort", onForce);
+        resolve(value);
+      };
+      const check = () => {
+        if (running.size === 0) finish(true);
+      };
+      const onForce = () => finish(false);
+      drainWaiters.add(check);
+      if (Number.isFinite(timeoutMs)) {
+        timer = setTimeout(() => finish(false), timeoutMs);
+      }
+      if (force?.aborted) finish(false);
+      else force?.addEventListener?.("abort", onForce, { once: true });
+      check();
+    });
+  };
   let wake = () => {};
   const idle = () => new Promise((resolve) => {
     const timer = setTimeout(resolve, pollMs);
@@ -1331,9 +1436,34 @@ export async function runNodeService({
         .then((outcome) => log(`agent-runner node ${name}: ${claim.jobId} ${outcome?.status ?? "done"}${outcome?.reason ? ` (${outcome.reason})` : ""}`))
         .catch((error) => log(`agent-runner node ${name}: ${claim.jobId} failed: ${error?.message ?? error}`))
         .finally(() => {
-          running.delete(claim.jobId); wake();
+          running.delete(claim.jobId); wake(); notifyDrain();
         });
-      running.set(claim.jobId, task);
+      running.set(claim.jobId, { jobId: claim.jobId, worker, task });
+    }
+    // Shutdown drain: the claim loop stopped on `signal`, but heartbeats
+    // (and with them lease renewal) keep running while claimed runs are
+    // in flight — pull.stop() is withheld until the very end, so the
+    // node is never alive but silent. Runs that finish within the grace
+    // report their outcome normally; on grace expiry or a second signal
+    // (`forceSignal`) the remaining runs are cancelled through the
+    // worker abort path (process-group SIGTERM, then SIGKILL after the
+    // launcher's grace) and given a bounded wait to report.
+    if (running.size > 0) {
+      log(`agent-runner node ${name}: stop signal received; not claiming new work, draining ${running.size} run(s) for up to ${resolvedStopGraceMs}ms (a second signal terminates them immediately)`);
+      const finishedInGrace = await waitForRunningSettled(resolvedStopGraceMs, forceSignal);
+      if (!finishedInGrace && running.size > 0) {
+        const stuck = [...running.values()];
+        log(`agent-runner node ${name}: stop grace elapsed; terminating ${stuck.length} run(s)`);
+        for (const entry of stuck) {
+          try {
+            entry.worker.cancel(entry.jobId);
+          } catch { /* the bounded wait below still closes shutdown */ }
+        }
+        const reported = await waitForRunningSettled(resolvedTerminateWaitMs, null);
+        if (!reported && running.size > 0) {
+          log(`agent-runner node ${name}: ${running.size} run(s) still in flight after the terminate wait; exiting anyway`);
+        }
+      }
     }
   } finally {
     pull.stop();
