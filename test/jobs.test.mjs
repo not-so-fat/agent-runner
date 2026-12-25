@@ -605,3 +605,313 @@ test("least busy first: after 30000 ms queued the comparison is skipped and the 
     assert.equal(claimed.jobId, target.id, "queued 30000 ms: the VPS node no longer yields");
   } finally { d.close(); }
 });
+
+// -- input files (NOT-1456) ---------------------------------------------------
+
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, statSync, writeFileSync } from "node:fs";
+
+const shaOf = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+function inputJob(id, entry) {
+  return {
+    ...portableJob(id),
+    placement: { host: "vps" },
+    ...(entry ? { inputFiles: [entry] } : {}),
+  };
+}
+
+function fileHarness() {
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-input-files-"));
+  const dbPath = join(dir, "jobs.sqlite");
+  const h = harness(dbPath);
+  return { ...h, dir, dbPath, inputFilesDir: join(dir, "input-files") };
+}
+
+function stagedFilesPresent(inputFilesDir) {
+  if (!existsSync(inputFilesDir)) return [];
+  const out = [];
+  const walk = (d) => {
+    for (const name of readdirSync(d)) {
+      const p = join(d, name);
+      if (name === "" ) continue;
+      try {
+        if (statSync(p).isDirectory()) walk(p);
+        else out.push(name);
+      } catch { /* raced deletion */ }
+    }
+  };
+  walk(inputFilesDir);
+  return out;
+}
+
+async function stageBytes(d, owner, bytes, sha256 = shaOf(bytes)) {
+  const sizeBytes = bytes.length;
+  let offset = 0;
+  while (offset < bytes.length) {
+    const piece = bytes.subarray(offset, offset + 4194304);
+    // eslint-disable-next-line no-await-in-loop
+    await d.stageInputFile({ principal: owner, sha256, sizeBytes, offset, dataBase64: piece.toString("base64") });
+    offset += piece.length;
+  }
+  return { sha256, sizeBytes };
+}
+
+async function enrollInputNode(d, { nodeId = "node-1", inputFiles = true } = {}) {
+  const { dispatcher } = { dispatcher: d };
+  void dispatcher;
+  const token = await d.createEnrolmentToken({ nodeId });
+  const enrolled = await d.enrolNodeWithToken({
+    enrolmentToken: token.enrolmentToken,
+    nodeId,
+    capabilities: ["read", "write"],
+    labels: { host: "vps" },
+    runnerVersion: PROTOCOL_VERSION,
+    runtimeCapabilities: {
+      ...ALL_RUNTIME_CAPABILITIES,
+      ...(inputFiles ? { inputFiles: true } : {}),
+    },
+  });
+  return enrolled.credential;
+}
+
+test("input files: a 9 MiB file staged in three calls is accepted and read back under the claim", async () => {
+  const { dispatcher: d, inputFilesDir, dir } = fileHarness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    const credential = await enrollInputNode(d);
+    const bytes = Buffer.alloc(9 * 1024 * 1024);
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = i % 251;
+    const sha256 = shaOf(bytes);
+    const pieces = [0, 4194304, 8388608];
+    for (const offset of pieces) {
+      const piece = bytes.subarray(offset, offset + 4194304);
+      // eslint-disable-next-line no-await-in-loop
+      const staged = await d.stageInputFile({
+        principal: owner, sha256, sizeBytes: bytes.length, offset, dataBase64: piece.toString("base64"),
+      });
+      assert.equal(staged.receivedBytes, Math.min(bytes.length, offset + piece.length));
+      assert.equal(staged.complete, offset === 8388608);
+    }
+    assert.equal(statSync(inputFilesDir).mode & 0o777, 0o700, "input-files/ is mode 0700");
+    assert.deepEqual(stagedFilesPresent(inputFilesDir), [sha256]);
+
+    const again = await d.stageInputFile({ principal: owner, sha256, sizeBytes: bytes.length, offset: 0, dataBase64: "" });
+    assert.equal(again.complete, true);
+    assert.equal(again.alreadyHeld, true, "an already-held file returns at once without bytes");
+
+    const job = inputJob("job-input-9mib", { path: "ticket/big.bin", sha256, sizeBytes: bytes.length });
+    const submitted = await d.submit({ principal: owner, job });
+    assert.equal(submitted.status, "queued");
+    const claimed = await d.claimNext({ nodeId: "node-1", credential });
+    assert.ok(claimed, "the input-file job is claimable by the inputFiles node");
+    const fence = {
+      jobId: job.id, nodeId: "node-1", credential, attemptId: claimed.attemptId, fencingToken: claimed.fencingToken,
+    };
+    const chunks = [];
+    let offset = 0;
+    for (;;) {
+      // eslint-disable-next-line no-await-in-loop
+      const page = await d.readInputFile({ ...fence, sha256, offset, length: 4194304 });
+      chunks.push(Buffer.from(page.dataBase64, "base64"));
+      offset += Buffer.from(page.dataBase64, "base64").length;
+      if (page.eof) break;
+    }
+    assert.equal(shaOf(Buffer.concat(chunks)), sha256);
+  } finally {
+    d.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("input files: a job naming an unstaged file is refused input_file_missing and no row is written", async () => {
+  const { dispatcher: d, dir } = fileHarness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    await enrollInputNode(d);
+    const bytes = Buffer.from("never staged\n");
+    const job = inputJob("job-input-unstaged", { path: "a/b.bin", sha256: shaOf(bytes), sizeBytes: bytes.length });
+    await assert.rejects(
+      d.submit({ principal: owner, job }),
+      (error) => error.code === "input_file_missing" && error.message.includes("a/b.bin") && error.message.includes("input_file_missing"),
+    );
+    assert.deepEqual(await d.list({ principal: owner }), []);
+  } finally { d.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("input files: a file staged by another owner does not satisfy submit", async () => {
+  const { dispatcher: d, dir } = fileHarness();
+  const alice = { ownerId: "owner-a" };
+  const bob = { ownerId: "owner-b" };
+  try {
+    await enrollInputNode(d);
+    const bytes = Buffer.from("alice only\n");
+    const { sha256, sizeBytes } = await stageBytes(d, alice, bytes);
+    const job = inputJob("job-input-other-owner", { path: "a/b.bin", sha256, sizeBytes });
+    await assert.rejects(
+      d.submit({ principal: bob, job }),
+      (error) => error.code === "input_file_missing" && error.message.includes("a/b.bin"),
+    );
+    assert.deepEqual(await d.list({ principal: bob }), []);
+    // The staging owner herself can still submit it afterwards.
+    assert.equal((await d.submit({ principal: alice, job: inputJob("job-input-own", { path: "a/b.bin", sha256, sizeBytes }) })).status, "queued");
+  } finally { d.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("input files: a staged file with a different sizeBytes does not satisfy submit", async () => {
+  const { dispatcher: d, dir } = fileHarness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    await enrollInputNode(d);
+    const bytes = Buffer.from("sized file\n");
+    const { sha256 } = await stageBytes(d, owner, bytes);
+    const job = inputJob("job-input-wrong-size", { path: "a/b.bin", sha256, sizeBytes: bytes.length + 1 });
+    await assert.rejects(
+      d.submit({ principal: owner, job }),
+      (error) => error.code === "input_file_missing" && error.message.includes("a/b.bin"),
+    );
+    assert.deepEqual(await d.list({ principal: owner }), []);
+  } finally { d.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("input files: final-piece integrity mismatch, wrong offset and repeated piece", async () => {
+  const { dispatcher: d, dir, inputFilesDir } = fileHarness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    const good = Buffer.from("0123456789abcdef0123456789abcdef");
+    const sha256 = shaOf(good);
+
+    // Wrong offset first (nothing held), then a good first piece.
+    await assert.rejects(
+      d.stageInputFile({ principal: owner, sha256, sizeBytes: good.length, offset: 4, dataBase64: good.subarray(4).toString("base64") }),
+      isCode("input_file_offset_mismatch"),
+    );
+    const first = good.subarray(0, 16);
+    const p1 = await d.stageInputFile({ principal: owner, sha256, sizeBytes: good.length, offset: 0, dataBase64: first.toString("base64") });
+    assert.equal(p1.receivedBytes, 16);
+
+    // Repeating the last accepted piece changes nothing.
+    const repeated = await d.stageInputFile({ principal: owner, sha256, sizeBytes: good.length, offset: 0, dataBase64: first.toString("base64") });
+    assert.equal(repeated.receivedBytes, 16);
+    assert.equal(repeated.complete, false);
+
+    // A piece at the wrong offset is refused and held bytes are unchanged.
+    await assert.rejects(
+      d.stageInputFile({ principal: owner, sha256, sizeBytes: good.length, offset: 8, dataBase64: good.subarray(8, 24).toString("base64") }),
+      isCode("input_file_offset_mismatch"),
+    );
+    const probe = await d.stageInputFile({ principal: owner, sha256, sizeBytes: good.length, offset: 16, dataBase64: "" });
+    assert.equal(probe.receivedBytes, 16, "held bytes unchanged after the refused piece");
+
+    // Final piece with wrong bytes: integrity mismatch, file discarded.
+    const wrongTail = Buffer.from("XXXXXXXXXXXXXXXX");
+    await assert.rejects(
+      d.stageInputFile({ principal: owner, sha256, sizeBytes: good.length, offset: 16, dataBase64: wrongTail.toString("base64") }),
+      isCode("input_file_integrity_mismatch"),
+    );
+    assert.deepEqual(stagedFilesPresent(inputFilesDir), [], "a mismatched file is not held");
+    const reprobe = await d.stageInputFile({ principal: owner, sha256, sizeBytes: good.length, offset: 0, dataBase64: "" });
+    assert.equal(reprobe.complete, false);
+    assert.equal(reprobe.receivedBytes, 0, "staging restarts from zero after a discard");
+
+    // The correct bytes stage cleanly afterwards.
+    const restaged = await stageBytes(d, owner, good);
+    assert.equal(restaged.sha256, sha256);
+    assert.ok(stagedFilesPresent(inputFilesDir).includes(sha256));
+  } finally { d.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("input files: readInputFile refuses a stale fence, a wrong credential and a terminal job", async () => {
+  const { dispatcher: d, dir } = fileHarness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    const credential = await enrollInputNode(d);
+    const bytes = Buffer.from("fenced bytes\n");
+    const { sha256, sizeBytes } = await stageBytes(d, owner, bytes);
+    const job = inputJob("job-input-fence", { path: "a/b.bin", sha256, sizeBytes });
+    await d.submit({ principal: owner, job });
+    const claimed = await d.claimNext({ nodeId: "node-1", credential });
+    const fence = {
+      jobId: job.id, nodeId: "node-1", credential, attemptId: claimed.attemptId, fencingToken: claimed.fencingToken,
+    };
+    await assert.rejects(
+      d.readInputFile({ ...fence, fencingToken: fence.fencingToken + 9, sha256, offset: 0, length: 16 }),
+      isCode("stale_fence"),
+    );
+    await assert.rejects(
+      d.readInputFile({ ...fence, credential: "not-the-credential", sha256, offset: 0, length: 16 }),
+      isCode("unauthorized"),
+    );
+    const page = await d.readInputFile({ ...fence, sha256, offset: 0, length: 4096 });
+    assert.equal(Buffer.from(page.dataBase64, "base64").toString(), bytes.toString());
+    assert.equal(page.eof, true);
+
+    await d.complete({ ...fence, status: "completed", exitCode: 0 });
+    await assert.rejects(
+      d.readInputFile({ ...fence, sha256, offset: 0, length: 16 }),
+      isCode("already_terminal"),
+    );
+  } finally { d.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("input files: deleted at every terminal status (completed, failed, canceled, lost)", async () => {
+  const { dispatcher: d, tick, dir, inputFilesDir } = fileHarness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    const credential = await enrollInputNode(d);
+    const cases = [];
+    for (const [name, mode] of [["completed", "complete-ok"], ["failed", "complete-fail"], ["canceled", "cancel"], ["lost", "lost"]] ) {
+      const bytes = Buffer.from(`bytes for ${name}\n`);
+      void mode;
+      const { sha256, sizeBytes } = await stageBytes(d, owner, bytes);
+      const job = inputJob(`job-input-term-${name}`, { path: "a/b.bin", sha256, sizeBytes });
+      tick();
+      // eslint-disable-next-line no-await-in-loop
+      await d.submit({ principal: owner, job });
+      cases.push({ name, job, sha256, fence: null });
+    }
+    const claimOne = async (job) => {
+      tick();
+      const claimed = await d.claimNext({ nodeId: "node-1", credential });
+      assert.ok(claimed, `claimed ${job.id}`);
+      assert.equal(claimed.jobId, job.id);
+      return { jobId: job.id, nodeId: "node-1", credential, attemptId: claimed.attemptId, fencingToken: claimed.fencingToken };
+    };
+
+    const [done, failed, canceled, lost] = cases;
+    done.fence = await claimOne(done.job);
+    await d.complete({ ...done.fence, status: "completed", exitCode: 0 });
+    assert.ok(!stagedFilesPresent(inputFilesDir).includes(done.sha256), "completed job's file is gone");
+
+    failed.fence = await claimOne(failed.job);
+    await d.complete({ ...failed.fence, status: "failed", reason: "boom" });
+    assert.ok(!stagedFilesPresent(inputFilesDir).includes(failed.sha256), "failed job's file is gone");
+
+    canceled.fence = await claimOne(canceled.job);
+    await d.cancel({ principal: owner, jobId: canceled.job.id });
+    assert.ok(!stagedFilesPresent(inputFilesDir).includes(canceled.sha256), "canceled job's file is gone");
+
+    lost.fence = await claimOne(lost.job);
+    tick(61_000);
+    await d.expireStaleNodes();
+    assert.equal((await d.status({ principal: owner, jobId: lost.job.id })).status, "lost");
+    assert.ok(!stagedFilesPresent(inputFilesDir).includes(lost.sha256), "lost job's file is gone");
+    assert.deepEqual(stagedFilesPresent(inputFilesDir), [], "every terminal job's file is gone");
+  } finally { d.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("input files: a staged file never bound is gone at 24 hours and present at 23", async () => {
+  const { dispatcher: d, tick, dir, inputFilesDir } = fileHarness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    const bytes = Buffer.from("unbound input\n");
+    const { sha256 } = await stageBytes(d, owner, bytes);
+    assert.ok(stagedFilesPresent(inputFilesDir).includes(sha256));
+    tick(23 * 3600_000);
+    await d.list({ principal: owner });
+    assert.ok(stagedFilesPresent(inputFilesDir).includes(sha256), "still present at 23 hours");
+    tick(3600_000);
+    await d.list({ principal: owner });
+    assert.ok(!stagedFilesPresent(inputFilesDir).includes(sha256), "gone once 24 hours have passed");
+  } finally { d.close(); rmSync(dir, { recursive: true, force: true }); }
+});

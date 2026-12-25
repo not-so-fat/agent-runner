@@ -7,7 +7,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -600,3 +600,92 @@ test("a deck outside the submitter's grant gets the grant refusal, not deck_key_
   }
 });
 
+
+test("input files over the HTTP door: CLI --input-file stages then submits; missing or extra flag fails before any request", async () => {
+  const { createHash } = await import("node:crypto");
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-http-inputs-"));
+  const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir: join(root, "state"), log: () => {} });
+  const endpoint = `127.0.0.1:${service.address.port}`;
+  const issued = service.grants.issue({ ownerId: "leader:personal", deckIds: [LEADER_DECK] });
+  seedDeckKey(service.dispatcher, LEADER_DECK);
+  const principal = { ownerId: "leader:personal" };
+  try {
+    const bytes = Buffer.from("frozen ticket bytes over http\n");
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const localFile = join(root, "brief.bin");
+    writeFileSync(localFile, bytes);
+    const entry = { path: "a/b.bin", sha256, sizeBytes: bytes.length };
+    const repoWorkspace = {
+      repository: "not-so-fat/agent-runner",
+      ref: "b".repeat(40),
+      sha: "b".repeat(40),
+    };
+    const jobFile = join(root, "job.json");
+    const writeJob = (id, inputFiles) => writeFileSync(jobFile, JSON.stringify({
+      contractVersion: "2.0.0",
+      id,
+      clientId: "claude",
+      mode: "edit",
+      deckId: LEADER_DECK,
+      workspace: repoWorkspace,
+      prompt: "Read the input file.",
+      placement: { remote: true },
+      ...(inputFiles ? { inputFiles } : {}),
+    }));
+    const env = {
+      PATH: process.env.PATH,
+      HOME: root,
+      AGENT_RUNNER_DISPATCHER: endpoint,
+      AGENT_RUNNER_OWNER_ID: "leader:personal",
+      AGENT_RUNNER_GRANT_ID: issued.grantId,
+      AGENT_RUNNER_GRANT_REFERENCE: issued.reference,
+    };
+
+    // Missing --input-file: invalid_job locally, no request reaches the door.
+    writeJob("http-inputs-missing", [entry]);
+    const missing = await run(["submit", "--job", jobFile], { env });
+    assert.notEqual(missing.status, 0, missing.stdout);
+    assert.match(missing.stderr, /invalid_job/);
+    assert.match(missing.stderr, /inputFiles/);
+    assert.deepEqual(await service.dispatcher.list({ principal }), [], "no job row was written");
+
+    // Extra --input-file (job declares none): the same local refusal.
+    writeJob("http-inputs-extra", null);
+    const extra = await run(["submit", "--job", jobFile, "--input-file", `a/b.bin=${localFile}`], { env });
+    assert.notEqual(extra.status, 0, extra.stdout);
+    assert.match(extra.stderr, /invalid_job/);
+    assert.deepEqual(await service.dispatcher.list({ principal }), [], "still no job row");
+
+    // Happy path: stages the local file, then submits exactly that job.
+    writeJob("http-inputs-1", [entry]);
+    const okRun = await run(["submit", "--job", jobFile, "--input-file", `a/b.bin=${localFile}`], { env });
+    assert.equal(okRun.status, 0, okRun.stderr);
+    const ack = lastJson(okRun.stdout);
+    assert.equal(ack.jobId, "http-inputs-1");
+    const jobs = await service.dispatcher.list({ principal });
+    assert.equal(jobs.length, 1);
+    assert.deepEqual(jobs[0].job.inputFiles, [entry]);
+
+    // The staged bytes are held beside the dispatcher database.
+    const dir = service.dispatcher.inputFilesDir;
+    assert.ok(existsSync(dir), "input-files/ exists beside the dispatcher database");
+    const names = [];
+    const walk = (d) => {
+      for (const name of readdirSync(d)) {
+        const p = join(d, name);
+        if (statSync(p).isDirectory()) walk(p);
+        else names.push(name);
+      }
+    };
+    walk(dir);
+    assert.ok(names.includes(sha256), names.join(", "));
+
+    // A second submit of the same job with the flag dedupes (already held).
+    const again = await run(["submit", "--job", jobFile, "--input-file", `a/b.bin=${localFile}`], { env });
+    assert.equal(again.status, 0, again.stderr);
+    assert.equal((await service.dispatcher.list({ principal })).length, 1);
+  } finally {
+    await service.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -3060,7 +3060,7 @@ export class JobDispatcher {
     const buffer = Buffer.alloc(wanted);
     const fd = openSync(filePath, "r");
     try {
-      const { bytesRead } = readSync(fd, buffer, 0, wanted, offset);
+      const bytesRead = readSync(fd, buffer, 0, wanted, offset);
       const data = buffer.subarray(0, bytesRead);
       return { dataBase64: data.toString("base64"), eof: offset + bytesRead >= size, sha256, offset, sizeBytes: size };
     } finally {

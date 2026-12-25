@@ -845,3 +845,60 @@ test("src/placement.js and #claimNextPlaced are gone", async () => {
     assert.ok(!text.includes("awaiting-capacity"), `${file} must not contain awaiting-capacity`);
   }
 });
+
+// -- input files (NOT-1456) ---------------------------------------------------
+
+test("eligibility: a job with inputFiles is never on a node without inputFiles:true and eligible on one with it", async () => {
+  const { eligibility } = await import("../src/eligibility.js");
+  const withFiles = job({ inputFiles: [{ path: "ticket/brief.md", sha256: "a".repeat(64), sizeBytes: 3 }] });
+  const without = job();
+
+  const lacking = node();
+  assert.equal(lacking.runtimeCapabilities.inputFiles, undefined);
+  assert.deepEqual(
+    eligibility(withFiles, lacking),
+    { ok: false, kind: "never", reason: "incompatible: node cannot deliver input files" },
+  );
+  // A job without inputFiles is unaffected on the same node.
+  assert.deepEqual(eligibility(without, lacking), { ok: true });
+
+  const capable = node({ runtimeCapabilities: { ...report(), inputFiles: true } });
+  assert.deepEqual(eligibility(withFiles, capable), { ok: true });
+  assert.deepEqual(eligibility(without, capable), { ok: true });
+
+  // The literal false reports the same refusal as an absent flag.
+  const incapable = node({ runtimeCapabilities: { ...report(), inputFiles: false } });
+  assert.equal(eligibility(withFiles, incapable).reason, "incompatible: node cannot deliver input files");
+});
+
+test("eligibility: submit of an inputFiles job with no capable node is unschedulable naming the reason", async () => {
+  const { createHash } = await import("node:crypto");
+  const d = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
+  seedDeckKey(d, "7eb62206-f3a3-44d1-99e5-8f40b39be084");
+  try {
+    const principal = { ownerId: "owner-1" };
+    await enroll(d, {});
+    const bytes = Buffer.from("ticket\n");
+    const entry = { path: "ticket/brief.md", sha256: createHash("sha256").update(bytes).digest("hex"), sizeBytes: bytes.length };
+    await d.stageInputFile({ principal, sha256: entry.sha256, sizeBytes: entry.sizeBytes, offset: 0, dataBase64: bytes.toString("base64") });
+    const repoJob = submitJob({
+      workspace: {
+        repository: "not-so-fat/agent-runner",
+        ref: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      },
+      inputFiles: [entry],
+    });
+    await assert.rejects(
+      d.submit({ principal, job: repoJob }),
+      (error) => error.code === "unschedulable"
+        && error.message.includes("incompatible: node cannot deliver input files"),
+    );
+    assert.deepEqual(await d.list({ principal }), [], "nothing stored");
+    // The same job without inputFiles submits fine on the incapable node.
+    const plain = structuredClone(repoJob);
+    delete plain.inputFiles;
+    plain.id = "job-1410-plain-after-inputs";
+    assert.equal((await d.submit({ principal, job: plain })).status, "queued");
+  } finally { d.close(); }
+});

@@ -943,3 +943,90 @@ test("leader grant deckIds: personal grant admits leader and listed planner work
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// -- input files (NOT-1456) ---------------------------------------------------
+
+test("input files: stageInputFileBytes + submit over the fixture transport; bad --input-file mapping sends nothing", async () => {
+  const { createHash } = await import("node:crypto");
+  const fx = createFixtureTransport({ now });
+  const sent = [];
+  const counting = {
+    send(message) { sent.push(message.type); return fx.send(message); },
+    onMessage: (h) => fx.onMessage(h),
+  };
+  const client = editClient(counting);
+  const bytes = Buffer.from("client-staged bytes\n");
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  const entry = { path: "a/b.bin", sha256, sizeBytes: bytes.length };
+  const job = {
+    ...goldenV2(v.deckEditJob),
+    id: "job-client-inputs-1",
+    workspace: {
+      repository: "not-so-fat/agent-runner",
+      ref: "b".repeat(40),
+      sha: "b".repeat(40),
+    },
+    placement: { remote: true },
+    inputFiles: [entry],
+  };
+
+  // Unstaged submit is refused input_file_missing naming the path.
+  await assert.rejects(client.submit(job), (error) => error.code === "input_file_missing" && /a\/b\.bin/.test(error.message));
+
+  // Staging then submitting succeeds; the job carries its inputFiles.
+  const staged = await client.stageInputFileBytes({ sha256, sizeBytes: bytes.length, data: bytes });
+  assert.equal(staged.complete, true);
+  const ack = await client.submit(job);
+  assert.equal(ack.jobId, "job-client-inputs-1");
+  assert.equal(ack.status, "queued");
+  assert.ok(sent.includes(api.SUBMIT_TYPES.INPUT_FILE_STAGE), sent.join(","));
+
+  // A wrong --input-file mapping is refused locally before any request.
+  const before = sent.length;
+  const missingErrors = clientModule.inputFileSpecErrors(job, []);
+  assert.ok(missingErrors.some((e) => e.includes("inputFiles")), missingErrors.join("; "));
+  const extraErrors = clientModule.inputFileSpecErrors({ ...job, inputFiles: undefined }, [{ path: "a/b.bin", local: "x" }]);
+  assert.ok(extraErrors.some((e) => e.includes("inputFiles")), extraErrors.join("; "));
+  assert.equal(sent.length, before, "no request was sent for a bad mapping");
+  client.close();
+});
+
+test("input files: CLI submit --fixture --input-file stages and submits; missing flag fails invalid_job", async () => {
+  const { createHash } = await import("node:crypto");
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-client-inputs-"));
+  try {
+    const bytes = Buffer.from("cli fixture input\n");
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const entry = { path: "a/b.bin", sha256, sizeBytes: bytes.length };
+    const localFile = join(dir, "local.bin");
+    writeFileSync(localFile, bytes);
+    const jobFile = join(dir, "job.json");
+    const job = {
+      contractVersion: "2.0.0",
+      id: "job-cli-inputs-1",
+      clientId: "claude",
+      mode: "edit",
+      deckId: v.deckEditJob.deckId.replace(/^deck-/, ""),
+      workspace: {
+        repository: "not-so-fat/agent-runner",
+        ref: "b".repeat(40),
+        sha: "b".repeat(40),
+      },
+      prompt: "Read the input file.",
+      placement: { remote: true },
+      inputFiles: [entry],
+    };
+    writeFileSync(jobFile, JSON.stringify(job));
+
+    const missing = runCli(["submit", "--fixture", "--job", jobFile]);
+    assert.notEqual(missing.status, 0, missing.stdout);
+    assert.match(missing.stderr, /invalid_job/);
+    assert.match(missing.stderr, /inputFiles/);
+
+    const okRun = runCli(["submit", "--fixture", "--job", jobFile, "--input-file", `a/b.bin=${localFile}`]);
+    assert.equal(okRun.status, 0, okRun.stderr);
+    assert.match(okRun.stdout, /job-cli-inputs-1/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
