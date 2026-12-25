@@ -12,6 +12,7 @@
 // AGENT_RUNNER_OWNER_ID (or --owner) and is never printed.
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import {
   GOLDEN_VECTORS,
@@ -136,6 +137,9 @@ Submit options:
   --fixture                     Use the in-memory fixture transport
   --fixture-resume-unavailable  (fixture) mark every resume node unavailable
   --job <path|->                Job JSON file (default: golden edit fixture)
+  --input-file <path>=<local>   (submit) stage a local file as the job's
+                                  inputFiles entry for <path>; repeatable;
+                                  the set must match inputFiles exactly
   --dry-run                      (submit) validate and apply the grant/deck check,
                                   print accept or the reject code, store nothing
   --cursor <cursor>             Resume event reading from this cursor
@@ -183,6 +187,11 @@ function parseArgs(argv) {
       const value = argv[i + 1];
       if (value === undefined) throw new CliError(`missing value for ${arg}`);
       (flags.deck ??= []).push(value);
+      i += 1;
+    } else if (arg === "--input-file") {
+      const value = argv[i + 1];
+      if (value === undefined) throw new CliError(`missing value for ${arg}`);
+      (flags.inputFile ??= []).push(value);
       i += 1;
     } else if (valueFlags.has(arg)) {
       const value = argv[i + 1];
@@ -490,6 +499,39 @@ function loadJob(spec) {
   return JSON.parse(text);
 }
 
+// `--input-file <path>=<local file>` bindings must match the job's
+// declared inputFiles exactly: an extra binding, or a declared entry
+// with no binding, fails `invalid_job` before any request is sent.
+function inputFileBindings(job, flags) {
+  const bindings = new Map();
+  for (const spec of flags.inputFile ?? []) {
+    const separator = String(spec).indexOf("=");
+    if (separator <= 0 || separator === String(spec).length - 1) {
+      throw new CliError(`invalid_job: --input-file must be <path>=<local file>, got ${JSON.stringify(spec)}`, "invalid_job");
+    }
+    const path = String(spec).slice(0, separator);
+    const localFile = String(spec).slice(separator + 1);
+    if (bindings.has(path)) {
+      throw new CliError(`invalid_job: duplicate --input-file for inputFiles path ${path}`, "invalid_job");
+    }
+    bindings.set(path, localFile);
+  }
+  const declared = Array.isArray(job?.inputFiles)
+    ? job.inputFiles.map((entry) => entry?.path).filter((path) => typeof path === "string")
+    : [];
+  for (const path of bindings.keys()) {
+    if (!declared.includes(path)) {
+      throw new CliError(`invalid_job: --input-file ${path} is not in the job's inputFiles`, "invalid_job");
+    }
+  }
+  for (const path of declared) {
+    if (!bindings.has(path)) {
+      throw new CliError(`invalid_job: inputFiles entry ${path} has no --input-file`, "invalid_job");
+    }
+  }
+  return bindings;
+}
+
 // `submit --dry-run`: run the job through the submit door (validation,
 // the grant check and the deck check), then — when a local dispatcher
 // database is present — the dispatcher's standing Deck key presence
@@ -528,6 +570,7 @@ function registryGrantForDryRun(ownerId, flags, reference) {
 
 async function runSubmitDryRun(flags) {
   const job = loadJob(flags.job);
+  inputFileBindings(job, flags);
   const envReference = process.env.AGENT_RUNNER_GRANT_REFERENCE;
   let ownerId = flags.owner ?? process.env.AGENT_RUNNER_OWNER_ID ?? undefined;
   let grant;
@@ -946,11 +989,41 @@ async function main() {
     return 0;
   }
 
+  // Validate --input-file bindings before any client is built or any
+  // request sent: a missing/extra binding fails `invalid_job` locally.
+  let preloadedJob = null;
+  let inputBindings = new Map();
+  if (command === "submit") {
+    preloadedJob = loadJob(flags.job);
+    inputBindings = inputFileBindings(preloadedJob, flags);
+  }
+
   const client = submitClient({ flags });
   try {
     switch (command) {
       case "submit": {
-        const job = loadJob(flags.job);
+        const job = preloadedJob ?? loadJob(flags.job);
+        // Stage each --input-file's local bytes with the dispatcher, under
+        // the submitter's owner auth, before submitting the job that names
+        // them. A local file that does not match its declared identity
+        // fails before staging it (the dispatcher would discard it as an
+        // integrity mismatch on the final piece either way).
+        if (Array.isArray(job?.inputFiles)) {
+          for (const entry of job.inputFiles) {
+            const localFile = inputBindings.get(entry?.path);
+            if (localFile === undefined) break;
+            const bytes = readFileSync(localFile);
+            const actualSha = createHash("sha256").update(bytes).digest("hex");
+            if (bytes.length !== entry.sizeBytes || actualSha !== entry.sha256) {
+              throw new CliError(
+                `input_file_integrity_mismatch: --input-file ${entry.path}=${localFile} does not match the sha256/sizeBytes declared in inputFiles`,
+                "input_file_integrity_mismatch",
+              );
+            }
+            // eslint-disable-next-line no-await-in-loop
+            await client.stageInputFileBytes(bytes, { sha256: entry.sha256, sizeBytes: entry.sizeBytes });
+          }
+        }
         print(await client.submit(job, { wakeTarget: flags["wake-target"] }));
         return 0;
       }

@@ -845,3 +845,60 @@ test("src/placement.js and #claimNextPlaced are gone", async () => {
     assert.ok(!text.includes("awaiting-capacity"), `${file} must not contain awaiting-capacity`);
   }
 });
+
+// -- inputFiles eligibility (NOT-1456) ---------------------------------------
+
+test("a job with inputFiles is never on a node without inputFiles:true and eligible on one with it; a job without is unaffected", async () => {
+  const { eligibility } = await import("../src/eligibility.js");
+  const repoJob = job({
+    workspace: { repository: "not-so-fat/agent-runner", ref: "r", sha: "s" },
+    inputFiles: [{ path: "a/b.bin", sha256: "a".repeat(64), sizeBytes: 3 }],
+  });
+  const without = eligibility(repoJob, node());
+  assert.deepEqual(without, { ok: false, kind: "never", reason: "incompatible: node cannot deliver input files" });
+  const capable = node({ runtimeCapabilities: { ...report(), inputFiles: true } });
+  assert.deepEqual(eligibility(repoJob, capable), { ok: true });
+  assert.deepEqual(eligibility(job(), node()), { ok: true }, "a job without inputFiles is unaffected on a node without the capability");
+  assert.deepEqual(eligibility(job({ inputFiles: [] }), node()), { ok: true }, "an empty inputFiles list is unaffected");
+});
+
+test("submit with inputFiles and no capable node is refused unschedulable with the reason text", async () => {
+  const { createHash } = await import("node:crypto");
+  const d = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
+  seedDeckKey(d, "7eb62206-f3a3-44d1-99e5-8f40b39be084");
+  try {
+    await enroll(d);
+    const principal = { ownerId: "owner-1" };
+    const buf = Buffer.from("attach me");
+    const sha256 = createHash("sha256").update(buf).digest("hex");
+    await d.stageInputFile({ principal, sha256, sizeBytes: buf.length, offset: 0, dataBase64: buf.toString("base64") });
+    const repo = {
+      repository: "not-so-fat/agent-runner",
+      ref: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    };
+    await assert.rejects(
+      d.submit({
+        principal,
+        job: submitJob({
+          id: "job-input-unschedulable",
+          workspace: repo,
+          inputFiles: [{ path: "a/b.bin", sha256, sizeBytes: buf.length }],
+        }),
+      }),
+      (error) => error.code === "unschedulable" && error.message.includes("incompatible: node cannot deliver input files"),
+    );
+    assert.deepEqual(await d.list({ principal }), [], "nothing stored");
+    // The same job is accepted once the node reports inputFiles:true.
+    await d.heartbeatNode({ nodeId: "node-1", runtimeCapabilities: { ...runtimeReport(), inputFiles: true }, runnerVersion: PROTOCOL_VERSION });
+    const accepted = await d.submit({
+      principal,
+      job: submitJob({
+        id: "job-input-unschedulable",
+        workspace: repo,
+        inputFiles: [{ path: "a/b.bin", sha256, sizeBytes: buf.length }],
+      }),
+    });
+    assert.equal(accepted.status, "queued");
+  } finally { d.close(); }
+});
