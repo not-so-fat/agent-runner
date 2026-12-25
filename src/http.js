@@ -17,7 +17,8 @@
 //               on the signed tailnet transport (src/tailnet.js).
 //   /v1/admin   operator calls authenticated by the local admin token
 //               (issue an enrolment token, read a job status for cancel
-//               propagation).
+//               propagation, drain/undrain a named node without its
+//               credential).
 //
 // Client side: `createHttpTransport` is a drop-in transport for
 // SubmitClient (`send(message)` / `onMessage(handler)`); after an
@@ -319,6 +320,12 @@ export function createRunnerHttpServer({ dispatcher, grants, adminToken, log = (
       const out = await dispatcher.status({ principal: { ownerId: body.ownerId }, jobId: body.jobId });
       return { jobId: out.jobId, status: out.status };
     }
+    if (path === "/v1/admin/node-drain") {
+      return dispatcher.adminDrainNode({ nodeId: body.nodeId });
+    }
+    if (path === "/v1/admin/node-undrain") {
+      return dispatcher.adminUndrainNode({ nodeId: body.nodeId });
+    }
     throw new RpcFailure("not_found", `no route for ${path}`);
   }
 
@@ -516,7 +523,10 @@ class NodeRpcError extends Error {
 
 /**
  * Dispatcher node surface over /v1/node for PullNode/LocalWorker. With an
- * `adminToken`, `status()` is available for cancel propagation.
+ * `adminToken`, the admin calls (`createEnrolmentToken`, `status` for
+ * cancel propagation, and `adminDrainNode`/`adminUndrainNode`) are
+ * available; the node-credential drain/undrain stay on `drainNode`/
+ * `undrainNode` over /v1/node.
  */
 export function createHttpNodeDispatcher({ endpoint = DEFAULT_DISPATCHER_ENDPOINT, adminToken = null, fetchFn = fetch } = {}) {
   const nodeUrl = endpointUrl(endpoint, "/v1/node");
@@ -536,6 +546,8 @@ export function createHttpNodeDispatcher({ endpoint = DEFAULT_DISPATCHER_ENDPOIN
   surface.createEnrolmentToken = ({ nodeId, ttlMs } = {}) => admin("/v1/admin/enrolment-token", { nodeId, ttlMs });
   if (adminToken) {
     surface.status = async ({ principal, jobId } = {}) => admin("/v1/admin/job-status", { ownerId: principal?.ownerId, jobId });
+    surface.adminDrainNode = ({ nodeId } = {}) => admin("/v1/admin/node-drain", { nodeId });
+    surface.adminUndrainNode = ({ nodeId } = {}) => admin("/v1/admin/node-undrain", { nodeId });
   }
   return surface;
 }

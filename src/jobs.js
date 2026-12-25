@@ -2394,9 +2394,30 @@ export class JobDispatcher {
    * persists until `undrainNode` (or reactivation/removal/re-enrolment).
    */
   async drainNode({ nodeId, credential, peerId } = {}) {
+    return this.#drainNodeInternal(nodeId, (row) => this.#checkNodeCredential(row, credential, peerId));
+  }
+
+  /**
+   * Admin drain: the same state change as `drainNode`, authorized by the
+   * trusted caller instead of the node's credential — the HTTP layer
+   * authenticates the dispatcher admin token before calling this, so an
+   * operator on the dispatcher host can drain a named remote node whose
+   * credential lives only on that node. A removed node stays refused.
+   */
+  async adminDrainNode({ nodeId } = {}) {
+    return this.#drainNodeInternal(nodeId, (row) => this.#requireNotRemoved(row));
+  }
+
+  #requireNotRemoved(row) {
+    if ((row.state ?? "active") === "removed") {
+      fail("unauthorized", `node ${row.node_id} has been removed; its credential no longer authorizes any call`);
+    }
+  }
+
+  #drainNodeInternal(nodeId, authorize) {
     const out = this.#tx(() => {
       const row = this.#requireNodeRow(nodeId);
-      this.#checkNodeCredential(row, credential, peerId);
+      authorize(row);
       this.#db.prepare("UPDATE nodes SET state = 'draining', available = 0, draining = 1 WHERE node_id = ?").run(nodeId);
       return this.#nodeRecord(this.#requireNodeRow(nodeId));
     });
@@ -2411,9 +2432,18 @@ export class JobDispatcher {
    * online.
    */
   async undrainNode({ nodeId, credential, peerId } = {}) {
+    return this.#undrainNodeInternal(nodeId, (row) => this.#checkNodeCredential(row, credential, peerId));
+  }
+
+  /** Admin undrain: `undrainNode` authorized by the admin token instead. */
+  async adminUndrainNode({ nodeId } = {}) {
+    return this.#undrainNodeInternal(nodeId, (row) => this.#requireNotRemoved(row));
+  }
+
+  #undrainNodeInternal(nodeId, authorize) {
     const out = this.#tx(() => {
       const row = this.#requireNodeRow(nodeId);
-      this.#checkNodeCredential(row, credential, peerId);
+      authorize(row);
       if ((row.state ?? "active") === "draining") {
         this.#db.prepare("UPDATE nodes SET state = 'active', available = 1, draining = 0 WHERE node_id = ?").run(nodeId);
       } else {

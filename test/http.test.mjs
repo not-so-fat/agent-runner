@@ -600,3 +600,179 @@ test("a deck outside the submitter's grant gets the grant refusal, not deck_key_
   }
 });
 
+test("admin routes drain and undrain an enrolled HTTP node with the admin token only", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-http-admin-drain-"));
+  const stateDir = join(root, "state");
+  let nowMs = 1_800_000_000_000;
+  const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir, log: () => {}, now: () => nowMs });
+  const endpoint = `127.0.0.1:${service.address.port}`;
+  const base = `http://${endpoint}`;
+  const nodeId = "admin-drain-node";
+  seedDeckKey(service.dispatcher, LEADER_DECK);
+  const postAdmin = async (path, body, token) => {
+    const response = await fetch(`${base}${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(token !== undefined ? { authorization: `Bearer ${token}` } : {}) },
+      body: JSON.stringify(body),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  try {
+    const adminToken = readFileSync(join(stateDir, "admin-token"), "utf8").trim();
+    const adminProxy = createHttpNodeDispatcher({ endpoint, adminToken });
+    const proxy = createHttpNodeDispatcher({ endpoint });
+    const token = await adminProxy.createEnrolmentToken({ nodeId });
+    const enrolled = await proxy.enrolNodeWithToken({
+      enrolmentToken: token.enrolmentToken,
+      nodeId,
+      capabilities: ["read", "write"],
+      runtimeCapabilities: CLAUDE_ANTHROPIC_CAPABILITIES,
+      labels: { host: "vps" },
+      os: "linux/x64",
+    });
+    const credential = enrolled.credential;
+    const before = await service.dispatcher.getNode({ nodeId });
+
+    // Missing and wrong bearers are refused and leave the row unchanged.
+    for (const badToken of [undefined, "not-the-admin-token"]) {
+      for (const path of ["/v1/admin/node-drain", "/v1/admin/node-undrain"]) {
+        const refused = await postAdmin(path, { nodeId }, badToken);
+        assert.equal(refused.status, 401, `${path} without the admin token must be 401`);
+        assert.equal(refused.body.error.code, "unauthorized");
+      }
+    }
+    assert.deepEqual(await service.dispatcher.getNode({ nodeId }), before);
+
+    // An unknown node with a valid token errors and creates no row.
+    const unknown = await postAdmin("/v1/admin/node-drain", { nodeId: "no-such-node" }, adminToken);
+    assert.notEqual(unknown.status, 200);
+    assert.equal(unknown.body.error.code, "not_found");
+    await assert.rejects(service.dispatcher.getNode({ nodeId: "no-such-node" }), (error) => error.code === "not_found");
+    assert.equal((await service.dispatcher.listNodes()).some((n) => n.nodeId === "no-such-node"), false);
+
+    // The admin token alone drains the node; its credential is then refused work.
+    const drained = await postAdmin("/v1/admin/node-drain", { nodeId }, adminToken);
+    assert.equal(drained.status, 200);
+    assert.equal(drained.body.result.nodeId, nodeId);
+    assert.equal(drained.body.result.state, "draining");
+    assert.equal(drained.body.result.draining, true);
+    assert.equal(drained.body.result.available, false);
+    await assert.rejects(proxy.claimNext({ nodeId, credential }), (error) => error.code === "node_unavailable");
+
+    // Undraining the online node restores it and it can claim again.
+    const undrained = await adminProxy.adminUndrainNode({ nodeId });
+    assert.equal(undrained.state, "active");
+    assert.equal(undrained.draining, false);
+    assert.equal(undrained.available, true);
+    await service.dispatcher.submit({ principal: { ownerId: "leader:personal" }, job: makeJob("rrun-admin-drain-1") });
+    assert.equal((await proxy.claimNext({ nodeId, credential })).jobId, "rrun-admin-drain-1");
+
+    // Drain again (via the client method), take the node offline, and
+    // undrain: the flag clears but the node stays offline.
+    const redrained = await adminProxy.adminDrainNode({ nodeId });
+    assert.equal(redrained.state, "draining");
+    assert.equal(redrained.draining, true);
+    nowMs += 61_000;
+    await service.dispatcher.expireStaleNodes();
+    const offline = await service.dispatcher.getNode({ nodeId });
+    assert.equal(offline.state, "offline");
+    assert.equal(offline.draining, true);
+    const badUndrain = await postAdmin("/v1/admin/node-undrain", { nodeId }, "not-the-admin-token");
+    assert.equal(badUndrain.status, 401);
+    assert.equal(badUndrain.body.error.code, "unauthorized");
+    assert.deepEqual(await service.dispatcher.getNode({ nodeId }), offline);
+    const undrainedOffline = await postAdmin("/v1/admin/node-undrain", { nodeId }, adminToken);
+    assert.equal(undrainedOffline.status, 200);
+    assert.equal(undrainedOffline.body.result.state, "offline");
+    assert.equal(undrainedOffline.body.result.draining, false);
+    assert.equal(undrainedOffline.body.result.available, false);
+  } finally {
+    await service.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI admin drain/undrain read the admin token from env and from the state dir, never the node credential", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-http-admin-cli-"));
+  const stateDir = join(root, "state");
+  const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir, log: () => {} });
+  const endpoint = `127.0.0.1:${service.address.port}`;
+  const nodeId = "cli-admin-node";
+  const outputs = [];
+  try {
+    const adminToken = readFileSync(join(stateDir, "admin-token"), "utf8").trim();
+    const adminProxy = createHttpNodeDispatcher({ endpoint, adminToken });
+    const proxy = createHttpNodeDispatcher({ endpoint });
+    const token = await adminProxy.createEnrolmentToken({ nodeId });
+    const enrolled = await proxy.enrolNodeWithToken({
+      enrolmentToken: token.enrolmentToken,
+      nodeId,
+      capabilities: ["read", "write"],
+      runtimeCapabilities: CLAUDE_ANTHROPIC_CAPABILITIES,
+      labels: { host: "vps" },
+      os: "linux/x64",
+    });
+    const credential = enrolled.credential;
+    const cli = async (args, env) => {
+      const result = await run(args, { env });
+      outputs.push(`${result.stdout}\n${result.stderr}`);
+      return result;
+    };
+    const baseEnv = { ...process.env, NODE_NO_WARNINGS: "1", AGENT_RUNNER_STATE_DIR: stateDir };
+    delete baseEnv.AGENT_RUNNER_TRANSPORT;
+    delete baseEnv.AGENT_RUNNER_ADMIN_TOKEN;
+    delete baseEnv.AGENT_RUNNER_NODE_CREDENTIAL;
+    delete baseEnv.AGENT_RUNNER_DISPATCHER;
+    delete baseEnv.RUNNER_DISPATCHER_ENDPOINT;
+
+    // Token from AGENT_RUNNER_ADMIN_TOKEN, endpoint from --dispatcher.
+    const envRun = await cli(
+      ["admin", "drain", nodeId, "--dispatcher", endpoint],
+      { ...baseEnv, AGENT_RUNNER_ADMIN_TOKEN: adminToken },
+    );
+    assert.equal(envRun.status, 0, envRun.stderr);
+    let record = lastJson(envRun.stdout);
+    assert.equal(record.nodeId, nodeId);
+    assert.equal(record.state, "draining");
+    assert.equal(record.draining, true);
+    assert.equal(record.available, false);
+    const envUndrain = await cli(
+      ["admin", "undrain", nodeId, "--dispatcher", endpoint],
+      { ...baseEnv, AGENT_RUNNER_ADMIN_TOKEN: adminToken },
+    );
+    assert.equal(envUndrain.status, 0, envUndrain.stderr);
+    record = lastJson(envUndrain.stdout);
+    assert.equal(record.state, "active");
+    assert.equal(record.draining, false);
+    assert.equal(record.available, true);
+
+    // Token from <state dir>/admin-token, endpoint from RUNNER_DISPATCHER_ENDPOINT.
+    const fileEnv = { ...baseEnv, RUNNER_DISPATCHER_ENDPOINT: endpoint };
+    const fileRun = await cli(["admin", "drain", nodeId], fileEnv);
+    assert.equal(fileRun.status, 0, fileRun.stderr);
+    record = lastJson(fileRun.stdout);
+    assert.equal(record.state, "draining");
+    assert.equal(record.draining, true);
+    const fileUndrain = await cli(["admin", "undrain", nodeId], fileEnv);
+    assert.equal(fileUndrain.status, 0, fileUndrain.stderr);
+    assert.equal(lastJson(fileUndrain.stdout).state, "active");
+
+    // No token anywhere: non-zero, naming the missing admin-token path.
+    const emptyState = join(root, "empty-state");
+    const missing = await cli(
+      ["admin", "drain", nodeId, "--dispatcher", endpoint],
+      { ...baseEnv, AGENT_RUNNER_STATE_DIR: emptyState },
+    );
+    assert.notEqual(missing.status, 0, "admin drain without a token must fail");
+    assert.ok(missing.stderr.includes(join(emptyState, "admin-token")), missing.stderr);
+
+    for (const output of outputs) {
+      assert.equal(output.includes(adminToken), false, "the admin token must never be printed");
+      assert.equal(output.includes(credential), false, "the node credential must never be printed");
+    }
+  } finally {
+    await service.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
