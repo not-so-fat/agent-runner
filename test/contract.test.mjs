@@ -501,7 +501,8 @@ test("CLI submit --dry-run prints accept, exits nonzero on reject, and stores no
   const dir = mkdtempSync(join(tmpdir(), "agent-runner-dry-run-"));
   try {
     const bin = join(root, "bin/agent-runner.js");
-    const env = { PATH: process.env.PATH };
+    // An empty state dir: never the host's real dispatcher DB.
+    const env = { PATH: process.env.PATH, AGENT_RUNNER_STATE_DIR: join(dir, "state") };
     const acceptJob = join(dir, "accept.json");
     writeFileSync(acceptJob, JSON.stringify(readVector("leader-edit.json").job));
     const accepted = spawnSync(process.execPath, [bin, "submit", "--dry-run", "--fixture", "--job", acceptJob], {

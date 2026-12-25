@@ -4,7 +4,7 @@
 // helpers only. It opens no sockets, starts no timers and starts no service.
 
 export const PROTOCOL_NAME = "agent-runner";
-export const PROTOCOL_VERSION = "0.7.2";
+export const PROTOCOL_VERSION = "0.8.0";
 export const PROTOCOL_ID = `${PROTOCOL_NAME}/${PROTOCOL_VERSION}`;
 
 export const MESSAGE_TYPES = Object.freeze({

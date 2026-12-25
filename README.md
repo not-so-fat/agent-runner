@@ -1,7 +1,7 @@
 # agent-runner
 
 Standalone Node scheduler and worker runtime, published as the private,
-versioned npm package `@not-so-fat/agent-runner` (currently `0.7.2`).
+versioned npm package `@not-so-fat/agent-runner` (currently `0.8.0`).
 The package has zero dependencies and requires Node >= 22.5.0 (the
 `jobs` subpath uses `node:sqlite`, added in Node 22.5.0; it is loaded
 lazily at dispatcher construction, so importing the package root never
@@ -40,8 +40,8 @@ requires SQLite).
 The package also installs an `agent-runner` binary:
 
 ```sh
-agent-runner --version   # prints 0.7.2
-agent-runner protocol    # prints agent-runner/0.7.2
+agent-runner --version   # prints 0.8.0
+agent-runner protocol    # prints agent-runner/0.8.0
 agent-runner --help
 ```
 
@@ -49,7 +49,7 @@ Consumers negotiate on the protocol version:
 
 ```js
 import { PROTOCOL_VERSION } from "@not-so-fat/agent-runner/protocol";
-// PROTOCOL_VERSION === "0.7.2"
+// PROTOCOL_VERSION === "0.8.0"
 ```
 
 ## v1 contracts
@@ -690,6 +690,13 @@ status command; exit 0 means signed in:
 | codex | `codex login status` | `OPENAI_API_KEY` |
 | cursor | `cursor-agent status` | `CURSOR_API_KEY` |
 | muse | — (auth-file check, unchanged) | `META_API_KEY` counts for Ember via the Meta source |
+
+`AGENT_RUNNER_CLAUDE_CONFIG_DIR` (an absolute path) picks the Claude login a
+node runs its jobs on. The node passes it as `CLAUDE_CONFIG_DIR` to Claude
+jobs and to its own `claude auth status` probe, so a host can keep jobs off
+the operator's account under `HOME`. Unset, jobs use the CLI default. A plain
+`CLAUDE_CONFIG_DIR` in the node env is never copied, and a Meta-served Claude
+model still gets its own per-run config dir.
 
 State per runtime is `yes`, `no` or `unknown` with a short templated
 reason (`no: binary not found`, `no: claude auth status exited 1`,
@@ -1423,14 +1430,14 @@ Distribution is by private, versioned tarball — the package is marked
 # Inspect exactly what would ship (five entry points + binary):
 npm pack --dry-run --json
 
-# Build the tarball (not-so-fat-agent-runner-0.7.2.tgz):
+# Build the tarball (not-so-fat-agent-runner-0.8.0.tgz):
 npm pack
 
 # Install the tarball offline into a consumer project:
 mkdir -p /tmp/consumer && cd /tmp/consumer
 npm init -y
-npm install --offline --ignore-scripts /path/to/not-so-fat-agent-runner-0.7.2.tgz
-./node_modules/.bin/agent-runner --version   # 0.7.2
+npm install --offline --ignore-scripts /path/to/not-so-fat-agent-runner-0.8.0.tgz
+./node_modules/.bin/agent-runner --version   # 0.8.0
 ```
 
 Consumers on a machine without registry access keep working because the
