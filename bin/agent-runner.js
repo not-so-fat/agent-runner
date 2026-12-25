@@ -32,7 +32,7 @@ import { createLaunchAdapter, discoverLocalCapabilities } from "../src/adapters.
 import { eligibilityAcrossNodes } from "../src/eligibility.js";
 import { createLinuxBudget, createLinuxUnitLauncher, createSpawnRunner } from "../src/linux-budget.js";
 import { createDarwinBudget, createDarwinLauncher, createMemoryPressureSampler } from "../src/darwin.js";
-import { DEFAULT_DISPATCHER_ENDPOINT, createHttpTransport } from "../src/http.js";
+import { DEFAULT_DISPATCHER_ENDPOINT, createHttpNodeDispatcher, createHttpTransport } from "../src/http.js";
 import { DECK_UUID_PATTERN, createGrantStore } from "../src/grants.js";
 import { createDeckKeyStore } from "../src/standing-keys.js";
 import { prepareJobSubmission } from "../src/contract.js";
@@ -113,11 +113,24 @@ Commands:
                     was set (never a key)
   deck-key remove --deck <uuid>
                     Remove the stored Deck key for a deck UUID
+  admin drain <node-id>
+                    Drain a named node from the dispatcher host (admin
+                    token only; the node's credential stays on the node)
+  admin undrain <node-id>
+                    Undrain a named node from the dispatcher host (admin
+                    token only)
 
 Without --fixture, client commands talk to the dispatcher daemon
 (--dispatcher <host:port>, AGENT_RUNNER_DISPATCHER, default 127.0.0.1:2210)
 and authenticate with AGENT_RUNNER_OWNER_ID + AGENT_RUNNER_GRANT_REFERENCE
 (+ AGENT_RUNNER_GRANT_ID / AGENT_RUNNER_LEADERS).
+
+admin drain/undrain run on the dispatcher host: they authenticate with
+the dispatcher admin token from AGENT_RUNNER_ADMIN_TOKEN, else
+<state dir>/admin-token ($AGENT_RUNNER_STATE_DIR or
+~/.local/state/agent-runner), and take the endpoint from --dispatcher,
+then AGENT_RUNNER_DISPATCHER / RUNNER_DISPATCHER_ENDPOINT, then
+127.0.0.1:2210. The node's own credential is not used.
 
 Submit options:
   --fixture                     Use the in-memory fixture transport
@@ -844,6 +857,41 @@ async function runDispatcherCommand(rest, flags) {
   }
 }
 
+// Operator drain/undrain on the dispatcher host, authorized by the local
+// admin token (AGENT_RUNNER_ADMIN_TOKEN, else <state dir>/admin-token) —
+// never the node's credential, which lives only on the node. The admin
+// token is sent as a bearer header and never printed.
+async function runAdminCommand(rest, flags) {
+  const [sub, nodeId] = rest;
+  if (sub !== "drain" && sub !== "undrain") throw new CliError("admin requires one of: drain, undrain");
+  if (!nodeId) throw new CliError(`admin ${sub} requires a node id argument`);
+  const adminTokenPath = join(stateDir(), "admin-token");
+  let adminToken = process.env.AGENT_RUNNER_ADMIN_TOKEN || undefined;
+  if (!adminToken) {
+    try {
+      adminToken = readFileSync(adminTokenPath, "utf8").trim() || undefined;
+    } catch {
+      adminToken = undefined;
+    }
+  }
+  if (!adminToken) {
+    throw new CliError(
+      `no admin token available: set AGENT_RUNNER_ADMIN_TOKEN or start the dispatcher so it writes ${adminTokenPath}`,
+      "unauthorized",
+    );
+  }
+  const endpoint = flags.dispatcher
+    ?? process.env.AGENT_RUNNER_DISPATCHER
+    ?? process.env.RUNNER_DISPATCHER_ENDPOINT
+    ?? DEFAULT_DISPATCHER_ENDPOINT;
+  const dispatcher = createHttpNodeDispatcher({ endpoint, adminToken });
+  const record = sub === "drain"
+    ? await dispatcher.adminDrainNode({ nodeId })
+    : await dispatcher.adminUndrainNode({ nodeId });
+  print(record);
+  return 0;
+}
+
 async function main() {
   const { positionals, flags } = parseArgs(process.argv.slice(2));
   const [command, ...rest] = positionals;
@@ -871,6 +919,7 @@ async function main() {
   if (command === "dispatcher") return runDispatcherCommand(rest, flags);
   if (command === "grant") return runGrantCommand(rest, flags);
   if (command === "deck-key") return runDeckKeyCommand(rest, flags);
+  if (command === "admin") return runAdminCommand(rest, flags);
   if (command === "submit" && flags.dryRun) {
     try {
       return await runSubmitDryRun(flags);
