@@ -129,6 +129,11 @@ Commands:
                     resolved via --catalog <file>. --init creates a
                     self-only row; --expected-revision <n> is a CAS write;
                     --meta wraps output as {revision, decks}
+  worker-decks [--json] [--meta]
+                    Leader read with owner credentials in the environment
+                    (AGENT_RUNNER_OWNER_ID + AGENT_RUNNER_GRANT_REFERENCE):
+                    the grant's caller policy intersected with the grant,
+                    caller-first, from the dispatcher (workerDecks.list)
   worker-decks --export [--out <file>]
                     Export every caller policy (versioned contract)
   worker-decks --import <file|-> [--catalog <file>]
@@ -522,7 +527,37 @@ function runGrantCommand(rest, flags) {
 // results; Runner itself never looks names up. Show/replace/clear print
 // the caller-first [{id, name}...] JSON array (the legacy Deck CLI
 // shape); --meta wraps it with the revision for CAS reconciliation.
+//
+// With no caller, no --export/--import and no --db, and owner credentials
+// in the environment (AGENT_RUNNER_GRANT_REFERENCE, as for submit), the
+// command is the leader's scoped read instead: the owner RPC
+// workerDecks.list on the dispatcher. The caller comes from the grant,
+// never from argv, and the answer is caller policy ∩ grant, caller-first.
+async function runWorkerDecksOwnerRead(flags) {
+  for (const flag of ["clear", "init", "refresh", "catalog", "expected-revision", "out"]) {
+    if (flags[flag] !== undefined) {
+      throw new CliError(`worker-decks --${flag} needs a caller deck; the grant-scoped read takes no write flags`);
+    }
+  }
+  const client = submitClient({ flags });
+  try {
+    const scoped = await client.listWorkerDecks();
+    if (flags.meta) {
+      print({ caller: scoped.callerId, revision: scoped.revision, decks: scoped.decks });
+    } else {
+      print(scoped.decks);
+    }
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
 function runWorkerDecksCommand(rest, flags) {
+  if (rest.length === 0 && !flags.export && flags.import === undefined && flags.db === undefined
+      && process.env.AGENT_RUNNER_GRANT_REFERENCE) {
+    return runWorkerDecksOwnerRead(flags);
+  }
   const loadCatalog = () => {
     if (!flags.catalog) return null;
     const text = readFileSync(resolve(flags.catalog), "utf8");
