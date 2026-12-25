@@ -672,6 +672,13 @@ status command; exit 0 means signed in:
 | cursor | `cursor-agent status` | `CURSOR_API_KEY` |
 | muse | — (auth-file check, unchanged) | `META_API_KEY` counts for Ember via the Meta source |
 
+`AGENT_RUNNER_CLAUDE_CONFIG_DIR` (an absolute path) picks the Claude login a
+node runs its jobs on. The node passes it as `CLAUDE_CONFIG_DIR` to Claude
+jobs and to its own `claude auth status` probe, so a host can keep jobs off
+the operator's account under `HOME`. Unset, jobs use the CLI default. A plain
+`CLAUDE_CONFIG_DIR` in the node env is never copied, and a Meta-served Claude
+model still gets its own per-run config dir.
+
 State per runtime is `yes`, `no` or `unknown` with a short templated
 reason (`no: binary not found`, `no: claude auth status exited 1`,
 `unknown: probe timed out`). Probe output is discarded and never
