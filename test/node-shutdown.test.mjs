@@ -117,13 +117,16 @@ if (args.includes("show")) {
 if (args.includes("stop")) {
   let pid = null;
   try { pid = Number(readFileSync(${JSON.stringify(pidFile)}, "utf8")); } catch { pid = null; }
-  if (Number.isInteger(pid)) {
-    try { process.kill(-pid, "SIGTERM"); } catch { try { process.kill(pid, "SIGTERM"); } catch {} }
-    setTimeout(() => {
-      try { process.kill(-pid, "SIGKILL"); } catch { try { process.kill(pid, "SIGKILL"); } catch {} }
-    }, 400).unref();
-  }
-  process.exit(0);
+  if (!Number.isInteger(pid)) process.exit(0);
+  try { process.kill(-pid, "SIGTERM"); } catch { try { process.kill(pid, "SIGTERM"); } catch {} }
+  // Like a real systemctl stop, stay alive until the escalated SIGKILL
+  // has been delivered (then exit): scheduling it on an unref'd timer and
+  // exiting right away would cancel the escalation, leaving a
+  // SIGTERM-ignoring payload alive and the unit done unsettled forever.
+  setTimeout(() => {
+    try { process.kill(-pid, "SIGKILL"); } catch { try { process.kill(pid, "SIGKILL"); } catch {} }
+    process.exit(0);
+  }, 400);
 }
 if (args.some((arg) => arg.startsWith("--unit="))) {
   const sep = args.indexOf("--");
