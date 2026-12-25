@@ -874,7 +874,6 @@ function applyMetaClaudeRoute(env, spec, parentEnv) {
     ANTHROPIC_DEFAULT_SONNET_MODEL: spec.model,
     ANTHROPIC_DEFAULT_HAIKU_MODEL: spec.model,
     CLAUDE_CODE_SUBAGENT_MODEL: spec.model,
-    ENABLE_TOOL_SEARCH: "true",
     CLAUDE_CONFIG_DIR: join(spec.scratchDir, META_CLAUDE_CONFIG_SUBDIR),
   });
 }

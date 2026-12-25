@@ -42,6 +42,7 @@ test("Meta model: Meta base URL, auth token, model aliases, isolated config, no 
   const plan = buildLaunchPlan(spec(), { parentEnv });
   assert.deepEqual(plan.argv.slice(0, 7), ["claude", "--print", "--output-format", "stream-json", "--verbose", "--model", MODEL]);
   assert.equal(plan.env.ANTHROPIC_BASE_URL, META_CLAUDE_BASE_URL);
+  assert.ok(!("ENABLE_TOOL_SEARCH" in plan.env), "Meta rejects deferred tools without tools.tool_search");
   assert.equal(plan.env.ANTHROPIC_AUTH_TOKEN, META_KEY);
   for (const alias of ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"]) {
     assert.equal(plan.env[alias], MODEL, alias);
