@@ -561,7 +561,7 @@ test("agent-runner worker-decks CLI with owner credentials and no caller is the 
     const meta = await cli(["--meta"], leaderEnv);
     assert.equal(meta.status, 0, meta.stderr);
     const parsed = JSON.parse(meta.stdout);
-    assert.equal(parsed.caller, LEADER.id);
+    assert.equal(parsed.callerId, LEADER.id);
     assert.equal(typeof parsed.revision, "number");
     assert.deepEqual(parsed.decks, [LEADER, PLANNER]);
 

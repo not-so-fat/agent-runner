@@ -543,7 +543,7 @@ async function runWorkerDecksOwnerRead(flags) {
   try {
     const scoped = await client.listWorkerDecks();
     if (flags.meta) {
-      print({ caller: scoped.callerId, revision: scoped.revision, decks: scoped.decks });
+      print({ callerId: scoped.callerId, revision: scoped.revision, decks: scoped.decks });
     } else {
       print(scoped.decks);
     }

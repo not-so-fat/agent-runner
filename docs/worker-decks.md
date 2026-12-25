@@ -125,7 +125,7 @@ From the CLI, `agent-runner worker-decks [--json]` with no caller, under
 the same owner environment as submit (`AGENT_RUNNER_OWNER_ID`,
 `AGENT_RUNNER_GRANT_REFERENCE`, optional `AGENT_RUNNER_GRANT_ID`,
 `AGENT_RUNNER_DISPATCHER`), prints the `decks` array; `--meta` prints
-`{caller, revision, decks}`. Write flags are refused there.
+`{callerId, revision, decks}` (the RPC shape). Write flags are refused there.
 Workers get no policy write interface: the write surface is the local
 CLI on the dispatcher host only.
 
