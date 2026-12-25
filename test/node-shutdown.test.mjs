@@ -64,21 +64,10 @@ function killGroup(pid, sig) {
   try { process.kill(pid, sig); } catch { /* gone */ }
 }
 
-// One spawned-daemon scenario: own dispatcher service, fake runtime and
-// (Linux) fake-systemd double, one spawned pull node.
-async function setup(t, { name, mode, stopGraceMs }) {
-  const root = mkdtempSync(join(tmpdir(), "agent-runner-node-shutdown-"));
-  const workspace = join(root, "workspace");
-  mkdirSync(workspace, { recursive: true });
-  const stateDir = join(root, "state");
-  const modeFile = join(root, "fake-claude-mode");
-  const pidFile = join(root, "fake-claude.pid");
-  writeFileSync(modeFile, mode);
-
-  const fixtureBin = join(root, "fixture-bin");
-  mkdirSync(fixtureBin, { recursive: true });
-  const fakeClaude = join(fixtureBin, "claude");
-  writeFileSync(fakeClaude, `#!/usr/bin/env node
+// Fake runtime script: loops until its mode file reads "finish" unless
+// the mode is "ignore-term" (ignores SIGTERM, never finishes).
+function writeFakeClaude(path, pidFile, modeFile) {
+  writeFileSync(path, `#!/usr/bin/env node
 import { readFileSync, writeFileSync } from "node:fs";
 const args = process.argv.slice(2);
 if (args[0] === "auth") process.exit(0);
@@ -98,14 +87,15 @@ const timer = setInterval(() => {
   }
 }, 25);
 `);
-  chmodSync(fakeClaude, 0o755);
+  chmodSync(path, 0o755);
+}
 
-  // Linux stand-in for systemd-run/systemctl: `show` answers preflight,
-  // a unit invocation really runs the payload ( detached, inheriting
-  // stdio), and `stop` SIGTERMs the payload group then SIGKILLs it
-  // shortly after, like a unit stop escalating.
-  const fakeSystemd = join(root, "fake-systemd");
-  writeFileSync(fakeSystemd, `#!/usr/bin/env node
+// Linux stand-in for systemd-run/systemctl: `show` answers preflight,
+// a unit invocation really runs the payload (detached, inheriting
+// stdio), and `stop` SIGTERMs the payload group then SIGKILLs it
+// shortly after, like a unit stop escalating.
+function writeFakeSystemd(path, pidFile) {
+  writeFileSync(path, `#!/usr/bin/env node
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 const args = process.argv.slice(2);
@@ -127,8 +117,10 @@ if (args.includes("stop")) {
     try { process.kill(-pid, "SIGKILL"); } catch { try { process.kill(pid, "SIGKILL"); } catch {} }
     process.exit(0);
   }, 400);
-}
-if (args.some((arg) => arg.startsWith("--unit="))) {
+  // The else-if below is load-bearing: falling through to the unit
+  // branch would reach its process.exit(1) and cancel this timer before
+  // the SIGKILL is delivered, leaving a SIGTERM-ignoring payload alive.
+} else if (args.some((arg) => arg.startsWith("--unit="))) {
   const sep = args.indexOf("--");
   const payload = args.slice(sep + 1);
   const setenv = {};
@@ -149,7 +141,27 @@ if (args.some((arg) => arg.startsWith("--unit="))) {
   process.exit(1);
 }
 `);
-  chmodSync(fakeSystemd, 0o755);
+  chmodSync(path, 0o755);
+}
+
+// One spawned-daemon scenario: own dispatcher service, fake runtime and
+// (Linux) fake-systemd double, one spawned pull node.
+async function setup(t, { name, mode, stopGraceMs }) {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-node-shutdown-"));
+  const workspace = join(root, "workspace");
+  mkdirSync(workspace, { recursive: true });
+  const stateDir = join(root, "state");
+  const modeFile = join(root, "fake-claude-mode");
+  const pidFile = join(root, "fake-claude.pid");
+  writeFileSync(modeFile, mode);
+
+  const fixtureBin = join(root, "fixture-bin");
+  mkdirSync(fixtureBin, { recursive: true });
+  const fakeClaude = join(fixtureBin, "claude");
+  writeFakeClaude(fakeClaude, pidFile, modeFile);
+
+  const fakeSystemd = join(root, "fake-systemd");
+  writeFakeSystemd(fakeSystemd, pidFile);
 
   const service = await startDispatcherService({
     bind: "127.0.0.1:0",
@@ -332,4 +344,40 @@ test("SIGTERM with no in-flight runs: the daemon exits 0 within a few seconds", 
   assert.equal(settled.code, 0, ctx.node.log);
   assert.ok(Date.now() - signalAt < 10_000, "idle exit is prompt");
   await ctx.assertHeartbeatGapBound();
+});
+
+// The Linux scenarios above only exercise the fake-systemd double on
+// Linux hosts; this standalone check runs the double on every platform
+// so a broken `stop` escalation (e.g. the SIGKILL timer being cancelled
+// by an early exit) fails locally too, not only in Linux CI.
+test("fake-systemd double: stop escalates to SIGKILL and exits 0 for a SIGTERM-ignoring payload", { timeout: 30_000 }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-fake-systemd-"));
+  const modeFile = join(root, "fake-claude-mode");
+  const pidFile = join(root, "fake-claude.pid");
+  writeFileSync(modeFile, "ignore-term");
+  const fakeClaude = join(root, "claude");
+  writeFakeClaude(fakeClaude, pidFile, modeFile);
+  const fakeSystemd = join(root, "fake-systemd");
+  writeFakeSystemd(fakeSystemd, pidFile);
+
+  const unit = spawn(fakeSystemd, ["--unit=agent-deck-worker-double.service", "--", fakeClaude, "-p", "hi"], { stdio: "ignore" });
+  const unitExited = new Promise((resolve) => unit.once("close", (code, signal) => resolve({ code, signal })));
+  let payloadPid = null;
+  t.after(async () => {
+    if (payloadPid !== null) killGroup(payloadPid, "SIGKILL");
+    if (unit.exitCode === null) killGroup(unit.pid, "SIGKILL");
+    await unitExited.catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+  });
+  await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim().length > 0, "fake runtime pid");
+  payloadPid = Number(readFileSync(pidFile, "utf8").trim());
+  assert.ok(pidAlive(payloadPid), "payload is running");
+
+  const stop = spawn(fakeSystemd, ["--user", "stop", "agent-deck-worker-double.service"], { stdio: "ignore" });
+  const stopExited = await new Promise((resolve) => stop.once("close", (code, signal) => resolve({ code, signal })));
+  assert.equal(stopExited.signal, null);
+  assert.equal(stopExited.code, 0, "systemctl stop double exits 0 after delivering the escalation");
+  await until(() => !pidAlive(payloadPid), "SIGTERM-ignoring payload to be SIGKILLed", 10_000);
+  const settled = await unitExited;
+  assert.equal(settled.code, 137, "unit propagates the payload's SIGKILL death");
 });
