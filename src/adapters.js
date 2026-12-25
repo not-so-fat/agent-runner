@@ -705,6 +705,10 @@ export function sanitizeRuntimeCapabilities(view) {
       provider: metaAvailable ? "meta" : null,
     },
     ember: clients.claude.binary === true && metaAvailable,
+    // Input-file delivery capability: only the boolean survives, and
+    // only when true, so a node's report can advertise that it can
+    // deliver a job's declared input files into the checkout.
+    ...(view.inputFiles === true ? { inputFiles: true } : {}),
   };
 }
 

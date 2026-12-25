@@ -1,0 +1,22 @@
+{
+  "input": {
+    "contractVersion": "2.0.0",
+    "id": "dealer-inputs-path-workspace",
+    "clientId": "claude",
+    "mode": "edit",
+    "deckId": "7eb62206-f3a3-44d1-99e5-8f40b39be084",
+    "workspace": {
+      "path": "/workspaces/dealer-inputs"
+    },
+    "prompt": "Implement the ticket.",
+    "inputFiles": [
+      {
+        "path": "ticket/frozen-file.md",
+        "sha256": "bb8c8d04107fcebd3e9cda9c22a48a4f707a19658193f8b98a63ffa1524b1654",
+        "sizeBytes": 19
+      }
+    ]
+  },
+  "code": "invalid_job",
+  "error": "inputFiles"
+}

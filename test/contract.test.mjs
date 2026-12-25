@@ -62,6 +62,22 @@ function schemaErrors(value, node, path = "job") {
     }
     return errors;
   }
+  if (node.type === "array") {
+    if (!Array.isArray(value)) errors.push(`${path} must be an array`);
+    else if (node.items !== undefined) {
+      value.forEach((child, i) => errors.push(...schemaErrors(child, node.items, `${path}[${i}]`)));
+    }
+    return errors;
+  }
+  if (node.type === "integer" || node.type === "number") {
+    const okType = node.type === "integer" ? Number.isInteger(value) : typeof value === "number";
+    if (!okType) errors.push(`${path} must be a ${node.type}`);
+    else {
+      if (node.minimum !== undefined && value < node.minimum) errors.push(`${path} must be at least ${node.minimum}`);
+      if (node.maximum !== undefined && value > node.maximum) errors.push(`${path} must be at most ${node.maximum}`);
+    }
+    return errors;
+  }
   if (node.type === "object") {
     if (value === null || typeof value !== "object" || Array.isArray(value)) {
       errors.push(`${path} must be an object`);
@@ -126,6 +142,7 @@ test("the v2 schema is closed and names the v2 fields", () => {
 
 test("every golden vector job validates against the schema and the v2 validator", () => {
   assert.deepEqual(vectorFiles, [
+    "dealer-developer-inputs.json",
     "dealer-developer.json",
     "dealer-reviewer.json",
     "leader-edit.json",
@@ -237,12 +254,49 @@ test("every reject vector fails with its named code, by field name where require
         `${file} error names ${JSON.stringify(error)}; got ${check.errors.join("; ")}`,
       );
     }
-    assert.ok(schemaErrors(input, schema).length > 0, `${file} also fails the published schema`);
+    // The duplicate-path and {path}-workspace inputFiles rules are
+    // cross-entry / cross-field constraints JSON Schema cannot express;
+    // those two vectors are refused by the validator alone.
+    const schemaInexpressible = ["input-files-duplicate.json", "input-files-path-workspace.json"].includes(file);
+    if (!schemaInexpressible) {
+      assert.ok(schemaErrors(input, schema).length > 0, `${file} also fails the published schema`);
+    }
   }
   const labels = validateJobV2(readReject("labels.json").input);
   assert.match(labels.errors.join("; "), /unknown top-level job field: labels/);
   const deckName = validateJobV2(readReject("deck-name.json").input);
   assert.ok(deckName.errors.includes("deckId must be a deck UUID"));
+});
+
+test("inputFiles: oversize file and over-total are refused invalid_job naming inputFiles; golden inputs vector validates", () => {
+  const { job } = readVector("dealer-developer-inputs.json");
+  assert.deepEqual(schemaErrors(job, schema), [], "golden inputs vector validates against the schema");
+  assert.deepEqual(validateJobV2(job), { ok: true, errors: [], code: null });
+  assert.equal(job.inputFiles.length, 1);
+
+  const withFiles = (inputFiles) => ({ ...structuredClone(job), id: "dealer-inputs-caps", inputFiles });
+  const sha = "a".repeat(64);
+  const overOne = validateJobV2(withFiles([{ path: "a/b.bin", sha256: sha, sizeBytes: 104857601 }]));
+  assert.equal(overOne.ok, false);
+  assert.equal(overOne.code, "invalid_job");
+  assert.ok(overOne.errors.join("; ").includes("inputFiles"), overOne.errors.join("; "));
+  assert.ok(schemaErrors(withFiles([{ path: "a/b.bin", sha256: sha, sizeBytes: 104857601 }]), schema).length > 0, "oversize also fails the schema");
+
+  const overTotal = validateJobV2(withFiles([
+    { path: "a.bin", sha256: sha, sizeBytes: 104857600 },
+    { path: "b.bin", sha256: sha, sizeBytes: 104857600 },
+    { path: "c.bin", sha256: sha, sizeBytes: 52428801 },
+  ]));
+  assert.equal(overTotal.ok, false);
+  assert.equal(overTotal.code, "invalid_job");
+  assert.ok(overTotal.errors.join("; ").includes("inputFiles"), overTotal.errors.join("; "));
+
+  const atCaps = validateJobV2(withFiles([
+    { path: "a.bin", sha256: sha, sizeBytes: 104857600 },
+    { path: "b.bin", sha256: sha, sizeBytes: 104857600 },
+    { path: "c.bin", sha256: sha, sizeBytes: 52428800 },
+  ]));
+  assert.equal(atCaps.ok, true, atCaps.errors.join("; "));
 });
 
 test("no v1 converter or retired job field remains in src", () => {

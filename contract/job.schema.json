@@ -95,6 +95,24 @@
       }
     },
     "resumeSessionId": { "type": "string", "minLength": 1 },
+    "inputFiles": {
+      "type": "array",
+      "description": "Files the submitter staged with the dispatcher (stageInputFile) that a node must be able to deliver into the repository checkout. Each entry is exactly {path, sha256, sizeBytes}: path is relative POSIX, each segment matches ^[A-Za-z0-9._-]+$, no segment is . or .., the first segment is not .git, and no two entries share a path. sha256 is 64 lower-case hex; sizeBytes is an integer from 1 to 104857600 and the sum over entries is at most 262144000 (the sum cap is enforced by the validator, which JSON Schema cannot express here). inputFiles is rejected on a {path} local-folder workspace.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "sha256", "sizeBytes"],
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^(?!\\.git(?:/|$))(?!.*(?:^|/)\\.{1,2}(?:/|$))[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$"
+          },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "sizeBytes": { "type": "integer", "minimum": 1, "maximum": 104857600 }
+        }
+      }
+    },
     "audit": { "type": "object" }
   }
 }

@@ -9,6 +9,8 @@
 // Checks run in a fixed order, each with its own reason text:
 //   1. node compatible (capability report present, runnerVersion not
 //      below the dispatcher's minimum)         -> never, incompatible
+//      1b. input files: a job declaring inputFiles needs a node whose
+//      capability report carries `inputFiles: true`  -> never, incompatible
 //   2. host (`job.placement.host` when present; none when the job declares
 //      `remote: true` without a host, so any capable node may run it;
 //      else the dispatcher's default host)
@@ -156,6 +158,17 @@ export function eligibility(job, node, {
   }
   if (report === null) {
     return never("incompatible: capability report missing");
+  }
+
+  // 1b. Input files: a job declaring a non-empty `inputFiles` needs a
+  // node that can deliver them into the checkout — its capability
+  // report must carry `inputFiles: true`. Checked with compatibility,
+  // before host/runtime, so the reason names the delivery gap.
+  if (
+    Array.isArray(job?.inputFiles) && job.inputFiles.length > 0
+    && report.inputFiles !== true && node?.inputFiles !== true
+  ) {
+    return never("incompatible: node cannot deliver input files");
   }
 
   const nodeId = node?.nodeId ?? node?.id ?? "unknown";

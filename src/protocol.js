@@ -218,7 +218,7 @@ const JOB_REQUIRED_FIELDS = Object.freeze([
 ]);
 const JOB_OPTIONAL_FIELDS = Object.freeze([
   "model", "effort", "outboxReturn",
-  "result", "placement", "audit", "resumeSessionId", "wakeTarget",
+  "result", "placement", "audit", "resumeSessionId", "wakeTarget", "inputFiles",
 ]);
 const JOB_FIELDS = Object.freeze([
   "contractVersion", ...JOB_REQUIRED_FIELDS, ...JOB_OPTIONAL_FIELDS,
@@ -490,6 +490,20 @@ export function validateJob(job) {
   }
   if (job.resumeSessionId !== undefined && !isNonEmptyString(job.resumeSessionId)) {
     errors.push("resumeSessionId must be a non-empty string when present");
+  }
+  // Declared input files (staged by the submitter, delivered by a node
+  // into the repository checkout). The detailed shape — safe relative
+  // POSIX paths, lower-case hex SHA-256, byte caps — is the v2 door's
+  // (src/contract.js checkInputFilesV2); here the stored job only needs
+  // the entries to be objects so nothing malformed is persisted.
+  if (job.inputFiles !== undefined) {
+    if (!Array.isArray(job.inputFiles)) {
+      errors.push("inputFiles must be an array when present");
+    } else {
+      for (const entry of job.inputFiles) {
+        if (!isObject(entry)) errors.push("inputFiles entries must be objects ({path, sha256, sizeBytes})");
+      }
+    }
   }
   if (
     job.wakeTarget !== undefined

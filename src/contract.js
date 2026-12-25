@@ -50,6 +50,12 @@ export const INVALID_JOB_CODE = "invalid_job";
 export const JOB_CLIENT_IDS = Object.freeze(["claude", "codex", "cursor", "muse"]);
 /** Default placement host when a v2 job declares no placement. */
 export const DEFAULT_HOST = "vps";
+/** Maximum size of one declared input file, in bytes (100 MiB). */
+export const MAX_INPUT_FILE_BYTES = 104857600;
+/** Maximum total size of all input files declared on one job, in bytes (250 MiB). */
+export const MAX_INPUT_FILES_TOTAL_BYTES = 262144000;
+/** Maximum raw bytes one staging/read call may carry (4 MiB). */
+export const INPUT_FILE_CHUNK_BYTES = 4194304;
 
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
@@ -63,7 +69,7 @@ const REQUIRED_FIELDS = Object.freeze([
 ]);
 const OPTIONAL_FIELDS = Object.freeze([
   "model", "effort", "wakeTarget", "result", "placement", "outboxReturn",
-  "resumeSessionId", "audit",
+  "resumeSessionId", "audit", "inputFiles",
 ]);
 /** Every field a v2 job may carry (the closed schema's property list). */
 export const JOB_V2_FIELDS = Object.freeze([...REQUIRED_FIELDS, ...OPTIONAL_FIELDS]);
@@ -117,6 +123,78 @@ function checkEffortV2(value, clientId, errors) {
 
 function isRepositoryCheckout(workspace) {
   return isObject(workspace) && isNonEmptyString(workspace.repository) && workspace.path === undefined;
+}
+
+const INPUT_FILE_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+const INPUT_FILE_SHA256_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * Validate `inputFiles`: an optional array of exactly
+ * `{path, sha256, sizeBytes}` entries. `path` is relative POSIX — each
+ * segment matches `^[A-Za-z0-9._-]+$`, no segment is `.` or `..`, the
+ * first segment is not `.git`, and no two entries share a path.
+ * `sha256` is 64 lower-case hex; `sizeBytes` is an integer from 1 to
+ * MAX_INPUT_FILE_BYTES and the sum is at most
+ * MAX_INPUT_FILES_TOTAL_BYTES. Every error names `inputFiles`.
+ * `inputFiles` on a `{path}` local-folder workspace is rejected: input
+ * files are delivered into a repository checkout only.
+ */
+function checkInputFilesV2(job, errors) {
+  if (job.inputFiles === undefined) return;
+  const label = "inputFiles";
+  if (isObject(job.workspace) && job.workspace.repository === undefined && job.workspace.path !== undefined) {
+    errors.push(`${label} is not allowed on a {path} local-folder workspace (input files are delivered into a repository checkout)`);
+    return;
+  }
+  if (!Array.isArray(job.inputFiles)) {
+    errors.push(`${label} must be an array of {path, sha256, sizeBytes} entries when present`);
+    return;
+  }
+  const seenPaths = new Set();
+  let total = 0;
+  job.inputFiles.forEach((entry, i) => {
+    const at = `${label}[${i}]`;
+    if (!isObject(entry)) {
+      errors.push(`${at} must be an object ({path, sha256, sizeBytes})`);
+      return;
+    }
+    checkUnknownFields(entry, new Set(["path", "sha256", "sizeBytes"]), at, errors);
+    for (const field of ["path", "sha256", "sizeBytes"]) {
+      if (entry[field] === undefined) errors.push(`${at}.${field} is required (inputFiles entries are exactly {path, sha256, sizeBytes})`);
+    }
+    if (entry.path !== undefined) {
+      if (!isNonEmptyString(entry.path)) {
+        errors.push(`${at}.path must be a non-empty relative POSIX path`);
+      } else {
+        const segments = entry.path.split("/");
+        const badSegment = segments.find((s) => !INPUT_FILE_SEGMENT_RE.test(s) || s === "." || s === "..");
+        if (badSegment !== undefined) {
+          errors.push(`${at}.path ${JSON.stringify(entry.path)} is not a safe relative POSIX path (each inputFiles segment must match ^[A-Za-z0-9._-]+$ and be neither . nor ..)`);
+        } else if (segments[0] === ".git") {
+          errors.push(`${at}.path ${JSON.stringify(entry.path)} must not start with .git (inputFiles first segment is not .git)`);
+        }
+        if (seenPaths.has(entry.path)) {
+          errors.push(`${label} path ${JSON.stringify(entry.path)} is declared more than once (inputFiles paths must be unique)`);
+        }
+        seenPaths.add(entry.path);
+      }
+    }
+    if (entry.sha256 !== undefined && (typeof entry.sha256 !== "string" || !INPUT_FILE_SHA256_RE.test(entry.sha256))) {
+      errors.push(`${at}.sha256 must be 64 lower-case hex characters`);
+    }
+    if (entry.sizeBytes !== undefined) {
+      if (!Number.isInteger(entry.sizeBytes) || entry.sizeBytes < 1 || entry.sizeBytes > MAX_INPUT_FILE_BYTES) {
+        errors.push(`${at}.sizeBytes must be an integer from 1 to ${MAX_INPUT_FILE_BYTES}`);
+      } else {
+        total += entry.sizeBytes;
+      }
+    }
+  });
+  // Unknown-field errors from checkUnknownFields name the entry, not
+  // `inputFiles` itself; the at-path above already carries it.
+  if (total > MAX_INPUT_FILES_TOTAL_BYTES) {
+    errors.push(`${label} total sizeBytes ${total} exceeds the ${MAX_INPUT_FILES_TOTAL_BYTES}-byte limit`);
+  }
 }
 
 function checkWorkspaceV2(workspace, errors) {
@@ -267,6 +345,7 @@ export function validateJobV2(job, { host = DEFAULT_HOST } = {}) {
   ) {
     errors.push("outboxReturn is required when a local-folder job may run off the dispatcher's host (placement.host is not the dispatcher's host, or placement.remote is true with no host)");
   }
+  checkInputFilesV2(job, errors);
   if (job.resumeSessionId !== undefined && !isNonEmptyString(job.resumeSessionId)) {
     errors.push("resumeSessionId must be a non-empty string when present");
   }
@@ -311,6 +390,7 @@ export function expandJobV2(job, { ownerId, grant, grantId, now = Date.now } = {
   if (job.placement !== undefined) expanded.placement = structuredClone(job.placement);
   if (job.audit !== undefined) expanded.audit = structuredClone(job.audit);
   if (job.resumeSessionId !== undefined) expanded.resumeSessionId = job.resumeSessionId;
+  if (job.inputFiles !== undefined) expanded.inputFiles = structuredClone(job.inputFiles);
   if (job.wakeTarget !== undefined) expanded.wakeTarget = structuredClone(job.wakeTarget);
   return expanded;
 }
