@@ -39,6 +39,7 @@ import { DEFAULT_DISPATCHER_ENDPOINT, createHttpNodeDispatcher, createRunnerHttp
 import { HEARTBEAT_INTERVAL_MS, createPullNode } from "./leases.js";
 import { createLocalWorker } from "./node.js";
 import { USAGE_LIMIT_DEFAULT_BACKOFF_MS } from "./failure.js";
+import { USAGE_CAP_RECHECK_INTERVAL_MS, createLiveUsageProbe, createUsageCapTracker } from "./usage-caps.js";
 import { LAUNCH_RUNTIMES, activeCappedUntil, capabilityStringsForView, createLaunchAdapter, discoverLocalCapabilities, localDeckMcpServer, missingCapabilities, requiredCapabilitiesForLaunch, sanitizeRuntimeCapabilities } from "./adapters.js";
 import { PROTOCOL_VERSION } from "./protocol.js";
 import { DECK_TOKEN_TEMPLATE, claimDeckKey, createLocalDeckPreflightClient, ignoredDeckTokenFileNotice, normalizeDeckMcpUrl, resolveNodeDeckEndpoint } from "./mcp-endpoint.js";
@@ -1101,6 +1102,8 @@ export async function runNodeService({
   capabilityDiscovery = null,
   capabilityProbeIntervalMs = 300_000,
   capabilityProbeTimeoutMs,
+  usageProbe,
+  usageRecheckIntervalMs = USAGE_CAP_RECHECK_INTERVAL_MS,
   log = (line) => process.stderr.write(`${line}\n`),
 } = {}) {
   if (runGrantCredentialFor !== undefined && runGrantCredentialFor !== null
@@ -1186,13 +1189,25 @@ export async function runNodeService({
         ...(capabilityProbeTimeoutMs !== undefined ? { probeTimeoutMs: capabilityProbeTimeoutMs } : {}),
       });
   const authFailedRuntimes = new Set();
-  // Runtime -> usage-limit reset (ms epoch) learned from a launch that
-  // ended `usage_limited`. Like the auth suppression above, every
-  // heartbeat report carries the cap (state `unknown` + `cappedUntil`)
-  // until the reset passes, so eligibility/claim skip the client for
-  // the whole window instead of re-dispatching into the exhausted
-  // quota; the entry then drops and the live probe report rules again.
-  const usageLimitedRuntimes = new Map();
+  // Usage-limit caps learned from launches that ended `usage_limited`.
+  // Like the auth suppression above, every heartbeat report carries the
+  // cap (state `unknown` + `cappedUntil`) so eligibility/claim skip the
+  // client instead of re-dispatching into the exhausted quota. A cap
+  // lifts at its reset, or earlier once a live usage reading taken after
+  // the cap shows the client usable again (see usage-caps.js): a stale
+  // "capped until" record never outlives the provider's own limit.
+  // `usageProbe` defaults to the live Codex App Server read when this
+  // node runs real CLIs; `null` disables live re-checks.
+  const resolvedUsageProbe = usageProbe !== undefined
+    ? usageProbe
+    : rawDiscover !== null && typeof capabilityDiscovery !== "function"
+      ? createLiveUsageProbe({ env, clientVersion: PROTOCOL_VERSION })
+      : null;
+  const usageCaps = createUsageCapTracker({
+    probe: resolvedUsageProbe,
+    recheckIntervalMs: usageRecheckIntervalMs,
+    log,
+  });
   let cachedReport = null;
   let cachedReportAt = 0;
   const applyAuthFailures = (report) => {
@@ -1214,22 +1229,8 @@ export async function runNodeService({
     return sanitizeRuntimeCapabilities({ ...report, clients });
   };
   const applyUsageLimits = (report) => {
-    if (!report || usageLimitedRuntimes.size === 0) return report;
-    const at = Date.now();
-    const clients = {};
-    for (const [runtime, client] of Object.entries(report.clients ?? {})) {
-      const resetAt = usageLimitedRuntimes.get(runtime);
-      if (resetAt === undefined) { clients[runtime] = client; continue; }
-      if (resetAt <= at) { usageLimitedRuntimes.delete(runtime); clients[runtime] = client; continue; }
-      clients[runtime] = {
-        ...client,
-        available: false,
-        state: "unknown",
-        reason: `unknown: capped until ${new Date(resetAt).toISOString()}`,
-        cappedUntil: resetAt,
-      };
-    }
-    return sanitizeRuntimeCapabilities({ ...report, clients });
+    const capped = usageCaps.apply(report);
+    return capped === report ? report : sanitizeRuntimeCapabilities(capped);
   };
   const discoverCapabilities = rawDiscover === null ? null : () => {
     let base;
@@ -1352,7 +1353,7 @@ export async function runNodeService({
     // applyUsageLimits above).
     onRuntimeUsageLimited: (runtime, resetAt) => {
       if (typeof runtime === "string" && runtime.length > 0) {
-        usageLimitedRuntimes.set(
+        usageCaps.set(
           runtime,
           Number.isFinite(resetAt) && resetAt > 0 ? resetAt : Date.now() + USAGE_LIMIT_DEFAULT_BACKOFF_MS,
         );
