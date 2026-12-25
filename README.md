@@ -1110,6 +1110,23 @@ Presence only is checked at submit — the key is never validated against
 Deck there; Deck's own answer at the pre-launch bind check stays the
 source of truth.
 
+Shared worker-deck approvals (NOT-1485) live in the same dispatcher
+database: `agent-runner worker-decks <caller> [<worker>... | --clear]`
+shows, exactly replaces, or clears the caller-first `{id, name}` policy
+for one caller deck, with `--init` for explicit self-only creation,
+`--expected-revision` CAS writes, `--refresh --catalog <file>` name
+refresh by UUID, and atomic `--export`/`--import` migration. Managed
+leader grants bind their caller at provisioning (`grant issue
+--caller <deck> --caller-name <name>`, `--keep-if-unchanged` to avoid
+rotating an unchanged reference); every leader grant bound to a caller
+shares that caller's one policy, enforced inside the admission
+transaction and rechecked at claim, so a clear blocks stale admissions
+and queued claims while self, standalone grants and running sessions
+survive. Leaders read their own caller-first array (policy ∩ grant)
+via `SubmitClient.listWorkerDecks()`. The versioned Runner/Box
+integration contract, catalog/export formats, cutover and rollback
+mechanics are in [`docs/worker-decks.md`](docs/worker-decks.md).
+
 The port-2211 Deck worker mode (`AGENT_DECK_WORKER_MCP_URL`, per-run Deck
 bearers) is removed: Deck 4.0.0 retired that listener and per-run grants.
 The variable is ignored.
