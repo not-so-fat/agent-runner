@@ -156,6 +156,14 @@ export {
   isAdapterFooterLine,
 } from "./failure.js";
 export {
+  USAGE_CAP_RECHECK_INTERVAL_MS,
+  CODEX_USAGE_READ_TIMEOUT_MS,
+  codexUsableFromRateLimits,
+  readCodexUsage,
+  createLiveUsageProbe,
+  createUsageCapTracker,
+} from "./usage-caps.js";
+export {
   Client,
   createClient,
   SubmitClient,
