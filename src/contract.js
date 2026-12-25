@@ -34,6 +34,7 @@ import {
   RUNTIME_EFFORTS,
   grantDeckEntries,
   grantDeckIds,
+  inputFilesErrors,
   requiredScopeForMode,
   validateGrant,
   validateJob,
@@ -63,7 +64,7 @@ const REQUIRED_FIELDS = Object.freeze([
 ]);
 const OPTIONAL_FIELDS = Object.freeze([
   "model", "effort", "wakeTarget", "result", "placement", "outboxReturn",
-  "resumeSessionId", "audit",
+  "resumeSessionId", "audit", "inputFiles",
 ]);
 /** Every field a v2 job may carry (the closed schema's property list). */
 export const JOB_V2_FIELDS = Object.freeze([...REQUIRED_FIELDS, ...OPTIONAL_FIELDS]);
@@ -273,6 +274,14 @@ export function validateJobV2(job, { host = DEFAULT_HOST } = {}) {
   if (job.audit !== undefined && !isObject(job.audit)) {
     errors.push("audit must be an object when present");
   }
+  // Input files (NOT-1456): staged bytes a node delivers into a repository
+  // checkout. A {path} workspace cannot receive them, and the declaration
+  // itself carries no bytes — identity (path/sha256/sizeBytes) only.
+  errors.push(...inputFilesErrors(job.inputFiles, {
+    localWorkspace: isObject(job.workspace)
+      && Object.keys(job.workspace).length === 1
+      && job.workspace.path !== undefined,
+  }));
   return resultOf(errors);
 }
 
@@ -312,6 +321,7 @@ export function expandJobV2(job, { ownerId, grant, grantId, now = Date.now } = {
   if (job.audit !== undefined) expanded.audit = structuredClone(job.audit);
   if (job.resumeSessionId !== undefined) expanded.resumeSessionId = job.resumeSessionId;
   if (job.wakeTarget !== undefined) expanded.wakeTarget = structuredClone(job.wakeTarget);
+  if (job.inputFiles !== undefined) expanded.inputFiles = structuredClone(job.inputFiles);
   return expanded;
 }
 

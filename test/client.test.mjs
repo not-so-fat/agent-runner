@@ -943,3 +943,38 @@ test("leader grant deckIds: personal grant admits leader and listed planner work
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// -- input files over the typed client (NOT-1456) -----------------------------
+
+import { createHash } from "node:crypto";
+
+test("typed client stages input file bytes and submits a job naming them; unstaged submits are refused input_file_missing", async () => {
+  const fx = createFixtureTransport({ now });
+  const client = editClient(fx);
+  try {
+    const buf = Buffer.from("attach me please");
+    const sha256 = createHash("sha256").update(buf).digest("hex");
+    const repoJob = {
+      ...goldenV2(v.deckEditJob),
+      id: "job-input-client-1",
+      workspace: {
+        repository: "not-so-fat/agent-runner",
+        ref: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      },
+      inputFiles: [{ path: "a/b.bin", sha256, sizeBytes: buf.length }],
+    };
+    await assert.rejects(client.submit(repoJob), (error) => error.code === "input_file_missing");
+    assert.equal(fx.jobCount, 1, "no job stored for the unstaged submit (the seeded golden job aside)");
+
+    const staged = await client.stageInputFile({
+      sha256, sizeBytes: buf.length, offset: 0, dataBase64: buf.toString("base64"),
+    });
+    assert.equal(staged.complete, true);
+    const submitted = await client.submit(repoJob);
+    assert.equal(submitted.jobId, "job-input-client-1");
+    assert.equal(submitted.status, "queued");
+  } finally {
+    client.close();
+  }
+});

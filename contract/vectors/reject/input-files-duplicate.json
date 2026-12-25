@@ -1,0 +1,29 @@
+{
+  "input": {
+    "contractVersion": "2.0.0",
+    "id": "input-files-duplicate-1",
+    "clientId": "claude",
+    "mode": "edit",
+    "deckId": "7eb62206-f3a3-44d1-99e5-8f40b39be084",
+    "workspace": {
+      "repository": "not-so-fat/agent-dealer",
+      "ref": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "prompt": "Implement the ticket.",
+    "inputFiles": [
+      {
+        "path": "a/b.bin",
+        "sha256": "0ee8925f3e551806d4f77df5c17be47bf9308d833894f8a3c0ec0993a48c23b7",
+        "sizeBytes": 25
+      },
+      {
+        "path": "a/b.bin",
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "sizeBytes": 10
+      }
+    ]
+  },
+  "code": "invalid_job",
+  "error": "inputFiles"
+}

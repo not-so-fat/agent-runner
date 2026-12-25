@@ -51,6 +51,32 @@ function schemaErrors(value, node, path = "job") {
   if (node.enum !== undefined && !node.enum.includes(value)) {
     errors.push(`${path}: ${JSON.stringify(value)} is not one of ${node.enum.join(", ")}`);
   }
+  if (node.allOf !== undefined) {
+    for (const branch of node.allOf) errors.push(...schemaErrors(value, branch, path));
+  }
+  if (node.not !== undefined && schemaErrors(value, node.not, path).length === 0) {
+    errors.push(`${path}: matches forbidden form`);
+  }
+  if (node.if !== undefined && node.then !== undefined && schemaErrors(value, node.if, path).length === 0) {
+    errors.push(...schemaErrors(value, node.then, path));
+  }
+  if (node.type === "array") {
+    if (!Array.isArray(value)) errors.push(`${path} must be an array`);
+    else {
+      if (node.minItems !== undefined && value.length < node.minItems) errors.push(`${path} must have at least ${node.minItems} items`);
+      if (node.maxItems !== undefined && value.length > node.maxItems) errors.push(`${path} must have at most ${node.maxItems} items`);
+      if (node.items !== undefined) value.forEach((item, i) => errors.push(...schemaErrors(item, node.items, `${path}[${i}]`)));
+    }
+    return errors;
+  }
+  if (node.type === "integer") {
+    if (!Number.isInteger(value)) errors.push(`${path} must be an integer`);
+    else {
+      if (node.minimum !== undefined && value < node.minimum) errors.push(`${path} must be at least ${node.minimum}`);
+      if (node.maximum !== undefined && value > node.maximum) errors.push(`${path} must be at most ${node.maximum}`);
+    }
+    return errors;
+  }
   if (node.oneOf !== undefined) {
     const matches = node.oneOf.filter((branch) => schemaErrors(value, branch, path).length === 0);
     if (matches.length !== 1) errors.push(`${path}: must match exactly one workspace form`);
@@ -61,6 +87,11 @@ function schemaErrors(value, node, path = "job") {
       errors.push(`${path}: matches no allowed form`);
     }
     return errors;
+  }
+  if (node.type === undefined && Array.isArray(node.required) && value !== null && typeof value === "object" && !Array.isArray(value)) {
+    for (const field of node.required) {
+      if (!(field in value)) errors.push(`${path}.${field} is required`);
+    }
   }
   if (node.type === "object") {
     if (value === null || typeof value !== "object" || Array.isArray(value)) {
@@ -126,6 +157,7 @@ test("the v2 schema is closed and names the v2 fields", () => {
 
 test("every golden vector job validates against the schema and the v2 validator", () => {
   assert.deepEqual(vectorFiles, [
+    "dealer-developer-inputs.json",
     "dealer-developer.json",
     "dealer-reviewer.json",
     "leader-edit.json",
@@ -223,6 +255,9 @@ test("every reject vector fails with its named code, by field name where require
   assert.ok(rejectFiles.includes("model-null.json"), "reject vectors include model: null");
   assert.ok(rejectFiles.includes("model-empty.json"), "reject vectors include model: empty string");
   assert.ok(rejectFiles.includes("placement-empty.json"), "reject vectors include an empty placement object");
+  for (const name of ["input-files-dotdot.json", "input-files-git.json", "input-files-duplicate.json", "input-files-path-workspace.json"]) {
+    assert.ok(rejectFiles.includes(name), `reject vectors include ${name}`);
+  }
   assert.ok(rejectFiles.includes("v1-box.json"), "reject vectors include today's v1 box shape");
   assert.ok(rejectFiles.includes("v1-dealer.json"), "reject vectors include today's v1 Dealer shape");
   for (const file of rejectFiles) {
@@ -237,7 +272,12 @@ test("every reject vector fails with its named code, by field name where require
         `${file} error names ${JSON.stringify(error)}; got ${check.errors.join("; ")}`,
       );
     }
-    assert.ok(schemaErrors(input, schema).length > 0, `${file} also fails the published schema`);
+    // JSON Schema cannot express path uniqueness across entries, so the
+    // duplicate-path vector is refused by the validator alone; every
+    // other reject vector also fails the published schema.
+    if (file !== "input-files-duplicate.json") {
+      assert.ok(schemaErrors(input, schema).length > 0, `${file} also fails the published schema`);
+    }
   }
   const labels = validateJobV2(readReject("labels.json").input);
   assert.match(labels.errors.join("; "), /unknown top-level job field: labels/);
@@ -587,4 +627,25 @@ test("CLI submit --dry-run applies the grant deck check from the local grant reg
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("inputFiles over the per-file and total size limits are refused invalid_job naming inputFiles", () => {
+  const { job } = readVector("dealer-developer-inputs.json");
+  const tooBig = structuredClone(job);
+  tooBig.inputFiles[0].sizeBytes = 104857601;
+  const bigVerdict = validateJobV2(tooBig);
+  assert.equal(bigVerdict.ok, false);
+  assert.equal(bigVerdict.code, "invalid_job");
+  assert.ok(bigVerdict.errors.some((e) => e.includes("inputFiles")), bigVerdict.errors.join("; "));
+
+  const tooMuch = structuredClone(job);
+  tooMuch.inputFiles = [0, 1, 2].map((i) => ({
+    path: `a/file-${i}.bin`,
+    sha256: "a".repeat(64),
+    sizeBytes: 104857600,
+  }));
+  const totalVerdict = validateJobV2(tooMuch);
+  assert.equal(totalVerdict.ok, false);
+  assert.equal(totalVerdict.code, "invalid_job");
+  assert.ok(totalVerdict.errors.some((e) => e.includes("inputFiles")), totalVerdict.errors.join("; "));
 });

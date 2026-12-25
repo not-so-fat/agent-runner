@@ -95,6 +95,39 @@
       }
     },
     "resumeSessionId": { "type": "string", "minLength": 1 },
-    "audit": { "type": "object" }
-  }
+    "audit": { "type": "object" },
+    "inputFiles": {
+      "type": "array",
+      "description": "Files staged with the dispatcher (stageInputFile) that a node delivers into the repository checkout under its claim fence. Identity only: relative POSIX path, SHA-256 and sizeBytes of the staged bytes. Not allowed with a {path} workspace. Per-file sizeBytes at most 104857600; the combined total is at most 262144000 (enforced by the validator).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "sha256", "sizeBytes"],
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^(?!\\.git(?:/|$))(?!\\.(?:/|$))(?!\\.\\.(?:/|$))[A-Za-z0-9._-]+(?:/(?!\\.(?:/|$))(?!\\.\\.(?:/|$))[A-Za-z0-9._-]+)*$"
+          },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "sizeBytes": { "type": "integer", "minimum": 1, "maximum": 104857600 }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "type": "object",
+        "required": ["workspace"],
+        "properties": {
+          "workspace": {
+            "type": "object",
+            "required": ["path"]
+          }
+        }
+      },
+      "then": { "not": { "required": ["inputFiles"] } }
+    }
+  ]
 }

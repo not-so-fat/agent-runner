@@ -157,6 +157,14 @@ export function eligibility(job, node, {
   if (report === null) {
     return never("incompatible: capability report missing");
   }
+  // 1b. Input-file delivery (NOT-1456), with check 1: a job declaring
+  // input files can only run on a node whose capability report carries
+  // `inputFiles: true` (the node delivers the staged bytes into the
+  // checkout). A node-level `inputFiles: true` is honoured too.
+  if (Array.isArray(job?.inputFiles) && job.inputFiles.length > 0
+    && report.inputFiles !== true && node?.inputFiles !== true) {
+    return never("incompatible: node cannot deliver input files");
+  }
 
   const nodeId = node?.nodeId ?? node?.id ?? "unknown";
   const nodeHost = hostOf(node);

@@ -10,6 +10,7 @@
 // event reads replay then stream, and `wait` can block on the terminal
 // event. No sockets, no timers; delivery happens on microtasks.
 
+import { createHash } from "node:crypto";
 import {
   CONTRACT_VERSION,
   GOLDEN_VECTORS,
@@ -154,6 +155,7 @@ export class FixtureTransport {
   #drainedNodes = new Set();
   #fleetSnapshot;
   #fleetLog;
+  #inputFiles = new Map();
   sent = [];
 
   constructor({
@@ -468,6 +470,21 @@ export class FixtureTransport {
             record = byId;
             existed = true;
           } else {
+            // Input files (NOT-1456): a job naming unstaged bytes is refused
+            // `input_file_missing` naming the path, and no record is stored.
+            if (Array.isArray(job.inputFiles)) {
+              for (const file of job.inputFiles) {
+                const staged = this.#inputFiles.get(`${auth.ownerId}\0${file.sha256}`);
+                if (!staged?.complete || staged.sizeBytes !== file.sizeBytes) {
+                  return this.#fail(
+                    request,
+                    "input_file_missing",
+                    `input_file_missing: input file ${file.path} (${file.sha256}) has not been staged by owner ${auth.ownerId} with sizeBytes ${file.sizeBytes}`,
+                    { jobId: job.id },
+                  );
+                }
+              }
+            }
             record = {
               job: cleanJob(job),
               ownerId: auth.ownerId,
@@ -660,6 +677,52 @@ export class FixtureTransport {
           wakeTarget: clone(record.wakeTarget),
           retargeted: 0,
         });
+      }
+      case SUBMIT_TYPES.STAGE_INPUT_FILE: {
+        const authError = this.#authError(payload.auth);
+        if (authError) return this.#fail(request, authError.code, authError.message, {});
+        const { sha256, sizeBytes, offset, dataBase64 } = payload;
+        const bad = (code, message) => this.#fail(request, code, message, {});
+        if (typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) return bad("invalid_job", "sha256 must be 64 lower-case hex characters");
+        if (!Number.isInteger(sizeBytes) || sizeBytes < 1) return bad("invalid_job", "sizeBytes must be a positive integer");
+        if (!Number.isInteger(offset) || offset < 0) return bad("invalid_job", "offset must be a non-negative integer");
+        if (typeof dataBase64 !== "string") return bad("invalid_job", "dataBase64 must be a string");
+        const bytes = Buffer.from(dataBase64, "base64");
+        if (bytes.length > 4194304) return bad("invalid_job", "input file piece exceeds the 4194304-byte per-call limit");
+        const key = `${payload.auth.ownerId}\0${sha256}`;
+        let staged = this.#inputFiles.get(key);
+        if (staged?.complete) {
+          if (staged.sizeBytes !== sizeBytes) return bad("invalid_job", `input file ${sha256} is already staged with sizeBytes ${staged.sizeBytes}`);
+          return ok({ sha256, sizeBytes, heldBytes: sizeBytes, offset: sizeBytes, complete: true, eof: true, deduplicated: true });
+        }
+        if (!staged) {
+          if (offset !== 0) return bad("input_file_offset_mismatch", `input_file_offset_mismatch: expected offset 0 for input file ${sha256}, got ${offset}`);
+          staged = { sizeBytes, bytes: Buffer.alloc(0), complete: false, lastOffset: null, lastLength: null, lastSha256: null };
+          this.#inputFiles.set(key, staged);
+        }
+        if (staged.sizeBytes !== sizeBytes) return bad("invalid_job", `input file ${sha256} is being staged with sizeBytes ${staged.sizeBytes}`);
+        const pieceSha = createHash("sha256").update(bytes).digest("hex");
+        if (offset === staged.bytes.length) {
+          if (bytes.length === 0 || staged.bytes.length + bytes.length > sizeBytes) return bad("invalid_job", "input file piece exceeds the declared sizeBytes");
+          staged.bytes = Buffer.concat([staged.bytes, bytes]);
+          staged.lastOffset = offset;
+          staged.lastLength = bytes.length;
+          staged.lastSha256 = pieceSha;
+        } else if (offset === staged.lastOffset && bytes.length === staged.lastLength && pieceSha === staged.lastSha256) {
+          return ok({ sha256, sizeBytes, heldBytes: staged.bytes.length, offset: staged.bytes.length, complete: false, eof: false, deduplicated: true });
+        } else {
+          return bad("input_file_offset_mismatch", `input_file_offset_mismatch: expected offset ${staged.bytes.length} for input file ${sha256}, got ${offset}`);
+        }
+        if (staged.bytes.length === sizeBytes) {
+          const actual = createHash("sha256").update(staged.bytes).digest("hex");
+          if (actual !== sha256) {
+            this.#inputFiles.delete(key);
+            return bad("input_file_integrity_mismatch", `input_file_integrity_mismatch: staged bytes for input file ${sha256} do not match the declared sha256; the file was discarded`);
+          }
+          staged.complete = true;
+          return ok({ sha256, sizeBytes, heldBytes: sizeBytes, offset: sizeBytes, complete: true, eof: true, deduplicated: false });
+        }
+        return ok({ sha256, sizeBytes, heldBytes: staged.bytes.length, offset: staged.bytes.length, complete: false, eof: false, deduplicated: false });
       }
       case SUBMIT_TYPES.FLEET_SNAPSHOT: {
         const authError = this.#authError(payload.auth);

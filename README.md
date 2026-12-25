@@ -160,8 +160,10 @@ A v2 job carries only what the caller decides:
   requires `outboxReturn`, while a
   `{repository, ref, sha}` checkout returns its work through the fenced
   publish of `workspace.ref` and needs none), `outboxReturn` (unchanged from v1),
-  `resumeSessionId` (pins the job to the node that ran the session) and
-  `audit` (a free object, stored and never read).
+  `resumeSessionId` (pins the job to the node that ran the session),
+  `inputFiles` (staged files a node delivers into a repository checkout;
+  see "Input files" below) and `audit` (a free object, stored and never
+  read).
 
 Runner-known facts are **not** in a v2 job — and not on the stored job
 either: `owner` and `grantId` come from the authenticated grant onto
@@ -229,6 +231,71 @@ nothing stored, a v2 submit takes its owner from the grant and
 dedupes by owner+id with no second row, a v2 job submitted end to
 end is claimed and completes, and the CLI dry-run prints
 accept/reject without storing.
+
+## Input files
+
+A repository-checkout job (`{repository, ref, sha}` workspace) may declare
+`inputFiles`: files the submitter stages with the dispatcher first and a
+node delivers into the checkout under its claim fence before launch
+(node-side delivery into the checkout is a follow-up; this section is the
+contract and the dispatcher side). `inputFiles` with a `{path}` workspace
+is rejected `invalid_job` naming `inputFiles`. The declaration is identity
+only — an optional array of `{path, sha256, sizeBytes}` objects with no
+other keys, and no bytes ever ride in the job:
+
+- `path` is a relative POSIX path: every segment matches
+  `^[A-Za-z0-9._-]+$`, no segment is `.` or `..`, the first segment is not
+  `.git`, and no two entries share a path.
+- `sha256` is 64 lower-case hex characters.
+- `sizeBytes` is an integer from 1 to 104857600 (100 MiB) per file, and
+  the entries total at most 262144000 bytes (250 MiB). Both limits refuse
+  `invalid_job` naming `inputFiles`, as do the path rules above.
+
+**Staging.** `stageInputFile({sha256, sizeBytes, offset, dataBase64})` on
+`JobDispatcher`, over the owner HTTP door (`job.inputFile.stage`), and on
+the typed client (`SubmitClient.stageInputFile`, plus
+`stageInputFileBytes` for a whole in-memory file) is authenticated exactly
+like submit. Each call carries at most 4194304 raw bytes; `offset` must
+equal the bytes already held for that owner and `sha256`, and repeating
+the last accepted call is a no-op. Staging a file already held complete
+for that owner returns at once without bytes. On the final piece the
+dispatcher checks size and SHA-256 and keeps the file; a mismatch discards
+it with `input_file_integrity_mismatch`, and a piece at the wrong offset
+is refused (`input_file_offset_mismatch`) with the held bytes unchanged.
+Staged bytes live in an `input-files/` directory beside the dispatcher
+database (mode `0700`, no new setting), keyed by content.
+
+**Submit and read.** A job whose `inputFiles` names a file not staged by
+the same owner with the same `sha256` and `sizeBytes` is refused
+`input_file_missing` naming the path, and no job row is written; on accept
+the files are bound to the job in the same transaction. A node reads them
+back with `readInputFile({jobId, nodeId, credential, attemptId,
+fencingToken, sha256, offset, length})` (also in `NODE_RPC_METHODS`),
+returning `{dataBase64, eof}` at most 4194304 raw bytes a call, allowed
+only under the job's current claim fence and worker credential — a stale
+fence, a wrong credential, or a terminal job fails with the existing
+fence errors and returns no bytes. A job's files are deleted when the job
+reaches a terminal status (completed, failed, canceled or lost); a staged
+file never bound to a job is deleted 24 hours after staging.
+
+**Eligibility.** A job with a non-empty `inputFiles` is `never` on a node
+whose capability report lacks `inputFiles: true`, with reason
+`incompatible: node cannot deliver input files` (checked with check 1) —
+so a submit with no capable node is refused `unschedulable` carrying that
+reason. A job without `inputFiles` is unaffected on every node.
+
+**CLI.** `agent-runner submit --job <file> --input-file <path>=<local
+file>` (repeatable) stages each local file, then submits. A
+`--input-file` whose path is not in the job's `inputFiles`, or an
+`inputFiles` entry with no `--input-file`, fails before any call with
+`invalid_job` naming `inputFiles`.
+
+Error codes: `invalid_job` (contract and CLI binding refusals),
+`input_file_missing` (submit naming an unstaged/other-owner/wrong-size
+file), `input_file_integrity_mismatch` (final-piece size/SHA-256
+mismatch; the file is discarded), `input_file_offset_mismatch` (wrong
+staging offset), plus the existing fence errors on read (`stale_fence`,
+`unauthorized`, `already_terminal`).
 
 ## Typed submit client, CLI and MCP tools
 
