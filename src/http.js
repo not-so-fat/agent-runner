@@ -54,6 +54,7 @@ export const NODE_RPC_METHODS = Object.freeze([
   "appendLog",
   "appendArtifact",
   "stageOutboxArtifact",
+  "readInputFile",
   "complete",
   "releaseClaim",
   "drainNode",
@@ -108,6 +109,12 @@ function clientCode(code) {
       return "unschedulable";
     case "deck_key_missing":
       return "deck_key_missing";
+    case "input_file_missing":
+    case "input_file_integrity_mismatch":
+    case "input_file_offset_mismatch":
+    case "input_file_piece_too_large":
+    case "input_file_not_bound":
+      return code;
     default:
       return "service_error";
   }
@@ -229,6 +236,20 @@ export function createOwnerRpcHandler({ dispatcher, grants }) {
         return { snapshot: await dispatcher.fleetSnapshot({ principal }) };
       case SUBMIT_TYPES.FLEET_HEALTH:
         return dispatcher.readFleetHealthEvents({ principal, cursor: payload.cursor, afterSeq: payload.afterSeq });
+      case SUBMIT_TYPES.INPUT_FILE_STAGE: {
+        // Authenticated exactly like submit above (the grant rebuilt
+        // from the registry by `authenticate`); the dispatcher applies
+        // the same owner/grant binding to the staged bytes.
+        const out = await dispatcher.stageInputFile({
+          principal,
+          grant,
+          sha256: payload.sha256,
+          sizeBytes: payload.sizeBytes,
+          offset: payload.offset ?? 0,
+          dataBase64: payload.dataBase64 ?? "",
+        });
+        return { ...out };
+      }
       default:
         throw new RpcFailure("unsupported_type", `unsupported message type: ${type}`);
     }

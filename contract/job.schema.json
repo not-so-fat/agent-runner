@@ -95,6 +95,38 @@
       }
     },
     "resumeSessionId": { "type": "string", "minLength": 1 },
-    "audit": { "type": "object" }
-  }
+    "audit": { "type": "object" },
+    "inputFiles": {
+      "type": "array",
+      "description": "Files the dispatcher stages for delivery into the checkout by the running node. Each entry names a relative POSIX path (segments [A-Za-z0-9._-]+, never . or .., first segment not .git; no duplicate paths), the file SHA-256 (64 lower-case hex) and its size (1 to 104857600 bytes; the total over all entries is at most 262144000 bytes). inputFiles is rejected with a {path} workspace. The bytes themselves are staged separately (stageInputFile) before submit.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "sha256", "sizeBytes"],
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^(?!\\.git(?:/|$))(?!.*(?:^|/)\\.(?:/|$))(?!.*(?:^|/)\\.\\.(?:/|$))[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$"
+          },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "sizeBytes": { "type": "integer", "minimum": 1, "maximum": 104857600 }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "workspace": {
+            "properties": { "path": {} },
+            "required": ["path"]
+          }
+        },
+        "required": ["workspace"]
+      },
+      "then": { "not": { "required": ["inputFiles"] } }
+    }
+  ]
 }

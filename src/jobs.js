@@ -144,8 +144,9 @@
 
 import { createRequire } from "node:module";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 
 import {
   CONTRACT_VERSION,
@@ -163,6 +164,7 @@ import {
   createTerminalEvent,
   encodeCursor,
   parseCursor,
+  validateGrant,
   validateNodeEnrol,
 } from "./protocol.js";
 import { computeCallbackBackoffMs, invokeCallbackHook } from "./callback.js";
@@ -198,7 +200,7 @@ import {
   createOutboxPublicationRecoverer,
   sha256Hex,
 } from "./outbox.js";
-import { prepareJobSubmission } from "./contract.js";
+import { INPUT_FILE_MAX_BYTES, INPUT_FILE_PIECE_BYTES, INPUT_FILE_STAGED_TTL_MS, prepareJobSubmission } from "./contract.js";
 import { DECK_UUID_PATTERN, DeckKeyStore } from "./standing-keys.js";
 
 /** Refusal code when Runner holds no standing Deck key for a job's deck. */
@@ -421,6 +423,27 @@ CREATE TABLE IF NOT EXISTS fleet_login_state (
   signed_in INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_owner_status ON jobs (owner_id, status, created_at);
+CREATE TABLE IF NOT EXISTS input_files (
+  owner_id TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  received_bytes INTEGER NOT NULL DEFAULT 0,
+  complete INTEGER NOT NULL DEFAULT 0,
+  staged_at INTEGER NOT NULL,
+  last_offset INTEGER,
+  last_length INTEGER,
+  last_piece_sha256 TEXT,
+  PRIMARY KEY (owner_id, sha256)
+);
+CREATE TABLE IF NOT EXISTS input_file_bindings (
+  owner_id TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  job_id TEXT NOT NULL,
+  path TEXT NOT NULL,
+  PRIMARY KEY (job_id, sha256)
+);
+CREATE INDEX IF NOT EXISTS idx_input_file_bindings_file ON input_file_bindings (owner_id, sha256);
 CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs (status, created_at);
 CREATE INDEX IF NOT EXISTS idx_events_job_seq ON events (job_id, seq);
 CREATE INDEX IF NOT EXISTS idx_outbox_status_due ON callback_outbox (status, next_attempt_at, created_at);
@@ -456,6 +479,9 @@ export class JobDispatcher {
   #outboxDestination = "briefs";
   #deckKeyStore = null;
   #log = null;
+  #inputFilesDir;
+  #inputFilesTempDir = false;
+  #pendingInputFileCleanup = new Set();
 
   constructor({
     path = ":memory:",
@@ -510,6 +536,16 @@ export class JobDispatcher {
       ? null
       : resolveTailnetConfig(tailnet);
     this.#now = now;
+    // Input files (NOT-1456) live in `input-files/` beside the dispatcher
+    // database, mode 0700, created lazily on first staging. An in-memory
+    // database has no beside-the-file directory, so it gets a private
+    // temp directory with the same name, removed on close().
+    if (path === ":memory:") {
+      this.#inputFilesDir = join(tmpdir(), `agent-runner-input-files-${randomUUID()}`);
+      this.#inputFilesTempDir = true;
+    } else {
+      this.#inputFilesDir = join(dirname(resolve(String(path))), "input-files");
+    }
     this.#idGenerator = idGenerator;
     this.#leaseMs = leaseMs;
     this.#callbackHook = callbackHook;
@@ -562,6 +598,8 @@ export class JobDispatcher {
     this.#ensureCallbackArtifacts();
     this.#ensureJobBindingColumns();
     this.#ensureNodeColumns();
+    this.#cleanupTerminalInputFiles();
+    this.#sweepExpiredInputFiles();
     // One standing Deck key per deck UUID (src/standing-keys.js), read at
     // submit after the grant/deck authorization passes: a submit whose
     // deck has no stored key is refused `deck_key_missing` and stores
@@ -621,6 +659,9 @@ export class JobDispatcher {
 
   /** The configured VPS fenced outbox (portable staging receiver), or null. */
   get outbox() { return this.#outbox; }
+
+  /** Directory holding staged input-file bytes (`input-files/` beside the database). */
+  get inputFilesDir() { return this.#inputFilesDir; }
 
   /** Resolved tailnet listener config, or null when remote access is off. */
   get tailnet() { return this.#tailnet; }
@@ -847,6 +888,9 @@ export class JobDispatcher {
     if (this.#closed) return;
     this.#closed = true;
     this.#db.close();
+    if (this.#inputFilesTempDir) {
+      try { rmSync(this.#inputFilesDir, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
   }
 
   #generateId(hint) {
@@ -1048,6 +1092,7 @@ export class JobDispatcher {
     });
     this.#persistJob(row);
     this.#insertOutboxRow(row, { seq: event.seq, status: "lost" });
+    this.#queueInputFileCleanup(row.job_id);
     return event;
   }
 
@@ -1056,11 +1101,102 @@ export class JobDispatcher {
     try {
       const out = fn();
       this.#db.exec("COMMIT");
+      // Terminal commits queued their input files for deletion; the
+      // bytes go only once the terminal record itself has committed.
+      try { this.#flushInputFileCleanup(); } catch { /* deletion retried at startup/next sweep */ }
       return out;
     } catch (error) {
       try { this.#db.exec("ROLLBACK"); } catch { /* already rolled back */ }
       throw error;
     }
+  }
+
+  // -- input files (NOT-1456) -------------------------------------------
+
+  #inputFilePath(ownerId, sha256) {
+    const ownerDir = createHash("sha256").update(String(ownerId)).digest("hex");
+    return join(this.#inputFilesDir, ownerDir, sha256);
+  }
+
+  #ensureInputFilesDir(ownerId) {
+    mkdirSync(join(this.#inputFilesDir, createHash("sha256").update(String(ownerId)).digest("hex")), { recursive: true, mode: 0o700 });
+    try { chmodSync(this.#inputFilesDir, 0o700); } catch { /* best effort */ }
+  }
+
+  #inputFileRow(ownerId, sha256) {
+    return this.#db.prepare("SELECT * FROM input_files WHERE owner_id = ? AND sha256 = ?").get(ownerId, sha256) ?? null;
+  }
+
+  #deleteInputFile(ownerId, sha256) {
+    this.#db.prepare("DELETE FROM input_file_bindings WHERE owner_id = ? AND sha256 = ?").run(ownerId, sha256);
+    this.#db.prepare("DELETE FROM input_files WHERE owner_id = ? AND sha256 = ?").run(ownerId, sha256);
+    try { rmSync(this.#inputFilePath(ownerId, sha256), { force: true }); } catch { /* best effort */ }
+  }
+
+  // Delete every staged file never bound to a job whose staging is at
+  // least INPUT_FILE_STAGED_TTL_MS old. Bound files are owned by their
+  // job and deleted when it terminates, however long it runs.
+  #sweepExpiredInputFiles() {
+    const cutoff = this.#now() - INPUT_FILE_STAGED_TTL_MS;
+    let rows;
+    try {
+      rows = this.#db.prepare(
+        `SELECT f.* FROM input_files f
+         WHERE f.staged_at <= ?
+           AND NOT EXISTS (SELECT 1 FROM input_file_bindings b WHERE b.owner_id = f.owner_id AND b.sha256 = f.sha256)`,
+      ).all(cutoff);
+    } catch { return []; }
+    const expired = [];
+    for (const row of rows) {
+      this.#deleteInputFile(row.owner_id, row.sha256);
+      expired.push({ ownerId: row.owner_id, sha256: row.sha256 });
+    }
+    return expired;
+  }
+
+  /** Delete staged-but-never-bound input files older than 24 hours. */
+  async sweepExpiredInputFiles() {
+    return { expired: this.#sweepExpiredInputFiles() };
+  }
+
+  /** Alias for sweepExpiredInputFiles. */
+  async expireInputFiles() { return this.sweepExpiredInputFiles(); }
+
+  #queueInputFileCleanup(jobId) {
+    if (jobId) this.#pendingInputFileCleanup.add(jobId);
+  }
+
+  #flushInputFileCleanup() {
+    if (this.#pendingInputFileCleanup.size === 0) return;
+    const jobIds = [...this.#pendingInputFileCleanup];
+    this.#pendingInputFileCleanup.clear();
+    for (const jobId of jobIds) this.#deleteBoundInputFiles(jobId);
+  }
+
+  // Remove one job's bindings; a file shared with a still-live job stays
+  // until its last bound job terminates.
+  #deleteBoundInputFiles(jobId) {
+    const bindings = this.#db.prepare(
+      "SELECT * FROM input_file_bindings WHERE job_id = ?",
+    ).all(jobId);
+    if (bindings.length === 0) return;
+    this.#db.prepare("DELETE FROM input_file_bindings WHERE job_id = ?").run(jobId);
+    for (const binding of bindings) {
+      const remaining = this.#db.prepare(
+        "SELECT 1 FROM input_file_bindings WHERE owner_id = ? AND sha256 = ? LIMIT 1",
+      ).get(binding.owner_id, binding.sha256);
+      if (!remaining) this.#deleteInputFile(binding.owner_id, binding.sha256);
+    }
+  }
+
+  #cleanupTerminalInputFiles() {
+    try {
+      const rows = this.#db.prepare(
+        `SELECT DISTINCT b.job_id FROM input_file_bindings b
+         JOIN jobs j ON j.job_id = b.job_id WHERE j.status IN (${TERMINAL_JOB_STATUSES.map(() => "?").join(", ")})`,
+      ).all(...TERMINAL_JOB_STATUSES);
+      for (const row of rows) this.#deleteBoundInputFiles(row.job_id);
+    } catch { /* tables may not exist on a pre-input-files database mid-upgrade */ }
   }
 
   #jobRow(jobId) {
@@ -1335,6 +1471,7 @@ export class JobDispatcher {
     row.status_reason = reason ?? null;
     row.failure_json = storedFailure ? JSON.stringify(storedFailure) : null;
     this.#persistJob(row);
+    this.#queueInputFileCleanup(row.job_id);
     this.#insertOutboxRow(row, { seq: event.seq, status }, this.#now(), callbackStatus);
     if (descriptors !== null) {
       const at = this.#now();
@@ -1859,6 +1996,7 @@ export class JobDispatcher {
     wakeTarget = door.wakeTarget;
     const grantId = door.grantId ?? null;
     const accountId = door.accountId ?? ownerId;
+    this.#sweepExpiredInputFiles();
     let createdEvent = null;
     const record = this.#tx(() => {
       const existing = this.#db.prepare(
@@ -1872,6 +2010,17 @@ export class JobDispatcher {
           return this.#record(row, { deduplicated: true });
         }
         return this.#record(existing, { deduplicated: true });
+      }
+
+      // Input files must already be staged by this owner with the exact
+      // declared sha256/sizeBytes; otherwise the submit is refused
+      // `input_file_missing` naming the path and no job row is written.
+      const declaredInputFiles = Array.isArray(job.inputFiles) ? job.inputFiles : [];
+      for (const entry of declaredInputFiles) {
+        const held = this.#inputFileRow(ownerId, entry.sha256);
+        if (!held || held.complete !== 1 || held.size_bytes !== entry.sizeBytes) {
+          fail("input_file_missing", `input_file_missing: input file ${entry.path} is not staged by this owner with the declared sha256 and sizeBytes`);
+        }
       }
 
       // The one eligibility rule at submit: verdicts against every
@@ -1939,6 +2088,12 @@ export class JobDispatcher {
         fencingToken: row.fencing_token,
       });
       this.#persistJob(row);
+      // Bind the staged input files to the job in the same transaction.
+      for (const entry of declaredInputFiles) {
+        this.#db.prepare(
+          "INSERT INTO input_file_bindings (owner_id, sha256, size_bytes, job_id, path) VALUES (?, ?, ?, ?, ?)",
+        ).run(ownerId, entry.sha256, entry.sizeBytes, jobId, entry.path);
+      }
       return this.#record(row, { deduplicated: false, event: createdEvent });
     });
     if (createdEvent) this.#notify(record.jobId);
@@ -1992,6 +2147,7 @@ export class JobDispatcher {
 
   /** Job + status snapshot for the owner; a different owner fails `forbidden`. */
   async status({ principal, jobId } = {}) {
+    this.#sweepExpiredInputFiles();
     this.#expireBlockedJobs();
     const row = this.#requireJob(jobId);
     requireOwner(row, principal);
@@ -2000,6 +2156,7 @@ export class JobDispatcher {
 
   /** Owner-scoped list, oldest first; other owners' jobs are never included. */
   async list({ principal, status } = {}) {
+    this.#sweepExpiredInputFiles();
     this.#expireBlockedJobs();
     const ownerId = requirePrincipal(principal);
     const sql = status
@@ -2745,6 +2902,170 @@ export class JobDispatcher {
   async appendArtifact({ jobId, nodeId, credential, peerId, attemptId, fencingToken, artifactRef, mediaType, sizeBytes } = {}) {
     return this.#appendWorkerEvent(jobId, { nodeId, attemptId, fencingToken }, credential, peerId, (row) =>
       this.#insertEvent(row, { kind: "artifact", artifactRef, mediaType, sizeBytes, attemptId: row.attempt_id, nodeId: row.current_node_id, fencingToken: row.fencing_token }));
+  }
+
+  /**
+   * Stage one input file's bytes for a later submit (NOT-1456), owner-
+   * authenticated exactly like submit: a principal owner is required and
+   * a supplied grant must be current and bound to that owner. Pieces are
+   * at most INPUT_FILE_PIECE_BYTES raw bytes; `offset` must equal the
+   * bytes already held, and repeating the last accepted piece is a no-op.
+   * On the final piece the held bytes' size and SHA-256 are checked
+   * against the declaration — a mismatch discards the file with
+   * `input_file_integrity_mismatch`. A file already completely held for
+   * this owner returns at once (no bytes are consumed or returned).
+   * An empty `dataBase64` piece at the held offset is a probe/no-op.
+   */
+  async stageInputFile({ principal, ownerId, grant, sha256, sizeBytes, offset = 0, dataBase64 = "" } = {}) {
+    const owner = principalOwnerId(principal) ?? (typeof ownerId === "string" && ownerId.length > 0 ? ownerId : null);
+    if (!owner) fail("unauthenticated", "an authenticated principal with an owner id is required");
+    if (grant !== undefined && grant !== null) {
+      const check = validateGrant(grant, { now: this.#now });
+      if (!check.ok) fail("owner_unauthorized", "owner authentication failed");
+      if (grant.subject?.id && grant.subject.id !== owner) {
+        fail("owner_unauthorized", "authenticated owner does not match grant subject");
+      }
+    }
+    if (typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) {
+      fail("validation", "sha256 must be 64 lower-case hex characters");
+    }
+    if (!Number.isInteger(sizeBytes) || sizeBytes < 1 || sizeBytes > INPUT_FILE_MAX_BYTES) {
+      fail("validation", `sizeBytes must be an integer from 1 to ${INPUT_FILE_MAX_BYTES}`);
+    }
+    if (!Number.isInteger(offset) || offset < 0) {
+      fail("validation", "offset must be a non-negative integer");
+    }
+    if (typeof dataBase64 !== "string") fail("validation", "dataBase64 must be a base64 string");
+    this.#sweepExpiredInputFiles();
+
+    const existing = this.#inputFileRow(owner, sha256);
+    if (existing && existing.size_bytes !== sizeBytes) {
+      fail("validation", `input file ${sha256} is already staged for this owner with sizeBytes ${existing.size_bytes}`);
+    }
+    if (existing && existing.complete === 1) {
+      return { sha256, sizeBytes, receivedBytes: sizeBytes, offset: sizeBytes, complete: true, alreadyHeld: true };
+    }
+
+    let bytes = Buffer.alloc(0);
+    if (dataBase64.length > 0) {
+      bytes = Buffer.from(dataBase64, "base64");
+      if (bytes.toString("base64").replace(/=+$/, "") !== dataBase64.replace(/=+$/, "")) {
+        fail("validation", "dataBase64 is not well-formed base64");
+      }
+    }
+    if (bytes.length > INPUT_FILE_PIECE_BYTES) {
+      fail("input_file_piece_too_large", `input file piece is ${bytes.length} bytes, over the ${INPUT_FILE_PIECE_BYTES}-byte piece limit`);
+    }
+    const pieceSha = bytes.length > 0 ? createHash("sha256").update(bytes).digest("hex") : null;
+    const filePath = this.#inputFilePath(owner, sha256);
+
+    const finishOrReport = (receivedBytes) => {
+      if (receivedBytes !== sizeBytes) {
+        return { sha256, sizeBytes, receivedBytes, offset: receivedBytes, complete: false, alreadyHeld: false };
+      }
+      let actualSha = null;
+      try { actualSha = sha256Hex(readFileSync(filePath)); } catch { actualSha = null; }
+      if (actualSha !== sha256) {
+        this.#deleteInputFile(owner, sha256);
+        fail("input_file_integrity_mismatch", `input file ${sha256} bytes do not match the declared SHA-256; the staged file was discarded`);
+      }
+      this.#db.prepare("UPDATE input_files SET complete = 1, staged_at = ? WHERE owner_id = ? AND sha256 = ?")
+        .run(this.#now(), owner, sha256);
+      return { sha256, sizeBytes, receivedBytes, offset: receivedBytes, complete: true, alreadyHeld: false };
+    };
+
+    if (!existing) {
+      if (offset !== 0) {
+        fail("input_file_offset_mismatch", `offset ${offset} does not match bytes held 0 for input file ${sha256}`);
+      }
+      if (bytes.length === 0) {
+        return { sha256, sizeBytes, receivedBytes: 0, offset: 0, complete: false, alreadyHeld: false };
+      }
+      if (bytes.length > sizeBytes) {
+        fail("validation", `input file piece at offset 0 exceeds sizeBytes ${sizeBytes}`);
+      }
+      this.#ensureInputFilesDir(owner);
+      writeFileSync(filePath, bytes, { mode: 0o600 });
+      this.#db.prepare(
+        `INSERT INTO input_files (owner_id, sha256, size_bytes, received_bytes, complete, staged_at, last_offset, last_length, last_piece_sha256)
+         VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+      ).run(owner, sha256, sizeBytes, bytes.length, this.#now(), offset, bytes.length, pieceSha);
+      return finishOrReport(bytes.length);
+    }
+
+    const received = existing.received_bytes;
+    if (offset === received) {
+      if (bytes.length === 0) {
+        return { sha256, sizeBytes, receivedBytes: received, offset: received, complete: false, alreadyHeld: false };
+      }
+      if (offset + bytes.length > sizeBytes) {
+        fail("validation", `input file piece at offset ${offset} exceeds sizeBytes ${sizeBytes}`);
+      }
+      this.#ensureInputFilesDir(owner);
+      appendFileSync(filePath, bytes);
+      this.#db.prepare(
+        "UPDATE input_files SET received_bytes = ?, last_offset = ?, last_length = ?, last_piece_sha256 = ? WHERE owner_id = ? AND sha256 = ?",
+      ).run(received + bytes.length, offset, bytes.length, pieceSha, owner, sha256);
+      return finishOrReport(received + bytes.length);
+    }
+    // Repeating the last accepted piece is a no-op.
+    if (existing.last_offset === offset && existing.last_length === bytes.length && pieceSha !== null && pieceSha === existing.last_piece_sha256) {
+      return { sha256, sizeBytes, receivedBytes: received, offset: received, complete: false, alreadyHeld: false };
+    }
+    fail("input_file_offset_mismatch", `offset ${offset} does not match bytes held ${received} for input file ${sha256}`);
+  }
+
+  /**
+   * Read one bound input file's bytes under the job's current claim
+   * fence and worker credential (NOT-1456). At most
+   * INPUT_FILE_PIECE_BYTES raw bytes per call; returns
+   * `{ dataBase64, eof }` (plus sha256/offset/sizeBytes echoes).
+   */
+  async readInputFile({ jobId, nodeId, credential, peerId, attemptId, fencingToken, sha256, offset = 0, length } = {}) {
+    if (typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) {
+      fail("validation", "sha256 must be 64 lower-case hex characters");
+    }
+    if (!Number.isInteger(offset) || offset < 0) fail("validation", "offset must be a non-negative integer");
+    if (!Number.isInteger(length) || length < 1) fail("validation", "length must be a positive integer");
+    if (length > INPUT_FILE_PIECE_BYTES) {
+      fail("input_file_piece_too_large", `read length ${length} exceeds the ${INPUT_FILE_PIECE_BYTES}-byte piece limit`);
+    }
+    this.#sweepExpiredInputFiles();
+    const row = this.#requireJob(jobId);
+    this.#checkFence(row, { nodeId, attemptId, fencingToken });
+    this.#checkWorkerCredential(row, credential, peerId);
+    let job;
+    try { job = JSON.parse(row.job_json); } catch { fail("validation", `job ${jobId} has unreadable stored job JSON`); }
+    const declared = Array.isArray(job?.inputFiles) ? job.inputFiles.find((e) => e.sha256 === sha256) : undefined;
+    if (!declared) {
+      fail("input_file_not_bound", `job ${jobId} does not declare input file ${sha256}`);
+    }
+    const binding = this.#db.prepare(
+      "SELECT * FROM input_file_bindings WHERE job_id = ? AND sha256 = ?",
+    ).get(row.job_id, sha256) ?? null;
+    const held = this.#inputFileRow(row.owner_id, sha256);
+    if (!binding || !held || held.complete !== 1) {
+      fail("input_file_missing", `input_file_missing: input file ${declared.path} for job ${jobId} is not held`);
+    }
+    const filePath = this.#inputFilePath(row.owner_id, sha256);
+    let size = 0;
+    try { size = statSync(filePath).size; } catch {
+      fail("input_file_missing", `input_file_missing: input file ${declared.path} for job ${jobId} is not held`);
+    }
+    if (offset > size) fail("validation", `offset ${offset} is beyond input file ${declared.path} (${size} bytes)`);
+    if (offset === size) {
+      return { dataBase64: "", eof: true, sha256, offset, sizeBytes: size };
+    }
+    const wanted = Math.min(length, size - offset);
+    const buffer = Buffer.alloc(wanted);
+    const fd = openSync(filePath, "r");
+    try {
+      const { bytesRead } = readSync(fd, buffer, 0, wanted, offset);
+      const data = buffer.subarray(0, bytesRead);
+      return { dataBase64: data.toString("base64"), eof: offset + bytesRead >= size, sha256, offset, sizeBytes: size };
+    } finally {
+      closeSync(fd);
+    }
   }
 
   /**

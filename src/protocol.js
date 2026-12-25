@@ -218,7 +218,7 @@ const JOB_REQUIRED_FIELDS = Object.freeze([
 ]);
 const JOB_OPTIONAL_FIELDS = Object.freeze([
   "model", "effort", "outboxReturn",
-  "result", "placement", "audit", "resumeSessionId", "wakeTarget",
+  "result", "placement", "audit", "resumeSessionId", "wakeTarget", "inputFiles",
 ]);
 const JOB_FIELDS = Object.freeze([
   "contractVersion", ...JOB_REQUIRED_FIELDS, ...JOB_OPTIONAL_FIELDS,
@@ -490,6 +490,50 @@ export function validateJob(job) {
   }
   if (job.resumeSessionId !== undefined && !isNonEmptyString(job.resumeSessionId)) {
     errors.push("resumeSessionId must be a non-empty string when present");
+  }
+  // Input files (see src/contract.js): the v2 door fully validates these;
+  // the stored-job validator mirrors the shape so a stored job never
+  // carries a malformed entry.
+  if (job.inputFiles !== undefined) {
+    if (!Array.isArray(job.inputFiles)) {
+      errors.push("inputFiles must be an array ({path, sha256, sizeBytes} entries) when present");
+    } else {
+      const seenPaths = new Set();
+      let totalBytes = 0;
+      job.inputFiles.forEach((entry, i) => {
+        if (!isObject(entry)) {
+          errors.push(`inputFiles[${i}] must be an object ({path, sha256, sizeBytes})`);
+          return;
+        }
+        for (const field of Object.keys(entry)) {
+          if (!["path", "sha256", "sizeBytes"].includes(field)) {
+            errors.push(`unknown inputFiles field: ${field}`);
+          }
+        }
+        const segments = typeof entry.path === "string" ? entry.path.split("/") : [];
+        const badPath = !isNonEmptyString(entry.path)
+          || entry.path.startsWith("/") || entry.path.includes("\\")
+          || segments.some((s) => s === "." || s === ".." || !/^[A-Za-z0-9._-]+$/.test(s))
+          || segments[0] === ".git";
+        if (badPath) errors.push(`inputFiles[${i}].path is not a safe relative POSIX path`);
+        else if (seenPaths.has(entry.path)) errors.push(`inputFiles contains a duplicate path: ${JSON.stringify(entry.path)}`);
+        else seenPaths.add(entry.path);
+        if (typeof entry.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(entry.sha256)) {
+          errors.push(`inputFiles[${i}].sha256 must be 64 lower-case hex characters`);
+        }
+        if (!Number.isInteger(entry.sizeBytes) || entry.sizeBytes < 1 || entry.sizeBytes > 104857600) {
+          errors.push(`inputFiles[${i}].sizeBytes must be an integer from 1 to 104857600`);
+        } else totalBytes += entry.sizeBytes;
+      });
+      if (totalBytes > 262144000) {
+        errors.push(`inputFiles total sizeBytes ${totalBytes} exceeds the 262144000 limit`);
+      }
+      // A {path} workspace (submitted {path} or its expanded {path, ref})
+      // may not carry input files; a repository checkout may.
+      if (isObject(job.workspace) && job.workspace.repository === undefined && job.workspace.path !== undefined) {
+        errors.push("inputFiles is not allowed with a {path} workspace (input files require a repository checkout workspace)");
+      }
+    }
   }
   if (
     job.wakeTarget !== undefined

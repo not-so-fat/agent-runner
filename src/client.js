@@ -189,6 +189,7 @@ export const SUBMIT_TYPES = Object.freeze({
   DRAIN: "node.drain",
   FLEET_SNAPSHOT: "fleet.snapshot",
   FLEET_HEALTH: "fleet.health.read",
+  INPUT_FILE_STAGE: "job.inputFile.stage",
   COMPLETE_ATTEMPT: MESSAGE_TYPES.ATTEMPT_COMPLETE,
 });
 
@@ -233,6 +234,39 @@ export class OwnerConflictError extends SubmitError {
 
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const isNonEmptyString = (v) => typeof v === "string" && v.length > 0;
+
+/**
+ * Check `--input-file` specs (`{path, local}`) against a job's declared
+ * `inputFiles` before any request is sent: every entry needs exactly one
+ * spec and every spec must name a declared entry. Returns error strings
+ * (each naming `inputFiles`), empty when the mapping is exact.
+ */
+export function inputFileSpecErrors(job, specs = []) {
+  const errors = [];
+  const declared = Array.isArray(job?.inputFiles) ? job.inputFiles : [];
+  const byPath = new Map();
+  for (const spec of specs) {
+    if (!isNonEmptyString(spec?.path)) {
+      errors.push("inputFiles --input-file path must be a non-empty string");
+    } else if (byPath.has(spec.path)) {
+      errors.push(`duplicate --input-file for inputFiles path ${spec.path}`);
+    } else {
+      byPath.set(spec.path, spec);
+    }
+  }
+  for (const entry of declared) {
+    if (!byPath.has(entry?.path)) {
+      errors.push(`inputFiles entry ${entry?.path} has no --input-file`);
+    }
+  }
+  const declaredPaths = new Set(declared.map((entry) => entry?.path));
+  for (const spec of specs) {
+    if (isNonEmptyString(spec?.path) && !declaredPaths.has(spec.path)) {
+      errors.push(`--input-file ${spec.path} is not in the job's inputFiles`);
+    }
+  }
+  return errors;
+}
 
 function normalizeCursor(cursor, { jobId } = {}) {
   if (cursor === undefined || cursor === null) {
@@ -384,6 +418,11 @@ export class SubmitClient {
       // (no key material): surface both rather than flattening the code.
       if (code === "deck_key_missing") {
         throw new SubmitError(String(error?.message ?? "deck_key_missing"), { code, jobId });
+      }
+      // Input-file staging refusals name the file/path and carry their
+      // own stable codes (input_file_missing, _integrity_mismatch, ...).
+      if (typeof code === "string" && code.startsWith("input_file_")) {
+        throw new SubmitError(String(error?.message ?? code), { code, jobId });
       }
       const safeCode = ["invalid_job", "job_terminal", "unsupported_type"].includes(code) ? code : "service_error";
       throw new SubmitError("service request failed", { code: safeCode, jobId });
@@ -754,6 +793,57 @@ export class SubmitClient {
     );
     if (p.event) return terminalResultOf(checkedEvent(p.event));
     return this.#snapshotResult(p.status ?? p);
+  }
+
+  /**
+   * Stage one piece of an input file for a later submit, authenticated
+   * exactly like submit. `dataBase64` carries at most 4194304 raw bytes;
+   * `offset` must equal the bytes the dispatcher already holds. Resolves
+   * with `{ sha256, sizeBytes, receivedBytes, offset, complete, alreadyHeld }`.
+   */
+  async stageInputFile({ sha256, sizeBytes, offset = 0, dataBase64 = "", timeoutMs = 0 } = {}) {
+    if (!isNonEmptyString(sha256)) throw new TypeError("sha256 must be a non-empty string");
+    if (!Number.isInteger(sizeBytes) || sizeBytes < 1) throw new TypeError("sizeBytes must be a positive integer");
+    if (!Number.isInteger(offset) || offset < 0) throw new TypeError("offset must be a non-negative integer");
+    const auth = this.#auth();
+    this.#assertGrantCurrent();
+    const p = await this.#request(
+      SUBMIT_TYPES.INPUT_FILE_STAGE,
+      { sha256, sizeBytes, offset, dataBase64, auth },
+      { timeoutMs },
+    );
+    return {
+      sha256: p.sha256 ?? sha256,
+      sizeBytes: p.sizeBytes ?? sizeBytes,
+      receivedBytes: p.receivedBytes ?? offset,
+      offset: p.offset ?? p.receivedBytes ?? offset,
+      complete: p.complete === true,
+      alreadyHeld: p.alreadyHeld === true,
+    };
+  }
+
+  /**
+   * Stage a whole input file's bytes in 4 MiB pieces (probing first, so
+   * an already-held file returns without sending bytes). `data` is a
+   * Buffer/Uint8Array; `sha256`/`sizeBytes` are the declared values the
+   * dispatcher checks on the final piece.
+   */
+  async stageInputFileBytes({ sha256, sizeBytes, data, timeoutMs = 0 } = {}) {
+    const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data ?? []);
+    const probe = await this.stageInputFile({ sha256, sizeBytes, offset: 0, dataBase64: "", timeoutMs });
+    if (probe.complete) return probe;
+    let offset = probe.receivedBytes ?? 0;
+    // A partial staging from an earlier attempt resumes at its offset.
+    while (offset < bytes.length) {
+      const piece = bytes.subarray(offset, offset + 4194304);
+      // eslint-disable-next-line no-await-in-loop
+      const staged = await this.stageInputFile({
+        sha256, sizeBytes, offset, dataBase64: piece.toString("base64"), timeoutMs,
+      });
+      offset = staged.receivedBytes ?? offset + piece.length;
+      if (staged.complete) return staged;
+    }
+    return this.stageInputFile({ sha256, sizeBytes, offset, dataBase64: "", timeoutMs });
   }
 
   /**

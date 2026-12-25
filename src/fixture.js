@@ -10,6 +10,8 @@
 // event reads replay then stream, and `wait` can block on the terminal
 // event. No sockets, no timers; delivery happens on microtasks.
 
+import { createHash } from "node:crypto";
+
 import {
   CONTRACT_VERSION,
   GOLDEN_VECTORS,
@@ -154,6 +156,7 @@ export class FixtureTransport {
   #drainedNodes = new Set();
   #fleetSnapshot;
   #fleetLog;
+  #stagedInputFiles = new Map();
   sent = [];
 
   constructor({
@@ -425,6 +428,52 @@ export class FixtureTransport {
       this.#fail(request, "job_not_found", `job not found: ${jobId}`, { jobId });
 
     switch (request.type) {
+      case SUBMIT_TYPES.INPUT_FILE_STAGE: {
+        const { auth, sha256, sizeBytes, offset = 0, dataBase64 = "" } = payload;
+        const authError = this.#authError(auth);
+        if (authError) return this.#fail(request, authError.code, authError.message, {});
+        if (!isNonEmptyString(sha256) || !Number.isInteger(sizeBytes) || sizeBytes < 1 || !Number.isInteger(offset) || offset < 0) {
+          return this.#fail(request, "invalid_job", "invalid_job: sha256/sizeBytes/offset are malformed", {});
+        }
+        const key = `${auth.ownerId}\0${sha256}`;
+        const held = this.#stagedInputFiles.get(key);
+        if (held && held.sizeBytes !== sizeBytes) {
+          return this.#fail(request, "invalid_job", `invalid_job: input file ${sha256} already staged with a different sizeBytes`, {});
+        }
+        if (held?.complete) {
+          return ok({ sha256, sizeBytes, receivedBytes: sizeBytes, offset: sizeBytes, complete: true, alreadyHeld: true });
+        }
+        const bytes = dataBase64 ? Buffer.from(dataBase64, "base64") : Buffer.alloc(0);
+        if (bytes.length > 4194304) {
+          return this.#fail(request, "input_file_piece_too_large", "input_file_piece_too_large: piece over 4194304 bytes", {});
+        }
+        const received = held?.bytes.length ?? 0;
+        if (offset !== received) {
+          // Repeating the last accepted piece is a no-op.
+          if (held && offset === held.lastOffset && bytes.equals(held.lastPiece)) {
+            return ok({ sha256, sizeBytes, receivedBytes: received, offset: received, complete: false, alreadyHeld: false });
+          }
+          return this.#fail(request, "input_file_offset_mismatch", `input_file_offset_mismatch: offset ${offset} does not match bytes held ${received} for input file ${sha256}`, {});
+        }
+        if (bytes.length === 0) {
+          return ok({ sha256, sizeBytes, receivedBytes: received, offset: received, complete: received === sizeBytes, alreadyHeld: false });
+        }
+        const next = Buffer.concat([held?.bytes ?? Buffer.alloc(0), bytes]);
+        if (next.length > sizeBytes) {
+          return this.#fail(request, "invalid_job", "invalid_job: input file piece exceeds sizeBytes", {});
+        }
+        const record = { sizeBytes, bytes: next, complete: false, lastOffset: offset, lastPiece: bytes };
+        this.#stagedInputFiles.set(key, record);
+        if (next.length === sizeBytes) {
+          const actual = createHash("sha256").update(next).digest("hex");
+          if (actual !== sha256) {
+            this.#stagedInputFiles.delete(key);
+            return this.#fail(request, "input_file_integrity_mismatch", `input_file_integrity_mismatch: input file ${sha256} bytes do not match the declared SHA-256`, {});
+          }
+          record.complete = true;
+        }
+        return ok({ sha256, sizeBytes, receivedBytes: next.length, offset: next.length, complete: record.complete, alreadyHeld: false });
+      }
       case SUBMIT_TYPES.SUBMIT: {
         const { auth, wakeTarget } = payload;
         // Only v2 jobs are accepted, through the same door validation as
@@ -443,6 +492,12 @@ export class FixtureTransport {
         }
         const authError = this.#authError(auth, job);
         if (authError) return this.#fail(request, authError.code, authError.message, { jobId: job.id });
+        for (const entry of Array.isArray(job.inputFiles) ? job.inputFiles : []) {
+          const held = this.#stagedInputFiles.get(`${auth.ownerId}\0${entry.sha256}`);
+          if (!held?.complete || held.sizeBytes !== entry.sizeBytes) {
+            return this.#fail(request, "input_file_missing", `input_file_missing: input file ${entry.path} is not staged by this owner with the declared sha256 and sizeBytes`, { jobId: job.id });
+          }
+        }
         let record = this.#byDedupeKey.get(dedupeScope(job, auth.ownerId, auth.grantId));
         // Only a record owned by (and bound to a grant of) the
         // submitting identity may be returned or mutated here; any

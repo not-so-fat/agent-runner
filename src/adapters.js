@@ -705,6 +705,11 @@ export function sanitizeRuntimeCapabilities(view) {
       provider: metaAvailable ? "meta" : null,
     },
     ember: clients.claude.binary === true && metaAvailable,
+    // Input-file delivery (NOT-1456): a node that can deliver a job's
+    // staged input files reports `inputFiles: true`. Only the literal
+    // true survives sanitization, and absent stays absent so legacy
+    // reports keep their exact shape.
+    ...(view.inputFiles === true ? { inputFiles: true } : {}),
   };
 }
 

@@ -157,6 +157,12 @@ export function eligibility(job, node, {
   if (report === null) {
     return never("incompatible: capability report missing");
   }
+  // 1b. A job carrying input files needs a node that can deliver them
+  // (`inputFiles: true` in its capability report); without it the node
+  // is `never`, exactly like the other check-1 incompatibilities.
+  if (Array.isArray(job?.inputFiles) && job.inputFiles.length > 0 && report.inputFiles !== true) {
+    return never("incompatible: node cannot deliver input files");
+  }
 
   const nodeId = node?.nodeId ?? node?.id ?? "unknown";
   const nodeHost = hostOf(node);

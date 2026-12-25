@@ -63,8 +63,86 @@ const REQUIRED_FIELDS = Object.freeze([
 ]);
 const OPTIONAL_FIELDS = Object.freeze([
   "model", "effort", "wakeTarget", "result", "placement", "outboxReturn",
-  "resumeSessionId", "audit",
+  "resumeSessionId", "audit", "inputFiles",
 ]);
+
+/** Maximum size of one input file (100 MiB). */
+export const INPUT_FILE_MAX_BYTES = 104857600;
+/** Maximum total size of a job's input files (250 MiB). */
+export const INPUT_FILES_MAX_TOTAL_BYTES = 262144000;
+/** Maximum raw bytes carried by one staging/read piece (4 MiB). */
+export const INPUT_FILE_PIECE_BYTES = 4194304;
+/** How long a staged file never bound to a job is kept (24 hours). */
+export const INPUT_FILE_STAGED_TTL_MS = 24 * 60 * 60 * 1000;
+
+const INPUT_FILE_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+const INPUT_FILE_SHA256_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * Validate one input-file path: a relative POSIX path whose segments are
+ * `[A-Za-z0-9._-]+`, never `.`/`..`, and whose first segment is not
+ * `.git`. Returns an error string naming `inputFiles`, or null.
+ */
+export function inputFilePathError(path, index) {
+  const label = `inputFiles[${index}].path`;
+  if (typeof path !== "string" || path.length === 0) {
+    return `${label} must be a non-empty relative POSIX path`;
+  }
+  if (path.startsWith("/") || path.includes("\\") || path.includes("\0")) {
+    return `${label} must be a relative POSIX path (no leading /, backslash or NUL): ${JSON.stringify(path)}`;
+  }
+  const segments = path.split("/");
+  for (const segment of segments) {
+    if (segment === "." || segment === "..") {
+      return `${label} must not contain a ${segment} segment: ${JSON.stringify(path)}`;
+    }
+    if (!INPUT_FILE_SEGMENT_RE.test(segment)) {
+      return `${label} has an unsafe segment ${JSON.stringify(segment)}: ${JSON.stringify(path)}`;
+    }
+  }
+  if (segments[0] === ".git") {
+    return `${label} must not start with a .git segment: ${JSON.stringify(path)}`;
+  }
+  return null;
+}
+
+function checkInputFilesV2(job, errors) {
+  if (job.inputFiles === undefined) return;
+  const files = job.inputFiles;
+  if (!Array.isArray(files)) {
+    errors.push("inputFiles must be an array of {path, sha256, sizeBytes} when present");
+    return;
+  }
+  const isLocalPath = isObject(job.workspace)
+    && Object.keys(job.workspace).length === 1 && job.workspace.path !== undefined;
+  if (isLocalPath) {
+    errors.push("inputFiles is not allowed with a {path} workspace (input files require a repository checkout workspace)");
+  }
+  const seen = new Set();
+  let total = 0;
+  files.forEach((entry, i) => {
+    if (!isObject(entry)) {
+      errors.push(`inputFiles[${i}] must be an object ({path, sha256, sizeBytes})`);
+      return;
+    }
+    checkUnknownFields(entry, new Set(["path", "sha256", "sizeBytes"]), "inputFiles", errors);
+    const pathError = inputFilePathError(entry.path, i);
+    if (pathError) errors.push(pathError);
+    else if (seen.has(entry.path)) errors.push(`inputFiles contains a duplicate path: ${JSON.stringify(entry.path)}`);
+    else seen.add(entry.path);
+    if (typeof entry.sha256 !== "string" || !INPUT_FILE_SHA256_RE.test(entry.sha256)) {
+      errors.push(`inputFiles[${i}].sha256 must be 64 lower-case hex characters`);
+    }
+    if (!Number.isInteger(entry.sizeBytes) || entry.sizeBytes < 1 || entry.sizeBytes > INPUT_FILE_MAX_BYTES) {
+      errors.push(`inputFiles[${i}].sizeBytes must be an integer from 1 to ${INPUT_FILE_MAX_BYTES}`);
+    } else {
+      total += entry.sizeBytes;
+    }
+  });
+  if (total > INPUT_FILES_MAX_TOTAL_BYTES) {
+    errors.push(`inputFiles total sizeBytes ${total} exceeds the ${INPUT_FILES_MAX_TOTAL_BYTES} limit`);
+  }
+}
 /** Every field a v2 job may carry (the closed schema's property list). */
 export const JOB_V2_FIELDS = Object.freeze([...REQUIRED_FIELDS, ...OPTIONAL_FIELDS]);
 const KNOWN_V2_FIELDS = new Set(JOB_V2_FIELDS);
@@ -273,6 +351,7 @@ export function validateJobV2(job, { host = DEFAULT_HOST } = {}) {
   if (job.audit !== undefined && !isObject(job.audit)) {
     errors.push("audit must be an object when present");
   }
+  checkInputFilesV2(job, errors);
   return resultOf(errors);
 }
 
@@ -311,6 +390,7 @@ export function expandJobV2(job, { ownerId, grant, grantId, now = Date.now } = {
   if (job.placement !== undefined) expanded.placement = structuredClone(job.placement);
   if (job.audit !== undefined) expanded.audit = structuredClone(job.audit);
   if (job.resumeSessionId !== undefined) expanded.resumeSessionId = job.resumeSessionId;
+  if (job.inputFiles !== undefined) expanded.inputFiles = structuredClone(job.inputFiles);
   if (job.wakeTarget !== undefined) expanded.wakeTarget = structuredClone(job.wakeTarget);
   return expanded;
 }

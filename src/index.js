@@ -161,6 +161,7 @@ export {
   JobNotFoundError,
   OwnerConflictError,
   SUBMIT_TYPES,
+  inputFileSpecErrors,
 } from "./client.js";
 export {
   JOB_CONTRACT_VERSION,
@@ -174,6 +175,10 @@ export {
   expandJobV2,
   prepareJobSubmission,
   grantDeckErrorsForV2,
+  INPUT_FILE_MAX_BYTES,
+  INPUT_FILES_MAX_TOTAL_BYTES,
+  INPUT_FILE_PIECE_BYTES,
+  INPUT_FILE_STAGED_TTL_MS,
 } from "./contract.js";
 export { FixtureTransport, createFixtureTransport, createFleetFixtureSnapshot } from "./fixture.js";
 export {

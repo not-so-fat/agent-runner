@@ -22,7 +22,7 @@ import {
   leaderGrantId,
   leaderOwnerId,
 } from "../src/protocol.js";
-import { createSubmitClient } from "../src/client.js";
+import { createSubmitClient, inputFileSpecErrors } from "../src/client.js";
 import { createFixtureTransport } from "../src/fixture.js";
 import { serveMcpStdio } from "../src/mcp.js";
 import { createJobDispatcher } from "../src/jobs.js";
@@ -74,6 +74,8 @@ Commands:
   submit            Submit a job; prints run ID, queued reason and cursor
                     submit --dry-run --job <file>: validate + grant/deck check and
                     print the eligibility verdict, store nothing (nonzero exit on reject)
+                    --input-file <path>=<local file> (repeatable): stage the local
+                    file's bytes for the job's matching inputFiles entry, then submit
   status <runId>    Print a job status snapshot (--cursor also prints events)
   list              List jobs visible to the authenticated owner
   wait <runId>      Block until a terminal status, streaming events
@@ -170,6 +172,11 @@ function parseArgs(argv) {
       const value = argv[i + 1];
       if (value === undefined) throw new CliError(`missing value for ${arg}`);
       (flags.deck ??= []).push(value);
+      i += 1;
+    } else if (arg === "--input-file") {
+      const value = argv[i + 1];
+      if (value === undefined) throw new CliError(`missing value for ${arg}`);
+      (flags.inputFile ??= []).push(value);
       i += 1;
     } else if (valueFlags.has(arg)) {
       const value = argv[i + 1];
@@ -477,6 +484,45 @@ function loadJob(spec) {
   return JSON.parse(text);
 }
 
+// `--input-file <path>=<local file>` mapping, checked before any request
+// is sent: every flag's path must be one of the job's inputFiles entries
+// and every inputFiles entry must have exactly one flag.
+function inputFileSpecsForJob(job, flags) {
+  const specs = [];
+  const byPath = new Map();
+  for (const spec of flags.inputFile ?? []) {
+    const eq = typeof spec === "string" ? spec.indexOf("=") : -1;
+    if (eq <= 0 || eq === spec.length - 1) {
+      throw new CliError(`invalid_job: --input-file must be <path>=<local file>, got ${JSON.stringify(spec)}`, "invalid_job");
+    }
+    const parsed = { path: spec.slice(0, eq), local: spec.slice(eq + 1) };
+    byPath.set(parsed.path, parsed);
+    specs.push(parsed);
+  }
+  const errors = inputFileSpecErrors(job, specs);
+  if (errors.length > 0) {
+    throw new CliError(`invalid_job: ${errors[0]}`, "invalid_job");
+  }
+  const declared = Array.isArray(job?.inputFiles) ? job.inputFiles : [];
+  return { specs, byPath, declared };
+}
+
+// Stage each --input-file's local bytes (in 4 MiB pieces, via the typed
+// client) for the job entry of the same path, before submit.
+async function stageJobInputFiles(client, job, flags) {
+  const { byPath, declared } = inputFileSpecsForJob(job, flags);
+  for (const entry of declared) {
+    let data;
+    try {
+      data = readFileSync(byPath.get(entry.path).local);
+    } catch (error) {
+      throw new CliError(`invalid_job: cannot read --input-file ${entry.path} (${byPath.get(entry.path).local}): ${error.message}`, "invalid_job");
+    }
+    // eslint-disable-next-line no-await-in-loop
+    await client.stageInputFileBytes({ sha256: entry.sha256, sizeBytes: entry.sizeBytes, data });
+  }
+}
+
 // `submit --dry-run`: run the job through the submit door (validation,
 // the grant check and the deck check), then — when a local dispatcher
 // database is present — the dispatcher's standing Deck key presence
@@ -515,6 +561,7 @@ function registryGrantForDryRun(ownerId, flags, reference) {
 
 async function runSubmitDryRun(flags) {
   const job = loadJob(flags.job);
+  inputFileSpecsForJob(job, flags);
   const envReference = process.env.AGENT_RUNNER_GRANT_REFERENCE;
   let ownerId = flags.owner ?? process.env.AGENT_RUNNER_OWNER_ID ?? undefined;
   let grant;
@@ -902,6 +949,7 @@ async function main() {
     switch (command) {
       case "submit": {
         const job = loadJob(flags.job);
+        await stageJobInputFiles(client, job, flags);
         print(await client.submit(job, { wakeTarget: flags["wake-target"] }));
         return 0;
       }
