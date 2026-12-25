@@ -1,3 +1,13 @@
+## v0.9.0
+
+A self-contained job runs on any capable node, input files travel with the job, and admins can drain remote nodes
+
+- NOT-1457: agent-runner: A node puts a job's input files into its checkout before the agent starts (#100)
+- NOT-1469: agent-runner: Restarting a node via SIGTERM never leaves it alive without heartbeats (#99)
+- NOT-1456: agent-runner: A job can list input files, and the dispatcher takes and keeps their bytes (#98)
+- NOT-1468: agent-runner: An admin can drain and undrain a remote HTTP node from the dispatcher host (#97)
+- NOT-1451: agent-runner: A self-contained job runs on any capable node, least busy first (#93)
+
 ## v0.8.0
 
 Runner keeps one Deck key per deck and sends it with the job, and a node can run Claude jobs on a separate login
