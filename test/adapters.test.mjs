@@ -1084,3 +1084,21 @@ test("claude: the sign-in probe checks the account AGENT_RUNNER_CLAUDE_CONFIG_DI
   adaptersModule.probeRuntimeSignIn("codex", { env, binaryAvailable: () => true, execFileSyncFn });
   assert.deepEqual(seen, ["/home/fixture/.claude-worker", undefined]);
 });
+
+test("capability report: discoverLocalCapabilities carries inputFiles:true (node delivers staged inputs)", () => {
+  const view = api.discoverLocalCapabilities({
+    env: {
+      ...PARENT_ENV,
+      ANTHROPIC_API_KEY: "fixture-anthropic-key",
+      OPENAI_API_KEY: "fixture-openai-key",
+      CURSOR_API_KEY: "fixture-cursor-key",
+      META_API_KEY: "fixture-meta-key",
+    },
+    binaryAvailable: () => true,
+    fileExists: () => false,
+  });
+  assert.equal(view.inputFiles, true);
+  // Only an explicit true survives sanitization; false/absent stay absent.
+  assert.equal(api.sanitizeRuntimeCapabilities({ clients: {}, meta: {}, inputFiles: false }).inputFiles, undefined);
+  assert.equal(api.sanitizeRuntimeCapabilities({ clients: {}, meta: {}, inputFiles: true }).inputFiles, true);
+});

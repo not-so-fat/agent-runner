@@ -619,6 +619,10 @@ export function discoverLocalCapabilities({
   return sanitizeRuntimeCapabilities({
     clients,
     meta: { available: metaAvailable, source: metaAvailable ? meta.source : null },
+    // This node delivers a job's staged input files into its checkout
+    // before launch (see LocalWorker in src/node.js), so the capability
+    // report always carries `inputFiles: true`.
+    inputFiles: true,
   });
 }
 

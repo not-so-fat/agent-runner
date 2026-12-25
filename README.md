@@ -236,9 +236,8 @@ accept/reject without storing.
 
 A repository-checkout job (`{repository, ref, sha}` workspace) may declare
 `inputFiles`: files the submitter stages with the dispatcher first and a
-node delivers into the checkout under its claim fence before launch
-(node-side delivery into the checkout is a follow-up; this section is the
-contract and the dispatcher side). `inputFiles` with a `{path}` workspace
+node delivers into the checkout under its claim fence before launch (see
+"Node delivery" below). `inputFiles` with a `{path}` workspace
 is rejected `invalid_job` naming `inputFiles`. The declaration is identity
 only — an optional array of `{path, sha256, sizeBytes}` objects with no
 other keys, and no bytes ever ride in the job:
@@ -278,11 +277,40 @@ fence errors and returns no bytes. A job's files are deleted when the job
 reaches a terminal status (completed, failed, canceled or lost); a staged
 file never bound to a job is deleted 24 hours after staging.
 
+**Node delivery.** `LocalWorker` delivers a job's declared input files
+into its prepared repository checkout after `WorkspacePreparer.prepare`
+succeeds and before the client is launched: it fetches each file with
+`readInputFile` through the worker's dispatcher handle (the same handle
+for an in-process dispatcher and a remote node, under the claim fence),
+writes it to `<checkout>/<path>` creating parent directories, and checks
+the received size and SHA-256 against the declaration. Each delivered
+path is appended as `/<path>` to `<checkout>/.git/info/exclude`, so
+`git status` stays clean in the checkout and the delivered bytes can
+never be committed or pushed. After a successful delivery the run emits
+one transcript event,
+`{"kind":"workspace","status":"inputs_ready","files":<count>,"bytes":<total>}`.
+Any delivery failure — the path already exists in the checkout, a parent
+directory that is a symlink or resolves outside the checkout, a read
+error, or a size or checksum mismatch — ends the job `failed` with
+`failure.code: workspace_input_failed` and a reason naming the path: the
+client is never launched, partly written files are removed, and the
+checkout is disposed exactly as for any other setup failure. A cancel
+arriving during delivery is checked between chunks and ends the job
+`canceled` (`workspace_aborted`) instead, with the same cleanup and no
+launch. A job with
+no `inputFiles` makes no `readInputFile` call and its event stream is
+unchanged, and there is no delivery into `{path}` workspaces. A node's
+capability report carries `inputFiles: true`
+(`discoverLocalCapabilities`), which is what makes such a job eligible
+on it (next paragraph).
+
 **Eligibility.** A job with a non-empty `inputFiles` is `never` on a node
 whose capability report lacks `inputFiles: true`, with reason
 `incompatible: node cannot deliver input files` (checked with check 1) —
 so a submit with no capable node is refused `unschedulable` carrying that
-reason. A job without `inputFiles` is unaffected on every node.
+reason. A job without `inputFiles` is unaffected on every node. A current
+node reports `inputFiles: true` (see "Node delivery" above), so such a
+job is accepted and claimed by it.
 
 **CLI.** `agent-runner submit --job <file> --input-file <path>=<local
 file>` (repeatable) stages each local file, then submits. A
@@ -294,7 +322,8 @@ Error codes: `invalid_job` (contract and CLI binding refusals),
 `input_file_missing` (submit naming an unstaged/other-owner/wrong-size
 file), `input_file_integrity_mismatch` (final-piece size/SHA-256
 mismatch; the file is discarded), `input_file_offset_mismatch` (wrong
-staging offset), plus the existing fence errors on read (`stale_fence`,
+staging offset), `workspace_input_failed` (node-side delivery into the
+checkout failed, naming the path; the client never launched), plus the existing fence errors on read (`stale_fence`,
 `unauthorized`, `already_terminal`).
 
 ## Typed submit client, CLI and MCP tools

@@ -8,7 +8,8 @@
 // CPU/RAM/slots, load, CLI login/account, running jobs) for
 // whichever fields were configured; unset fields are omitted.
 
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 
@@ -665,6 +666,188 @@ export class LocalWorker {
   }
 
   /**
+   * Deliver one job's staged input files into its prepared checkout
+   * (NOT-1457): fetch each declared file through the worker's
+   * dispatcher handle (`readInputFile`, the same handle for an
+   * in-process dispatcher and a remote HTTP node), write it under the
+   * checkout creating parent directories, and verify the received
+   * size and SHA-256 against the declaration. Each delivered path is
+   * appended as `/<path>` to `<checkout>/.git/info/exclude`, so the
+   * delivered bytes never show in `git status` and can never be
+   * committed or pushed.
+   *
+   * Any failure — the path already exists in the checkout, a parent
+   * that is a symlink or resolves outside the checkout, a read error,
+   * or a size/checksum mismatch — throws a `workspace_input_failed`
+   * WorkerError naming the path, after removing every file written
+   * so far (including a partly written current file). The caller
+   * completes the job failed with that code, never launches the
+   * client, and disposes the checkout as for any setup failure.
+   *
+   * A cancel arriving mid-delivery is checked between chunks (before
+   * each file and before each `readInputFile` fetch, and when a fetch
+   * fails under an aborted signal): it throws `workspace_aborted`
+   * naming the path — after the same partial-file cleanup — instead
+   * of grinding through up to 250 MiB and reporting a failure. The
+   * caller maps that code to the canceled path, exactly as a
+   * preparation abort is mapped.
+   */
+  async #deliverInputFiles({ checkoutDir, entries, claim, fence, signal }) {
+    const INPUT_CHUNK_BYTES = 4_194_304;
+    const written = [];
+    let currentPath = entries[0]?.path ?? "unknown";
+    const fail = (path, detail) =>
+      new WorkerError("workspace_input_failed", `input file ${path}: ${detail}`);
+    const abortedError = (path) =>
+      new WorkerError("workspace_aborted", `input file ${path}: delivery canceled`);
+    const throwIfAborted = (path) => {
+      if (signal?.aborted) throw abortedError(path);
+    };
+    try {
+      const canonicalCheckout = canonicalPath(checkoutDir);
+      if (canonicalCheckout === null) {
+        throw fail(currentPath, "the prepared checkout does not resolve to a path inside itself");
+      }
+      // The node identity/credential ride the dispatcher call exactly
+      // as they ride every other fenced worker write (PullNode holds
+      // both); a remote HTTP dispatcher handle forwards them verbatim.
+      const nodeId = claim?.nodeId ?? this.#pull.nodeId ?? this.nodeId;
+      const credential = this.#pull.credential ?? claim?.credential ?? undefined;
+      const peerId = this.#pull.peerId ?? claim?.peerId ?? undefined;
+      const readChunk = async (entry, offset, length) => {
+        const args = {
+          ...fence, nodeId, credential, peerId,
+          sha256: entry.sha256, offset, length,
+        };
+        if (typeof this.#dispatcher?.readInputFile === "function") {
+          return this.#dispatcher.readInputFile(args);
+        }
+        if (typeof this.#pull.readInputFile === "function") {
+          return this.#pull.readInputFile(args);
+        }
+        throw new Error("the worker's dispatcher handle provides no readInputFile");
+      };
+      let totalBytes = 0;
+      for (const entry of entries) {
+        const path = entry?.path;
+        currentPath = typeof path === "string" && path.length > 0 ? path : "unknown";
+        throwIfAborted(currentPath);
+        const segments = typeof path === "string" ? path.split("/") : [];
+        const pathValid = typeof path === "string" && path.length > 0
+          && !path.startsWith("/") && !path.includes("\\") && !path.includes("\0")
+          && segments.length > 0
+          && segments.every((seg) => /^[A-Za-z0-9._-]+$/.test(seg) && seg !== "." && seg !== "..")
+          && segments[0] !== ".git"
+          && typeof entry?.sha256 === "string" && /^[0-9a-f]{64}$/.test(entry.sha256)
+          && Number.isInteger(entry?.sizeBytes) && entry.sizeBytes >= 0;
+        if (!pathValid) {
+          throw fail(currentPath, "declared path, sha256 or sizeBytes is invalid");
+        }
+        const target = join(checkoutDir, ...segments);
+        let existing = null;
+        try { existing = lstatSync(target); } catch { existing = null; }
+        if (existing !== null) {
+          throw fail(path, "path already exists in the checkout");
+        }
+        // Parent chain: no existing segment may be a symlink (or a
+        // non-directory); segments are created one by one below and
+        // re-checked, and the canonical parent must stay inside the
+        // canonical checkout.
+        const checkParents = () => {
+          let dir = checkoutDir;
+          const walked = [];
+          for (const segment of segments.slice(0, -1)) {
+            dir = join(dir, segment);
+            walked.push(segment);
+            let stat = null;
+            try { stat = lstatSync(dir); } catch { stat = null; }
+            if (stat?.isSymbolicLink()) {
+              throw fail(path, `parent directory ${walked.join("/")} is a symlink`);
+            }
+            if (stat !== null && !stat.isDirectory()) {
+              throw fail(path, `parent ${walked.join("/")} is not a directory`);
+            }
+          }
+        };
+        checkParents();
+        const parentDir = dirname(target);
+        mkdirSync(parentDir, { recursive: true });
+        checkParents();
+        const canonicalParent = canonicalPath(parentDir);
+        if (
+          canonicalParent === null
+          || !(canonicalParent === canonicalCheckout || canonicalParent.startsWith(canonicalCheckout + sep))
+        ) {
+          throw fail(path, "parent directory resolves outside the checkout");
+        }
+        // Fetch and write incrementally under the declared identity:
+        // size and SHA-256 are verified over the received bytes
+        // before the file counts as delivered (and is excluded).
+        const hash = createHash("sha256");
+        let received = 0;
+        const fd = openSync(target, "wx");
+        written.push(target);
+        try {
+          while (received < entry.sizeBytes) {
+            throwIfAborted(path);
+            const length = Math.min(INPUT_CHUNK_BYTES, entry.sizeBytes - received);
+            let piece;
+            try {
+              // eslint-disable-next-line no-await-in-loop
+              piece = await readChunk(entry, received, length);
+            } catch (error) {
+              if (signal?.aborted) throw abortedError(path);
+              throw fail(path, `read failed: ${error?.message ?? String(error)}`);
+            }
+            if (typeof piece?.dataBase64 !== "string") {
+              throw fail(path, "read returned no dataBase64");
+            }
+            if (piece.sha256 !== undefined && piece.sha256 !== entry.sha256) {
+              throw fail(path, "read returned bytes for a different sha256");
+            }
+            if (piece.sizeBytes !== undefined && piece.sizeBytes !== entry.sizeBytes) {
+              throw fail(path, `read returned sizeBytes ${piece.sizeBytes}, expected ${entry.sizeBytes}`);
+            }
+            const bytes = Buffer.from(piece.dataBase64, "base64");
+            if (bytes.length === 0) {
+              throw fail(path, "read returned no bytes before the end of the file");
+            }
+            hash.update(bytes);
+            writeSync(fd, bytes);
+            received += bytes.length;
+            if (piece.eof) break;
+          }
+        } finally {
+          closeSync(fd);
+        }
+        throwIfAborted(path);
+        if (received !== entry.sizeBytes) {
+          throw fail(path, `size mismatch: expected ${entry.sizeBytes} bytes, received ${received}`);
+        }
+        const actualSha = hash.digest("hex");
+        if (actualSha !== entry.sha256) {
+          throw fail(path, `sha256 mismatch: expected ${entry.sha256}, received ${actualSha}`);
+        }
+        try {
+          const infoDir = join(checkoutDir, ".git", "info");
+          mkdirSync(infoDir, { recursive: true });
+          appendFileSync(join(infoDir, "exclude"), `/${path}\n`);
+        } catch (error) {
+          throw fail(path, `could not append to .git/info/exclude: ${error?.message ?? String(error)}`);
+        }
+        totalBytes += received;
+      }
+      return { files: entries.length, bytes: totalBytes };
+    } catch (error) {
+      for (const writtenPath of written) {
+        try { rmSync(writtenPath, { force: true }); } catch { /* best-effort partial cleanup */ }
+      }
+      if (error?.code === "workspace_input_failed" || error?.code === "workspace_aborted") throw error;
+      throw fail(currentPath, error?.message ?? String(error));
+    }
+  }
+
+  /**
    * Run one claimed job from launch through cleanup and its single fenced
    * completion. Resolves with the outcome (never rejects for adapter,
    * cancel, or stale-fence failures — those are outcome data).
@@ -899,6 +1082,60 @@ export class LocalWorker {
       const message = `credential for ${prepared.repository ?? job.workspace?.repository} does not permit pushing; refusing to run an edit job whose changes could not be published`;
       outcome.workspaceError = { code: "workspace_push_denied", message };
       reason = `workspace_push_denied: ${message}`;
+    }
+
+    // Input-file delivery (NOT-1457): a job declaring `inputFiles`
+    // gets each staged file fetched through the dispatcher handle and
+    // written into the prepared checkout (verified, and excluded via
+    // `.git/info/exclude`) before the client launches. Any delivery
+    // failure completes the job `failed: workspace_input_failed`
+    // naming the path — no launch, partly written files removed by
+    // the delivery helper, and the prepared checkout disposed below
+    // exactly as for any other setup failure. A cancel arriving
+    // mid-delivery (checked between chunks) completes it `canceled`
+    // instead. Jobs with no declared input files make no read call
+    // and keep their event stream.
+    if (
+      reason === null &&
+      Array.isArray(job?.inputFiles) &&
+      job.inputFiles.length > 0
+    ) {
+      if (!prepared?.path) {
+        const path = job.inputFiles[0]?.path ?? "unknown";
+        const message = `input file ${path}: no prepared repository checkout to deliver into`;
+        outcome.workspaceError = { code: "workspace_input_failed", message };
+        reason = `workspace_input_failed: ${message}`;
+      } else {
+        try {
+          const delivered = await this.#deliverInputFiles({
+            checkoutDir: prepared.path,
+            entries: job.inputFiles,
+            claim,
+            fence,
+            signal: controller.signal,
+          });
+          earlyEvents.push({
+            kind: "workspace",
+            status: "inputs_ready",
+            files: delivered.files,
+            bytes: delivered.bytes,
+          });
+        } catch (error) {
+          const message = error?.message ?? String(error);
+          if (error?.code === "workspace_aborted") {
+            // Canceled mid-delivery: the canceled path, exactly as for
+            // an aborted preparation above — never a failure, and the
+            // client is never launched either way.
+            outcome.workspaceError = { code: "workspace_aborted", message };
+            reason = `workspace_aborted: ${message}`;
+            status = "canceled";
+            exitCode = 130;
+          } else {
+            outcome.workspaceError = { code: "workspace_input_failed", message };
+            reason = `workspace_input_failed: ${message}`;
+          }
+        }
+      }
     }
 
     try {
