@@ -1054,3 +1054,13 @@ test("Dealer readonly reviewer receives the full prompt via stdin on direct and 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("claude: the node's CLAUDE_CONFIG_DIR reaches the child, like CODEX_HOME for codex", () => {
+  const parentEnv = { PATH: "/usr/bin:/bin", HOME: "/home/fixture", CLAUDE_CONFIG_DIR: "/home/fixture/.claude-worker", CODEX_HOME: "/home/fixture/.codex-worker" };
+  assert.equal(buildChildEnv("claude", baseSpec({ runtime: "claude" }), parentEnv).CLAUDE_CONFIG_DIR, "/home/fixture/.claude-worker");
+  assert.equal(buildChildEnv("codex", baseSpec({ runtime: "codex" }), parentEnv).CODEX_HOME, "/home/fixture/.codex-worker");
+  // Only the Claude runtime receives it.
+  assert.ok(!("CLAUDE_CONFIG_DIR" in buildChildEnv("codex", baseSpec({ runtime: "codex" }), parentEnv)));
+  // Unset on the node: the child falls back to the account under HOME.
+  assert.ok(!("CLAUDE_CONFIG_DIR" in buildChildEnv("claude", baseSpec({ runtime: "claude" }), { PATH: "/usr/bin" })));
+});

@@ -672,6 +672,13 @@ status command; exit 0 means signed in:
 | cursor | `cursor-agent status` | `CURSOR_API_KEY` |
 | muse | — (auth-file check, unchanged) | `META_API_KEY` counts for Ember via the Meta source |
 
+A node runs its jobs on the account its own environment names:
+`CLAUDE_CONFIG_DIR` (Claude) and `CODEX_HOME` (Codex) are copied from the
+node to each job of that runtime, so a node started with a dedicated worker
+login keeps jobs off the operator's own account. Unset, the CLI uses its
+default under `HOME`. A Meta-served Claude model still gets its own
+per-run config dir.
+
 State per runtime is `yes`, `no` or `unknown` with a short templated
 reason (`no: binary not found`, `no: claude auth status exited 1`,
 `unknown: probe timed out`). Probe output is discarded and never

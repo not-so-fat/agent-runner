@@ -167,8 +167,10 @@ function deepFreeze(value) {
 // Per-runtime facts, grounded in each CLI's own --help:
 // - binary: the non-interactive entry point (`codex exec`, `muse exec`,
 //   `claude --print`, `cursor-agent --print`).
-// - authEnv: the runtime's own provider credential variables. These are
-//   the only secret-shaped parent variables ever copied to the child.
+// - authEnv: the runtime's own provider credential variables and its
+//   account/config dir (CLAUDE_CONFIG_DIR, CODEX_HOME), so a node can run
+//   its jobs on a dedicated worker login. These are the only secret-shaped
+//   parent variables ever copied to the child.
 // - efforts: valid pins.effort values (RUNTIME_EFFORTS in protocol.js,
 //   the same table submit-time validation uses); null means the CLI
 //   has no effort flag (Cursor takes effort inside the model string
@@ -177,7 +179,7 @@ function deepFreeze(value) {
 const RUNTIME_INFO = Object.freeze({
   claude: {
     binary: "claude",
-    authEnv: ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
+    authEnv: ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR"],
     efforts: RUNTIME_EFFORTS.claude,
     profile: false,
   },
