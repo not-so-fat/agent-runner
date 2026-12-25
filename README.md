@@ -420,9 +420,12 @@ plus direct async methods: `submit`, `status`, `list`, `wait`, `cancel`,
 - **Drain and remove** — `drainNode` stops new claims
   (`node_unavailable`) while the current fence finishes normally; the
   drain persists across offline/heartbeat transitions until `undrainNode`
-  (or reactivation, removal, or re-enrolment) clears it;
-  `removeNode` revokes the credential (later calls fail `unauthorized`)
-  and marks running jobs `lost`.
+  (or reactivation, removal, or re-enrolment) clears it. From the
+  dispatcher host, `agent-runner admin drain <node-id>` /
+  `agent-runner admin undrain <node-id>` apply the same change authorized
+  by the admin token instead of the node's credential (see "Production
+  transport" below); `removeNode` revokes the credential (later calls
+  fail `unauthorized`) and marks running jobs `lost`.
 - **Expiry without replay** — `expireStaleNodes` marks a node `offline`
   and its running jobs `lost` after 60s without a heartbeat
   (`STALE_AFTER_MS`, boundary inclusive), and likewise expires running
@@ -831,6 +834,11 @@ agent-runner node --name vps
 AGENT_RUNNER_LEADERS='personal:leader|planner' AGENT_RUNNER_OWNER_ID=leader:personal \
 AGENT_RUNNER_GRANT_ID=grant-leader-personal-edit-1 AGENT_RUNNER_GRANT_REFERENCE=<reference> \
   agent-runner list
+
+# operator on the dispatcher host: drain/undrain a named node by admin
+# token only — no SSH into the node, and its credential never leaves it
+agent-runner admin drain macbook-pro-2021
+agent-runner admin undrain macbook-pro-2021
 ```
 
 - Address: clients use `--dispatcher`, else `AGENT_RUNNER_DISPATCHER`,
@@ -846,6 +854,21 @@ AGENT_RUNNER_GRANT_ID=grant-leader-personal-edit-1 AGENT_RUNNER_GRANT_REFERENCE=
   credential in `nodes/<name>.credential`. Remote tailnet nodes keep the
   signed tailnet transport. Set `AGENT_RUNNER_NODE_CREDENTIAL` or
   `AGENT_RUNNER_ENROLMENT_TOKEN` to skip the admin-token path.
+- Drain/undrain from the dispatcher host: `agent-runner admin drain
+  <node-id>` and `agent-runner admin undrain <node-id>` (run them on the
+  dispatcher host) apply the same persistent drain as the node's own
+  `drainNode`/`undrainNode` calls — a drained node gets `node_unavailable`
+  on claim, undraining an offline node clears the flag and leaves it
+  offline — but they authorize with the dispatcher admin token
+  (`POST /v1/admin/node-drain` / `POST /v1/admin/node-undrain`), so the
+  node's credential never has to leave the node and no SSH into the node
+  is needed. The token comes from `AGENT_RUNNER_ADMIN_TOKEN`, else
+  `<state dir>/admin-token` (`$AGENT_RUNNER_STATE_DIR` or
+  `~/.local/state/agent-runner`); the endpoint comes from `--dispatcher`,
+  then `AGENT_RUNNER_DISPATCHER` / `RUNNER_DISPATCHER_ENDPOINT`, then
+  `127.0.0.1:2210`. Each command prints the node record JSON. The
+  node-credential drain paths (`/v1/node`, tailnet `node.drain` /
+  `node.undrain`) are unchanged.
 - Jobs launch through the adapter for the job's `clientId`. On Linux each
   job runs in a transient unit in `agent-deck-workers.slice` (no per-job
   `MemoryMax` or `CPUQuota`, `OOMScoreAdjust=1000`), which must pass the
