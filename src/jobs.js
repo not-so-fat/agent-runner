@@ -1655,7 +1655,7 @@ export class JobDispatcher {
   // A memory-released claim keeps its awaiting-memory reason (the node
   // budget, not the dispatcher snapshot, owns that wait).
   #effectiveQueuedReason(row) {
-    if (typeof row.status_reason === "string" && (row.status_reason.startsWith("awaiting memory") || row.status_reason.startsWith("awaiting usage limit"))) {
+    if (typeof row.status_reason === "string" && (row.status_reason.startsWith("awaiting memory") || row.status_reason.startsWith("awaiting usage limit") || row.status_reason.startsWith("blocked: worker_deck_"))) {
       return row.status_reason;
     }
     try {
@@ -2074,12 +2074,11 @@ export class JobDispatcher {
     const grantId = door.grantId ?? null;
     const accountId = door.accountId ?? ownerId;
     // Shared worker-deck policy (NOT-1485): the caller is derived from
-    // the grant registration (bound caller first). The authoritative
-    // check runs inside the admission transaction below; the caller id
-    // is persisted on the record so the claim path can recheck current
+    // the grant registration (bound caller first) inside the admission
+    // transaction below, so the enforcement decision and the job write
+    // read the same policy state and commit together; the caller id is
+    // persisted on the record so the claim path can recheck current
     // policy for queued work.
-    const policyContext = this.#workerDeckContext(effectiveGrant, ownerId);
-    const admittedCallerId = policyContext.enforced ? policyContext.callerId : null;
     let createdEvent = null;
     const record = this.#tx(() => {
       const existing = this.#db.prepare(
@@ -2100,7 +2099,13 @@ export class JobDispatcher {
       // lists the target deck cannot admit work the caller no longer
       // approves, and a missing row for an enforced caller fails closed.
       // Grant membership was already checked by the submit door; this is
-      // the intersection with current caller policy.
+      // the intersection with current caller policy. The context itself
+      // is derived here, inside the transaction: deciding enforcement
+      // from row/migration state read before the transaction could admit
+      // a job unenforced (caller_deck_id null, never rechecked at claim)
+      // when a policy row lands in between.
+      const policyContext = this.#workerDeckContext(effectiveGrant, ownerId);
+      const admittedCallerId = policyContext.enforced ? policyContext.callerId : null;
       if (policyContext.enforced) {
         this.#requireWorkerDeckApproved(policyContext.callerId, job.deckId);
       }
@@ -2989,10 +2994,23 @@ export class JobDispatcher {
         // admitted under a caller is claimed only while the caller's
         // *current* policy still approves its deck. A removal blocks the
         // queued job here (it stays queued, unclaimed); jobs already
-        // running are never rechecked and finish under their fence.
+        // running are never rechecked and finish under their fence. The
+        // block is recorded as the job's status_reason (only when it
+        // changes, so claim polls do not churn the row) so the leader can
+        // tell a policy block from a capacity wait; a later re-approval
+        // clears it and the job claims normally.
         if (candidate.caller_deck_id) {
           const verdict = workerDeckPolicyVerdict(this.#db, candidate.caller_deck_id, job?.deckId);
-          if (!verdict.ok) continue;
+          if (!verdict.ok) {
+            const blockedReason = `blocked: ${verdict.code}: ${verdict.message}`;
+            if (candidate.status_reason !== blockedReason) {
+              this.#db.prepare("UPDATE jobs SET status_reason = ? WHERE job_id = ?").run(blockedReason, candidate.job_id);
+            }
+            continue;
+          }
+          if (typeof candidate.status_reason === "string" && candidate.status_reason.startsWith("blocked: worker_deck_")) {
+            this.#db.prepare("UPDATE jobs SET status_reason = NULL WHERE job_id = ?").run(candidate.job_id);
+          }
         }
         // The one eligibility rule at claim: this node takes the oldest
         // queued job for which it answers ok (compatibility, host,

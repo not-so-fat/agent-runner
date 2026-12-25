@@ -590,7 +590,7 @@ function runWorkerDecksCommand(rest, flags) {
       throw new CliError("worker-decks requires a caller deck (UUID, name=uuid, uuid=name, or catalog name), or --export/--import");
     }
     const catalog = loadCatalog();
-    const resolve = (token) => {
+    const resolveRef = (token) => {
       try {
         return resolveDeckToken(token, catalog);
       } catch (error) {
@@ -598,7 +598,20 @@ function runWorkerDecksCommand(rest, flags) {
         throw error;
       }
     };
-    const caller = resolve(callerToken);
+    // A bare-UUID worker with no catalog is an unvalidated target: the
+    // UUID might not exist (orphan), and the contract rejects missing
+    // targets before writing. Writes must therefore carry either a
+    // catalog (which validates the UUID) or a validated name=uuid pair.
+    const resolveWorker = (token) => {
+      if (!catalog && typeof token === "string" && DECK_UUID_PATTERN.test(token.trim())) {
+        throw new CliError(
+          `worker deck ${token.trim()} is a bare UUID with no deck catalog; supply --catalog <file> or a validated name=uuid pair before writing policy`,
+          "worker_deck_unvalidated_target",
+        );
+      }
+      return resolveRef(token);
+    };
+    const caller = resolveRef(callerToken);
     const revision = expectedRevision();
     try {
       if (flags.refresh) {
@@ -623,7 +636,7 @@ function runWorkerDecksCommand(rest, flags) {
         return 0;
       }
       if (workerTokens.length > 0) {
-        printPolicy(store.replace({ caller, workers: workerTokens.map(resolve), expectedRevision: revision }));
+        printPolicy(store.replace({ caller, workers: workerTokens.map(resolveWorker), expectedRevision: revision }));
         return 0;
       }
       if (revision !== undefined) {

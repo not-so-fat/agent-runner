@@ -88,13 +88,16 @@ export class GrantStore {
     if (!Array.isArray(deckIds) || deckIds.length === 0 || deckIds.some((d) => typeof d !== "string" || !DECK.test(d))) {
       throw new GrantError("validation", "grant needs at least one deck (--deck <deck>), each a deck UUID");
     }
-    const decks = [...new Set(deckIds.map((d) => d.toLowerCase()))];
+    // Deck IDs are stored exactly as provisioned (pre-binding behaviour):
+    // lowercasing here would silently rewrite existing grants and drift
+    // membership comparisons that are case-sensitive. Deduplicate as given.
+    const decks = [...new Set(deckIds)];
     let caller = null;
     if (callerId !== undefined && callerId !== null) {
       if (typeof callerId !== "string" || !DECK.test(callerId)) {
         throw new GrantError("validation", "grant caller (--caller <deck>) must be a deck UUID");
       }
-      caller = callerId.toLowerCase();
+      caller = callerId;
       if (!decks.includes(caller)) {
         throw new GrantError("validation", "grant caller must be one of the grant's decks (provision with self first: --caller <self> --deck <self> [--deck <worker>...])");
       }
@@ -170,7 +173,7 @@ export class GrantStore {
     if (typeof callerId !== "string" || !DECK.test(callerId)) {
       throw new GrantError("validation", "grant caller (--caller <deck>) must be a deck UUID");
     }
-    const caller = callerId.toLowerCase();
+    const caller = callerId;
     const row = this.#db.prepare("SELECT deck_ids_json FROM runner_grants WHERE owner_id = ?").get(ownerId);
     if (!row) return false;
     if (!JSON.parse(row.deck_ids_json).includes(caller)) {

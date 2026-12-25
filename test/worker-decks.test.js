@@ -570,3 +570,126 @@ test("after migration completes, a bound caller with no migrated row fails close
     dispatcher.close();
   }
 });
+
+// ---------------------------------------------------------------------------
+// Repair round 2: the CLI file forms used for cutover/rollback, the
+// claim-block reason, bare-UUID write validation, and grant case
+// preservation.
+// ---------------------------------------------------------------------------
+
+test("agent-runner worker-decks CLI: --export --out and --import <file> round-trip through files", () => {
+  const dir = tempDir();
+  const dbPath = join(dir, "dispatcher.db");
+  const dbPath2 = join(dir, "dispatcher2.db");
+  const bin = fileURLToPath(new URL("../bin/agent-runner.js", import.meta.url));
+  const run = (db, args, input) => execFileSync(process.execPath, [bin, "worker-decks", ...args, "--db", db], {
+    encoding: "utf8",
+    input,
+    env: { ...process.env, AGENT_RUNNER_STATE_DIR: dir },
+  });
+  try {
+    JSON.parse(run(dbPath, [`${LEADER.name}=${LEADER.id}`, `${PLANNER.name}=${PLANNER.id}`]));
+    // Stdout export is the baseline the file form must match exactly.
+    const stdoutExport = JSON.parse(run(dbPath, ["--export"]));
+    assert.equal(stdoutExport.callers.length, 1);
+
+    // The file form docs/worker-decks.md prescribes for cutover/rollback.
+    const outPath = join(dir, "worker-decks-export.json");
+    const exported = JSON.parse(run(dbPath, ["--export", "--out", outPath]));
+    assert.equal(exported.callers, 1);
+    assert.deepEqual(JSON.parse(readFileSync(outPath, "utf8")), stdoutExport);
+
+    // Import the file into a fresh dispatcher database; identical rerun inert.
+    const imported = JSON.parse(run(dbPath2, ["--import", outPath]));
+    assert.deepEqual({ imported: imported.imported, unchanged: imported.unchanged }, { imported: 1, unchanged: 0 });
+    assert.deepEqual(JSON.parse(run(dbPath2, [LEADER.id, "--json"])), [LEADER, PLANNER]);
+    const rerun = JSON.parse(run(dbPath2, ["--import", outPath]));
+    assert.deepEqual({ imported: rerun.imported, unchanged: rerun.unchanged }, { imported: 0, unchanged: 1 });
+
+    // `--import -` reads the payload from stdin (the control that already worked).
+    const dbPath3 = join(dir, "dispatcher3.db");
+    const viaStdin = JSON.parse(run(dbPath3, ["--import", "-"], readFileSync(outPath, "utf8")));
+    assert.equal(viaStdin.imported, 1);
+    assert.deepEqual(JSON.parse(run(dbPath3, [LEADER.id, "--json"])), [LEADER, PLANNER]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("agent-runner worker-decks CLI: bare-UUID worker writes without a catalog fail closed", () => {
+  const dir = tempDir();
+  const dbPath = join(dir, "dispatcher.db");
+  const bin = fileURLToPath(new URL("../bin/agent-runner.js", import.meta.url));
+  const run = (args) => execFileSync(process.execPath, [bin, "worker-decks", ...args, "--db", dbPath], {
+    encoding: "utf8",
+    env: { ...process.env, AGENT_RUNNER_STATE_DIR: dir },
+  });
+  const runFail = (args) => {
+    try {
+      execFileSync(process.execPath, [bin, "worker-decks", ...args, "--db", dbPath], {
+        encoding: "utf8",
+        env: { ...process.env, AGENT_RUNNER_STATE_DIR: dir },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (error) {
+      return { status: error.status, stderr: String(error.stderr ?? "") };
+    }
+    throw new Error("expected worker-decks to fail");
+  };
+  try {
+    // A bare UUID worker with no catalog is an unvalidated target: it might
+    // not exist, so the write is rejected before anything is stored.
+    const bare = runFail([`${LEADER.name}=${LEADER.id}`, PLANNER.id]);
+    assert.equal(bare.status, 1);
+    assert.match(bare.stderr, /worker_deck_unvalidated_target/);
+    assert.throws(
+      () => createWorkerDeckStore({ path: dbPath, now: () => NOW }).show({ callerId: LEADER.id }),
+      isStoreCode("worker_deck_policy_missing"),
+    );
+    // The same worker as a validated name=uuid pair (Box's admin integration
+    // supplies validated pairs) is accepted without a catalog.
+    assert.deepEqual(JSON.parse(run([`${LEADER.name}=${LEADER.id}`, `${PLANNER.name}=${PLANNER.id}`])), [LEADER, PLANNER]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a job blocked at claim by a policy removal carries a worker_deck_not_approved reason", async () => {
+  const dispatcher = harness();
+  try {
+    const policies = dispatcher.workerDecks;
+    policies.init({ caller: LEADER });
+    policies.replace({ caller: LEADER, workers: [PLANNER] });
+    const grant = leaderGrant("personal", [LEADER.id, PLANNER.id], LEADER.id);
+    const submitted = await dispatcher.submit({
+      principal: { ownerId: "leader:personal" }, job: submitJob("job-blocked-reason", PLANNER.id), grant,
+    });
+    assert.equal(submitted.status, "queued");
+    // Clear while queued; the next claim poll passes over the job and must
+    // record why, instead of leaving it indistinguishable from capacity waits.
+    policies.replace({ caller: LEADER, workers: [] });
+    await enroll(dispatcher);
+    assert.equal(await dispatcher.claimNext({ nodeId: "node-1" }), null);
+    const after = await dispatcher.status({ principal: { ownerId: "leader:personal" }, jobId: "job-blocked-reason" });
+    assert.equal(after.status, "queued");
+    assert.match(after.reason ?? after.snapshot?.reason ?? "", /worker_deck_not_approved/);
+  } finally {
+    dispatcher.close();
+  }
+});
+
+test("grant issue preserves deck UUID case exactly as provisioned", () => {
+  const dir = tempDir();
+  const dbPath = join(dir, "dispatcher.db");
+  try {
+    const store = createGrantStore({ path: dbPath, now: () => NOW });
+    const UPPER = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA";
+    const issued = store.issue({ ownerId: "leader:personal", deckIds: [UPPER] });
+    assert.deepEqual(issued.deckIds, [UPPER]);
+    const grant = store.authenticate({ ownerId: "leader:personal", grantId: issued.grantId, reference: issued.reference });
+    assert.deepEqual(grant.deckIds, [UPPER]);
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
