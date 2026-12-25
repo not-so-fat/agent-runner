@@ -1,3 +1,15 @@
+## v0.8.0
+
+Runner keeps one Deck key per deck and sends it with the job, and a node can run Claude jobs on a separate login
+
+- agent-runner: AGENT_RUNNER_CLAUDE_CONFIG_DIR picks the login a node runs Claude jobs on (#95)
+- agent-runner: tests leave nothing in the system temp dir (#94)
+- NOT-1447: agent-runner: Stage portable outbox results for leader:<name> owners (#92)
+- NOT-1436: agent-runner: Remove the per-node Deck key file (#91)
+- NOT-1432: agent-runner: Send the job's deck key with the job, and bind with it on the node (#89)
+- NOT-1433: agent-runner: Refuse a submit when Runner holds no key for the job's deck (#90)
+- NOT-1426: agent-runner: Keep one Deck key per deck UUID on the dispatcher (#88)
+
 ## v0.7.2
 
 Runner sends the node's optional standing Deck grant and drops the port-2211 worker mode
