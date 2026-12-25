@@ -1,3 +1,9 @@
+## v0.11.1
+
+Claude edit workers can call Deck service tools without a permission denial
+
+- Pre-approve Deck call_service_tool for Claude edit workers (#107)
+
 ## v0.11.0
 
 A leader reads its approved worker decks from the CLI with its grant
