@@ -18,9 +18,10 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,6 +37,7 @@ import { createLinuxBudget, createLinuxUnitLauncher, createSpawnRunner, unitName
 import { createDarwinBudget, createDarwinLauncher, createDarwinSpawnChild } from "../src/darwin.js";
 import { FAILURE_TAIL_MAX_BYTES, buildFailure, capFailureTail, scrubFailureSecrets } from "../src/failure.js";
 import { startDispatcherService } from "../src/service.js";
+import { createFakeGit, createWorkspacePreparer } from "../src/workspace.js";
 
 const NOW = 1_700_000_000_000;
 const OWNER = { ownerId: "owner-deck-1" };
@@ -173,7 +175,7 @@ function fakeLauncher(budget, order, spawnFn) {
   return launcher;
 }
 
-async function setupWorker({ dispatcher, intervals, adapter, budget, launcher, workspaces, scratchRoot, runToken, skillServers = [{ name: "agent-deck", command: "deck-mcp" }] }) {
+async function setupWorker({ dispatcher, intervals, adapter, budget, launcher, workspaces, scratchRoot, runToken, workspacePreparer = null, skillServers = [{ name: "agent-deck", command: "deck-mcp" }] }) {
   const token = await dispatcher.createEnrolmentToken({ nodeId: "node-vps-1" });
   const pull = createPullNode({
     dispatcher,
@@ -198,6 +200,7 @@ async function setupWorker({ dispatcher, intervals, adapter, budget, launcher, w
     budget,
     launcher,
     workspaces,
+    workspacePreparer,
     scratchRoot,
     deck: { url: "https://deck.example.test", deckId: "node-default", ...(runToken ? { runToken } : {}) },
     skillServers,
@@ -1606,6 +1609,413 @@ test("aliased clientId with effort is refused at submit (runtime cannot be deter
       (error) => error?.code === "invalid_job"
         && /clientId must be one of/.test(error.message),
     );
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// -- input-file delivery into the checkout (NOT-1457) ------------------------
+
+const INPUT_REPO = "not-so-fat/agent-runner";
+const INPUT_SHA = "a".repeat(40);
+const INPUT_TOKEN = "ghs_input_job_token";
+const sha256Of = (buf) => createHash("sha256").update(buf).digest("hex");
+
+async function stageInputBytes(d, buf, path) {
+  const sha256 = sha256Of(buf);
+  for (let offset = 0; offset < buf.length; offset += 4194304) {
+    // eslint-disable-next-line no-await-in-loop
+    await d.stageInputFile({
+      principal: OWNER, sha256, sizeBytes: buf.length, offset,
+      dataBase64: buf.subarray(offset, offset + 4194304).toString("base64"),
+    });
+  }
+  return { path, sha256, sizeBytes: buf.length };
+}
+
+function repoInputJob(id, inputFiles) {
+  const job = makeJob(id, `idem-${id}`, join(tmpdir(), `agent-runner-input-${id}`));
+  delete job.resumeSessionId;
+  job.workspace = { repository: INPUT_REPO, ref: "main", sha: INPUT_SHA };
+  if (inputFiles !== undefined) job.inputFiles = inputFiles;
+  return job;
+}
+
+function fakeInputPreparer(scratchRoot) {
+  const fake = createFakeGit({
+    refs: { [INPUT_REPO]: { main: INPUT_SHA } },
+    credentials: { [INPUT_TOKEN]: { repository: INPUT_REPO, branches: ["main"], canPush: true } },
+  });
+  const preparer = createWorkspacePreparer({
+    scratchRoot,
+    now: () => NOW,
+    runGit: fake.runGit,
+    credentialProvider: async (request) => ({
+      token: INPUT_TOKEN, repository: request.repository, ref: request.ref,
+      sha: request.sha ?? INPUT_SHA, canPush: true, expiresAt: NOW + 3_600_000,
+    }),
+  });
+  return { fake, preparer };
+}
+
+function capturingAdapter(onRun, events = []) {
+  const state = { runs: 0, spec: null };
+  const adapter = {
+    runtime: "claude",
+    buildLaunch() {},
+    async run(spec, helpers) {
+      state.runs += 1;
+      state.spec = spec;
+      await onRun?.(spec, state, helpers);
+      return { exitCode: 0, events };
+    },
+  };
+  return { adapter, state };
+}
+
+function walkFiles(dir, prefix = "") {
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (prefix === "" && entry.name === ".git") continue;
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) out.push(...walkFiles(join(dir, entry.name), rel));
+    else out.push(rel);
+  }
+  return out;
+}
+
+async function logEventsOf(d, jobId) {
+  const read = await d.readEvents({ principal: OWNER, jobId, afterSeq: 0 });
+  return read.events
+    .filter((e) => e.kind === "log")
+    .map((e) => JSON.parse(e.payload.text));
+}
+
+test("input files: node delivers two staged files (9 MiB + nested) byte-identical into the fake-git checkout, excluded, with one inputs_ready event", async () => {
+  const root = tempRoot("input-deliver");
+  const wsScratch = join(root, "ws-scratch");
+  const workerScratch = join(root, "worker-scratch");
+  const { dispatcher: d, tick } = harness();
+  const intervals = intervalCapture();
+  const { fake, preparer } = fakeInputPreparer(wsScratch);
+  const big = Buffer.alloc(9 * 1024 * 1024);
+  for (let i = 0; i < big.length; i += 1) big[i] = i % 251;
+  const small = Buffer.from("nested input payload\n");
+  const captured = {};
+  const { adapter, state } = capturingAdapter((spec) => {
+    captured.bigSha = sha256Of(readFileSync(join(spec.workspaceRoot, "inputs/big.bin")));
+    captured.small = readFileSync(join(spec.workspaceRoot, "nested/dir/small.txt"), "utf8");
+    captured.exclude = readFileSync(join(spec.workspaceRoot, ".git/info/exclude"), "utf8");
+    captured.files = walkFiles(spec.workspaceRoot).sort();
+  });
+  try {
+    const { worker } = await setupWorker({
+      dispatcher: d, intervals, adapter, workspacePreparer: preparer,
+      workspaces: [root], scratchRoot: workerScratch,
+    });
+    const entries = [
+      await stageInputBytes(d, big, "inputs/big.bin"),
+      await stageInputBytes(d, small, "nested/dir/small.txt"),
+    ];
+    let readCalls = 0;
+    const originalRead = d.readInputFile.bind(d);
+    d.readInputFile = async (...args) => { readCalls += 1; return originalRead(...args); };
+    await d.submit({
+      principal: OWNER,
+      grant: structuredClone(GOLDEN_VECTORS.deckEditGrant),
+      job: repoInputJob("job-input-deliver", entries),
+    });
+    tick(1_000);
+    const outcome = await worker.runNext();
+
+    assert.equal(outcome.status, "completed", outcome.reason);
+    assert.equal(state.runs, 1, "client launched exactly once, after delivery");
+    assert.equal(captured.bigSha, sha256Of(big), "9 MiB file byte-identical to the staged bytes");
+    assert.equal(captured.small, small.toString("utf8"), "nested file byte-identical");
+    assert.equal(readCalls, 4, "9 MiB in three chunks plus the nested file, through the dispatcher handle");
+    // The checkout is clean before the client runs: every file beyond
+    // the tracked README is exactly a delivered, excluded path —
+    // nothing untracked-and-unexcluded can be committed by accident.
+    assert.deepEqual(captured.files, ["README.md", "inputs/big.bin", "nested/dir/small.txt"]);
+    const excluded = captured.exclude.split("\n").filter(Boolean);
+    assert.deepEqual(excluded, ["/inputs/big.bin", "/nested/dir/small.txt"]);
+    for (const file of captured.files.filter((f) => f !== "README.md")) {
+      assert.ok(excluded.includes(`/${file}`), `${file} is excluded, so git status stays clean`);
+    }
+    const events = await logEventsOf(d, "job-input-deliver");
+    assert.deepEqual(
+      events.filter((e) => e.kind === "workspace" && e.status === "inputs_ready"),
+      [{ kind: "workspace", status: "inputs_ready", files: 2, bytes: big.length + small.length }],
+    );
+    assert.equal(outcome.published, true, "edit run pushed through the prepared workspace");
+    assert.equal(fake.remoteRefs()[INPUT_REPO].main, INPUT_SHA);
+    assert.deepEqual(readdirSync(wsScratch), [], "prepared scratch disposed");
+    assert.deepEqual(readdirSync(workerScratch), [], "worker scratch disposed");
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("input files: git status is empty before the client runs and the client's commit (without the inputs) is pushed", async () => {
+  const root = tempRoot("input-realgit");
+  const wsScratch = join(root, "ws-scratch");
+  const workerScratch = join(root, "worker-scratch");
+  const bare = join(root, "remote.git");
+  const git = (args, cwd) => {
+    const res = spawnSync("git", args, { cwd, encoding: "utf8" });
+    assert.equal(res.status, 0, `git ${args.join(" ")}: ${res.stderr}`);
+    return res.stdout;
+  };
+  git(["init", "--bare", "-b", "main", bare], root);
+  const seedDir = join(root, "seed");
+  git(["init", "-b", "main", seedDir], root);
+  git(["config", "user.email", "fixture@example.test"], seedDir);
+  git(["config", "user.name", "Fixture"], seedDir);
+  writeFileSync(join(seedDir, "README.md"), "seed\n");
+  git(["add", "-A"], seedDir);
+  git(["commit", "-m", "seed"], seedDir);
+  git(["remote", "add", "origin", bare], seedDir);
+  git(["push", "origin", "HEAD:refs/heads/main"], seedDir);
+  const seedSha = git(["rev-parse", "HEAD"], seedDir).trim();
+
+  // A real-git preparer double: clones the local bare remote into the
+  // per-run scratch and returns the same prepared handle shape the
+  // workspace preparer returns (no network, no credential).
+  const realGitPreparer = {
+    async prepare(job) {
+      mkdirSync(wsScratch, { recursive: true });
+      const runDir = mkdtempSync(join(wsScratch, "agent-runner-ws-"));
+      const checkout = join(runDir, "checkout");
+      git(["clone", "--quiet", bare, checkout], runDir);
+      git(["config", "user.email", "fixture@example.test"], checkout);
+      git(["config", "user.name", "Fixture"], checkout);
+      const sha = git(["rev-parse", "HEAD"], checkout).trim();
+      return {
+        kind: "github", path: checkout, repository: INPUT_REPO, ref: "main",
+        branch: "main", sha, checkoutSha: sha, canPush: true,
+        async currentHead() { return git(["rev-parse", "HEAD"], checkout).trim(); },
+        async isAncestor(a, b) {
+          const res = spawnSync("git", ["merge-base", "--is-ancestor", a, b], { cwd: checkout, encoding: "utf8" });
+          return res.status === 0;
+        },
+        async push() {
+          git(["push", "origin", "HEAD:refs/heads/main"], checkout);
+          return { repository: INPUT_REPO, branch: "main", sha: git(["rev-parse", "HEAD"], checkout).trim() };
+        },
+        async dispose() { rmSync(runDir, { recursive: true, force: true }); },
+      };
+    },
+  };
+
+  const { dispatcher: d, tick } = harness();
+  const intervals = intervalCapture();
+  const big = Buffer.alloc(9 * 1024 * 1024, 7);
+  const small = Buffer.from("real git nested input\n");
+  const captured = {};
+  const { adapter, state } = capturingAdapter((spec) => {
+    // Before the client does anything, the delivered inputs are
+    // invisible to git: status is empty. Then the client makes a
+    // real commit — `git add -A` must not sweep the inputs in.
+    captured.statusBefore = git(["status", "--porcelain"], spec.workspaceRoot);
+    captured.bigSha = sha256Of(readFileSync(join(spec.workspaceRoot, "inputs/big.bin")));
+    captured.small = readFileSync(join(spec.workspaceRoot, "nested/dir/small.txt"), "utf8");
+    writeFileSync(join(spec.workspaceRoot, "client-change.txt"), "client change\n");
+    git(["add", "-A"], spec.workspaceRoot);
+    captured.staged = git(["diff", "--cached", "--name-only"], spec.workspaceRoot);
+    git(["commit", "-m", "client change"], spec.workspaceRoot);
+    captured.head = git(["rev-parse", "HEAD"], spec.workspaceRoot).trim();
+  });
+  try {
+    const { worker } = await setupWorker({
+      dispatcher: d, intervals, adapter, workspacePreparer: realGitPreparer,
+      workspaces: [root], scratchRoot: workerScratch,
+    });
+    const entries = [
+      await stageInputBytes(d, big, "inputs/big.bin"),
+      await stageInputBytes(d, small, "nested/dir/small.txt"),
+    ];
+    const job = repoInputJob("job-input-realgit", entries);
+    job.workspace = { repository: INPUT_REPO, ref: "main", sha: seedSha };
+    await d.submit({
+      principal: OWNER,
+      grant: structuredClone(GOLDEN_VECTORS.deckEditGrant),
+      job,
+    });
+    tick(1_000);
+    const outcome = await worker.runNext();
+
+    assert.equal(outcome.status, "completed", outcome.reason);
+    assert.equal(state.runs, 1);
+    assert.equal(captured.statusBefore, "", "git status --porcelain empty before the client ran");
+    assert.equal(captured.bigSha, sha256Of(big));
+    assert.equal(captured.small, small.toString("utf8"));
+    assert.ok(captured.staged.includes("client-change.txt"));
+    assert.ok(!captured.staged.includes("big.bin") && !captured.staged.includes("small.txt"),
+      "the inputs were not staged for the client's commit");
+    assert.equal(outcome.published, true);
+    assert.equal(outcome.pushedSha, captured.head);
+    const remoteTree = git(["--git-dir", bare, "ls-tree", "-r", "--name-only", "main"], root);
+    assert.ok(remoteTree.split("\n").includes("client-change.txt"), "pushed commit carries the client's change");
+    assert.ok(remoteTree.split("\n").includes("README.md"));
+    assert.ok(!remoteTree.includes("inputs/big.bin") && !remoteTree.includes("nested/dir/small.txt"),
+      "pushed commit does not contain the input files");
+    assert.deepEqual(readdirSync(wsScratch), [], "prepared scratch disposed");
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+async function runInputDeliveryFailure({ id, staged, wrapPreparer, wrapRead }) {
+  const root = tempRoot(`input-fail-${id}`);
+  const wsScratch = join(root, "ws-scratch");
+  const workerScratch = join(root, "worker-scratch");
+  mkdirSync(wsScratch, { recursive: true });
+  const { dispatcher: d, tick } = harness();
+  const intervals = intervalCapture();
+  const { preparer: realPreparer } = fakeInputPreparer(wsScratch);
+  const preparer = wrapPreparer ? wrapPreparer(realPreparer, root) : realPreparer;
+  const { adapter, state } = capturingAdapter(() => {});
+  try {
+    const { worker } = await setupWorker({
+      dispatcher: d, intervals, adapter, workspacePreparer: preparer,
+      workspaces: [root], scratchRoot: workerScratch,
+    });
+    const entries = [];
+    for (const { buf, path } of staged) {
+      // eslint-disable-next-line no-await-in-loop
+      entries.push(await stageInputBytes(d, buf, path));
+    }
+    if (wrapRead) wrapRead(d);
+    await d.submit({
+      principal: OWNER,
+      grant: structuredClone(GOLDEN_VECTORS.deckEditGrant),
+      job: repoInputJob(id, entries),
+    });
+    tick(1_000);
+    const outcome = await worker.runNext();
+    return { root, d, wsScratch, workerScratch, outcome, runs: state.runs, entries };
+  } catch (error) {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+test("input files: a path that already exists in the checkout fails workspace_input_failed, never launches, leaves no scratch", async () => {
+  const { root, d, wsScratch, workerScratch, outcome, runs } = await runInputDeliveryFailure({
+    id: "job-input-exists",
+    staged: [{ buf: Buffer.from("replacement readme\n"), path: "README.md" }],
+  });
+  try {
+    assert.equal(outcome.status, "failed");
+    assert.equal(outcome.failure.code, "workspace_input_failed");
+    assert.equal(outcome.workspaceError.code, "workspace_input_failed");
+    assert.ok(outcome.reason.includes("README.md"), outcome.reason);
+    assert.equal(runs, 0, "client never launched");
+    assert.deepEqual(readdirSync(wsScratch), []);
+    assert.deepEqual(readdirSync(workerScratch), []);
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("input files: a checksum mismatch from the dispatcher handle fails workspace_input_failed, never launches, leaves no scratch", async () => {
+  const { root, d, wsScratch, workerScratch, outcome, runs } = await runInputDeliveryFailure({
+    id: "job-input-checksum",
+    staged: [{ buf: Buffer.from("checksum me perfectly\n"), path: "data.bin" }],
+    wrapRead: (dispatcher) => {
+      const original = dispatcher.readInputFile.bind(dispatcher);
+      dispatcher.readInputFile = async (args) => {
+        const piece = await original(args);
+        const bytes = Buffer.from(piece.dataBase64, "base64");
+        if (bytes.length > 0) bytes[0] ^= 0xff;
+        return { ...piece, dataBase64: bytes.toString("base64") };
+      };
+    },
+  });
+  try {
+    assert.equal(outcome.status, "failed");
+    assert.equal(outcome.failure.code, "workspace_input_failed");
+    assert.ok(outcome.reason.includes("data.bin"), outcome.reason);
+    assert.match(outcome.reason, /sha256 mismatch/);
+    assert.equal(runs, 0, "client never launched");
+    assert.deepEqual(readdirSync(wsScratch), []);
+    assert.deepEqual(readdirSync(workerScratch), []);
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("input files: a symlink parent out of the checkout fails workspace_input_failed, never launches, leaves no scratch", async () => {
+  const { root, d, wsScratch, workerScratch, outcome, runs } = await runInputDeliveryFailure({
+    id: "job-input-symlink",
+    staged: [{ buf: Buffer.from("must not escape\n"), path: "linkdir/input.bin" }],
+    wrapPreparer: (realPreparer, caseRoot) => ({
+      prepare: async (job, options) => {
+        const prepared = await realPreparer.prepare(job, options);
+        const outside = join(caseRoot, "outside");
+        mkdirSync(outside, { recursive: true });
+        writeFileSync(join(outside, "keep.txt"), "keep\n");
+        symlinkSync(outside, join(prepared.path, "linkdir"));
+        return prepared;
+      },
+    }),
+  });
+  try {
+    assert.equal(outcome.status, "failed");
+    assert.equal(outcome.failure.code, "workspace_input_failed");
+    assert.ok(outcome.reason.includes("linkdir/input.bin"), outcome.reason);
+    assert.equal(runs, 0, "client never launched");
+    assert.equal(existsSync(join(root, "outside/input.bin")), false, "nothing written outside the checkout");
+    assert.equal(readFileSync(join(root, "outside/keep.txt"), "utf8"), "keep\n");
+    assert.deepEqual(readdirSync(wsScratch), []);
+    assert.deepEqual(readdirSync(workerScratch), []);
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("input files: a job with no inputFiles makes no readInputFile call and its event stream is unchanged", async () => {
+  const root = tempRoot("input-absent");
+  const wsScratch = join(root, "ws-scratch");
+  const workerScratch = join(root, "worker-scratch");
+  const { dispatcher: d, tick } = harness();
+  const intervals = intervalCapture();
+  const { preparer } = fakeInputPreparer(wsScratch);
+  const { adapter, state } = capturingAdapter((spec, _state, helpers) => {
+    helpers.onEvent({ kind: "message", text: "plain run" });
+  });
+  try {
+    const { worker } = await setupWorker({
+      dispatcher: d, intervals, adapter, workspacePreparer: preparer,
+      workspaces: [root], scratchRoot: workerScratch,
+    });
+    let readCalls = 0;
+    const originalRead = d.readInputFile.bind(d);
+    d.readInputFile = async (...args) => { readCalls += 1; return originalRead(...args); };
+    await d.submit({
+      principal: OWNER,
+      grant: structuredClone(GOLDEN_VECTORS.deckEditGrant),
+      job: repoInputJob("job-input-absent", undefined),
+    });
+    tick(1_000);
+    const outcome = await worker.runNext();
+
+    assert.equal(outcome.status, "completed", outcome.reason);
+    assert.equal(state.runs, 1);
+    assert.equal(readCalls, 0, "no readInputFile call without declared input files");
+    const events = await logEventsOf(d, "job-input-absent");
+    assert.ok(!events.some((e) => e.status === "inputs_ready"), "no inputs_ready event");
+    assert.deepEqual(events, [
+      { kind: "workspace", status: "prepared", repository: INPUT_REPO, ref: "main", sha: INPUT_SHA },
+      { kind: "message", text: "plain run" },
+    ]);
   } finally {
     d.close();
     rmSync(root, { recursive: true, force: true });

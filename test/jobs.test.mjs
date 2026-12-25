@@ -835,3 +835,22 @@ test("input files: deleted at every terminal status; unbound staged files expire
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("input files: a job with input files is accepted and claimed by a node whose discovered report carries inputFiles:true", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    // The node's live capability report (discoverLocalCapabilities)
+    // now advertises input-file delivery, so eligibility accepts the
+    // job instead of refusing it unschedulable.
+    assert.equal(ALL_RUNTIME_CAPABILITIES.inputFiles, true);
+    await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"], runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES });
+    const buf = Buffer.from("deliverable bytes");
+    const entry = await stageBytes(d, owner, buf);
+    const submitted = await d.submit({ principal: owner, job: inputJob("job-input-capable-node", entry) });
+    assert.equal(submitted.status, "queued");
+    tick();
+    const claimed = await d.claimNext({ nodeId: "node-1" });
+    assert.equal(claimed.jobId, "job-input-capable-node", "the capable node claims the input-file job");
+  } finally { d.close(); }
+});
