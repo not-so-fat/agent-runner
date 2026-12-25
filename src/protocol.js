@@ -723,6 +723,19 @@ export function validateGrantShape(grant) {
       errors.push("deckIds must be a non-empty array of non-empty strings when present");
     }
   }
+  // Optional managed-grant caller binding (NOT-1485): the caller deck this
+  // grant was provisioned for, recorded at provisioning from trusted
+  // configuration (never from a submitted job). The dispatcher derives
+  // the shared worker-deck policy caller from it. Standalone grants
+  // carry no binding and keep legacy grant-membership behaviour.
+  if (grant.callerDeckId !== undefined) {
+    if (!isNonEmptyString(grant.callerDeckId) || !DECK_UUID_RE.test(grant.callerDeckId)) {
+      errors.push("callerDeckId must be a deck UUID when present");
+    }
+  }
+  if (grant.callerName !== undefined && !isNonEmptyString(grant.callerName)) {
+    errors.push("callerName must be a non-empty string when present");
+  }
   if (grant.subject?.kind === "leader" && grantDeckIds(grant).length === 0) {
     errors.push(
       "deckId must be a non-empty string for a leader grant (the leader's provisioned deck) " +
@@ -926,7 +939,7 @@ export function leaderGrantId(name) {
  * Returns a new frozen grant; independent revocation uses `revokeGrant`
  * on the result.
  */
-export function createLeaderGrant(name, { reference, deckId, deckIds, expiresAt, issuedAt, now = Date.now } = {}) {
+export function createLeaderGrant(name, { reference, deckId, deckIds, callerDeckId, callerName, expiresAt, issuedAt, now = Date.now } = {}) {
   const errors = [...leaderNameErrors(name)];
   if (!isNonEmptyString(reference)) {
     errors.push("reference must be a non-empty string (provisioned out of band, never derived from the leader name)");
@@ -950,6 +963,12 @@ export function createLeaderGrant(name, { reference, deckId, deckIds, expiresAt,
   if (deckId !== undefined && !isNonEmptyString(deckId)) {
     errors.push("deckId must be a non-empty string when present (the leader's provisioned deck from trusted provisioning configuration, never from a submitted job)");
   }
+  if (callerDeckId !== undefined && (!isNonEmptyString(callerDeckId) || !DECK_UUID_RE.test(callerDeckId))) {
+    errors.push("callerDeckId must be a deck UUID when present (the caller deck recorded at trusted provisioning, never from a submitted job)");
+  }
+  if (callerName !== undefined && !isNonEmptyString(callerName)) {
+    errors.push("callerName must be a non-empty string when present");
+  }
   const at = now();
   const issued = issuedAt ?? at;
   if (!isFiniteNumber(issued)) errors.push("issuedAt must be a finite number");
@@ -962,6 +981,7 @@ export function createLeaderGrant(name, { reference, deckId, deckIds, expiresAt,
     subject: { kind: "leader", id: leaderOwnerId(name) },
     deckId: normalizedDeckIds[0],
     deckIds: normalizedDeckIds,
+    ...(callerDeckId !== undefined ? { callerDeckId, ...(callerName !== undefined ? { callerName } : {}) } : {}),
     scopes: [SCOPES.JOB_EDIT, SCOPES.JOB_READONLY],
     issuedAt: issued,
     expiresAt: expires,

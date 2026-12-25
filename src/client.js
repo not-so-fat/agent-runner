@@ -193,6 +193,7 @@ export const SUBMIT_TYPES = Object.freeze({
   FLEET_HEALTH: "fleet.health.read",
   COMPLETE_ATTEMPT: MESSAGE_TYPES.ATTEMPT_COMPLETE,
   STAGE_INPUT_FILE: "job.inputFile.stage",
+  WORKER_DECKS_LIST: "workerDecks.list",
 });
 
 /** Base error for typed submit operations. Carries a stable `code`. */
@@ -392,6 +393,11 @@ export class SubmitClient {
       if (["input_file_missing", "input_file_integrity_mismatch", "input_file_offset_mismatch"].includes(code)) {
         throw new SubmitError(String(error?.message ?? code), { code, jobId });
       }
+      // Shared worker-deck policy refusals (NOT-1485) are the caller's to
+      // reconcile (refresh grants/policy, then retry): surface them.
+      if (typeof code === "string" && code.startsWith("worker_deck_")) {
+        throw new SubmitError(String(error?.message ?? code), { code, jobId });
+      }
       const safeCode = ["invalid_job", "job_terminal", "unsupported_type"].includes(code) ? code : "service_error";
       throw new SubmitError("service request failed", { code: safeCode, jobId });
     }
@@ -474,6 +480,25 @@ export class SubmitClient {
       events,
       cursor: cursorFor(jobId, p.afterSeq ?? lastSeq),
       status: p.status ? this.#snapshotResult(p.status) : undefined,
+    };
+  }
+
+  /**
+   * Scoped shared worker-deck read (NOT-1485): the caller-first
+   * {id, name} array for the authenticated grant's caller, intersected
+   * with the grant's provisioned decks. The caller is derived by the
+   * dispatcher from the grant registration — never supplied here — so
+   * one leader's read cannot enumerate another caller's approvals.
+   * Resolves `{ callerId, revision, decks }`.
+   */
+  async listWorkerDecks({ timeoutMs = 0 } = {}) {
+    const auth = this.#auth();
+    this.#assertGrantCurrent();
+    const p = await this.#request(SUBMIT_TYPES.WORKER_DECKS_LIST, { auth }, { timeoutMs });
+    return {
+      callerId: p.callerId ?? null,
+      revision: p.revision ?? null,
+      decks: Array.isArray(p.decks) ? p.decks : [],
     };
   }
 

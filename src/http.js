@@ -110,6 +110,10 @@ function clientCode(code) {
       return "unschedulable";
     case "deck_key_missing":
       return "deck_key_missing";
+    case "worker_deck_policy_missing":
+    case "worker_deck_not_approved":
+    case "worker_deck_revision_conflict":
+      return code;
     case "input_file_missing":
     case "input_file_integrity_mismatch":
     case "input_file_offset_mismatch":
@@ -233,6 +237,13 @@ export function createOwnerRpcHandler({ dispatcher, grants }) {
       }
       case SUBMIT_TYPES.FLEET_SNAPSHOT:
         return { snapshot: await dispatcher.fleetSnapshot({ principal }) };
+      case SUBMIT_TYPES.WORKER_DECKS_LIST: {
+        // Scoped read (NOT-1485): the caller is derived from the grant
+        // authenticated above (`grant.callerDeckId` registration), never
+        // from the request; response is policy ∩ grant, caller-first.
+        const scoped = await dispatcher.listWorkerDecks({ principal, grant });
+        return { callerId: scoped.callerId, revision: scoped.revision, decks: scoped.decks };
+      }
       case SUBMIT_TYPES.FLEET_HEALTH:
         return dispatcher.readFleetHealthEvents({ principal, cursor: payload.cursor, afterSeq: payload.afterSeq });
       case SUBMIT_TYPES.STAGE_INPUT_FILE:
