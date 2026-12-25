@@ -1,3 +1,10 @@
+## v0.10.0
+
+Runner holds the shared worker-deck approvals and enforces them at admission and claim
+
+- NOT-1485: agent-runner: Enforce shared worker-deck approvals at admission and claim (#103)
+- Stop forcing Claude tool search on Meta Ember launches (#102)
+
 ## v0.9.0
 
 A self-contained job runs on any capable node, input files travel with the job, and admins can drain remote nodes
