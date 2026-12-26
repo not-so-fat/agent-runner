@@ -27,6 +27,7 @@ import { RESULT_KIND, TRANSCRIPT_KIND } from "./outbox.js";
 import { USAGE_LIMIT_DEFAULT_BACKOFF_MS, USAGE_LIMIT_FAILURE_CODE, buildFailure, lastFailureLine, lastStructuredErrorText, parseUsageLimitReset, runtimeAuthFailureLine, usageLimitFromStructuredText, usageLimitFromText } from "./failure.js";
 import { WorkspaceError } from "./workspace.js";
 import { claimDeckKey } from "./mcp-endpoint.js";
+import { shortLoginFingerprint } from "./usage-caps.js";
 
 /** Default heartbeat cadence for worker nodes (15s). */
 export const HEARTBEAT_INTERVAL_MS = 15_000;
@@ -428,13 +429,18 @@ export class LocalWorker {
   #capabilityCheck;
   #onRuntimeAuthFailed;
   #onRuntimeUsageLimited;
+  #loginFingerprintFor;
+  #log;
   #now;
-  // Runtime -> usage-limit reset time (ms epoch) learned from a launch
-  // that ended `usage_limited` on this worker. While the reset is in
-  // the future the runtime is capped locally: claimNext refuses and a
-  // claimed job for it is released back to the queue unlaunched, so a
-  // stale dispatcher report can never re-dispatch into the same
-  // exhausted quota inside the window.
+  // Runtime -> usage-limit cap record { resetAt, setAt, nodeId, login }
+  // learned from a launch that ended `usage_limited` on this worker
+  // (NOT-1541: `login` is the fingerprint of the client login the
+  // limit was observed on). While the reset is in the future and the
+  // login is unchanged the runtime is capped locally: claimNext
+  // refuses and a claimed job for it is released back to the queue
+  // unlaunched, so a stale dispatcher report can never re-dispatch
+  // into the same exhausted quota inside the window. A login change
+  // (current fingerprint differs from the record's) clears it at once.
   #cappedRuntimes = new Map();
   #setIntervalFn;
   #clearIntervalFn;
@@ -456,6 +462,7 @@ export class LocalWorker {
     deckRunToken = null, deckPreflightFor = null,
     grantReferences = {}, grantRef, actorForJob: actorFn,
     capabilityCheck = null, onRuntimeAuthFailed = null, onRuntimeUsageLimited = null,
+    loginFingerprintFor = null, log = null,
     now = Date.now,
     setIntervalFn = setInterval, clearIntervalFn = clearInterval,
     cancelPollMs = 1_000, resultFileName = "result.json", outbox = null,
@@ -494,6 +501,12 @@ export class LocalWorker {
     if (onRuntimeUsageLimited !== null && onRuntimeUsageLimited !== undefined && typeof onRuntimeUsageLimited !== "function") {
       throw new TypeError("onRuntimeUsageLimited must be a function (runtime, resetAt, reason) when present");
     }
+    if (loginFingerprintFor !== null && loginFingerprintFor !== undefined && typeof loginFingerprintFor !== "function") {
+      throw new TypeError("loginFingerprintFor must be a function (runtime) => fingerprint | null when present");
+    }
+    if (log !== null && log !== undefined && typeof log !== "function") {
+      throw new TypeError("log must be a function (line) when present");
+    }
     if (typeof now !== "function") {
       throw new TypeError("now must be a function returning ms epoch when present");
     }
@@ -521,6 +534,8 @@ export class LocalWorker {
     this.#capabilityCheck = typeof capabilityCheck === "function" ? capabilityCheck : null;
     this.#onRuntimeAuthFailed = typeof onRuntimeAuthFailed === "function" ? onRuntimeAuthFailed : null;
     this.#onRuntimeUsageLimited = typeof onRuntimeUsageLimited === "function" ? onRuntimeUsageLimited : null;
+    this.#loginFingerprintFor = typeof loginFingerprintFor === "function" ? loginFingerprintFor : null;
+    this.#log = typeof log === "function" ? log : null;
     this.#now = now;
     this.#setIntervalFn = setIntervalFn;
     this.#clearIntervalFn = clearIntervalFn;
@@ -579,16 +594,46 @@ export class LocalWorker {
     return true;
   }
 
+  // The current login fingerprint for `runtime`, or null when no
+  // reader is configured or none is readable. Never throws.
+  #currentLogin(runtime) {
+    if (this.#loginFingerprintFor === null) return null;
+    try {
+      const value = this.#loginFingerprintFor(runtime);
+      return typeof value === "string" && value.length > 0 ? value : null;
+    } catch {
+      return null;
+    }
+  }
+
   // The active usage-limit cap on `runtime` at the worker clock: the
   // reset time while it is still in the future, else null (expired
-  // entries are dropped — the cap lifts on its own at the reset).
+  // entries are dropped — the cap lifts on its own at the reset). A
+  // cap whose recorded login no longer matches the client's current
+  // fingerprint is dropped here too: the limit belonged to the old
+  // login, and the new login must not wait on it (NOT-1541). Either
+  // fingerprint unreadable keeps the plain reset behavior.
   #activeCap(runtime) {
     if (typeof runtime !== "string" || runtime.length === 0) return null;
-    const resetAt = this.#cappedRuntimes.get(runtime);
-    if (resetAt === undefined) return null;
-    if (resetAt > this.#now()) return resetAt;
-    this.#cappedRuntimes.delete(runtime);
-    return null;
+    const record = this.#cappedRuntimes.get(runtime);
+    if (record === undefined) return null;
+    const resetAt = typeof record === "number" ? record : record.resetAt;
+    const login = typeof record === "number" ? null : (record.login ?? null);
+    if (!(resetAt > this.#now())) {
+      this.#cappedRuntimes.delete(runtime);
+      return null;
+    }
+    if (login !== null) {
+      const current = this.#currentLogin(runtime);
+      if (current !== null && current !== login) {
+        this.#cappedRuntimes.delete(runtime);
+        try {
+          this.#log?.(`usage cap on ${runtime} cleared: login changed (${shortLoginFingerprint(login)} -> ${shortLoginFingerprint(current)})`);
+        } catch { /* logging never fails a claim */ }
+        return null;
+      }
+    }
+    return resetAt;
   }
 
   claimNext() {
@@ -937,16 +982,28 @@ export class LocalWorker {
     // rides the structured failure so the dispatcher marks the same
     // window on the stored node report.
     let usageLimitResetAt = null;
+    let usageLimitLogin = null;
     const noteRuntimeUsageLimited = (runtime, resetAt, failureReason) => {
       const at = Number.isFinite(resetAt) && resetAt > 0
         ? resetAt
         : this.#now() + USAGE_LIMIT_DEFAULT_BACKOFF_MS;
       usageLimitResetAt = at;
+      // The cap belongs to the login/node it is observed on (NOT-1541):
+      // record the current fingerprint so a later login switch clears
+      // this cap instead of blocking the new login until the reset.
+      const login = typeof runtime === "string" && runtime.length > 0
+        ? this.#currentLogin(runtime)
+        : null;
+      usageLimitLogin = login;
+      const capInfo = { resetAt: at, setAt: this.#now(), nodeId: this.nodeId, login };
       if (typeof runtime === "string" && runtime.length > 0) {
-        this.#cappedRuntimes.set(runtime, at);
+        this.#cappedRuntimes.set(runtime, capInfo);
       }
-      outcome.usageLimited = { runtime: runtime ?? null, resetAt: at, reason: failureReason ?? null };
-      try { this.#onRuntimeUsageLimited?.(runtime, at, failureReason); } catch { /* observer errors never fail the run */ }
+      outcome.usageLimited = {
+        runtime: runtime ?? null, resetAt: at, reason: failureReason ?? null,
+        login, nodeId: capInfo.nodeId, setAt: capInfo.setAt,
+      };
+      try { this.#onRuntimeUsageLimited?.(runtime, at, failureReason, capInfo); } catch { /* observer errors never fail the run */ }
       return at;
     };
     // First usage-limit hit across error sources, in priority order:
@@ -1959,10 +2016,13 @@ export class LocalWorker {
         reason,
         // The provider reset rides the structured failure so the
         // dispatcher's cap on the node report uses the same instant
-        // this worker observed.
+        // this worker observed; its login fingerprint (NOT-1541) rides
+        // along so that dispatcher cap is login-bound too.
         ...(derivedCode === USAGE_LIMIT_FAILURE_CODE && Number.isFinite(usageLimitResetAt)
           ? { resetAt: usageLimitResetAt }
           : {}),
+        ...(derivedCode === USAGE_LIMIT_FAILURE_CODE && typeof usageLimitLogin === "string"
+          && usageLimitLogin ? { capLogin: usageLimitLogin } : {}),
       };
       failureCode = derivedCode;
     } else if (status !== "failed") {

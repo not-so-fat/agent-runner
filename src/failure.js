@@ -519,10 +519,17 @@ export function normalizeFailure(input, secretValues = []) {
   // Provider reset time for a usage-limit failure (ms epoch): the one
   // numeric passthrough, kept only when it is a real timestamp.
   const resetAt = Number.isFinite(input.resetAt) && input.resetAt >= 0 ? input.resetAt : null;
+  // Login fingerprint the cap was observed on (NOT-1541): the one
+  // string passthrough, kept only in the one safe hash shape this
+  // codebase mints — never a credential value.
+  const capLogin = typeof input.capLogin === "string" && /^[a-z][a-z0-9_-]*:[0-9a-f]{16}$/.test(input.capLogin)
+    ? input.capLogin
+    : null;
   const shaped = {
     ...(code ? { code } : {}),
     ...(reason ? { reason } : {}),
     ...(resetAt !== null ? { resetAt } : {}),
+    ...(capLogin !== null ? { capLogin } : {}),
     exitCode, signal, stderrTail, stdoutTail,
   };
   if (code || reason) return shaped;
@@ -543,7 +550,7 @@ export function normalizeFailure(input, secretValues = []) {
  * caller has already classified the run as failed, so a failure is
  * always returned (possibly with empty tails).
  */
-export function buildFailure({ exitCode = null, signal = null, stderrTail = "", stdoutTail = "", code = null, reason = null, resetAt = null } = {}, secretValues = []) {
+export function buildFailure({ exitCode = null, signal = null, stderrTail = "", stdoutTail = "", code = null, reason = null, resetAt = null, capLogin = null } = {}, secretValues = []) {
   const shaped = {
     exitCode: Number.isInteger(exitCode) ? exitCode : null,
     signal: typeof signal === "string" && signal.length > 0 ? signal : null,
@@ -558,6 +565,9 @@ export function buildFailure({ exitCode = null, signal = null, stderrTail = "", 
   }
   if (Number.isFinite(resetAt) && resetAt >= 0) {
     shaped.resetAt = resetAt;
+  }
+  if (typeof capLogin === "string" && /^[a-z][a-z0-9_-]*:[0-9a-f]{16}$/.test(capLogin)) {
+    shaped.capLogin = capLogin;
   }
   return shaped;
 }

@@ -19,6 +19,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSy
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { JOB_MODES, RUNTIME_EFFORTS } from "./protocol.js";
 import { FAILURE_TAIL_MAX_BYTES, buildFailure, capFailureTail, sanitizeFailureTail, scrubFailureSecrets } from "./failure.js";
+import { isLoginFingerprint } from "./usage-caps.js";
 
 export class AdapterRegistry {
   #adapters = new Map();
@@ -556,6 +557,8 @@ export function discoverLocalCapabilities({
   probeTimeoutMs,
   execFileSyncFn = execFileSync,
   fileExists: _fileExists,
+  loginFor = null,
+  loginFingerprints = null,
 } = {}) {
   const meta = readMetaCredential(env, { readFile });
   const metaAvailable = meta.key !== null;
@@ -606,6 +609,17 @@ export function discoverLocalCapabilities({
     const binary = binaryAvailable(RUNTIME_INFO[runtime].binary) === true;
     const { auth, providers, state, reason } = authOf[runtime];
     const usableProviders = auth ? providers : providers.filter((name) => name === "meta");
+    // Per-runtime login fingerprint (NOT-1541): a hash of identity ids
+    // only, supplied by the caller (`loginFor` / `loginFingerprints`);
+    // the sanitizer below keeps it only in the one safe shape, so a
+    // fingerprint can never smuggle a credential into the report.
+    let loginFingerprint = null;
+    try {
+      const supplied = loginFingerprints && typeof loginFingerprints === "object"
+        ? loginFingerprints[runtime]
+        : (typeof loginFor === "function" ? loginFor(runtime) : null);
+      loginFingerprint = typeof supplied === "string" && supplied.length > 0 ? supplied : null;
+    } catch { loginFingerprint = null; }
     clients[runtime] = {
       binary,
       auth: auth === true,
@@ -614,6 +628,7 @@ export function discoverLocalCapabilities({
       providers: usableProviders,
       state,
       reason,
+      ...(loginFingerprint !== null ? { loginFingerprint } : {}),
     };
   }
   return sanitizeRuntimeCapabilities({
@@ -687,6 +702,17 @@ export function sanitizeRuntimeCapabilities(view) {
     // it against their own clock) and forces `available` off, so a
     // capped client offers no capabilities until lifted.
     const cappedUntil = Number.isFinite(raw.cappedUntil) && raw.cappedUntil >= 0 ? raw.cappedUntil : null;
+    // Login binding for the cap (NOT-1541): `loginFingerprint` is the
+    // client's current per-runtime login hash; `capLogin`/`capNodeId`
+    // record the login/node a cap was observed on. Only the one safe
+    // hash shape (and a plain node id) survives, so neither field can
+    // smuggle a secret into a stored report.
+    const loginFingerprint = isLoginFingerprint(raw.loginFingerprint) ? raw.loginFingerprint : null;
+    const capLogin = cappedUntil !== null && isLoginFingerprint(raw.capLogin) ? raw.capLogin : null;
+    const capNodeId = cappedUntil !== null
+      && typeof raw.capNodeId === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(raw.capNodeId)
+      ? raw.capNodeId
+      : null;
     clients[runtime] = {
       binary,
       auth,
@@ -696,6 +722,9 @@ export function sanitizeRuntimeCapabilities(view) {
       state,
       reason: sanitizeReason(state, raw.reason, binary),
       ...(cappedUntil !== null ? { cappedUntil } : {}),
+      ...(loginFingerprint !== null ? { loginFingerprint } : {}),
+      ...(capLogin !== null ? { capLogin } : {}),
+      ...(capNodeId !== null ? { capNodeId } : {}),
     };
   }
   const metaRaw = isObject(view.meta) ? view.meta : {};
@@ -782,6 +811,19 @@ export function activeCappedUntil(client, now = Date.now()) {
 }
 
 /**
+ * Whether a client view's cap belongs to the login the same view now
+ * reports (NOT-1541): a `capLogin` that differs from the client's
+ * current `loginFingerprint` is a cap from a previous login and no
+ * longer applies. Either side unreadable keeps today's behavior.
+ */
+export function clientCapApplies(client) {
+  if (!isObject(client)) return false;
+  if (isLoginFingerprint(client.capLogin) && isLoginFingerprint(client.loginFingerprint)
+    && client.capLogin !== client.loginFingerprint) return false;
+  return true;
+}
+
+/**
  * The capability strings a published view offers: `runtime:<r>` per
  * available client, `provider:<p>` per usable provider, and
  * `model:muse-ember-*` when the Claude binary is present and Meta is
@@ -797,7 +839,9 @@ export function capabilityStringsForView(view, { now = Date.now } = {}) {
     if (!clientViewAvailable(client)) continue;
     // A client inside its usage-limit window offers nothing, whatever
     // its stored availability says; the cap lifts at the reset time.
-    if (activeCappedUntil(client, now) !== null) continue;
+    // A cap recorded on a previous login (`capLogin` != the client's
+    // current fingerprint) no longer applies (NOT-1541).
+    if (activeCappedUntil(client, now) !== null && clientCapApplies(client)) continue;
     offered.add(`runtime:${runtime}`);
     const providers = [...(Array.isArray(client.providers) ? client.providers : []), client.provider];
     for (const name of providers) {

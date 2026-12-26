@@ -1768,11 +1768,23 @@ export class JobDispatcher {
       ? failure.resetAt
       : (parseUsageLimitReset(typeof reason === "string" ? reason : "", at) ?? at + USAGE_LIMIT_DEFAULT_BACKOFF_MS);
     const client = report.clients[runtime];
+    // The cap is bound to the login/node it was observed on
+    // (NOT-1541): the worker's failure carries that login, else the
+    // node's currently reported fingerprint stands in. Eligibility
+    // ignores the cap once the node's login fingerprint moves on, and
+    // a `capNodeId` from another node never blocks this one.
+    const capLogin = (typeof failure?.capLogin === "string" && failure.capLogin)
+      ? failure.capLogin
+      : (typeof client.loginFingerprint === "string" && client.loginFingerprint
+        ? client.loginFingerprint
+        : null);
     report.clients[runtime] = {
       ...client,
       state: "unknown",
       reason: `unknown: capped until ${new Date(resetAt).toISOString()}`,
       cappedUntil: resetAt,
+      ...(capLogin !== null ? { capLogin } : {}),
+      capNodeId: nodeRow.node_id,
     };
     report.ember = report.clients.claude.binary === true && report.meta?.available === true;
     this.#db.prepare("UPDATE nodes SET runtime_capabilities_json = ? WHERE node_id = ?")
