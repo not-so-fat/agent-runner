@@ -1,3 +1,9 @@
+## v0.12.1
+
+Codex resume jobs that carry a scratchDir run instead of failing
+
+- Run Codex resume jobs that carry a scratchDir (#115)
+
 ## v0.12.0
 
 A usage cap belongs to the login it was observed on, and a failed node is avoided on retry
