@@ -237,8 +237,38 @@ export const ENROLMENT_TOKEN_TTL_MS = 600_000;
  * eligible claiming node may take it (30s): the least-busy comparison in
  * `#claimNextTx` is skipped once a job has been queued this long, so a
  * job never waits indefinitely for the busiest node's rival to poll.
+ * The same window bounds the linked-retry yield below (NOT-1318): a
+ * node whose immediately preceding attempt for the same owner, issue
+ * and role ended in an infrastructure failure yields to every other
+ * eligible node for that long, then may claim again.
  */
 export const CLAIM_YIELD_WINDOW_MS = 30_000;
+
+/**
+ * Terminal `lost` reasons that count as an infrastructure failure of the
+ * holding node (NOT-1318): the exact reason strings the removal and
+ * sweep producers in this module commit. Any other `lost` reason (a
+ * caller-supplied sweep reason) does not steer ranking.
+ */
+const INFRA_LOST_REASONS = new Set([
+  "node removed",
+  "node heartbeat expired",
+  "lease expired",
+]);
+
+/**
+ * Adapter signals that count as a confirmed crash/OOM of the holding
+ * node (NOT-1318), matched only under the structured `adapter_exit`
+ * failure code the node producers mint: the core-dump crash signals
+ * an adapter close reports (`SIGSEGV` and kin), plus `SIGKILL` — the
+ * kernel/systemd OOM kill shape. A canceled run's SIGTERM/SIGKILL
+ * escalation ends `canceled`, never `failed`/`adapter_exit`, so it
+ * cannot reach this set; a bare `SIGTERM` is ambiguous (timeout,
+ * manual stop) and never counts, nor does a numeric exit alone.
+ */
+const INFRA_ADAPTER_SIGNALS = new Set([
+  "SIGABRT", "SIGBUS", "SIGFPE", "SIGILL", "SIGKILL", "SIGSEGV", "SIGSYS", "SIGTRAP",
+]);
 
 export class JobError extends Error {
   constructor(code, message) {
@@ -1296,6 +1326,85 @@ export class JobDispatcher {
     } catch {
       return null;
     }
+  }
+
+  // Whether a terminal predecessor row ended in an infrastructure
+  // failure of its holding node (NOT-1318), from Runner's own records
+  // only: a `lost` terminal with one of the sweep/removal reasons, or a
+  // `failed` terminal whose structured failure (read via `#failureOf`
+  // and re-normalized through src/failure.js) carries the explicit
+  // `deck_bind_failed` code or an `adapter_exit` code with a confirmed
+  // crash/OOM signal. Task failures, usage caps, generic nonzero exits
+  // and log substrings never count.
+  #isInfrastructureFailure(row, terminalEvent) {
+    if (row.status === "lost") {
+      const reason = typeof terminalEvent?.payload?.reason === "string"
+        ? terminalEvent.payload.reason
+        : row.status_reason;
+      return INFRA_LOST_REASONS.has(reason);
+    }
+    if (row.status !== "failed") return false;
+    const failure = normalizeFailure(this.#failureOf(row));
+    if (!failure) return false;
+    if (failure.code === "deck_bind_failed") return true;
+    return failure.code === "adapter_exit" && INFRA_ADAPTER_SIGNALS.has(failure.signal);
+  }
+
+  // The node a fresh linked attempt must yield to (NOT-1318), or null
+  // for normal scheduling. Linkage is read only from the stored audit
+  // correlation (`audit.issueId`, `audit.role`, `audit.attemptId` —
+  // complete non-empty strings on the candidate; the audit's own node
+  // hints, if any, are never read): the immediately preceding
+  // submission by the same authenticated owner for the same issue and
+  // role, in insertion (rowid) order before this job. The search never
+  // continues past that predecessor — a newer attempt with a different
+  // outcome clears the preference. Missing/ambiguous linkage (no
+  // predecessor, a predecessor without a distinct attempt id, a
+  // predecessor that was not terminal before this job was submitted)
+  // means normal scheduling. The yielded node is Runner's own recorded
+  // holding node for the predecessor, and only an infrastructure
+  // failure outcome (see `#isInfrastructureFailure`) yields.
+  #linkedYieldNodeId(candidate, job) {
+    const audit = isPlainLabelObject(job?.audit) ? job.audit : null;
+    const { issueId, role, attemptId } = audit ?? {};
+    const complete = (v) => typeof v === "string" && v.length > 0;
+    if (!complete(issueId) || !complete(role) || !complete(attemptId)) return null;
+    let rows;
+    try {
+      rows = this.#db.prepare(
+        "SELECT rowid AS _insertion_seq, * FROM jobs WHERE owner_id = ? ORDER BY _insertion_seq ASC",
+      ).all(candidate.owner_id);
+    } catch {
+      return null;
+    }
+    const index = rows.findIndex((row) => row.job_id === candidate.job_id);
+    if (index <= 0) return null;
+    let predecessor = null;
+    for (let i = index - 1; i >= 0; i -= 1) {
+      let prevJob;
+      try { prevJob = JSON.parse(rows[i].job_json); } catch { continue; }
+      const prevAudit = isPlainLabelObject(prevJob?.audit) ? prevJob.audit : null;
+      if (prevAudit?.issueId !== issueId || prevAudit?.role !== role) continue;
+      predecessor = { row: rows[i], audit: prevAudit };
+      break;
+    }
+    if (predecessor === null) return null;
+    if (!complete(predecessor.audit.attemptId) || predecessor.audit.attemptId === attemptId) return null;
+    if (!TERMINAL.has(predecessor.row.status)) return null;
+    let terminalEvent = null;
+    const eventRow = this.#db.prepare(
+      "SELECT event_json FROM events WHERE job_id = ? AND kind = 'terminal' ORDER BY seq DESC LIMIT 1",
+    ).get(predecessor.row.job_id);
+    if (!eventRow) return null;
+    try { terminalEvent = JSON.parse(eventRow.event_json); } catch { return null; }
+    if (!Number.isFinite(terminalEvent?.ts) || terminalEvent.ts > candidate.created_at) return null;
+    const recorded = predecessor.row.current_node_id;
+    const nodeId = complete(recorded) ? recorded
+      : (complete(terminalEvent?.nodeId) && terminalEvent.nodeId !== UNASSIGNED_NODE
+        ? terminalEvent.nodeId
+        : null);
+    if (nodeId === null) return null;
+    return this.#isInfrastructureFailure(predecessor.row, terminalEvent) ? nodeId : null;
   }
 
   #record(row, extra = {}) {
@@ -2979,6 +3088,17 @@ export class JobDispatcher {
       // ordering; running jobs are the `running` rows held by each node.
       // A job queued CLAIM_YIELD_WINDOW_MS or longer skips the comparison
       // entirely, so it is taken by the next eligible node to poll.
+      //
+      // Linked-retry yield (NOT-1318): when the immediately preceding
+      // attempt for the same owner/issue/role (see #linkedYieldNodeId)
+      // ended in an infrastructure failure on some node, that node ranks
+      // behind every other eligible node for this fresh attempt —
+      // however busy they are — while the load/host/ID ordering still
+      // decides within each group. Eligibility stays authoritative: a
+      // rival that is offline, draining, incompatible or affinity-
+      // excluded never holds the job back, so the failed node claims
+      // at once when no alternative qualifies, and at the yield-window
+      // boundary when an alternative stays silent.
       const runningCounts = new Map();
       for (const countRow of this.#db.prepare(
         "SELECT current_node_id, COUNT(*) AS n FROM jobs WHERE status = 'running' AND current_node_id IS NOT NULL GROUP BY current_node_id",
@@ -3033,8 +3153,15 @@ export class JobDispatcher {
         const verdict = eligibility(claimJob, nodeRecord, eligibilityOptions);
         if (!verdict.ok) continue;
         if (this.#now() - candidate.created_at < CLAIM_YIELD_WINDOW_MS) {
-          const beaten = otherNodes.some((other) =>
-            claimantBeatenBy(other) && eligibility(claimJob, other, eligibilityOptions).ok);
+          const yieldNodeId = this.#linkedYieldNodeId(candidate, job);
+          const beaten = otherNodes.some((other) => {
+            if (!eligibility(claimJob, other, eligibilityOptions).ok) return false;
+            if (yieldNodeId !== null && nodeId === yieldNodeId && other.nodeId !== yieldNodeId) {
+              return true;
+            }
+            if (yieldNodeId !== null && other.nodeId === yieldNodeId) return false;
+            return claimantBeatenBy(other);
+          });
           if (beaten) continue;
         }
         const row = { ...candidate };

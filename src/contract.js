@@ -27,7 +27,15 @@
 //   mode needs is derived from `mode`, resume is `resumeSessionId`, and
 //   placement travels as the v2 `placement` field itself. The v2-only
 //   fields (result, placement, audit, resumeSessionId, wakeTarget) are
-//   carried on the stored job as validated.
+//   carried on the stored job as validated. `audit` is stored and, with
+//   one narrow exception, never read: at claim time the dispatcher may
+//   read only its `issueId`/`role`/`attemptId` correlation strings to
+//   find the immediately preceding attempt by the same owner for the
+//   same issue and role, so a fresh attempt can yield to another node
+//   after an infrastructure failure on the previous attempt's recorded
+//   node (NOT-1318). Audit is untrusted metadata: any node hint inside
+//   it is never read, and missing/incomplete linkage simply means
+//   normal scheduling — no new contract field is accepted for this.
 //
 import {
   CONTRACT_VERSION,
@@ -315,7 +323,10 @@ export function expandJobV2(job, { ownerId, grant, grantId, now = Date.now } = {
   if (job.outboxReturn !== undefined) expanded.outboxReturn = structuredClone(job.outboxReturn);
   // v2-only fields are carried on the stored job (validated by
   // validateJob/validateJobV2): result is stored only (enforcement is a
-  // later ticket), audit is stored and never read.
+  // later ticket), audit is stored and never read — except the claim
+  // path's narrow correlation read of `audit.issueId`/`audit.role`/
+  // `audit.attemptId` for the linked-retry yield (NOT-1318, see the
+  // header note); node hints inside audit are never read.
   if (job.result !== undefined) expanded.result = structuredClone(job.result);
   if (job.placement !== undefined) expanded.placement = structuredClone(job.placement);
   if (job.audit !== undefined) expanded.audit = structuredClone(job.audit);
