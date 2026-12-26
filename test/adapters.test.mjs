@@ -144,18 +144,18 @@ test("snapshots argv, MCP and parsed events for claude, codex, cursor and muse",
   ]);
 
   // codex exec resume has no --add-dir/--profile flags (verified against
-  // `codex exec resume --help`), so the resume fixture omits scratch/profile;
-  // both are covered by the fresh readonly snapshot below.
+  // `codex exec resume --help`): the scratch dir reaches the run only as
+  // TMPDIR, and the fresh readonly snapshot below covers --add-dir/--profile.
   const codex = buildLaunchPlan(
     baseSpec({
       runtime: "codex",
       model: "gpt-fixture",
       resumeId: "thread-codex-1",
       pins: { effort: "high" },
-      scratchDir: undefined,
     }),
     { parentEnv: PARENT_ENV },
   );
+  assert.equal(codex.env.TMPDIR, "/tmp/scratch-fixture");
   assert.deepEqual(codex.argv, [
     "codex", "exec", "resume", "--json", "--skip-git-repo-check",
     "--model", "gpt-fixture",
@@ -624,7 +624,6 @@ test("boundaries: secrets stay out and unsupported combinations fail before spaw
   const badSpecs = [
     ["edit with read-only sandbox", baseSpec({ runtime: "codex", sandbox: "read-only" }), /edit mode requires/],
     ["claude danger-full-access", baseSpec({ runtime: "claude", sandbox: "danger-full-access" }), /claude has no danger-full-access/],
-    ["codex resume + scratch", baseSpec({ runtime: "codex", resumeId: "thread-1" }), /resume has no --add-dir/],
     ["codex resume + explicit sandbox", baseSpec({ runtime: "codex", resumeId: "thread-1", scratchDir: undefined, sandbox: "workspace-write" }), /inherits the sandbox/],
     ["codex readonly resume", baseSpec({ runtime: "codex", mode: "readonly", resumeId: "thread-1", scratchDir: undefined }), /cannot enforce a read-only sandbox/],
     ["codex resume + profile pin", baseSpec({ runtime: "codex", resumeId: "thread-1", scratchDir: undefined, pins: { profile: "p" } }), /no --profile/],
