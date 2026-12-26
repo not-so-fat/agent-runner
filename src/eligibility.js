@@ -36,6 +36,7 @@ import {
   LAUNCH_RUNTIMES,
   activeCappedUntil,
   capabilityStringsForView,
+  clientCapApplies,
   isMetaClaudeModel,
   missingCapabilities,
   requiredCapabilitiesForJob,
@@ -211,8 +212,22 @@ export function eligibility(job, node, {
     // `blocked`) until that reset, then is eligible again on its own;
     // another node may still take the job meanwhile. An Ember launch
     // on the Meta key is exempt, exactly as for sign-in state below.
+    //
+    // The cap belongs to the login and node it was observed on
+    // (NOT-1541): it does not apply when the report's current
+    // `loginFingerprint` differs from `capLogin` (the client has since
+    // been switched to another account/plan), nor when `capNodeId`
+    // names a different node than the one being evaluated — a cap
+    // marked from node X's report never blocks node Y. Either
+    // fingerprint unreadable keeps the plain `cappedUntil` behavior.
     const cappedUntil = activeCappedUntil(client, now);
-    if (cappedUntil !== null && !(ember && report.meta?.available === true)) {
+    const capNodeId = typeof client?.capNodeId === "string" && client.capNodeId.length > 0
+      ? client.capNodeId
+      : null;
+    const capApplies = cappedUntil !== null
+      && clientCapApplies(client)
+      && (capNodeId === null || capNodeId === nodeId);
+    if (capApplies && !(ember && report.meta?.available === true)) {
       return notNow(`${runtime}: usage limited (capped) until ${new Date(cappedUntil).toISOString()}`);
     }
     if (state === "no" && !(ember && report.meta?.available === true)) {
@@ -281,6 +296,12 @@ export function eligibility(job, node, {
  * with per-node reasons, or an eligible note).
  */
 export function eligibilityAcrossNodes(job, nodes, options = {}) {
+  // Caps are per-node verdicts, never fleet-wide (NOT-1541): step 4b
+  // runs inside `eligibility` against each node's own report, so a cap
+  // marked from node X's report (`cappedUntil`/`capLogin`/`capNodeId`
+  // on X) makes only X `not_now` and can never block node Y — Y is
+  // judged on Y's own report, its own login fingerprint and its own
+  // caps below.
   const verdicts = (Array.isArray(nodes) ? nodes : []).map((node) => {
     const verdict = eligibility(job, node, options);
     return {

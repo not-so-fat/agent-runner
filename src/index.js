@@ -123,6 +123,8 @@ export {
   requiredCapabilitiesForLaunch,
   requiredCapabilitiesForJob,
   capabilityStringsForView,
+  activeCappedUntil,
+  clientCapApplies,
   capabilitiesSatisfy,
   missingCapabilities,
   checkLaunchCapability,
@@ -162,6 +164,14 @@ export {
   readCodexUsage,
   createLiveUsageProbe,
   createUsageCapTracker,
+  isLoginFingerprint,
+  shortLoginFingerprint,
+  codexLoginFingerprint,
+  claudeLoginFingerprint,
+  cursorLoginFingerprint,
+  metaLoginFingerprint,
+  readLoginFingerprint,
+  createLoginFingerprintReader,
 } from "./usage-caps.js";
 export {
   Client,

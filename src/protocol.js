@@ -1082,6 +1082,14 @@ function checkNodeSnapshotFields(obj, errors) {
           if (client.cappedUntil !== undefined && client.cappedUntil !== null && !isFiniteNumber(client.cappedUntil)) {
             errors.push(`runtimeCapabilities.clients.${runtime}.cappedUntil must be a finite number when present`);
           }
+          // Login-bound caps (NOT-1541): the current-login fingerprint
+          // and the cap's login/node are plain strings when present
+          // (the safe hash shape is enforced again by the sanitizer).
+          for (const field of ["capLogin", "loginFingerprint", "capNodeId"]) {
+            if (client[field] !== undefined && client[field] !== null && !isNonEmptyString(client[field])) {
+              errors.push(`runtimeCapabilities.clients.${runtime}.${field} must be a non-empty string when present`);
+            }
+          }
           if (client.reason !== undefined && !(typeof client.reason === "string" && client.reason.length > 0)) {
             errors.push(`runtimeCapabilities.clients.${runtime}.reason must be a non-empty string when present`);
           }

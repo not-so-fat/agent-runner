@@ -39,8 +39,8 @@ import { DEFAULT_DISPATCHER_ENDPOINT, createHttpNodeDispatcher, createRunnerHttp
 import { HEARTBEAT_INTERVAL_MS, createPullNode } from "./leases.js";
 import { createLocalWorker } from "./node.js";
 import { USAGE_LIMIT_DEFAULT_BACKOFF_MS } from "./failure.js";
-import { USAGE_CAP_RECHECK_INTERVAL_MS, createLiveUsageProbe, createUsageCapTracker } from "./usage-caps.js";
-import { LAUNCH_RUNTIMES, activeCappedUntil, capabilityStringsForView, createLaunchAdapter, discoverLocalCapabilities, localDeckMcpServer, missingCapabilities, requiredCapabilitiesForLaunch, sanitizeRuntimeCapabilities } from "./adapters.js";
+import { USAGE_CAP_RECHECK_INTERVAL_MS, createLiveUsageProbe, createLoginFingerprintReader, createUsageCapTracker } from "./usage-caps.js";
+import { LAUNCH_RUNTIMES, activeCappedUntil, capabilityStringsForView, clientCapApplies, createLaunchAdapter, discoverLocalCapabilities, localDeckMcpServer, missingCapabilities, requiredCapabilitiesForLaunch, sanitizeRuntimeCapabilities } from "./adapters.js";
 import { PROTOCOL_VERSION } from "./protocol.js";
 import { DECK_TOKEN_TEMPLATE, claimDeckKey, createLocalDeckPreflightClient, ignoredDeckTokenFileNotice, normalizeDeckMcpUrl, resolveNodeDeckEndpoint } from "./mcp-endpoint.js";
 import { createFencedOutbox, sha256Hex, stagedArtifactRef } from "./outbox.js";
@@ -1104,6 +1104,7 @@ export async function runNodeService({
   capabilityProbeTimeoutMs,
   usageProbe,
   usageRecheckIntervalMs = USAGE_CAP_RECHECK_INTERVAL_MS,
+  loginFingerprintFor,
   log = (line) => process.stderr.write(`${line}\n`),
 } = {}) {
   if (runGrantCredentialFor !== undefined && runGrantCredentialFor !== null
@@ -1180,12 +1181,26 @@ export async function runNodeService({
   // host binaries/auth do not govern launches (doubles/contained
   // practice), so no view is reported unless a `capabilityDiscovery`
   // override is supplied.
+  // Per-runtime login fingerprints (NOT-1541), read locally and hashed:
+  // a usage cap is bound to the login it was observed on, so switching
+  // a client to another account/plan clears that client's cap at once
+  // (the tracker and each LocalWorker compare against this reader).
+  // Brief cache: heartbeat/claim polls must not exec a status command
+  // every pass, while a login switch is still picked up promptly.
+  // `loginFingerprintFor: null` explicitly disables it; with doubles
+  // (spawnFn / a capabilityDiscovery override) no reader is invented.
+  const resolvedLoginFor = loginFingerprintFor !== null && loginFingerprintFor !== undefined
+    ? (typeof loginFingerprintFor === "function" ? loginFingerprintFor : null)
+    : (spawnFn || typeof capabilityDiscovery === "function"
+      ? null
+      : createLoginFingerprintReader({ env, cacheMs: 5_000 }));
   const rawDiscover = typeof capabilityDiscovery === "function"
     ? capabilityDiscovery
     : spawnFn
       ? null
       : () => discoverLocalCapabilities({
         env,
+        loginFor: resolvedLoginFor,
         ...(capabilityProbeTimeoutMs !== undefined ? { probeTimeoutMs: capabilityProbeTimeoutMs } : {}),
       });
   const authFailedRuntimes = new Set();
@@ -1207,6 +1222,8 @@ export async function runNodeService({
     probe: resolvedUsageProbe,
     recheckIntervalMs: usageRecheckIntervalMs,
     log,
+    nodeId: name,
+    loginFor: resolvedLoginFor,
   });
   let cachedReport = null;
   let cachedReportAt = 0;
@@ -1329,7 +1346,7 @@ export async function runNodeService({
           // an auth failure for it).
           const client = view?.clients?.[spec.runtime];
           const emberLaunch = spec.runtime === "claude" && typeof spec.model === "string" && /^muse-ember-/.test(spec.model);
-          const capped = !emberLaunch && activeCappedUntil(client) !== null;
+          const capped = !emberLaunch && activeCappedUntil(client) !== null && clientCapApplies(client);
           if (client?.state === "unknown" && !capped) {
             missing = missing.filter((cap) => cap !== `runtime:${spec.runtime}` && !cap.startsWith("provider:"));
           }
@@ -1350,15 +1367,23 @@ export async function runNodeService({
     },
     // A launch that ends on the provider's usage limit caps that
     // runtime on this node's report until the reset (see
-    // applyUsageLimits above).
-    onRuntimeUsageLimited: (runtime, resetAt) => {
+    // applyUsageLimits above), bound to the login/node observed.
+    onRuntimeUsageLimited: (runtime, resetAt, reason, info) => {
       if (typeof runtime === "string" && runtime.length > 0) {
         usageCaps.set(
           runtime,
           Number.isFinite(resetAt) && resetAt > 0 ? resetAt : Date.now() + USAGE_LIMIT_DEFAULT_BACKOFF_MS,
+          {
+            login: typeof info?.login === "string" ? info.login : undefined,
+            nodeId: typeof info?.nodeId === "string" ? info.nodeId : name,
+            ...(Number.isFinite(info?.setAt) ? { setAt: info.setAt } : {}),
+          },
         );
       }
     },
+    // Login-bound local caps (NOT-1541): the worker clears its own cap
+    // when the client's fingerprint changes, logging via this node log.
+    ...(resolvedLoginFor ? { loginFingerprintFor: resolvedLoginFor, log } : {}),
     // Per-grant map, then the legacy node-wide fallback.
     grantReferences: perClaimGrantReferences,
     grantRef: (job) => job.grantRef ?? env.AGENT_RUNNER_GRANT_REFERENCE ?? undefined,

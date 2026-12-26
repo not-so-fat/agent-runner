@@ -30,6 +30,7 @@ import { createJobDispatcher } from "../src/jobs.js";
 import { createPullNode } from "../src/leases.js";
 import { createLocalWorker } from "../src/node.js";
 import { createLaunchAdapter, discoverLocalCapabilities } from "../src/adapters.js";
+import { createLoginFingerprintReader } from "../src/usage-caps.js";
 import { eligibilityAcrossNodes } from "../src/eligibility.js";
 import { createLinuxBudget, createLinuxUnitLauncher, createSpawnRunner } from "../src/linux-budget.js";
 import { createDarwinBudget, createDarwinLauncher, createMemoryPressureSampler } from "../src/darwin.js";
@@ -1003,6 +1004,10 @@ async function runNodeCommand(rest, flags) {
       const launcher = isDarwin
         ? createDarwinLauncher({ budget })
         : createLinuxUnitLauncher({ budget, runner: createSystemdRunner(flags["systemd-runner"] ?? null) });
+      const loginFingerprintFor = createLoginFingerprintReader({ env: process.env, cacheMs: 5_000 });
+      // No fingerprint read in this one-shot discovery snapshot (it
+      // would double the status probes); the worker's reader below
+      // still binds any cap it observes to the current login.
       const probedCapabilities = discoverLocalCapabilities({ env: process.env });
       const pull = createPullNode({
         dispatcher,
@@ -1027,6 +1032,8 @@ async function runNodeCommand(rest, flags) {
         budget,
         launcher,
         workspaces: [workspace],
+        loginFingerprintFor,
+        log: (line) => process.stderr.write(`${line}\n`),
         ...nodeDeckOptions(runtime, deckEndpoint),
         grantRef: (job) => job.grantRef ?? process.env.AGENT_RUNNER_GRANT_REFERENCE ?? undefined,
       });

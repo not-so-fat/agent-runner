@@ -834,6 +834,57 @@ test("agent-runner fleet --json (CLI, local db) shows host, version, client stat
   assert.equal(node1.modelConstraints[0].met, true);
 });
 
+test("a claude_code cap on node X's report does not make node Y (a different account) ineligible", async () => {
+  const { eligibility, eligibilityAcrossNodes } = await import("../src/eligibility.js");
+  const cappedUntil = Date.now() + 3_600_000;
+  const loginA = "claude:0123456789abcdef";
+  const loginB = "claude:fedcba9876543210";
+  const cappedClient = (extra) => ({
+    binary: true, auth: true, available: false, provider: null,
+    providers: ["anthropic"], state: "unknown",
+    reason: `unknown: capped until ${new Date(cappedUntil).toISOString()}`,
+    cappedUntil, ...extra,
+  });
+  const nodeX = node({
+    nodeId: "node-x",
+    runtimeCapabilities: report({
+      clients: { claude: cappedClient({ capLogin: loginA, capNodeId: "node-x", loginFingerprint: loginA }) },
+    }),
+  });
+  // Node Y is a different account. Even if X's cap record is carried on
+  // Y's report, it must not block Y: the cap belongs to node-x/login A.
+  const nodeY = node({
+    nodeId: "node-y",
+    runtimeCapabilities: report({
+      clients: { claude: cappedClient({ capLogin: loginA, capNodeId: "node-x", loginFingerprint: loginB }) },
+    }),
+  });
+
+  const verdictX = eligibility(job(), nodeX);
+  assert.equal(verdictX.ok, false);
+  assert.equal(verdictX.kind, "not_now", "node X waits on its own cap");
+
+  assert.deepEqual(eligibility(job(), nodeY), { ok: true }, "node X's cap never blocks node Y");
+
+  const across = eligibilityAcrossNodes(job(), [nodeX, nodeY]);
+  assert.equal(across.state, "eligible", "a cap on one node does not make the job waiting across nodes");
+  const byId = Object.fromEntries(across.verdicts.map((v) => [v.nodeId, v]));
+  assert.equal(byId["node-x"].ok, false);
+  assert.equal(byId["node-x"].kind, "not_now");
+  assert.equal(byId["node-y"].ok, true);
+
+  // Same node, same login: the cap still applies.
+  const nodeYSameLogin = node({
+    nodeId: "node-y",
+    runtimeCapabilities: report({
+      clients: { claude: cappedClient({ capLogin: loginB, capNodeId: "node-y", loginFingerprint: loginB }) },
+    }),
+  });
+  const sameLogin = eligibility(job(), nodeYSameLogin);
+  assert.equal(sameLogin.ok, false);
+  assert.equal(sameLogin.kind, "not_now", "a cap on the node's own login still waits");
+});
+
 test("src/placement.js and #claimNextPlaced are gone", async () => {
   const { existsSync, readFileSync, readdirSync } = await import("node:fs");
   assert.equal(existsSync(join(process.cwd(), "src", "placement.js")), false);
