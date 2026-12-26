@@ -1,3 +1,10 @@
+## v0.12.0
+
+A usage cap belongs to the login it was observed on, and a failed node is avoided on retry
+
+- NOT-1318: agent-runner: Prefer another eligible node after an infrastructure failure (#113)
+- NOT-1541: agent-runner: A usage cap belongs to the login it was observed on (#112)
+
 ## v0.11.2
 
 Clears a node's stale usage cap once live client usage shows it usable again.
