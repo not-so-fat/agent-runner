@@ -1173,7 +1173,10 @@ function normalizeSpec(spec, parentEnv) {
   if (runtime === "codex" && resumeId !== null) {
     if (mode === "readonly") fail(["codex exec resume cannot enforce a read-only sandbox (it inherits the resumed session sandbox); a readonly resume is unsupported"]);
     if (sandboxExplicit) fail(["codex exec resume inherits the sandbox of the resumed session; an explicit sandbox override is unsupported"]);
-    if (spec.scratchDir !== undefined) fail(["codex exec resume has no --add-dir; scratchDir is unsupported with a resumed session"]);
+    // codex exec resume has no --add-dir, but the scratch dir is still bound
+    // as TMPDIR (launchEnv), and Codex's workspace-write sandbox keeps
+    // $TMPDIR writable. The Runner node passes a scratchDir on every launch,
+    // so refusing the pair failed every codex resume at run setup.
   }
 
   const pins = spec.pins ?? {};

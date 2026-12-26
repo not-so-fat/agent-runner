@@ -1557,6 +1557,46 @@ test("node submits {clientId: codex, effort: high} and argv contains -c model_re
   });
 });
 
+test("node runs a codex job with resumeSessionId (the node always passes a scratchDir) instead of run_setup_failed", async () => {
+  // The node hands every launch its run dir as scratchDir. codex exec resume
+  // has no --add-dir, so the adapter used to refuse the pair and every codex
+  // resume failed at setup. The scratch dir still reaches the run as TMPDIR,
+  // which Codex's workspace-write sandbox keeps writable.
+  const root = tempRoot("resume-codex");
+  const workspace = join(root, "ws");
+  const scratchRoot = join(root, "scratch");
+  const { dispatcher: d } = harness();
+  const intervals = intervalCapture();
+  const budget = createLinuxBudget();
+  const plans = [];
+  const cli = fakeCli({ onPlan: (plan) => plans.push(plan) });
+  const launcher = fakeLauncher(budget, [], cli);
+  const adapter = createLaunchAdapter("codex", { parentEnv: PARENT_ENV, spawnFn: cli });
+  try {
+    const { worker } = await setupWorker({
+      dispatcher: d, intervals, adapter, budget, launcher,
+      workspaces: [root], scratchRoot, skillServers: [],
+    });
+    const job = makeJob("job-resume-codex", "idem-resume-codex", workspace);
+    job.clientId = "codex";
+    job.mode = "edit";
+    job.resumeSessionId = "thread-codex-resume-1";
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job });
+    const outcome = await worker.runNext();
+    assert.notEqual(outcome.failure?.code, "run_setup_failed", `codex resume: ${outcome.reason ?? ""}`);
+    assert.equal(outcome.status, "completed", `codex resume: ${outcome.reason ?? ""}`);
+    assert.equal(plans.length, 1);
+    const argv = plans[0].argv;
+    assert.deepEqual(argv.slice(0, 3), ["codex", "exec", "resume"]);
+    assert.deepEqual(argv.slice(-2), ["thread-codex-resume-1", "-"]);
+    assert.ok(!argv.includes("--add-dir"), `codex resume argv: ${argv.join(" ")}`);
+    assert.ok(plans[0].env.TMPDIR?.startsWith(scratchRoot), `TMPDIR: ${plans[0].env.TMPDIR}`);
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("node submits {clientId: claude, effort: high} and argv contains --effort high", async () => {
   await runEffortJob("claude", (argv) => {
     const i = argv.indexOf("--effort");
