@@ -163,7 +163,12 @@ A v2 job carries only what the caller decides:
   `resumeSessionId` (pins the job to the node that ran the session),
   `inputFiles` (staged files a node delivers into a repository checkout;
   see "Input files" below) and `audit` (a free object, stored and never
-  read).
+  read — with one narrow exception: at claim time Runner may read only
+  its `issueId`/`role`/`attemptId` correlation strings so a fresh attempt
+  can yield to another node after an infrastructure failure; see
+  "Eligibility and runtime capabilities"). No other audit field is read,
+  node hints inside `audit` are never honoured, and no new contract
+  field steers placement.
 
 Runner-known facts are **not** in a v2 job — and not on the stored job
 either: `owner` and `grantId` come from the authenticated grant onto
@@ -767,6 +772,42 @@ Runner enrols it with a fresh report. The three uses:
   or longer skips this comparison, so the next eligible node to poll
   takes it — an offline or otherwise ineligible rival never holds a
   job back.
+
+  One further claim-time preference applies to a **fresh linked
+  retry**. When a job carries complete, non-empty string
+  `audit.issueId`, `audit.role` and `audit.attemptId`, Runner looks up
+  the immediately preceding submission by the same authenticated owner
+  for the same issue and role (in insertion order, never searching past
+  a newer attempt) and requires a distinct attempt id and a terminal
+  outcome recorded before this job was submitted. If that attempt ended
+  in an **infrastructure failure** on its recorded node, the failed node
+  ranks behind every other eligible node for this attempt during the
+  same 30000 ms yield window — however busy the alternative is — while
+  the load/host/ID ordering still decides within each group. Missing or
+  ambiguous linkage (no predecessor, incomplete metadata, a predecessor
+  that had not terminated yet) means normal scheduling. Audit is
+  untrusted metadata here: any node hint inside it is never read, and
+  only Runner's own recorded node and terminal outcome steer ranking.
+
+  Counted infrastructure failures are exactly: `lost` from node removal
+  (`node removed`), heartbeat expiry (`node heartbeat expired`) or lease
+  expiry (`lease expired`); `failed` with the structured code
+  `deck_bind_failed`; and `failed` with code `adapter_exit` carrying a
+  confirmed crash/OOM signal from the adapter producers (core-dump
+  signals such as `SIGSEGV`, or `SIGKILL` — the OOM kill shape, which
+  ends `failed`, never the `canceled` an abort escalation produces). A
+  completed or canceled attempt, a task failure, a usage cap
+  (`usage_limited`), a generic nonzero adapter exit, an ambiguous
+  `SIGTERM` kill, a bare exit 137 with no structured signal, and log
+  substrings alone never count. Eligibility stays authoritative
+  throughout: a rival that is offline, draining, incompatible or
+  excluded by resume affinity never holds the job back, so the failed
+  node still claims at once when no alternative qualifies, and at
+  30000 ms when an eligible rival stays silent. This is a ranking at
+  claim time only — submit and status still report the node eligible,
+  there is no blacklist or exclusion setting, a pinned resume never
+  moves, and the old job stays terminal (a retry is a fresh submission
+  with a fresh job id; repeating the same id still deduplicates).
 - **Status** is computed at read time: a queued job shows
   `waiting: <not_now reasons>` or `blocked: <never reasons>`.
 

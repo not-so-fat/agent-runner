@@ -606,6 +606,541 @@ test("least busy first: after 30000 ms queued the comparison is skipped and the 
   } finally { d.close(); }
 });
 
+// -- infrastructure-failure yield on a fresh linked retry (NOT-1318) --------
+//
+// Failure mapping (the only Runner-recorded outcomes that make the last
+// failed node yield on the next linked attempt):
+//   COUNT  `lost` with reason `node removed` / `node heartbeat expired` /
+//          `lease expired` (the sweep and removal producers in jobs.js);
+//          `failed` with structured failure code `deck_bind_failed`;
+//          `failed` with code `adapter_exit` and a crash signal
+//          (`SIGSEGV` below) from the adapter close-signal producers;
+//          `failed` with code `adapter_exit` and signal `SIGKILL` — the
+//          OOM kill shape (a canceled kill ends `canceled`, never this).
+//   NEVER  a completed/canceled attempt, a task failure (`worker_failed`
+//          or a generic `adapter_exit` nonzero exit), a usage cap
+//          (`usage_limited`), an ambiguous `SIGTERM` kill, a bare exit
+//          137 with no structured signal, or a log substring alone
+//          (tails mentioning `deck_bind_failed` under a generic code).
+
+const LINK = { issueId: "NOT-1318", role: "builder" };
+
+function linkedAttemptJob(id, attemptId, overrides = {}) {
+  const { audit: auditExtra, ...rest } = overrides;
+  return {
+    ...portableJob(id, { host: "vps" }),
+    ...rest,
+    audit: { issueId: LINK.issueId, role: LINK.role, attemptId, ...auditExtra },
+  };
+}
+
+async function enrollVpsPair(d, { bCompatible = true } = {}) {
+  await d.enrollNode({
+    nodeId: "node-a", capabilities: ["read", "write"], labels: { host: "vps" },
+    runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+  });
+  await d.enrollNode(bCompatible
+    ? {
+      nodeId: "node-b", capabilities: ["read", "write"], labels: { host: "vps" },
+      runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+    }
+    : { nodeId: "node-b", capabilities: ["read", "write"], labels: { host: "vps" } });
+}
+
+function fenceOf(claimed, nodeId) {
+  return {
+    jobId: claimed.jobId, nodeId, attemptId: claimed.attemptId,
+    fencingToken: claimed.fencingToken,
+  };
+}
+
+async function completeOn(d, claimed, nodeId, body) {
+  return d.complete({ ...fenceOf(claimed, nodeId), ...body });
+}
+
+const deckBindFailure = {
+  status: "failed", exitCode: 1, reason: "deck_bind_failed: bind refused",
+  failure: { code: "deck_bind_failed", reason: "deck_bind_failed: bind refused", exitCode: 1 },
+};
+const taskFailure = {
+  status: "failed", exitCode: 1, reason: "worker_failed: task did not finish",
+  failure: { code: "worker_failed", reason: "worker_failed: task did not finish", exitCode: 1 },
+};
+
+// End the first attempt (claimed on node-a) in one mapped way. Returns the
+// credential node-a needs afterwards, when re-enrolment bound a fresh one.
+const infraEndings = {
+  "deck_bind_failed": async ({ d, tick, claimed }) => {
+    tick();
+    await completeOn(d, claimed, "node-a", deckBindFailure);
+  },
+  "adapter crash (SIGSEGV)": async ({ d, tick, claimed }) => {
+    tick();
+    await completeOn(d, claimed, "node-a", {
+      status: "failed", exitCode: 139,
+      reason: "adapter exited 139 (signal SIGSEGV): crash",
+      failure: {
+        code: "adapter_exit", reason: "adapter exited 139 (signal SIGSEGV): crash",
+        exitCode: 139, signal: "SIGSEGV",
+      },
+    });
+  },
+  "adapter OOM kill (SIGKILL)": async ({ d, tick, claimed }) => {
+    tick();
+    await completeOn(d, claimed, "node-a", {
+      status: "failed", exitCode: 137,
+      reason: "adapter exited 137 (signal SIGKILL): killed",
+      failure: {
+        code: "adapter_exit", reason: "adapter exited 137 (signal SIGKILL): killed",
+        exitCode: 137, signal: "SIGKILL",
+      },
+    });
+  },
+  "lost by heartbeat expiry": async ({ d, tick }) => {
+    tick(60_000);
+    await d.expireStaleNodes();
+    await d.heartbeatNode({ nodeId: "node-a" });
+    await d.heartbeatNode({ nodeId: "node-b" });
+  },
+  "lost by lease expiry": async ({ d, tick }) => {
+    tick(61_000);
+    await d.sweepExpiredLeases();
+  },
+  "lost by node removal": async ({ d, claimed }) => {
+    await d.removeNode({ nodeId: "node-a" });
+    assert.equal(claimed.jobId, claimed.jobId); // claim shape sanity
+    const token = await d.createEnrolmentToken({ nodeId: "node-a" });
+    const enrolled = await d.enrolNodeWithToken({
+      enrolmentToken: token.enrolmentToken, nodeId: "node-a",
+      capabilities: ["read", "write"], labels: { host: "vps" },
+      runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+    });
+    return enrolled.credential;
+  },
+};
+
+for (const [name, ending] of Object.entries(infraEndings)) {
+  test(`fresh linked retry yields after ${name}: busier node-b claims, node-a stays eligible, old job stays terminal`, async () => {
+    const { dispatcher: d, tick } = harness();
+    const owner = { ownerId: "owner-a" };
+    try {
+      await enrollVpsPair(d);
+      const first = linkedAttemptJob("retry-first", "attempt-1");
+      await d.submit({ principal: owner, job: first });
+      tick();
+      const claimed1 = await d.claimNext({ nodeId: "node-a" });
+      assert.equal(claimed1.jobId, first.id, "node-a is normally preferred (tie-break)");
+      const credentialA = await ending({ d, tick, owner, claimed: claimed1, first });
+
+      // node-b busier: one running filler job (claimed while node-a is down).
+      await d.submit({ principal: owner, job: portableJob("retry-filler-b", { host: "vps" }) });
+      tick();
+      await d.setNodeAvailable("node-a", false);
+      const filler = await d.claimNext({ nodeId: "node-b" });
+      assert.equal(filler.jobId, "retry-filler-b");
+      await d.setNodeAvailable("node-a", true);
+      tick();
+
+      const retry = linkedAttemptJob("retry-second", "attempt-2");
+      const submitted = await d.submit({ principal: owner, job: retry });
+      assert.equal(submitted.status, "queued");
+      assert.match(submitted.snapshot.reason, /eligible on node/, "submit/status still report an eligible node (node-a is not blacklisted)");
+      tick();
+      assert.equal(
+        await d.claimNext({ nodeId: "node-a", credential: credentialA }), null,
+        `node-a yields to busier node-b after ${name}`,
+      );
+      const claimed2 = await d.claimNext({ nodeId: "node-b" });
+      assert.equal(claimed2.jobId, retry.id, "node-b claims the fresh linked retry");
+      const old = await d.status({ principal: owner, jobId: first.id });
+      assert.ok(["failed", "lost"].includes(old.status), `old job stays terminal (${old.status})`);
+    } finally { d.close(); }
+  });
+}
+
+test("fresh linked retry: audit node hints are never read — only Runner's recorded node yields", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    await enrollVpsPair(d);
+    // The audit smuggles a node hint naming node-b; Runner must ignore it.
+    const first = linkedAttemptJob("hint-first", "attempt-1", { audit: { nodeId: "node-b" } });
+    await d.submit({ principal: owner, job: first });
+    tick();
+    const claimed1 = await d.claimNext({ nodeId: "node-a" });
+    assert.equal(claimed1.jobId, first.id);
+    tick();
+    await completeOn(d, claimed1, "node-a", deckBindFailure);
+    const retry = linkedAttemptJob("hint-second", "attempt-2", { audit: { nodeId: "node-b" } });
+    await d.submit({ principal: owner, job: retry });
+    tick();
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "the recorded failed node (node-a) yields, not the audit hint");
+    assert.equal((await d.claimNext({ nodeId: "node-b" })).jobId, retry.id);
+  } finally { d.close(); }
+});
+
+// Non-infrastructure endings and broken linkage keep normal ranking:
+// node-a (normally preferred) claims the fresh retry at once.
+const normalEndings = {
+  "task failure (worker_failed)": async ({ d, tick, claimed }) => {
+    tick();
+    await completeOn(d, claimed, "node-a", taskFailure);
+  },
+  "generic adapter nonzero exit": async ({ d, tick, claimed }) => {
+    tick();
+    await completeOn(d, claimed, "node-a", {
+      status: "failed", exitCode: 1, reason: "adapter exited 1: boom",
+      failure: { code: "adapter_exit", reason: "adapter exited 1: boom", exitCode: 1 },
+    });
+  },
+  "ambiguous SIGTERM kill": async ({ d, tick, claimed }) => {
+    tick();
+    await completeOn(d, claimed, "node-a", {
+      status: "failed", exitCode: 143, reason: "adapter exited 143 (signal SIGTERM): terminated",
+      failure: {
+        code: "adapter_exit", reason: "adapter exited 143 (signal SIGTERM): terminated",
+        exitCode: 143, signal: "SIGTERM",
+      },
+    });
+  },
+  "bare exit 137 with a deck_bind_failed log substring": async ({ d, tick, claimed }) => {
+    tick();
+    await completeOn(d, claimed, "node-a", {
+      status: "failed", exitCode: 137, reason: "adapter exited 137: died",
+      failure: {
+        code: "adapter_exit", reason: "adapter exited 137: died", exitCode: 137,
+        stdoutTail: "deck_bind_failed mentioned in a log line\n",
+      },
+    });
+  },
+  "usage cap (usage_limited)": async ({ d, tick, claimed }) => {
+    const at = tick();
+    await completeOn(d, claimed, "node-a", {
+      status: "failed", exitCode: 1, reason: "usage_limited: quota exhausted",
+      failure: {
+        code: "usage_limited", reason: "usage_limited: quota exhausted", exitCode: 1,
+        resetAt: at + 5_000,
+      },
+    });
+    tick(6_000); // let the cap lapse so eligibility no longer excludes node-a
+  },
+  "unknown failure": async ({ d, tick, claimed }) => {
+    tick();
+    await completeOn(d, claimed, "node-a", { status: "failed", exitCode: 1, reason: "boom" });
+  },
+  "success": async ({ d, tick, claimed }) => {
+    tick();
+    await completeOn(d, claimed, "node-a", { status: "completed", exitCode: 0 });
+  },
+  "cancellation": async ({ d, owner, first }) => {
+    await d.cancel({ principal: owner, jobId: first.id, reason: "canceled by owner" });
+  },
+};
+
+async function assertNormalRanking({ ending, firstJob, retryJob, retryPrincipal }) {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    await enrollVpsPair(d);
+    const first = firstJob ?? linkedAttemptJob("normal-first", "attempt-1");
+    await d.submit({ principal: owner, job: first });
+    tick();
+    const claimed1 = await d.claimNext({ nodeId: "node-a" });
+    assert.equal(claimed1.jobId, first.id, "node-a claims the first attempt");
+    await ending({ d, tick, owner, claimed: claimed1, first });
+    const retry = retryJob ?? linkedAttemptJob("normal-second", "attempt-2");
+    await d.submit({ principal: retryPrincipal ?? owner, job: retry });
+    tick();
+    const claimed2 = await d.claimNext({ nodeId: "node-a" });
+    assert.equal(claimed2?.jobId, retry.id, "normal ranking: node-a claims at once");
+  } finally { d.close(); }
+}
+
+for (const [name, ending] of Object.entries(normalEndings)) {
+  test(`normal ranking preserved after ${name}`, async () => {
+    await assertNormalRanking({ ending });
+  });
+}
+
+test("normal ranking preserved with missing or incomplete audit metadata on the retry", async () => {
+  const ending = normalEndings["task failure (worker_failed)"];
+  await assertNormalRanking({
+    ending,
+    retryJob: portableJob("normal-second-noaudit", { host: "vps" }),
+  });
+  await assertNormalRanking({
+    ending,
+    retryJob: { ...portableJob("normal-second-noattempt", { host: "vps" }), audit: { ...LINK } },
+  });
+  await assertNormalRanking({
+    ending,
+    retryJob: linkedAttemptJob("normal-second-empty", ""),
+  });
+  await assertNormalRanking({
+    ending,
+    firstJob: portableJob("normal-first-noaudit", { host: "vps" }),
+  });
+});
+
+test("normal ranking preserved for a different owner, issue or role, and for the same attempt id", async () => {
+  const ending = async ({ d, tick, claimed }) => {
+    tick();
+    await completeOn(d, claimed, "node-a", deckBindFailure);
+  };
+  await assertNormalRanking({
+    ending,
+    retryPrincipal: { ownerId: "owner-b" },
+  });
+  await assertNormalRanking({
+    ending,
+    retryJob: linkedAttemptJob("normal-second-issue", "attempt-2", { audit: { issueId: "NOT-9999" } }),
+  });
+  await assertNormalRanking({
+    ending,
+    retryJob: linkedAttemptJob("normal-second-role", "attempt-2", { audit: { role: "reviewer" } }),
+  });
+  await assertNormalRanking({
+    ending,
+    retryJob: linkedAttemptJob("normal-second-sameattempt", "attempt-1"),
+  });
+});
+
+test("normal ranking preserved on a first linked attempt (no predecessor)", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    await enrollVpsPair(d);
+    const job = linkedAttemptJob("first-ever", "attempt-1");
+    await d.submit({ principal: owner, job });
+    tick();
+    assert.equal((await d.claimNext({ nodeId: "node-a" })).jobId, job.id);
+  } finally { d.close(); }
+});
+
+test("no yield when the predecessor terminated only after the retry was submitted", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    await enrollVpsPair(d);
+    const first = linkedAttemptJob("late-first", "attempt-1");
+    await d.submit({ principal: owner, job: first });
+    tick();
+    const claimed1 = await d.claimNext({ nodeId: "node-a" });
+    tick();
+    const retry = linkedAttemptJob("late-second", "attempt-2");
+    await d.submit({ principal: owner, job: retry });
+    tick();
+    await completeOn(d, claimed1, "node-a", deckBindFailure);
+    tick();
+    assert.equal((await d.claimNext({ nodeId: "node-a" })).jobId, retry.id, "terminal outcome must precede the retry submission");
+  } finally { d.close(); }
+});
+
+test("fallback: node-a claims at once when node-b is offline, draining or incompatible", async () => {
+  for (const mode of ["offline", "draining", "incompatible"]) {
+    const { dispatcher: d, tick } = harness();
+    const owner = { ownerId: "owner-a" };
+    try {
+      await enrollVpsPair(d, { bCompatible: mode !== "incompatible" });
+      const first = linkedAttemptJob(`fb-first-${mode}`, "attempt-1");
+      await d.submit({ principal: owner, job: first });
+      tick();
+      const claimed1 = await d.claimNext({ nodeId: "node-a" });
+      tick();
+      await completeOn(d, claimed1, "node-a", deckBindFailure);
+      if (mode === "offline") await d.setNodeAvailable("node-b", false);
+      if (mode === "draining") await d.drainNode({ nodeId: "node-b" });
+      const retry = linkedAttemptJob(`fb-second-${mode}`, "attempt-2");
+      await d.submit({ principal: owner, job: retry });
+      tick();
+      assert.equal(
+        (await d.claimNext({ nodeId: "node-a" }))?.jobId, retry.id,
+        `no eligible alternative (${mode}): node-a claims immediately`,
+      );
+    } finally { d.close(); }
+  }
+});
+
+test("fallback boundary: a silent eligible rival holds node-a until 30000 ms, then node-a claims", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    await enrollVpsPair(d);
+    const first = linkedAttemptJob("aged-first", "attempt-1");
+    await d.submit({ principal: owner, job: first });
+    tick();
+    const claimed1 = await d.claimNext({ nodeId: "node-a" });
+    tick();
+    await completeOn(d, claimed1, "node-a", deckBindFailure);
+    const retry = linkedAttemptJob("aged-second", "attempt-2");
+    await d.submit({ principal: owner, job: retry });
+    tick(29_999);
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "at 29999 ms node-a still yields");
+    tick(1);
+    assert.equal((await d.claimNext({ nodeId: "node-a" }))?.jobId, retry.id, "at 30000 ms the yield window lapses");
+  } finally { d.close(); }
+});
+
+test("two alternatives retain normal ordering behind the yielded node", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    await enrollVpsPair(d);
+    await d.enrollNode({
+      nodeId: "node-c", capabilities: ["read", "write"], labels: { host: "vps" },
+      runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+    });
+    const first = linkedAttemptJob("twoalt-first", "attempt-1");
+    await d.submit({ principal: owner, job: first });
+    tick();
+    const claimed1 = await d.claimNext({ nodeId: "node-a" });
+    tick();
+    await completeOn(d, claimed1, "node-a", deckBindFailure);
+    // node-b busier (one running filler), node-c idle.
+    await d.submit({ principal: owner, job: portableJob("twoalt-filler", { host: "vps" }) });
+    tick();
+    await d.setNodeAvailable("node-a", false);
+    await d.setNodeAvailable("node-c", false);
+    assert.equal((await d.claimNext({ nodeId: "node-b" })).jobId, "twoalt-filler");
+    await d.setNodeAvailable("node-a", true);
+    await d.setNodeAvailable("node-c", true);
+    tick();
+    const retry = linkedAttemptJob("twoalt-second", "attempt-2");
+    await d.submit({ principal: owner, job: retry });
+    tick();
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "failed node yields");
+    assert.equal(await d.claimNext({ nodeId: "node-b" }), null, "busier alternative yields to the idle one");
+    assert.equal((await d.claimNext({ nodeId: "node-c" })).jobId, retry.id);
+  } finally { d.close(); }
+});
+
+test("after node-a then node-b fail, only node-b yields on the next attempt", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    await enrollVpsPair(d);
+    const first = linkedAttemptJob("seq-first", "attempt-1");
+    await d.submit({ principal: owner, job: first });
+    tick();
+    const claimed1 = await d.claimNext({ nodeId: "node-a" });
+    tick();
+    await completeOn(d, claimed1, "node-a", deckBindFailure);
+    const second = linkedAttemptJob("seq-second", "attempt-2");
+    await d.submit({ principal: owner, job: second });
+    tick();
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null);
+    const claimed2 = await d.claimNext({ nodeId: "node-b" });
+    assert.equal(claimed2.jobId, second.id);
+    tick();
+    await completeOn(d, claimed2, "node-b", deckBindFailure);
+    const third = linkedAttemptJob("seq-third", "attempt-3");
+    await d.submit({ principal: owner, job: third });
+    tick();
+    assert.equal(await d.claimNext({ nodeId: "node-b" }), null, "only the latest failed node yields");
+    assert.equal((await d.claimNext({ nodeId: "node-a" }))?.jobId, third.id);
+  } finally { d.close(); }
+});
+
+test("a newer task failure clears the yield preference (never searches past it)", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    await enrollVpsPair(d);
+    const first = linkedAttemptJob("clear-first", "attempt-1");
+    await d.submit({ principal: owner, job: first });
+    tick();
+    const claimed1 = await d.claimNext({ nodeId: "node-a" });
+    tick();
+    await completeOn(d, claimed1, "node-a", deckBindFailure);
+    const second = linkedAttemptJob("clear-second", "attempt-2");
+    await d.submit({ principal: owner, job: second });
+    tick();
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null);
+    const claimed2 = await d.claimNext({ nodeId: "node-b" });
+    tick();
+    await completeOn(d, claimed2, "node-b", taskFailure);
+    const third = linkedAttemptJob("clear-third", "attempt-3");
+    await d.submit({ principal: owner, job: third });
+    tick();
+    assert.equal(
+      (await d.claimNext({ nodeId: "node-a" }))?.jobId, third.id,
+      "normal ranking restored: the older node-a failure is not searched past the newer task failure",
+    );
+  } finally { d.close(); }
+});
+
+test("fallback by affinity: a released job pinned to node-a never moves to node-b", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    await enrollVpsPair(d);
+    const first = linkedAttemptJob("aff-first", "attempt-1");
+    await d.submit({ principal: owner, job: first });
+    tick();
+    const claimed1 = await d.claimNext({ nodeId: "node-a" });
+    tick();
+    await completeOn(d, claimed1, "node-a", deckBindFailure);
+    const retry = linkedAttemptJob("aff-second", "attempt-2");
+    await d.submit({ principal: owner, job: retry });
+    tick();
+    // Claim on node-a while node-b is down, then release back to queued:
+    // the row's recorded node pins it (resume affinity).
+    await d.setNodeAvailable("node-b", false);
+    const claimed2 = await d.claimNext({ nodeId: "node-a" });
+    assert.equal(claimed2.jobId, retry.id);
+    tick();
+    await d.releaseClaim({
+      ...fenceOf(claimed2, "node-a"),
+      reason: "awaiting memory: slice headroom below the floor",
+    });
+    await d.setNodeAvailable("node-b", true);
+    tick();
+    assert.equal(await d.claimNext({ nodeId: "node-b" }), null, "affinity excludes node-b");
+    assert.equal(
+      (await d.claimNext({ nodeId: "node-a" }))?.jobId, retry.id,
+      "the pinned node claims at once despite the yield preference",
+    );
+    tick();
+    const resumed = await d.resume({ principal: owner, jobId: retry.id });
+    assert.equal(resumed.nodeId, "node-a", "a pinned resume targets only the recorded node");
+  } finally { d.close(); }
+});
+
+test("repeating the same job id still deduplicates (no fresh row for a retry)", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    await enrollVpsPair(d);
+    const first = linkedAttemptJob("dup-job", "attempt-1");
+    await d.submit({ principal: owner, job: first });
+    tick();
+    const claimed1 = await d.claimNext({ nodeId: "node-a" });
+    tick();
+    await completeOn(d, claimed1, "node-a", deckBindFailure);
+    const again = await d.submit({ principal: owner, job: linkedAttemptJob("dup-job", "attempt-2") });
+    assert.equal(again.deduplicated, true);
+    assert.equal(again.status, "failed", "the old job stays terminal");
+    tick();
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "no second row was queued");
+    assert.equal((await d.list({ principal: owner })).length, 1);
+  } finally { d.close(); }
+});
+
+test("no new contract field is accepted to steer placement (excludeNodes rejected)", async () => {
+  const { dispatcher: d } = harness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    await enrollVpsPair(d);
+    await assert.rejects(
+      d.submit({
+        principal: owner,
+        job: { ...linkedAttemptJob("steer-job", "attempt-1"), excludeNodes: ["node-a"] },
+      }),
+      (error) => /excludeNodes/.test(error?.message ?? ""),
+    );
+  } finally { d.close(); }
+});
+
 // -- input files (NOT-1456) ---------------------------------------------------
 
 import { createHash } from "node:crypto";
