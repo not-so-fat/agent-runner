@@ -1,3 +1,9 @@
+## v0.12.2
+
+Renew Cursor and Muse job leases while waiting for workspace MCP setup
+
+- Renew claims while Cursor and Muse wait for workspace MCP setup (#117)
+
 ## v0.12.1
 
 Codex resume jobs that carry a scratchDir run instead of failing
