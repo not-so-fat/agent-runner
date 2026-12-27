@@ -153,9 +153,9 @@ export class PullNode {
   async heartbeatNow() {
     const raw = typeof this.#snapshot === "function" ? this.#snapshot() : this.#snapshot;
     const snap = pickSnapshot(raw);
-    const runningJobIds = raw && raw.runningJobIds !== undefined
-      ? [...raw.runningJobIds]
-      : [...this.#running];
+    // Cursor and Muse can wait for a workspace lock before the launcher
+    // reserves a unit. Renew those claims alongside the budget snapshot.
+    const runningJobIds = [...new Set([...this.#running, ...(raw?.runningJobIds ?? [])])];
     const record = await this.#dispatcher.heartbeatNode({
       nodeId: this.#nodeId,
       credential: this.#credential,

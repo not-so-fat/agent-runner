@@ -416,3 +416,32 @@ test("at 60s without heartbeat the node goes offline and its job is lost exactly
   }
 });
 
+
+test("Cursor claim waiting for a workspace lock survives beyond the original lease", async () => {
+  const { dispatcher: d, tick } = harness();
+  try {
+    const nodeId = "node-vps-1";
+    const { credential } = await enrolBoundNode(d, nodeId);
+    const reserved = [];
+    const pull = createPullNode({
+      dispatcher: d, nodeId, credential,
+      snapshot: () => ({ runningJobIds: reserved }),
+    });
+    for (const id of ["cursor-holder", "cursor-waiter"]) {
+      await d.submit({ principal: OWNER, job: { ...makeJob(id), clientId: "cursor" } });
+      assert.equal((await pull.claimNext()).jobId, id);
+    }
+    // Only the lock holder has reached the unit launcher's budget.reserve.
+    reserved.push("cursor-holder");
+    for (let elapsed = 0; elapsed <= LEASE_MS; elapsed += HEARTBEAT_INTERVAL_MS) {
+      tick(HEARTBEAT_INTERVAL_MS);
+      await pull.heartbeatNow();
+      await d.expireStaleNodes();
+    }
+    assert.equal((await d.status({ principal: OWNER, jobId: "cursor-waiter" })).status, "running");
+    reserved.push("cursor-waiter");
+    assert.deepEqual((await pull.heartbeatNow()).renewedJobIds, reserved);
+  } finally {
+    d.close();
+  }
+});

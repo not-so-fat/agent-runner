@@ -1462,6 +1462,9 @@ export async function runNodeService({
         .then((outcome) => log(`agent-runner node ${name}: ${claim.jobId} ${outcome?.status ?? "done"}${outcome?.reason ? ` (${outcome.reason})` : ""}`))
         .catch((error) => log(`agent-runner node ${name}: ${claim.jobId} failed: ${error?.message ?? error}`))
         .finally(() => {
+          // A rejected worker must not renew forever. Any retained unit
+          // still reports through the budget snapshot until released.
+          pull.forgetRunning(claim.jobId);
           running.delete(claim.jobId); wake(); notifyDrain();
         });
       running.set(claim.jobId, { jobId: claim.jobId, worker, task });
