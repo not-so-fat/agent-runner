@@ -38,6 +38,7 @@ import {
   PROTOCOL_VERSION,
   TAILNET_NODE_KIND,
   TERMINAL_JOB_STATUSES,
+  grantDeckIds,
   parseCursor,
 } from "./protocol.js";
 import { SUBMIT_TYPES } from "./client.js";
@@ -124,17 +125,48 @@ function clientCode(code) {
 }
 
 function snapshotOf(record) {
-  if (record?.snapshot) return { ...record.snapshot, wakeTarget: record.wakeTarget };
+  // Preserve dispatcher placement: jobs.current_node_id reaches the
+  // record as currentNodeId (and now its snapshot). An unassigned job
+  // keeps null — never an invented node.
+  const currentNodeId = record && "currentNodeId" in record
+    ? (record.currentNodeId ?? null)
+    : record?.snapshot && "currentNodeId" in record.snapshot
+      ? (record.snapshot.currentNodeId ?? null)
+      : (record?.nodeId ?? null);
+  if (record?.snapshot) return { ...record.snapshot, currentNodeId, wakeTarget: record.wakeTarget };
   return {
     contractVersion: CONTRACT_VERSION,
     jobId: record.jobId,
     status: record.status,
     reason: record.status === "queued" ? (record.reason ?? "waiting: queued for an eligible node") : (record.reason ?? null),
+    currentNodeId,
     seq: Math.max(1, record.seq ?? 1),
     ts: record.updatedAt ?? Date.now(),
     wakeTarget: record.wakeTarget,
     ...(record.failure ? { failure: record.failure } : {}),
   };
+}
+
+// Capacity queries carry a (possibly synthetic) job describing the work
+// whose eligibility the operator wants inspected. Only the fields the
+// eligibility rule reads are forwarded — prompts, wake targets, owner or
+// credential claims in the payload are out of scope and never reach the
+// dispatcher (or the response).
+function sanitizeCapacityJob(job) {
+  if (job === undefined || job === null) return undefined;
+  if (!isObject(job)) throw new RpcFailure("invalid_job", "capacity job must be an object when present");
+  const out = {};
+  for (const key of ["clientId", "runtime", "model", "mode", "deckId"]) {
+    if (typeof job[key] === "string" && job[key].length > 0) out[key] = job[key];
+  }
+  if (isObject(job.placement)) {
+    out.placement = {};
+    if (typeof job.placement.host === "string" && job.placement.host.length > 0) out.placement.host = job.placement.host;
+    if (typeof job.placement.remote === "boolean") out.placement.remote = job.placement.remote;
+  }
+  if (isObject(job.labels)) out.labels = { ...job.labels };
+  if (Array.isArray(job.inputFiles)) out.inputFiles = job.inputFiles.map(() => ({}));
+  return out;
 }
 
 function afterSeqOf(cursor) {
@@ -174,7 +206,7 @@ export function createOwnerRpcHandler({ dispatcher, grants }) {
         // rejected there naming the retired contract version.
         const out = await dispatcher.submit({ principal, job, grant, wakeTarget });
         const snap = snapshotOf(out);
-        return { jobId: out.jobId, runId: out.jobId, status: snap.status, reason: snap.reason, seq: snap.seq, ts: snap.ts, wakeTarget: out.wakeTarget };
+        return { jobId: out.jobId, runId: out.jobId, status: snap.status, reason: snap.reason, currentNodeId: snap.currentNodeId ?? null, seq: snap.seq, ts: snap.ts, wakeTarget: out.wakeTarget };
       }
       case SUBMIT_TYPES.STATUS: {
         const out = await dispatcher.status({ principal, jobId: payload.jobId });
@@ -237,6 +269,36 @@ export function createOwnerRpcHandler({ dispatcher, grants }) {
       }
       case SUBMIT_TYPES.FLEET_SNAPSHOT:
         return { snapshot: await dispatcher.fleetSnapshot({ principal }) };
+      case SUBMIT_TYPES.CAPACITY: {
+        // Authenticated scope only: `grant`/`principal` were rebuilt from
+        // the registry by `authenticate` above, never taken from the
+        // request. A capacity job naming a deck outside the grant's
+        // provisioned decks is out of scope and fails closed with no
+        // nodes exposed.
+        const capacityJob = sanitizeCapacityJob(payload.job);
+        if (capacityJob?.deckId !== undefined) {
+          const decks = grantDeckIds(grant);
+          if (decks.length === 0 || !decks.includes(capacityJob.deckId)) {
+            throw new RpcFailure("owner_unauthorized", "owner authentication failed");
+          }
+        }
+        if (payload.labels !== undefined && !isObject(payload.labels)) {
+          throw new RpcFailure("invalid_job", "capacity labels must be an object when present");
+        }
+        const query = { principal, grant };
+        if (capacityJob !== undefined) query.job = capacityJob;
+        if (typeof payload.clientId === "string") query.clientId = payload.clientId;
+        if (isObject(payload.labels)) query.labels = { ...payload.labels };
+        const result = await dispatcher.capacity(query);
+        return {
+          nodes: result?.nodes ?? [],
+          status: result?.status ?? null,
+          admissible: result?.admissible ?? false,
+          chosenNodeId: result?.chosenNodeId ?? null,
+          labels: result?.labels ?? {},
+          account: result?.account ?? null,
+        };
+      }
       case SUBMIT_TYPES.WORKER_DECKS_LIST: {
         // Scoped read (NOT-1485): the caller is derived from the grant
         // authenticated above (`grant.callerDeckId` registration), never

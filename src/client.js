@@ -417,6 +417,9 @@ export class SubmitClient {
       runId: snapshot.jobId,
       status: snapshot.status,
       reason: snapshot.reason ?? null,
+      // Dispatcher placement (jobs.current_node_id); null when the job
+      // is unassigned — snapshotted absence never invents a node.
+      currentNodeId: isNonEmptyString(snapshot.currentNodeId) ? snapshot.currentNodeId : null,
       seq: snapshot.seq,
       cursor: cursorFor(snapshot.jobId, snapshot.seq),
     };
@@ -502,12 +505,32 @@ export class SubmitClient {
     };
   }
 
-  /** Aggregate capacity snapshot across enrolled nodes. */
-  async capacity({ timeoutMs = 0 } = {}) {
+  /**
+   * Aggregate capacity snapshot across enrolled nodes, optionally for a
+   * (possibly synthetic) `job` — `{ clientId, placement, labels, ... }` —
+   * or `{ clientId, labels }` identifying the work whose per-node
+   * eligibility the operator wants to inspect. Resolves with
+   * `{ nodes, status, admissible, chosenNodeId, labels, account }`
+   * (the trailing fields default when the service omits them).
+   */
+  async capacity({ job, clientId, labels, timeoutMs = 0 } = {}) {
+    if (job !== undefined && !isObject(job)) throw new TypeError("capacity job must be an object when present");
+    if (labels !== undefined && !isObject(labels)) throw new TypeError("capacity labels must be an object when present");
     const auth = this.#auth();
     this.#assertGrantCurrent();
-    const p = await this.#request(SUBMIT_TYPES.CAPACITY, { auth }, { timeoutMs });
-    return { nodes: p.nodes ?? [] };
+    const payload = { auth };
+    if (job !== undefined) payload.job = structuredClone(job);
+    if (clientId !== undefined) payload.clientId = clientId;
+    if (labels !== undefined) payload.labels = { ...labels };
+    const p = await this.#request(SUBMIT_TYPES.CAPACITY, payload, { timeoutMs });
+    return {
+      nodes: p.nodes ?? [],
+      status: p.status ?? null,
+      admissible: p.admissible ?? false,
+      chosenNodeId: p.chosenNodeId ?? null,
+      labels: p.labels ?? {},
+      account: p.account ?? null,
+    };
   }
 
   /** Drain a node (or the default node): stop admission, report running jobs. */
@@ -888,6 +911,7 @@ export class SubmitClient {
       jobId: p.jobId ?? job.id,
       status: p.status ?? "queued",
       reason: p.reason ?? null,
+      currentNodeId: isNonEmptyString(p.currentNodeId) ? p.currentNodeId : null,
       seq: p.seq ?? 1,
       ts: p.ts ?? this.#now(),
       wakeTarget: p.wakeTarget ?? effectiveWake,
