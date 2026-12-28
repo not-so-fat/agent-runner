@@ -244,10 +244,19 @@ export function buildFleetSnapshot({
 
   const projectedNodes = [];
   const seenNodes = new Set();
+  // Removed nodes are retained only as a count: they never appear in
+  // `nodes` and never contribute to the active, total or health
+  // counts — `summary.removed` is their only trace, so a retired node
+  // cannot keep raising a lost-node incident forever.
+  let removedCount = 0;
   for (const node of nodes) {
     const nodeId = nodeIdOf(node);
     if (!isNonEmptyString(nodeId) || seenNodes.has(nodeId)) continue;
     seenNodes.add(nodeId);
+    if (fleetNodeHealth(node, { now: at, staleAfterMs }).health === "removed") {
+      removedCount += 1;
+      continue;
+    }
     // Authoritative running ids come from the job list; ids a node
     // heartbeat reported but no job row backs are kept alongside.
     const reported = Array.isArray(node?.runningJobIds) ? node.runningJobIds.filter(isNonEmptyString) : [];
@@ -302,7 +311,7 @@ export function buildFleetSnapshot({
       healthy: countHealth("healthy"),
       drained: countHealth("drained"),
       offline: countHealth("offline"),
-      removed: countHealth("removed"),
+      removed: removedCount,
       runningJobs: runningJobs.length,
       queuedJobs: queuedJobs.length,
       accounts: projectedAccounts.length,
@@ -602,13 +611,15 @@ export function fleetIncidentConditions(snapshot, previouslySignedIn = {}) {
   for (const node of nodes) {
     const signedIn = typeof node?.cliLogin === "string" && node.cliLogin.length > 0;
     if (isNonEmptyString(node?.nodeId)) signedInByNode[node.nodeId] = signedIn;
-    if (node?.health === "offline" || node?.health === "removed") {
+    // A removed node is retired, not lost: it raises no incident of
+    // any kind, so retiring an offline node clears its node_lost
+    // condition permanently instead of re-reporting it forever.
+    if (node?.health === "removed") continue;
+    if (node?.health === "offline") {
       conditions.push({
         type: "node_lost",
         nodeId: node.nodeId,
-        reason: node.health === "removed"
-          ? "node removed"
-          : node.stale ? "node heartbeat expired" : "node offline",
+        reason: node.stale ? "node heartbeat expired" : "node offline",
       });
     }
     const loginGone = node?.cliLogin === ""

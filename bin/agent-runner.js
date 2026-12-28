@@ -156,18 +156,27 @@ Commands:
   admin undrain <node-id>
                     Undrain a named node from the dispatcher host (admin
                     token only)
+  admin retire <node-id> [--force]
+                    Retire a named node from the dispatcher host (admin
+                    token only): clears its credential and peer binding
+                    and clears its lost-node fleet incident. A node with
+                    running jobs is refused unless --force is given (its
+                    running jobs are then marked lost). Idempotent:
+                    retiring an already-retired node succeeds again
 
 Without --fixture, client commands talk to the dispatcher daemon
 (--dispatcher <host:port>, AGENT_RUNNER_DISPATCHER, default 127.0.0.1:2210)
 and authenticate with AGENT_RUNNER_OWNER_ID + AGENT_RUNNER_GRANT_REFERENCE
 (+ AGENT_RUNNER_GRANT_ID / AGENT_RUNNER_LEADERS).
 
-admin drain/undrain run on the dispatcher host: they authenticate with
+admin drain/undrain/retire run on the dispatcher host: they authenticate with
 the dispatcher admin token from AGENT_RUNNER_ADMIN_TOKEN, else
 <state dir>/admin-token ($AGENT_RUNNER_STATE_DIR or
 ~/.local/state/agent-runner), and take the endpoint from --dispatcher,
 then AGENT_RUNNER_DISPATCHER / RUNNER_DISPATCHER_ENDPOINT, then
-127.0.0.1:2210. The node's own credential is not used.
+127.0.0.1:2210. The node's own credential is not used. Retire additionally
+accepts --force to retire a busy node (marking its running jobs lost);
+without it a busy node is refused and left untouched.
 
 Submit options:
   --fixture                     Use the in-memory fixture transport
@@ -192,6 +201,8 @@ Submit options:
   --systemd-runner <path>       Test seam: executable substituted for systemctl/systemd-run
   --json                        Print JSON (fleet snapshot output)
   --events                      (fleet) print health events after --cursor
+  --force                       (admin retire) retire a busy node, marking
+                    its running jobs lost
 
 Owner credential: AGENT_RUNNER_GRANT_REFERENCE selects the grant reference
 for fixture authentication. It is never printed.
@@ -250,6 +261,8 @@ function parseArgs(argv) {
       flags.keepIfUnchanged = true;
     } else if (arg === "--events") {
       flags.events = true;
+    } else if (arg === "--force") {
+      flags.force = true;
     } else if (arg === "--fixture") {
       flags.fixture = true;
     } else if (arg === "--dry-run") {
@@ -1166,13 +1179,13 @@ async function runDispatcherCommand(rest, flags) {
   }
 }
 
-// Operator drain/undrain on the dispatcher host, authorized by the local
-// admin token (AGENT_RUNNER_ADMIN_TOKEN, else <state dir>/admin-token) —
-// never the node's credential, which lives only on the node. The admin
-// token is sent as a bearer header and never printed.
+// Operator drain/undrain/retire on the dispatcher host, authorized by the
+// local admin token (AGENT_RUNNER_ADMIN_TOKEN, else <state
+// dir>/admin-token) — never the node's credential, which lives only on
+// the node. The admin token is sent as a bearer header and never printed.
 async function runAdminCommand(rest, flags) {
   const [sub, nodeId] = rest;
-  if (sub !== "drain" && sub !== "undrain") throw new CliError("admin requires one of: drain, undrain");
+  if (sub !== "drain" && sub !== "undrain" && sub !== "retire") throw new CliError("admin requires one of: drain, undrain, retire");
   if (!nodeId) throw new CliError(`admin ${sub} requires a node id argument`);
   const adminTokenPath = join(stateDir(), "admin-token");
   let adminToken = process.env.AGENT_RUNNER_ADMIN_TOKEN || undefined;
@@ -1196,7 +1209,9 @@ async function runAdminCommand(rest, flags) {
   const dispatcher = createHttpNodeDispatcher({ endpoint, adminToken });
   const record = sub === "drain"
     ? await dispatcher.adminDrainNode({ nodeId })
-    : await dispatcher.adminUndrainNode({ nodeId });
+    : sub === "undrain"
+      ? await dispatcher.adminUndrainNode({ nodeId })
+      : await dispatcher.adminRetireNode({ nodeId, force: flags.force === true });
   print(record);
   return 0;
 }
