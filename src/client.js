@@ -508,12 +508,12 @@ export class SubmitClient {
   /**
    * Aggregate capacity snapshot across enrolled nodes, optionally for a
    * (possibly synthetic) `job` — `{ clientId, placement, labels, ... }` —
-   * or `{ clientId, accountId, labels }` identifying the work whose
-   * per-node eligibility the operator wants to inspect. Resolves with
+   * or `{ clientId, labels }` identifying the work whose per-node
+   * eligibility the operator wants to inspect. Resolves with
    * `{ nodes, status, admissible, chosenNodeId, labels, account }`
    * (the trailing fields default when the service omits them).
    */
-  async capacity({ job, clientId, accountId, labels, timeoutMs = 0 } = {}) {
+  async capacity({ job, clientId, labels, timeoutMs = 0 } = {}) {
     if (job !== undefined && !isObject(job)) throw new TypeError("capacity job must be an object when present");
     if (labels !== undefined && !isObject(labels)) throw new TypeError("capacity labels must be an object when present");
     const auth = this.#auth();
@@ -521,7 +521,6 @@ export class SubmitClient {
     const payload = { auth };
     if (job !== undefined) payload.job = structuredClone(job);
     if (clientId !== undefined) payload.clientId = clientId;
-    if (accountId !== undefined) payload.accountId = accountId;
     if (labels !== undefined) payload.labels = { ...labels };
     const p = await this.#request(SUBMIT_TYPES.CAPACITY, payload, { timeoutMs });
     return {

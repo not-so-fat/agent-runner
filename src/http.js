@@ -156,7 +156,7 @@ function sanitizeCapacityJob(job) {
   if (job === undefined || job === null) return undefined;
   if (!isObject(job)) throw new RpcFailure("invalid_job", "capacity job must be an object when present");
   const out = {};
-  for (const key of ["clientId", "runtime", "model", "mode", "deckId", "accountId"]) {
+  for (const key of ["clientId", "runtime", "model", "mode", "deckId"]) {
     if (typeof job[key] === "string" && job[key].length > 0) out[key] = job[key];
   }
   if (isObject(job.placement)) {
@@ -288,7 +288,6 @@ export function createOwnerRpcHandler({ dispatcher, grants }) {
         const query = { principal, grant };
         if (capacityJob !== undefined) query.job = capacityJob;
         if (typeof payload.clientId === "string") query.clientId = payload.clientId;
-        if (typeof payload.accountId === "string") query.accountId = payload.accountId;
         if (isObject(payload.labels)) query.labels = { ...payload.labels };
         const result = await dispatcher.capacity(query);
         return {
