@@ -1537,6 +1537,9 @@ export class JobDispatcher {
       // validateJobStatus requires a reason for queued: the eligibility
       // verdict computed at read time (waiting:/blocked: ...).
       reason: row.status === "queued" ? this.#effectiveQueuedReason(row) : (row.status_reason ?? null),
+      // Dispatcher placement (jobs.current_node_id): null when unassigned,
+      // never an invented node for a queued job.
+      currentNodeId: row.current_node_id ?? null,
       seq: Math.max(1, row.next_seq - 1),
       ts: row.updated_at,
       ...(failure ? { failure } : {}),

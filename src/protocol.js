@@ -1336,6 +1336,9 @@ export function validateJobStatus(snapshot) {
     errors.push("reason must be a string or null when present");
   }
   validateFailure(snapshot.failure, errors);
+  if (snapshot.currentNodeId !== undefined && snapshot.currentNodeId !== null && !isNonEmptyString(snapshot.currentNodeId)) {
+    errors.push("currentNodeId must be a non-empty string or null when present");
+  }
   if (!isPositiveInt(snapshot.seq)) errors.push("seq must be a positive integer");
   if (!isFiniteNumber(snapshot.ts)) errors.push("ts must be a finite number");
   return result(errors);
