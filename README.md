@@ -980,7 +980,9 @@ agent-runner admin undrain mac-node-1
 
 - Address: clients use `--dispatcher`, else `AGENT_RUNNER_DISPATCHER`,
   else `127.0.0.1:2210`. The node also reads `RUNNER_DISPATCHER_ENDPOINT`
-  and `RUNNER_DISPATCHER_BIND`.
+  and `RUNNER_DISPATCHER_BIND`. The HTTP dispatcher listens on loopback
+  only: a non-loopback `--bind` (including wildcards) is refused before
+  any socket opens — remote nodes use the signed tailnet transport.
 - Owner auth: every request carries the owner, grant ID and opaque
   reference. The dispatcher compares the reference with the SHA-256 kept
   in the registry and rebuilds the deck binding from the registry, never
@@ -1617,8 +1619,11 @@ node --test test/workspace.test.mjs     # disposable GitHub workspace / per-run 
 
 ## Pack and install locally (offline)
 
-Distribution is by private, versioned tarball — the package is marked
-`private` and is never published to a public registry.
+Distribution is by versioned tarball, also published publicly to npm
+under MIT as `@not-so-fat/agent-runner` (see
+[docs/SECURITY-REVIEW.md](docs/SECURITY-REVIEW.md) for the reviewed
+payload). The manifest is publishable, has no dependencies, and has no
+install scripts, so `--ignore-scripts` installs work unchanged.
 
 ```sh
 # Inspect exactly what would ship (five entry points + binary):
@@ -1639,5 +1644,5 @@ package has no dependencies to fetch.
 
 ## Releasing
 
-See [docs/releasing.md](docs/releasing.md) for the reproducible private
-tarball release procedure, including checksum recording and verification.
+See [docs/releasing.md](docs/releasing.md) for the reproducible public
+npm release procedure, including checksum recording and verification.

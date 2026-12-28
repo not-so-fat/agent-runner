@@ -1,8 +1,11 @@
-# Private tarball releases
+# Public npm releases
 
-Use Linux with Node 22, npm 10, Git, authenticated gh and actionlint.
-Start in a clean worktree at current origin/main. Fetch all tags.
-Use the approved exact version and a public one-line summary.
+The package is published publicly to npm under MIT as
+`@not-so-fat/agent-runner` (see the redacted
+[security review](SECURITY-REVIEW.md) for the reviewed-payload
+invariants). Use Linux with Node 22, npm 10, Git, authenticated gh and
+actionlint. Start in a clean worktree at current origin/main. Fetch all
+tags. Use the approved exact version and a public one-line summary.
 
 1. Run `npm run release:prepare -- X.Y.Z "Summary"`. This creates the
    branch, updates versions and changelog, checks the committed artifact
@@ -10,15 +13,31 @@ Use the approved exact version and a public one-line summary.
 2. Run `npm run release:finish` on that branch. It waits for PR CI,
    squash-merges, checks the landed tree, waits for main CI, rebuilds
    and pushes the annotated tag. Watch release.yml through completion.
-3. Compare the GitHub Release checksum with the local .temporal/release
-   checksum. Transfer both the tarball and its .sha256 file through a
-   private channel only. Never publish to a registry or attach the tarball
-   to a public release.
+3. Compare the GitHub Release checksum with the local
+   .temporal/release checksum. Publish the reviewed tarball to npm
+   (operator step, needs npm credentials — never in CI):
+   `npm publish --access public .temporal/release/not-so-fat-agent-runner-X.Y.Z.tgz`.
+   Record the version, commit and registry integrity
+   (`npm view @not-so-fat/agent-runner@X.Y.Z dist.integrity`) in the
+   release PR, then update the owner box `core/versions.env` pins
+   through the existing release process and attach fresh-install and
+   upgrade evidence for both platforms.
+
+**Never publish or mirror the git history with the npm release.** The
+tarball is built from tracked files only (`scripts/pack.sh` archives
+`HEAD`); it contains no `.git`, no history, and no author metadata.
+Publish the tarball alone. (The public git history predates the npm
+release and contains historical identifiers and commit-author metadata;
+sanitizing that history would require a clean fresh-root repository and
+is a separate operator decision — see SECURITY-REVIEW.md.)
 
 To reproduce from the exact tag run `npm run release:smoke`. It builds
 two git archives, compares packs and tests a fresh offline installation.
 In the receiving directory run `sha256sum -c *.tgz.sha256` against the
-trusted checksum and `npm install --offline --ignore-scripts ./not-so-fat-agent-runner-X.Y.Z.tgz`.
+trusted checksum and `npm install --offline --ignore-scripts ./not-so-fat-agent-runner-X.Y.Z.tgz`
+(or install from the public registry the same way). A stranger's clean
+install — no credentials, empty cache, no owner configuration — is
+gated by `bash tests/tack-install.sh` in CI on Ubuntu 24.04 and macOS.
 
 ## v0.5.14 prepared at the NOT-1363 tip
 
