@@ -1,3 +1,9 @@
+## v0.12.3
+
+Allow read-only Codex jobs to read Agent Deck bootstrap context without an approval prompt.
+
+- Pin Deck bootstrap read approvals for read-only Codex jobs (#119)
+
 ## v0.12.2
 
 Renew Cursor and Muse job leases while waiting for workspace MCP setup
