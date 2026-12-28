@@ -14,7 +14,7 @@
 //               claim, fenced log/artifact writes, complete, drain). The
 //               dispatcher checks the node credential on every call.
 //               Tailnet (remote Mac) kinds are refused here: they belong
-//               on the signed tailnet transport (src/tailnet.js).
+//               on the signed tailnet transport (private/tailnet.js).
 //   /v1/admin   operator calls authenticated by the local admin token
 //               (issue an enrolment token, read a job status for cancel
 //               propagation, drain/undrain/retire a named node without
@@ -80,7 +80,7 @@ export function parseBind(bind) {
  * Loopback hosts for the HTTP dispatcher listener: `localhost`, `::1`, or
  * an `127.0.0.0/8` address. The production HTTP transport is a local
  * dispatch surface (dispatcher and its same-host clients/nodes); remote
- * nodes belong on the signed tailnet transport (src/tailnet.js), which
+ * nodes belong on the signed tailnet transport (private/tailnet.js), which
  * owns its own explicit non-wildcard bind rules. Refusing every other
  * host here means `dispatcher --bind` can never expose the owner, node
  * and admin surfaces to a network by accident.

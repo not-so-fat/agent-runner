@@ -590,7 +590,7 @@ export function validateJob(job) {
   ) {
     errors.push("wakeTarget must be a non-empty string or an opaque object when present");
   }
-  // Optional portable outbox return (src/outbox.js, wired through the
+  // Optional portable outbox return (private/outbox.js, wired through the
   // production node path in src/service.js). Absent = ordinary job: the
   // legacy completion path is unchanged. When present it declares, on
   // the job itself, (a) `destination`: the logical VPS destination name
@@ -999,7 +999,7 @@ export function createLeaderGrant(name, { reference, deckId, deckIds, callerDeck
 /**
  * Node kinds supported by this build: local VPS pull nodes (the default)
  * and tailnet Mac pull nodes, which enrol and claim only through the
- * authenticated tailnet transport (see src/tailnet.js). Eligibility
+ * authenticated tailnet transport (see private/tailnet.js). Eligibility
  * admits Mac nodes only for explicitly remote-opted-in work on their
  * host. Any other kind fails validation.
  */

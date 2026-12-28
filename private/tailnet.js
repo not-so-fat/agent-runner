@@ -59,7 +59,7 @@ import {
   verify as cryptoVerify,
 } from "node:crypto";
 
-import { TAILNET_NODE_KIND } from "./protocol.js";
+import { TAILNET_NODE_KIND } from "../src/protocol.js";
 
 export { TAILNET_NODE_KIND };
 

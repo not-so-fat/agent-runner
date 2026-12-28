@@ -16,10 +16,21 @@ box pins through the existing release process.
 No safe-core blocker was found: the core (protocol, contract validation,
 durable dispatcher, loopback HTTP transport, local pull worker and
 fixture transport) works with every owner-configured feature absent.
-The concerning features below are already optional, configuration-gated
-modules that fail closed when not configured and carry no owner values;
-they ship as code but are not required, fetched, or contacted by the
-public install path that `tests/tack-install.sh` proves.
+The concerning owner features — the fenced outbox publisher, the signed
+tailnet transport, the Deck MCP endpoint client and the durable
+standing Deck key store — are private modules in the repository's
+`private/` directory. They are excluded from the public tarball
+(`files` ships only `src/`, `bin/`, `contract/`), from the public
+export map and from the dependency graph, and the public core reaches
+them only through the fail-closed loader in `src/private-features.js`:
+present in an owner checkout they load normally; absent (public
+install) every private entry point refuses with
+`private_module_unavailable` and the default Deck key store is an
+in-memory store that persists nothing, with the operator `deck-key`
+CLI refusing to run. Configuration gating
+alone was not treated as sufficient — the module boundary itself is
+enforced by packaging and proven by `test/package.test.mjs` and
+`tests/tack-install.sh`.
 
 ## Scope and method
 
@@ -87,7 +98,7 @@ found in the packed payload or needed rotation by this review.
   test/fixture doubles under `test/` (not packed) and the golden grant
   references in `src/protocol.js` (public, long-expired).
 - No specific tailnet addresses or hosts: only the generic Tailscale
-  ranges/magic-DNS suffix rule in `src/mcp-endpoint.js` and an
+  ranges/magic-DNS suffix rule in `private/mcp-endpoint.js` and an
   `example.ts.net` placeholder in README.
 - No owner name, home-directory paths, vault paths, or chat-room
   identifiers in packed files. (`leader:<name>`, `personal`/`leader`/
@@ -116,14 +127,14 @@ found in the packed payload or needed rotation by this review.
   constant-time-compared bearer and answers `401` without it. Node
   credentials are single-use-enrolment-derived, identity-bound, stored
   `0600`, and never leave the node for admin drain/undrain.
-- **Deck keys** (`src/standing-keys.js`, `src/mcp-endpoint.js`): read
+- **Deck keys** (`private/standing-keys.js`, `private/mcp-endpoint.js`): read
   from stdin only by the operator CLI (never argv), never printed or
   listed, sent only to the authenticated node on its claim and only for
   that job, carried to runtimes as an env-template bearer (never argv,
   logs, job records, or events), refused over plain HTTP to any host
   that is neither loopback nor tailnet, with redirects never followed
   and errors redacted.
-- **Tailnet transport** (`src/tailnet.js`): opt-in only; requires an
+- **Tailnet transport** (`private/tailnet.js`): opt-in only; requires an
   explicit concrete non-wildcard bind, `allowRemote: true`, a dispatcher
   `serverId`, an Ed25519 server-signing key, and a verified-peer
   attestor before any socket exists; peer identity is never accepted
@@ -196,3 +207,50 @@ on unmerged `main` in this environment (host-derived labels and a
 `/private` tmpdir symlink) — identical before and after the merge, so
 the merge introduces no regression. Publication remains tarball-only;
 the merged git history is still never published.
+
+## Addendum — private-module boundary (repair round 3)
+
+Repair review found the earlier verdict insufficient on one point: the
+concerning owner modules still shipped inside `src/` (packed) and were
+reachable through public subpath exports, even though every feature
+behind them was configuration-gated. Gating was therefore replaced by
+a packaging boundary:
+
+- `private/outbox.js`, `private/tailnet.js`, `private/mcp-endpoint.js`
+  and `private/standing-keys.js` moved out of `src/`; the public
+  manifest no longer exports `./outbox`, `./tailnet`,
+  `./mcp-endpoint` or `./deck-keys`, and `files` ships only `src/`,
+  `bin/` and `contract/`, so none of them is in the tarball or the
+  dependency graph (which remains empty).
+- The public core (`src/jobs.js`, `src/node.js`, `src/service.js`,
+  `bin/agent-runner.js`) imports them only via
+  `src/private-features.js`, which loads `../private/*` when present
+  (owner checkout: behaviour unchanged, private suites pass from the
+  tree apart from the pre-existing host-environment failures noted
+  above) and otherwise fails closed with
+  `private_module_unavailable`. The only fallbacks shipped are pure
+  helpers the default local paths need (artifact-kind constants,
+  SHA-256 hex, staged-reference format, claim-key extraction,
+  retired-variable notice) and a non-persistent in-memory Deck key
+  store (a fresh public dispatcher starts empty and the operator
+  `deck-key` CLI refuses, so no standing key is ever persisted by the
+  public package), so local dispatch is preserved.
+- Proof: `test/package.test.mjs` ("private owner modules are excluded
+  from the public tarball, exports and dependency graph", red before
+  this change) asserts the manifest, exports and `npm pack --dry-run`
+  payload; `tests/tack-install.sh` additionally asserts the installed
+  public package cannot resolve any private subpath while its core
+  loads and `agent-runner --version` exits 0.
+- Owner upgrade path: the owner box must install agent-runner from a
+  private checkout (where `private/` is present), not from the public
+  tarball, to retain the private features; pin updates in the owner
+  box release process must keep that install source. This is an
+  operator handoff note, recorded in `docs/releasing.md`.
+- Release notes: `scripts/release.mjs verify` runs at tag time, before
+  the operator npm publish, so its notes now state the package is not
+  yet published and that the operator publishes it afterwards, rather
+  than claiming publication already happened.
+
+Release decision unchanged: GO for the public tarball as now packed,
+subject to the operator steps above. No new sensitive values are
+recorded here.

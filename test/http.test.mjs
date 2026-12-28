@@ -371,9 +371,9 @@ test("deck-key set/list/remove round-trips one key per deck UUID without printin
     assert.equal(typeof entries[0].setAt, "number");
 
     // Loaded lazily (after the CLI assertions above) so that on a base
-    // revision without src/standing-keys.js this test fails on the missing
+    // revision without private/standing-keys.js this test fails on the missing
     // deck-key CLI behaviour, not on a module-load import error.
-    const { createDeckKeyStore } = await import("../src/standing-keys.js");
+    const { createDeckKeyStore } = await import("../private/standing-keys.js");
 
     // The raw key is readable back from the dispatcher database store.
     let store = createDeckKeyStore({ path: dbPath });

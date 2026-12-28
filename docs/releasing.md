@@ -21,7 +21,14 @@ tags. Use the approved exact version and a public one-line summary.
    (`npm view @not-so-fat/agent-runner@X.Y.Z dist.integrity`) in the
    release PR, then update the owner box `core/versions.env` pins
    through the existing release process and attach fresh-install and
-   upgrade evidence for both platforms.
+   upgrade evidence for both platforms. **Owner-box pin warning:** the
+   public npm tarball deliberately excludes the private owner modules
+   (`private/` in the repository: fenced outbox, signed tailnet
+   transport, Deck MCP endpoint, standing Deck key store). The owner
+   box must therefore keep installing agent-runner from a private
+   checkout — where `private/` is present and loads automatically —
+   not from the public registry tarball, or those configured features
+   will refuse to start (`private_module_unavailable`) on upgrade.
 
 **Never publish or mirror the git history with the npm release.** The
 tarball is built from tracked files only (`scripts/pack.sh` archives

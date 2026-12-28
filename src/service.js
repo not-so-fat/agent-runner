@@ -42,8 +42,8 @@ import { USAGE_LIMIT_DEFAULT_BACKOFF_MS } from "./failure.js";
 import { USAGE_CAP_RECHECK_INTERVAL_MS, createLiveUsageProbe, createLoginFingerprintReader, createUsageCapTracker } from "./usage-caps.js";
 import { LAUNCH_RUNTIMES, activeCappedUntil, capabilityStringsForView, clientCapApplies, createLaunchAdapter, discoverLocalCapabilities, localDeckMcpServer, missingCapabilities, requiredCapabilitiesForLaunch, sanitizeRuntimeCapabilities } from "./adapters.js";
 import { PROTOCOL_VERSION } from "./protocol.js";
-import { DECK_TOKEN_TEMPLATE, claimDeckKey, createLocalDeckPreflightClient, ignoredDeckTokenFileNotice, normalizeDeckMcpUrl, resolveNodeDeckEndpoint } from "./mcp-endpoint.js";
-import { createFencedOutbox, sha256Hex, stagedArtifactRef } from "./outbox.js";
+import { DECK_TOKEN_TEMPLATE, claimDeckKey, createLocalDeckPreflightClient, ignoredDeckTokenFileNotice, normalizeDeckMcpUrl, resolveNodeDeckEndpoint } from "./private-features.js";
+import { createFencedOutbox, sha256Hex, stagedArtifactRef } from "./private-features.js";
 
 /**
  * The node's Deck MCP endpoint URL from `AGENT_RUNNER_DECK_MCP_URL` (the
@@ -107,7 +107,7 @@ export function nodeDeckOptions(runtime, endpoint) {
   };
 }
 
-export { resolveNodeDeckEndpoint, ignoredDeckTokenFileNotice } from "./mcp-endpoint.js";
+export { resolveNodeDeckEndpoint, ignoredDeckTokenFileNotice } from "./private-features.js";
 
 /**
  * Per-grant credential map for the node daemon: grantId -> scoped grant

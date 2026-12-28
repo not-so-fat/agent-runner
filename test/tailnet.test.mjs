@@ -36,9 +36,9 @@ import {
   generateTailnetServerKeys,
   resolveTailnetConfig,
   startTailnetListener,
-} from "../src/tailnet.js";
+} from "../private/tailnet.js";
 import { discoverLocalCapabilities } from "../src/adapters.js";
-import { RESULT_KIND, createFencedOutbox } from "../src/outbox.js";
+import { RESULT_KIND, createFencedOutbox } from "../private/outbox.js";
 
 // Compatible node report (see jobs.test.mjs): fixture nodes enrol
 // with a capability report and the current runnerVersion.

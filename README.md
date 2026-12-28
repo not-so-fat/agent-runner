@@ -1,6 +1,6 @@
 # agent-runner
 
-Standalone Node scheduler and worker runtime, published as the private,
+Standalone Node scheduler and worker runtime, published as the public,
 versioned npm package `@not-so-fat/agent-runner` (currently `0.12.3`).
 The package has zero dependencies and requires Node >= 22.5.0 (the
 `jobs` subpath uses `node:sqlite`, added in Node 22.5.0; it is loaded
@@ -29,13 +29,21 @@ requires SQLite).
 | `@not-so-fat/agent-runner/eligibility` | The one eligibility rule (`eligibility(job, node)`) deciding submit, claim and status, plus node compatibility and version comparison. |
 | `@not-so-fat/agent-runner/quota` | Centralized runtime quota probes by provider account: one deduplicated allowance per (client, account) across every machine sharing it, 60s freshness, reset propagation, `unknown` on stale/failed probes, credentials kept local and out of diagnostics. |
 | `@not-so-fat/agent-runner/fleet` | Fleet snapshot projection (healthy/drained nodes, running jobs, queue reasons, per-account quota counted once) and the deduplicated health-event log (`node_lost` / `login_expired` / `account_capped`) with cursor replay. |
-| `@not-so-fat/agent-runner/outbox` | Fenced node outbox: stage a run's result + transcript under the claim lease with recorded length/SHA-256, then atomically publish to the authorized VPS briefs destination through the dispatcher's pre-terminal hook before any success callback. |
-| `@not-so-fat/agent-runner/tailnet` | Authenticated tailnet transport for remote Mac pull nodes: explicit dispatcher bind, verified-peer-bound enrolment/credentials, server authentication, the node-RPC fence, and the outbound-only worker client. |
 | `@not-so-fat/agent-runner/http` | Production loopback HTTP transport: dispatcher server, SubmitClient transport and node RPC client. |
 | `@not-so-fat/agent-runner/grants` | Durable leader grant registry (hashed references, registry-bound decks). |
-| `@not-so-fat/agent-runner/deck-keys` | Durable standing Deck key store: one Deck key per deck UUID in the dispatcher database. |
 | `@not-so-fat/agent-runner/service` | Dispatcher and pull-node daemons behind `dispatcher --bind` and `node --name`. |
 | `@not-so-fat/agent-runner/workspace` | Disposable GitHub checkouts with per-run credentials: exact repository/ref grant validation, job-scoped git transport, checkout-SHA verification, authorized-branch push, and cleanup on failure/cancel/dispose. |
+
+Private owner features — the fenced outbox publisher, the signed
+tailnet transport, the Deck MCP endpoint client and the durable
+standing Deck key store — live in this repository's `private/`
+directory and are **not** in the public tarball, its export map or its
+dependency graph. An owner checkout running from the repository tree
+loads them automatically (`src/private-features.js`); a public install
+fails closed (`private_module_unavailable`) the moment one is
+configured, and otherwise runs the full local core (protocol,
+contract, loopback dispatcher, local worker) with no private module
+present.
 
 The package also installs an `agent-runner` binary:
 
@@ -1132,7 +1140,7 @@ AGENT_RUNNER_DECK_MCP_URL=http://vps.example.ts.net:1110/mcp \
   is started. Redirects are never followed.
 
 The dispatcher also keeps one standing Deck key per deck UUID in its own
-database (`src/standing-keys.js`, table `deck_keys`), so a key does not have to
+database (`private/standing-keys.js`, table `deck_keys`), so a key does not have to
 be delivered to a machine by hand: the operator stores it once on the
 dispatcher and at most one key exists for any deck. The raw key is stored
 as-is in the dispatcher database — whose file mode stays as it is — because
@@ -1223,7 +1231,7 @@ node enrolment, a full claim-run-complete cycle, `wait` and the wake hook.
 
 ## Fenced outbox for remote results and transcripts
 
-`createFencedOutbox` (`src/outbox.js`) returns a finished run's result
+`createFencedOutbox` (`private/outbox.js`) returns a finished run's result
 and transcript to the leader through an isolated node outbox. With an
 `outbox` passed to `createLocalWorker`, the exact submitted result path
 — `join(workspaceRoot, resultFileName)`, bytes copied verbatim, brief
@@ -1409,7 +1417,7 @@ Failure behaviour:
 
 This wiring serves the production node daemon transport
 (`dispatcher --bind` / `node --name` in `src/service.js`); the
-tailnet RPC surface in `src/tailnet.js` is unchanged.
+tailnet RPC surface in `private/tailnet.js` is unchanged.
 
 Focused evidence: `node --test test/service-outbox.test.mjs` — the
 production-service fixture matrix (portable happy path with
@@ -1421,7 +1429,7 @@ checks.
 ## Remote tailnet pulls
 
 Remote Mac pull nodes (`kind: "tailnet-mac"`) run over the authenticated
-tailnet transport (`src/tailnet.js`) and stay opt-in at every layer.
+tailnet transport (`private/tailnet.js`) and stay opt-in at every layer.
 The dispatcher bind is explicit: the dispatcher is constructed with
 `tailnet: { bind, serverId, allowRemote: true }` (a concrete,
 non-wildcard `host:port`; partial config fails construction before any

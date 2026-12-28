@@ -19,7 +19,7 @@
 import { chmodSync } from "node:fs";
 import { createRequire } from "node:module";
 
-import { DECK_UUID_PATTERN } from "./grants.js";
+import { DECK_UUID_PATTERN } from "../src/grants.js";
 
 export { DECK_UUID_PATTERN };
 

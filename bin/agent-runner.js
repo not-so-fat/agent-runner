@@ -42,7 +42,7 @@ import {
   parseDeckCatalog,
   resolveDeckToken,
 } from "../src/worker-decks.js";
-import { createDeckKeyStore } from "../src/standing-keys.js";
+import { createDeckKeyStore } from "../src/private-features.js";
 import { prepareJobSubmission } from "../src/contract.js";
 import {
   defaultStateDir,

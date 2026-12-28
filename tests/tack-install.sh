@@ -96,6 +96,12 @@ for (const path of files) {
   if (path.startsWith(".git/") || path.startsWith("test") || path.startsWith("tests/") || path.startsWith("docs/") || path.startsWith("scripts/") || path.endsWith(".tgz")) {
     throw new Error(`pack ships a non-release path: ${path}`);
   }
+  // Concerning owner features are private modules, not shipped code:
+  // configuration gating inside a packed module does not count.
+  const base = path.split("/").at(-1);
+  if (path.startsWith("private/") || ["outbox.js", "tailnet.js", "mcp-endpoint.js", "standing-keys.js"].includes(base)) {
+    throw new Error(`pack ships a private owner module: ${path}`);
+  }
 }
 NODE
 pass "npm pack --dry-run lists the reviewed public files only"
@@ -123,6 +129,15 @@ for (const hook of ["preinstall", "install", "postinstall", "prepublish", "prepr
   if (manifest.scripts?.[hook]) throw new Error(`packed manifest has an install-time script: ${hook}`);
 }
 if (manifest.bin?.["agent-runner"] !== "./bin/agent-runner.js") throw new Error("packed manifest lost the agent-runner bin");
+for (const subpath of ["./outbox", "./tailnet", "./mcp-endpoint", "./deck-keys"]) {
+  if (manifest.exports?.[subpath] !== undefined) throw new Error(`packed manifest still exports private module ${subpath}`);
+}
+for (const target of Object.values(manifest.exports ?? {})) {
+  const base = String(target).split("/").at(-1);
+  if (["outbox.js", "tailnet.js", "mcp-endpoint.js", "standing-keys.js"].includes(base)) {
+    throw new Error(`packed manifest export targets a private module: ${target}`);
+  }
+}
 // No owner data in the payload: the golden deck id is the synthetic fixture
 // UUID, and no packed file names a device, a home directory, a chat room, a
 // vault path, or a non-example ts.net host.
@@ -182,6 +197,17 @@ GOT_VERSION=$(clean_env "$BIN" --version) || fail "agent-runner --version exited
 GOT_PROTOCOL=$(clean_env "$BIN" protocol) || fail "agent-runner protocol exited nonzero"
 [ "$GOT_PROTOCOL" = "agent-runner/$VERSION" ] || fail "agent-runner protocol printed '$GOT_PROTOCOL'"
 pass "agent-runner --version and protocol work from node_modules/.bin with no credentials"
+
+# The private owner modules must be unreachable from the installed public
+# package: no subpath export resolves, while the public core loads.
+for PRIV_SUB in outbox tailnet mcp-endpoint deck-keys; do
+  if (cd "$SCRATCH/consumer" && clean_env node --input-type=module -e "import('@not-so-fat/agent-runner/$PRIV_SUB')" >/dev/null 2>&1); then
+    fail "installed public package still resolves private subpath @$PRIV_SUB"
+  fi
+done
+(cd "$SCRATCH/consumer" && clean_env node --input-type=module -e 'import("@not-so-fat/agent-runner")' >/dev/null 2>&1) \
+  || fail "installed public package core (index) failed to load without private modules"
+pass "private owner modules are absent and unexported in the installed public package"
 
 # --- 4. Preserved local functionality with no owner configuration -------------
 DRY_RUN=$(clean_env "$BIN" submit --fixture --dry-run 2>/dev/null) || fail "fixture submit --dry-run failed"

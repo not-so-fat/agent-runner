@@ -31,7 +31,7 @@ import { basename, join } from "node:path";
 
 import { createHttpNodeDispatcher } from "../src/http.js";
 import { createLinuxBudget, unitNameForJobId } from "../src/linux-budget.js";
-import { RESULT_KIND, TRANSCRIPT_KIND } from "../src/outbox.js";
+import { RESULT_KIND, TRANSCRIPT_KIND } from "../private/outbox.js";
 import {
   createRemoteOutboxClient, runNodeService, startDispatcherService, writePrivateFile,
 } from "../src/service.js";

@@ -21,8 +21,8 @@
 // logs, argv or MCP config — runtimes receive it as a
 // `${AGENT_DECK_RUN_TOKEN}` env template, see src/adapters.js).
 
-import { MCP_PROTOCOL_VERSION } from "./mcp.js";
-import { PROTOCOL_VERSION } from "./protocol.js";
+import { MCP_PROTOCOL_VERSION } from "../src/mcp.js";
+import { PROTOCOL_VERSION } from "../src/protocol.js";
 
 const RETIRED_TOKEN_FILE_ENV = "AGENT_RUNNER_DECK_MCP_TOKEN_FILE";
 

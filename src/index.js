@@ -283,33 +283,12 @@ export {
   compareVersions,
   runtimeOfJob,
 } from "./eligibility.js";
-export {
-  RESULT_KIND,
-  TRANSCRIPT_KIND,
-  OUTBOX_ARTIFACT_KINDS,
-  OutboxError,
-  FencedOutbox,
-  createFencedOutbox,
-  outboxLeaderSegment,
-  assertOutboxLeaderSegment,
-  createOutboxPreTerminalHook,
-  createOutboxPublicationRecoverer,
-  sha256Hex,
-  stagedArtifactRef,
-} from "./outbox.js";
-export {
-  TailnetError,
-  NODE_RPC_ALLOWLIST,
-  parseTailnetBind,
-  resolveTailnetConfig,
-  peerIdOf,
-  normalizePeerIdentity,
-  connectionPeerId,
-  createTailnetDispatcher,
-  startTailnetListener,
-  createTailnetNodeClient,
-  generateTailnetServerKeys,
-} from "./tailnet.js";
+// Private owner features (fenced outbox, signed tailnet transport and
+// the Deck MCP endpoint client, in the repository's `private/`
+// directory) are deliberately not re-exported here: they are excluded
+// from the public tarball and its export map, and the public core
+// reaches them only through the fail-closed loader in
+// `./private-features.js` when they are present in an owner checkout.
 export {
   WORKERS_SLICE,
   DEFAULT_SLICE_CPU_WEIGHT,
@@ -371,18 +350,3 @@ export {
   workspaceNeedsGit,
   validateRepositoryCredential,
 } from "./workspace.js";
-export {
-  DECK_MCP_PATH,
-  DECK_MCP_SERVER_NAME,
-  DECK_TOKEN_ENV,
-  DECK_TOKEN_TEMPLATE,
-  DeckMcpError,
-  isTailnetHost,
-  isLoopbackHost,
-  normalizeDeckMcpUrl,
-  ignoredDeckTokenFileNotice,
-  resolveNodeDeckEndpoint,
-  claimDeckKey,
-  createDeckMcpClient,
-  createLocalDeckPreflightClient,
-} from "./mcp-endpoint.js";

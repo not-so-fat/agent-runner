@@ -140,7 +140,7 @@ test("HTTP dispatcher listen is loopback-only and rejects exposed binds", async 
 });
 
 test("standing Deck key database file is private (0600) on open", async () => {
-  const { createDeckKeyStore } = await import("../src/standing-keys.js");
+  const { createDeckKeyStore } = await import("../private/standing-keys.js");
   const { statSync } = await import("node:fs");
   const dir = tempDir("agent-runner-deckkey-mode-");
   try {
