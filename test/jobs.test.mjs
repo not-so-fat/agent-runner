@@ -1389,3 +1389,190 @@ test("input files: a job with input files is accepted and claimed by a node whos
     assert.equal(claimed.jobId, "job-input-capable-node", "the capable node claims the input-file job");
   } finally { d.close(); }
 });
+
+// -- admin retire (NOT-1639) ---------------------------------------------------
+
+test("admin retire: busy node refuses without force, force loses its jobs exactly once, old credential dies across restart, replacement and self-removal auth intact", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-jobs-retire-"));
+  const dbPath = join(dir, "jobs.sqlite");
+  const owner = { ownerId: "owner-a", sessionId: "s1" };
+  const enrolBound = async (d, nodeId) => {
+    const token = await d.createEnrolmentToken({ nodeId });
+    return d.enrolNodeWithToken({
+      enrolmentToken: token.enrolmentToken, nodeId,
+      capabilities: ["read", "write"], labels: { host: "vps" },
+      os: "linux/x64", freeCpu: 4, freeRamMb: 4096, freeSlots: 3, load: 0.2,
+      cliLogin: "runner", cliAccount: "acct-retire",
+      runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+    });
+  };
+  let oldCredential; let newCredential; let selfCredential;
+  try {
+    const first = harness(dbPath);
+    const d = first.dispatcher;
+    oldCredential = (await enrolBound(d, "node-retire-old")).credential;
+    selfCredential = (await enrolBound(d, "node-retire-self")).credential;
+    assert.equal(typeof oldCredential, "string");
+
+    // Node self-removal still requires the node's own credential.
+    await assert.rejects(d.removeNode({ nodeId: "node-retire-self", credential: "wrong-credential" }), isCode("unauthorized"));
+    assert.equal((await d.getNode({ nodeId: "node-retire-self" })).state, "active", "failed self-removal leaves the node intact");
+    assert.equal((await d.removeNode({ nodeId: "node-retire-self", credential: selfCredential })).state, "removed");
+
+    await d.submit({ principal: owner, job: makeJob("job-retire-1"), grant: structuredClone(GOLDEN_VECTORS.deckEditGrant) });
+    assert.equal((await d.claimNext({ nodeId: "node-retire-old", credential: oldCredential })).jobId, "job-retire-1");
+    // The replacement enrols after the old node's job is claimed (claim
+    // selection is fleet-wide least-busy, so enrolment order matters here).
+    newCredential = (await enrolBound(d, "node-retire-new")).credential;
+    await d.submit({ principal: owner, job: makeJob("job-retire-2"), grant: structuredClone(GOLDEN_VECTORS.deckEditGrant) });
+    assert.equal((await d.claimNext({ nodeId: "node-retire-new", credential: newCredential })).jobId, "job-retire-2");
+
+    // Default retire of a busy node: nonzero reason, everything intact.
+    await assert.rejects(
+      d.adminRetireNode({ nodeId: "node-retire-old" }),
+      (error) => error.code === "node_busy" && /running/.test(error.message) && error.message.includes("job-retire-1"),
+    );
+    const intact = await d.getNode({ nodeId: "node-retire-old" });
+    assert.equal(intact.state, "active");
+    assert.equal(intact.credentialBound, true);
+    assert.equal((await d.status({ principal: owner, jobId: "job-retire-1" })).status, "running");
+    assert.equal((await d.heartbeatNode({ nodeId: "node-retire-old", credential: oldCredential })).state, "active");
+
+    // --force: existing removal lost-job handling, exactly once, this node only.
+    const retired = await d.adminRetireNode({ nodeId: "node-retire-old", force: true });
+    assert.equal(retired.nodeId, "node-retire-old");
+    assert.equal(retired.state, "removed");
+    assert.equal(retired.credentialBound, false, "credential cleared");
+    // Peer-binding clearing is proven on a genuinely peer-bound fixture
+    // in the next test; node-retire-old enrols as a local node, so its
+    // peerBound was already false before retirement and proves nothing.
+    assert.deepEqual(retired.lostJobIds, ["job-retire-1"]);
+    assert.equal((await d.status({ principal: owner, jobId: "job-retire-1" })).status, "lost");
+    assert.equal((await d.status({ principal: owner, jobId: "job-retire-2" })).status, "running", "the other node's job is untouched");
+    assert.equal((await d.getNode({ nodeId: "node-retire-new" })).state, "active");
+
+    // Repeat retire is a successful no-op: no duplicate transition, jobs or audit.
+    const repeat = await d.adminRetireNode({ nodeId: "node-retire-old", force: true });
+    assert.equal(repeat.state, "removed");
+    assert.equal(repeat.alreadyRemoved, true);
+    assert.deepEqual(repeat.lostJobIds, []);
+    assert.equal((await d.status({ principal: owner, jobId: "job-retire-1" })).status, "lost");
+    const audits = await d.listAdminAuditEvents();
+    assert.equal(audits.length, 1, "exactly one durable retire audit event");
+    assert.equal(audits[0].nodeId, "node-retire-old");
+    assert.equal(audits[0].force, true);
+    assert.equal(audits[0].outcome, "removed");
+    assert.match(audits[0].action, /retire/);
+    assert.equal(Number.isFinite(audits[0].ts), true);
+    assert.equal(JSON.stringify(audits).includes(oldCredential), false, "audit never carries a credential");
+    d.close();
+
+    // After a dispatcher restart the old credential is dead everywhere;
+    // the replacement worker still authenticates.
+    const second = harness(dbPath);
+    let d2 = second.dispatcher;
+    try {
+      assert.equal((await d2.getNode({ nodeId: "node-retire-old" })).state, "removed", "removed record retained");
+      assert.equal((await d2.getNode({ nodeId: "node-retire-old" })).credentialBound, false);
+      await assert.rejects(d2.heartbeatNode({ nodeId: "node-retire-old", credential: oldCredential }), isCode("unauthorized"));
+      await assert.rejects(d2.claimNext({ nodeId: "node-retire-old", credential: oldCredential }), isCode("unauthorized"));
+      await assert.rejects(d2.enrollNode({ nodeId: "node-retire-old", capabilities: ["read", "write"] }), isCode("unauthorized"));
+      await assert.rejects(
+        d2.enrolNodeWithToken({ enrolmentToken: oldCredential, nodeId: "node-retire-old", capabilities: ["read", "write"] }),
+        (error) => error.code === "enrolment_invalid" || error.code === "unauthorized",
+      );
+      assert.equal((await d2.heartbeatNode({ nodeId: "node-retire-new", credential: newCredential })).state, "active", "replacement still authenticates");
+      assert.equal((await d2.listAdminAuditEvents()).length, 1, "audit survives restart without duplication");
+      assert.equal((await d2.fleetSnapshot()).summary.removed, 2, "both self-removed and retired nodes count once as removed");
+    } finally { d2.close(); }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("admin retire: genuinely peer-bound (tailnet-mac) fixture is peer-bound before retirement and unbound after", async () => {
+  // Peer binding exists only on a tailnet-mac enrolment: a peer-bound
+  // enrolment token plus the verified peer identity and a worker MCP
+  // endpoint, on a dispatcher explicitly configured with a tailnet
+  // bind. A local enrolment (like node-retire-old above) starts with
+  // peerBound=false, so only a fixture like this can prove retirement
+  // actually clears a real binding.
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-jobs-retire-peer-"));
+  const dbPath = join(dir, "jobs.sqlite");
+  const peerId = "peer-mac-retire-1";
+  const mcpEndpoint = "https://mac-retire.tailnet.example.test/mcp";
+  const tailnet = { bind: "100.64.1.2:8443", serverId: "dispatcher-vps-1", allowRemote: true };
+  const peerHarness = (path) => {
+    let t = NOW;
+    let n = 0;
+    const dispatcher = createJobDispatcher({
+      path,
+      now: () => t,
+      idGenerator: () => `id-${++n}`,
+      tailnet,
+    });
+    seedDeckKey(dispatcher, GOLDEN_VECTORS.deckEditJob.deckId);
+    return { dispatcher, tick(ms = 1_000) { t += ms; return t; } };
+  };
+  let peerCredential;
+  try {
+    const first = peerHarness(dbPath);
+    const d = first.dispatcher;
+    const token = await d.createEnrolmentToken({ nodeId: "node-retire-peer", peerId });
+    const enrolled = await d.enrolNodeWithToken({
+      enrolmentToken: token.enrolmentToken,
+      nodeId: "node-retire-peer",
+      kind: "tailnet-mac",
+      peerId,
+      mcpEndpoint,
+      capabilities: ["read", "write"],
+      labels: { host: "mac" },
+      os: "darwin/arm64",
+      freeCpu: 4, freeRamMb: 8192, freeSlots: 2, load: 0.1,
+      cliLogin: "mac-user", cliAccount: "acct-retire",
+      runnerVersion: PROTOCOL_VERSION,
+      runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+    });
+    peerCredential = enrolled.credential;
+    assert.equal(typeof peerCredential, "string");
+    // Bound before retirement — the precondition the local-node fixture
+    // in the previous test could not provide.
+    assert.equal(enrolled.peerBound, true, "tailnet-mac enrolment is peer-bound");
+    assert.equal(enrolled.peerId, peerId);
+    const before = await d.getNode({ nodeId: "node-retire-peer" });
+    assert.equal(before.peerBound, true, "peer-bound before retirement");
+    assert.equal(before.credentialBound, true);
+    assert.equal((await d.heartbeatNode({ nodeId: "node-retire-peer", credential: peerCredential, peerId })).state, "active", "peer-bound credential authenticates before retirement");
+
+    const retired = await d.adminRetireNode({ nodeId: "node-retire-peer" });
+    assert.equal(retired.state, "removed");
+    assert.equal(retired.peerBound, false, "peer binding cleared by retirement");
+    assert.equal(retired.credentialBound, false, "credential cleared by retirement");
+    const after = await d.getNode({ nodeId: "node-retire-peer" });
+    assert.equal(after.state, "removed", "removed record retained");
+    assert.equal(after.peerBound, false, "peer binding stays cleared");
+    assert.equal(after.credentialBound, false);
+    await assert.rejects(
+      d.heartbeatNode({ nodeId: "node-retire-peer", credential: peerCredential, peerId }),
+      isCode("unauthorized"),
+      "old peer-bound credential is dead after retirement",
+    );
+    d.close();
+
+    // The cleared binding and the dead credential survive a restart.
+    const second = peerHarness(dbPath);
+    const d2 = second.dispatcher;
+    try {
+      const reopened = await d2.getNode({ nodeId: "node-retire-peer" });
+      assert.equal(reopened.state, "removed");
+      assert.equal(reopened.peerBound, false, "peer binding remains cleared across restart");
+      assert.equal(reopened.credentialBound, false);
+      await assert.rejects(
+        d2.heartbeatNode({ nodeId: "node-retire-peer", credential: peerCredential, peerId }),
+        isCode("unauthorized"),
+      );
+    } finally { d2.close(); }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

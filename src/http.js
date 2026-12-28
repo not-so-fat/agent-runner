@@ -17,8 +17,8 @@
 //               on the signed tailnet transport (src/tailnet.js).
 //   /v1/admin   operator calls authenticated by the local admin token
 //               (issue an enrolment token, read a job status for cancel
-//               propagation, drain/undrain a named node without its
-//               credential).
+//               propagation, drain/undrain/retire a named node without
+//               its credential).
 //
 // Client side: `createHttpTransport` is a drop-in transport for
 // SubmitClient (`send(message)` / `onMessage(handler)`); after an
@@ -429,6 +429,12 @@ export function createRunnerHttpServer({ dispatcher, grants, adminToken, log = (
     if (path === "/v1/admin/node-undrain") {
       return dispatcher.adminUndrainNode({ nodeId: body.nodeId });
     }
+    if (path === "/v1/admin/node-retire" || path === "/v1/admin/node-remove") {
+      if (body.force !== undefined && typeof body.force !== "boolean") {
+        throw new RpcFailure("validation", "force must be a boolean when present");
+      }
+      return dispatcher.adminRetireNode({ nodeId: body.nodeId, force: body.force === true });
+    }
     throw new RpcFailure("not_found", `no route for ${path}`);
   }
 
@@ -627,9 +633,9 @@ class NodeRpcError extends Error {
 /**
  * Dispatcher node surface over /v1/node for PullNode/LocalWorker. With an
  * `adminToken`, the admin calls (`createEnrolmentToken`, `status` for
- * cancel propagation, and `adminDrainNode`/`adminUndrainNode`) are
- * available; the node-credential drain/undrain stay on `drainNode`/
- * `undrainNode` over /v1/node.
+ * cancel propagation, and `adminDrainNode`/`adminUndrainNode`/
+ * `adminRetireNode`) are available; the node-credential drain/undrain
+ * stay on `drainNode`/`undrainNode` over /v1/node.
  */
 export function createHttpNodeDispatcher({ endpoint = DEFAULT_DISPATCHER_ENDPOINT, adminToken = null, fetchFn = fetch } = {}) {
   const nodeUrl = endpointUrl(endpoint, "/v1/node");
@@ -651,6 +657,8 @@ export function createHttpNodeDispatcher({ endpoint = DEFAULT_DISPATCHER_ENDPOIN
     surface.status = async ({ principal, jobId } = {}) => admin("/v1/admin/job-status", { ownerId: principal?.ownerId, jobId });
     surface.adminDrainNode = ({ nodeId } = {}) => admin("/v1/admin/node-drain", { nodeId });
     surface.adminUndrainNode = ({ nodeId } = {}) => admin("/v1/admin/node-undrain", { nodeId });
+    surface.adminRetireNode = ({ nodeId, force } = {}) => admin("/v1/admin/node-retire", { nodeId, force: force === true });
+    surface.adminRemoveNode = surface.adminRetireNode;
   }
   return surface;
 }
