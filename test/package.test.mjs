@@ -60,6 +60,61 @@ test("public manifest is publishable anonymously: MIT, public access, no deps, n
   }
 });
 
+test("private owner modules are excluded from the public tarball, exports and dependency graph", () => {
+  const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  // The concerning owner features must not be reachable from the public
+  // package at all: no subpath exports for them, no export target naming
+  // their files, and no `files` entry that ships the private directory.
+  for (const subpath of ["./outbox", "./tailnet", "./mcp-endpoint", "./deck-keys"]) {
+    assert.equal(manifest.exports?.[subpath], undefined, `public manifest must not export ${subpath}`);
+  }
+  const privateBasenames = new Set(["outbox.js", "tailnet.js", "mcp-endpoint.js", "standing-keys.js"]);
+  for (const [subpath, target] of Object.entries(manifest.exports ?? {})) {
+    const base = String(target).split("/").at(-1);
+    assert.ok(!privateBasenames.has(base), `export ${subpath} must not target private module ${target}`);
+  }
+  for (const entry of manifest.files ?? []) {
+    assert.ok(!String(entry).startsWith("private"), `files must not ship the private directory (${entry})`);
+    assert.ok(!privateBasenames.has(String(entry).split("/").at(-1)), `files must not ship a private module (${entry})`);
+  }
+  for (const field of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
+    const deps = manifest[field];
+    assert.ok(!deps || Object.keys(deps).length === 0, `manifest must carry no ${field} (private modules are not a dependency)`);
+  }
+  // The packed payload itself must not contain the private modules or
+  // anything from the private/ directory: configuration gating inside a
+  // shipped module does not count as exclusion.
+  const cacheDir = tempDir("agent-runner-cache-");
+  try {
+    const out = execFileSync("npm", ["pack", "--dry-run", "--json"], {
+      cwd: root,
+      encoding: "utf8",
+      env: npmEnv(cacheDir),
+      timeout: 30_000,
+    });
+    const [pack] = JSON.parse(out);
+    const files = pack.files.map((file) => file.path.replace(/^package\//, ""));
+    for (const file of files) {
+      assert.ok(!file.startsWith("private/"), `pack must not ship private path ${file}`);
+      assert.ok(!privateBasenames.has(file.split("/").at(-1)), `pack must not ship private module ${file}`);
+    }
+    for (const required of [...ENTRY_POINT_FILES, BINARY_FILE]) {
+      assert.ok(files.includes(required), `pack missing public core entry ${required}`);
+    }
+  } finally {
+    rmSync(cacheDir, { recursive: true, force: true });
+  }
+});
+
+test("release notes do not claim npm publication before the operator publish step", () => {
+  const release = readFileSync(join(root, "scripts/release.mjs"), "utf8");
+  // verify runs at tag time, before the documented operator `npm
+  // publish` step, so its generated notes must not yet claim the package
+  // was published to npm.
+  assert.ok(!/Published to npm as/.test(release), "release.mjs notes must not claim npm publication before it happens");
+  assert.match(release, /operator publishes/, "release.mjs notes must attribute publication to the later operator step");
+});
+
 test("packed payload carries no owner data: synthetic fixture deck id, no device/home markers", () => {
   const leaderEdit = JSON.parse(readFileSync(join(root, "contract/vectors/leader-edit.json"), "utf8"));
   assert.equal(leaderEdit.job.deckId, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "golden deck id must be the synthetic fixture UUID");
