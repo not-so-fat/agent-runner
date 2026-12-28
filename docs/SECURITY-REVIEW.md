@@ -174,3 +174,25 @@ claim) and are therefore only as safe as the dispatcher host and file
 modes. These are properties of the operator-configured deployment, not
 of the installable package, and they are unchanged in kind from the
 owner's current private deployment.
+
+## Addendum — merge with `main` (NOT-1639 admin retire)
+
+This branch was merged with `main` after NOT-1639 landed (offline-node
+retirement: `admin retire`, stale-node expiry, fleet incident clearing).
+The only content conflict was the README admin examples: `main` added
+the `retire` example naming the finding-2 device placeholder, so the
+resolution keeps the scrubbed generic node name for `drain`, `undrain`,
+and `retire` alike — no device hostname ships. The merged-in retire
+surface stays inside the reviewed envelope: admin-token-only,
+idempotent, secret-free audit events, `--force` required for a busy
+node (covered by `test/http.test.mjs`).
+
+Re-verification on the merged tree: `npm run lint` clean; the packed
+tarball re-scanned with no device hostname and no credential-shaped
+literals; `bash tests/tack-install.sh` PASS (0.12.3); packaging, http,
+fleet, and jobs test files 74/74. The full suite shows the same six
+failures in `eligibility`, `node`, `mcp-endpoint`, and `outbox` tests
+on unmerged `main` in this environment (host-derived labels and a
+`/private` tmpdir symlink) — identical before and after the merge, so
+the merge introduces no regression. Publication remains tarball-only;
+the merged git history is still never published.

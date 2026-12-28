@@ -569,3 +569,74 @@ test("client, MCP and fleet --json over the fixture return the same snapshot and
   assert.equal(parseFleetCursor(cliEventPage.cursor).afterSeq, 1);
   client.close();
 });
+
+test("admin retire clears a lost-node incident: removed nodes leave fleet.nodes and counts (except summary.removed) and never recur", async () => {
+  const { dispatcher: d, tick } = harness();
+  try {
+    const retired = await enrolBoundNode(d, "node-retired-2021");
+    const workerEnrolled = await enrolBoundNode(d, "node-worker-new");
+    const otherCredential = (await enrolBoundNode(d, "node-offline-other")).credential;
+
+    // All three go silent: every node raises node_lost.
+    tick(60_000);
+    await d.expireStaleNodes();
+    let snapshot = await d.fleetSnapshot();
+    assert.deepEqual(snapshot.nodes.map((n) => n.nodeId), ["node-offline-other", "node-retired-2021", "node-worker-new"]);
+    let events = (await d.readFleetHealthEvents()).events;
+    assert.deepEqual(
+      events.filter((e) => e.type === "node_lost").map((e) => e.nodeId).sort(),
+      ["node-offline-other", "node-retired-2021", "node-worker-new"],
+    );
+
+    // The replacement worker recovers; the other node stays offline.
+    const worker = (await d.listNodes()).find((n) => n.nodeId === "node-worker-new");
+    assert.ok(worker);
+    await d.heartbeatNode({ nodeId: "node-worker-new", credential: workerEnrolled.credential, cliLogin: "runner", cliAccount: ACCOUNT });
+    snapshot = await d.fleetSnapshot();
+    const cursorBeforeRetire = (await d.readFleetHealthEvents()).cursor;
+
+    // Retire the offline fixture without its credential.
+    const result = await d.adminRetireNode({ nodeId: "node-retired-2021" });
+    assert.equal(result.state, "removed");
+    assert.equal(result.nodeId, "node-retired-2021");
+    assert.equal(retired.credential !== otherCredential, true);
+
+    snapshot = await d.fleetSnapshot();
+    assert.deepEqual(validateFleetSnapshot(snapshot), { ok: true, errors: [] });
+    assert.deepEqual(snapshot.nodes.map((n) => [n.nodeId, n.health]), [
+      ["node-offline-other", "offline"],
+      ["node-worker-new", "healthy"],
+    ]);
+    assert.equal(snapshot.summary.nodes, 2);
+    assert.equal(snapshot.summary.healthy, 1);
+    assert.equal(snapshot.summary.drained, 0);
+    assert.equal(snapshot.summary.offline, 1);
+    assert.equal(snapshot.summary.removed, 1);
+
+    // Its node_lost condition is cleared and does not recur on refresh;
+    // the separate offline node's alert is preserved.
+    const after = await d.readFleetHealthEvents({ cursor: cursorBeforeRetire });
+    assert.deepEqual(after.events, [], "retirement publishes no new node_lost event");
+    await d.fleetSnapshot();
+    await d.fleetSnapshot();
+    const repeated = await d.readFleetHealthEvents({ cursor: cursorBeforeRetire });
+    assert.deepEqual(repeated.events.filter((e) => e.nodeId === "node-retired-2021"), []);
+    assert.equal(snapshot.nodes.some((n) => n.nodeId === "node-retired-2021"), false);
+
+    // Pure builder: a removed input node is counted only in summary.removed
+    // and generates no node_lost condition.
+    const pure = buildFleetSnapshot({
+      now: NOW,
+      nodes: [
+        { nodeId: "node-gone", state: "removed", available: false, heartbeatAt: NOW - 120_000 },
+        { nodeId: "node-here", state: "active", available: true, heartbeatAt: NOW },
+      ],
+    });
+    assert.deepEqual(pure.nodes.map((n) => n.nodeId), ["node-here"]);
+    assert.equal(pure.summary.nodes, 1);
+    assert.equal(pure.summary.removed, 1);
+    assert.equal(pure.summary.offline, 0);
+  } finally {
+    d.close();
+  }
+});

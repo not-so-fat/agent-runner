@@ -297,7 +297,12 @@ process.exit(1);
     // runs through the fake-systemd double below).
     const fixtureBin = join(root, "fixture-bin");
     mkdirSync(fixtureBin, { recursive: true });
-    writeFileSync(join(fixtureBin, "claude"), "#!/bin/sh\nexit 0\n");
+    // On Linux the fake-systemd double below writes ran.txt into the
+    // unit's WorkingDirectory and the fixture CLI is never executed;
+    // on darwin the node daemon uses the Darwin launcher (which ignores
+    // AGENT_RUNNER_SYSTEMD_RUNNER) and really spawns this CLI in the
+    // job workspace, so the CLI itself leaves the same marker there.
+    writeFileSync(join(fixtureBin, "claude"), "#!/bin/sh\nprintf 'ran\\n' > ran.txt\nexit 0\n");
     chmodSync(join(fixtureBin, "claude"), 0o755);
     const node = daemon(["node", "--name", "test-node"], {
       ...baseEnv,
@@ -850,6 +855,150 @@ test("HTTP door: CLI submit --input-file stages and submits; missing or extra --
     assert.equal((await client.list()).length, 1, "no job stored for the extra binding");
   } finally {
     client.close();
+    await service.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// -- admin retire (NOT-1639) ---------------------------------------------------
+
+test("CLI admin retire removes an offline node with the admin token only, idempotently; busy node needs --force; audit is durable and secret-free", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-http-admin-retire-"));
+  const stateDir = join(root, "state");
+  let nowMs = 1_800_000_000_000;
+  const service = await startDispatcherService({ bind: "127.0.0.1:0", stateDir, log: () => {}, now: () => nowMs });
+  const endpoint = `127.0.0.1:${service.address.port}`;
+  const base = `http://${endpoint}`;
+  const offlineId = "node-retire-offline";
+  const workerId = "node-retire-worker";
+  const busyId = "node-retire-busy";
+  seedDeckKey(service.dispatcher, LEADER_DECK);
+  const postAdmin = async (path, body, token) => {
+    const response = await fetch(`${base}${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(token !== undefined ? { authorization: `Bearer ${token}` } : {}) },
+      body: JSON.stringify(body),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  const outputs = [];
+  try {
+    const adminToken = readFileSync(join(stateDir, "admin-token"), "utf8").trim();
+    const adminProxy = createHttpNodeDispatcher({ endpoint, adminToken });
+    const proxy = createHttpNodeDispatcher({ endpoint });
+    const enrol = async (nodeId) => {
+      const token = await adminProxy.createEnrolmentToken({ nodeId });
+      return proxy.enrolNodeWithToken({
+        enrolmentToken: token.enrolmentToken, nodeId,
+        capabilities: ["read", "write"], runtimeCapabilities: CLAUDE_ANTHROPIC_CAPABILITIES,
+        labels: { host: "vps" }, os: "linux/x64",
+      });
+    };
+    const offlineCred = (await enrol(offlineId)).credential;
+    const workerCred = (await enrol(workerId)).credential;
+    const busyCred = (await enrol(busyId)).credential;
+
+    // Offline fixture: silence past the stale horizon raises node_lost.
+    nowMs += 61_000;
+    await service.dispatcher.expireStaleNodes();
+    assert.equal((await service.dispatcher.getNode({ nodeId: offlineId })).state, "offline");
+
+    // Unauthenticated retire attempts are refused without mutation.
+    const before = await service.dispatcher.getNode({ nodeId: offlineId });
+    for (const badToken of [undefined, "not-the-admin-token"]) {
+      const refused = await postAdmin("/v1/admin/node-retire", { nodeId: offlineId }, badToken);
+      assert.equal(refused.status, 401);
+      assert.equal(refused.body.error.code, "unauthorized");
+    }
+    assert.deepEqual(await service.dispatcher.getNode({ nodeId: offlineId }), before);
+    assert.deepEqual(await service.dispatcher.listAdminAuditEvents(), [], "refused requests write no audit event");
+
+    const cli = async (args, env) => {
+      const result = await run(args, { env });
+      outputs.push(`${result.stdout}\n${result.stderr}`);
+      return result;
+    };
+    const baseEnv = { ...process.env, NODE_NO_WARNINGS: "1", AGENT_RUNNER_STATE_DIR: stateDir, AGENT_RUNNER_ADMIN_TOKEN: adminToken };
+    delete baseEnv.AGENT_RUNNER_NODE_CREDENTIAL;
+    delete baseEnv.AGENT_RUNNER_TRANSPORT;
+
+    // Busy node fixture (the worker stays the live replacement).
+    await proxy.heartbeatNode({ nodeId: busyId, credential: busyCred });
+    await proxy.heartbeatNode({ nodeId: workerId, credential: workerCred });
+    await service.dispatcher.submit({ principal: { ownerId: "leader:personal" }, job: makeJob("rrun-retire-busy-1") });
+    assert.equal((await proxy.claimNext({ nodeId: busyId, credential: busyCred })).jobId, "rrun-retire-busy-1");
+
+    // Default retire of the busy node via CLI: nonzero, running-job reason, intact.
+    const busyRefused = await cli(["admin", "retire", busyId, "--dispatcher", endpoint], baseEnv);
+    assert.notEqual(busyRefused.status, 0, "busy retire without --force must fail");
+    assert.match(`${busyRefused.stdout}\n${busyRefused.stderr}`, /running/);
+    assert.match(`${busyRefused.stdout}\n${busyRefused.stderr}`, /rrun-retire-busy-1/);
+    assert.equal((await service.dispatcher.getNode({ nodeId: busyId })).state, "active");
+    assert.equal((await service.dispatcher.getNode({ nodeId: busyId })).credentialBound, true);
+    assert.equal((await service.dispatcher.status({ principal: { ownerId: "leader:personal" }, jobId: "rrun-retire-busy-1" })).status, "running");
+    assert.equal((await service.dispatcher.heartbeatNode({ nodeId: busyId, credential: busyCred })).state, "active");
+
+    // --force succeeds and applies the existing lost-job handling to that node only.
+    const busyForced = await cli(["admin", "retire", busyId, "--force", "--dispatcher", endpoint], baseEnv);
+    assert.equal(busyForced.status, 0, busyForced.stderr);
+    let record = lastJson(busyForced.stdout);
+    assert.equal(record.nodeId, busyId);
+    assert.equal(record.state, "removed");
+    assert.deepEqual(record.lostJobIds, ["rrun-retire-busy-1"]);
+    assert.equal((await service.dispatcher.status({ principal: { ownerId: "leader:personal" }, jobId: "rrun-retire-busy-1" })).status, "lost");
+
+    // Offline fixture retires through the authenticated CLI without its credential.
+    const retiredRun = await cli(["admin", "retire", offlineId, "--dispatcher", endpoint], baseEnv);
+    assert.equal(retiredRun.status, 0, retiredRun.stderr);
+    record = lastJson(retiredRun.stdout);
+    assert.equal(record.nodeId, offlineId);
+    assert.equal(record.state, "removed");
+    assert.equal(record.credentialBound, false);
+
+    // Repeat: still exit 0, no duplicate transition, count or audit event.
+    const repeatRun = await cli(["admin", "retire", offlineId, "--dispatcher", endpoint], baseEnv);
+    assert.equal(repeatRun.status, 0, repeatRun.stderr);
+    record = lastJson(repeatRun.stdout);
+    assert.equal(record.nodeId, offlineId);
+    assert.equal(record.state, "removed");
+    assert.deepEqual(record.lostJobIds, []);
+    const repeatHttp = await postAdmin("/v1/admin/node-retire", { nodeId: offlineId }, adminToken);
+    assert.equal(repeatHttp.status, 200);
+    assert.equal(repeatHttp.body.result.alreadyRemoved, true);
+
+    // Durable audit: target, admin action, time, force flag, outcome — no secrets.
+    const audits = await service.dispatcher.listAdminAuditEvents();
+    const offlineAudits = audits.filter((a) => a.nodeId === offlineId);
+    assert.equal(offlineAudits.length, 1, "exactly one audit event for the offline fixture");
+    assert.equal(audits.filter((a) => a.nodeId === busyId).length, 1);
+    assert.equal(offlineAudits[0].force, false);
+    assert.equal(audits.find((a) => a.nodeId === busyId).force, true);
+    for (const audit of [...offlineAudits, audits.find((a) => a.nodeId === busyId)]) {
+      assert.match(audit.action, /retire/);
+      assert.equal(audit.outcome, "removed");
+      assert.equal(Number.isFinite(audit.ts), true);
+      const serialized = JSON.stringify(audit);
+      for (const secret of [adminToken, offlineCred, busyCred, workerCred]) {
+        assert.equal(serialized.includes(secret), false, "audit must never carry a secret");
+      }
+    }
+
+    // Old credential fails; the replacement worker still authenticates.
+    await assert.rejects(proxy.heartbeatNode({ nodeId: offlineId, credential: offlineCred }), (e) => e.code === "unauthorized");
+    await assert.rejects(proxy.claimNext({ nodeId: offlineId, credential: offlineCred }), (e) => e.code === "unauthorized");
+    assert.equal((await proxy.heartbeatNode({ nodeId: workerId, credential: workerCred })).state, "active");
+
+    // Fleet snapshot after retirement: ID gone, only summary.removed counts it.
+    const snapshot = await service.dispatcher.fleetSnapshot();
+    assert.equal(snapshot.nodes.some((n) => n.nodeId === offlineId), false);
+    assert.equal(snapshot.nodes.some((n) => n.nodeId === busyId), false);
+    assert.equal(snapshot.summary.removed, 2);
+    for (const output of outputs) {
+      assert.equal(output.includes(adminToken), false, "the admin token must never be printed");
+      assert.equal(output.includes(offlineCred), false, "the node credential must never be printed");
+      assert.equal(output.includes(busyCred), false);
+    }
+  } finally {
     await service.close();
     rmSync(root, { recursive: true, force: true });
   }

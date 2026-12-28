@@ -466,6 +466,17 @@ CREATE TABLE IF NOT EXISTS fleet_login_state (
   node_id TEXT PRIMARY KEY,
   signed_in INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS admin_audit_events (
+  seq INTEGER PRIMARY KEY,
+  event_id TEXT NOT NULL UNIQUE,
+  ts INTEGER NOT NULL,
+  action TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  force INTEGER NOT NULL DEFAULT 0,
+  outcome TEXT NOT NULL,
+  lost_job_count INTEGER NOT NULL DEFAULT 0,
+  event_json TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_jobs_owner_status ON jobs (owner_id, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs (status, created_at);
 CREATE INDEX IF NOT EXISTS idx_events_job_seq ON events (job_id, seq);
@@ -1745,9 +1756,13 @@ export class JobDispatcher {
 
   // Enrolled, non-removed node records, oldest enrolment first.
   #nodeRecords() {
+    return this.#allNodeRecords().filter((record) => (record.state ?? "active") !== "removed");
+  }
+
+  // Every node record including retained removed rows (fleet counting).
+  #allNodeRecords() {
     return this.#db.prepare("SELECT * FROM nodes ORDER BY enrolled_at ASC, node_id ASC")
       .all()
-      .filter((row) => (row.state ?? "active") !== "removed")
       .map((row) => this.#nodeRecord(row));
   }
 
@@ -1978,7 +1993,10 @@ export class JobDispatcher {
 
   #buildFleetSnapshot() {
     const at = this.#now();
-    const nodes = this.#nodeRecords();
+    // Removed rows are retained for counting: the builder excludes
+    // them from `nodes`/health counts and reports them only in
+    // `summary.removed`, with no node_lost incident.
+    const nodes = this.#allNodeRecords();
     const jobRows = this.#db.prepare(
       "SELECT * FROM jobs ORDER BY created_at ASC, job_id ASC",
     ).all();
@@ -2870,15 +2888,60 @@ export class JobDispatcher {
    * fail `unauthorized`, even with the former credential) and marks its
    * running jobs `lost` exactly once. The node may enrol again later
    * under a fresh single-use token.
+   *
+   * Self-removal is authorized by the node's own credential and keeps its
+   * long-standing behaviour (running jobs are lost). Admin retirement
+   * (`adminRetireNode`) shares this transition but is authorized by the
+   * trusted caller instead, refuses a busy node unless `force` is set,
+   * is idempotent on an already-removed node, and writes a durable
+   * audit event in the same transaction as the transition.
    */
   async removeNode({ nodeId, credential, peerId } = {}) {
+    return this.#removeNodeInternal(nodeId, (row) => this.#checkNodeCredential(row, credential, peerId), {});
+  }
+
+  /**
+   * Admin retire: remove a named node without its credential — the
+   * HTTP layer authenticates the dispatcher admin token before calling
+   * this, so an operator on the dispatcher host can retire a node that
+   * is offline (its credential lives only on the dead node). A node
+   * with running jobs is refused (`node_busy`, naming them) unless
+   * `force` is true; with force its running jobs are marked `lost`
+   * exactly once, on that node only. Retiring an already-removed node
+   * succeeds idempotently (`alreadyRemoved: true`, no new jobs lost,
+   * no duplicate audit event or fleet count). The removed row is
+   * retained for counting/audit; only its credential and peer binding
+   * are cleared.
+   */
+  async adminRetireNode({ nodeId, force = false } = {}) {
+    if (force !== undefined && typeof force !== "boolean") {
+      fail("validation", "force must be a boolean when present");
+    }
+    return this.#removeNodeInternal(nodeId, () => {}, { force: force === true, requireForce: true, audit: true });
+  }
+
+  /** Alias for `adminRetireNode`. */
+  async adminRemoveNode(options = {}) {
+    return this.adminRetireNode(options);
+  }
+
+  #removeNodeInternal(nodeId, authorize, { force = false, requireForce = false, audit = false } = {}) {
     const lostJobIds = [];
+    let auditEvent = null;
     const record = this.#tx(() => {
       const row = this.#requireNodeRow(nodeId);
-      this.#checkNodeCredential(row, credential, peerId);
+      authorize(row);
+      if ((row.state ?? "active") === "removed" && audit) {
+        // Idempotent admin repeat: the row is retained and already
+        // counted once; no second transition, lost jobs or audit event.
+        return { ...this.#nodeRecord(this.#requireNodeRow(nodeId)), alreadyRemoved: true, force, lostJobIds: [] };
+      }
       const running = this.#db.prepare(
         "SELECT * FROM jobs WHERE status = 'running' AND current_node_id = ? ORDER BY created_at ASC, job_id ASC",
       ).all(nodeId);
+      if (requireForce && !force && running.length > 0) {
+        fail("node_busy", `node ${nodeId} has ${running.length} running job(s): ${running.map((job) => job.job_id).join(", ")}; re-run with --force to retire it and mark them lost`);
+      }
       for (const candidate of running) {
         const jobRow = { ...candidate };
         if (this.#markJobLostTx(jobRow, "node removed")) lostJobIds.push(jobRow.job_id);
@@ -2886,12 +2949,63 @@ export class JobDispatcher {
       this.#db.prepare(
         "UPDATE nodes SET state = 'removed', available = 0, draining = 0, credential_hash = NULL, peer_id = NULL, mcp_endpoint = NULL WHERE node_id = ?",
       ).run(nodeId);
+      if (audit) {
+        // Durable audit in the same transaction as the transition:
+        // target, admin action, time, force flag and outcome only —
+        // never a credential, token or any other secret.
+        const ts = this.#now();
+        const seq = this.#db.prepare("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM admin_audit_events").get().max_seq + 1;
+        auditEvent = {
+          seq,
+          eventId: this.#generateId("admin-audit"),
+          ts,
+          action: "admin_retire_node",
+          nodeId,
+          force,
+          outcome: "removed",
+          lostJobIds: [...lostJobIds],
+          lostJobCount: lostJobIds.length,
+        };
+        this.#db.prepare(
+          `INSERT INTO admin_audit_events
+             (seq, event_id, ts, action, node_id, force, outcome, lost_job_count, event_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(seq, auditEvent.eventId, ts, auditEvent.action, nodeId, force ? 1 : 0, auditEvent.outcome, lostJobIds.length, JSON.stringify(auditEvent));
+      }
       return this.#nodeRecord(this.#requireNodeRow(nodeId));
     });
     this.#flushInputCleanup();
     this.#publishFleetHealth();
     for (const jobId of lostJobIds) this.#notify(jobId);
+    if (audit) {
+      return {
+        ...record,
+        removed: true,
+        force,
+        alreadyRemoved: record.alreadyRemoved === true,
+        ...(auditEvent ? { auditSeq: auditEvent.seq, auditEventId: auditEvent.eventId } : {}),
+        lostJobIds: record.lostJobIds ?? lostJobIds,
+      };
+    }
     return { ...record, lostJobIds };
+  }
+
+  /**
+   * Durable admin audit events (currently node retirements), oldest
+   * first. Each event identifies its target node, the admin action,
+   * its time, the force flag and the outcome, and never carries a
+   * secret. Optionally filter by `nodeId`.
+   */
+  async listAdminAuditEvents({ nodeId } = {}) {
+    const rows = nodeId === undefined
+      ? this.#db.prepare("SELECT event_json FROM admin_audit_events ORDER BY seq ASC").all()
+      : this.#db.prepare("SELECT event_json FROM admin_audit_events WHERE node_id = ? ORDER BY seq ASC").all(nodeId);
+    return rows.map((row) => JSON.parse(row.event_json));
+  }
+
+  /** Alias for `listAdminAuditEvents`. */
+  async adminAuditEvents(options = {}) {
+    return this.listAdminAuditEvents(options);
   }
 
   /**

@@ -526,7 +526,16 @@ plus direct async methods: `submit`, `status`, `list`, `wait`, `cancel`,
   `agent-runner admin undrain <node-id>` apply the same change authorized
   by the admin token instead of the node's credential (see "Production
   transport" below); `removeNode` revokes the credential (later calls
-  fail `unauthorized`) and marks running jobs `lost`.
+  fail `unauthorized`) and marks running jobs `lost`. To retire a dead
+  enrolment whose credential is unavailable, `agent-runner admin retire
+  <node-id>` (dispatcher `adminRetireNode`, `POST /v1/admin/node-retire`)
+  applies the same removal authorized by the admin token: it clears the
+  credential and peer binding, refuses a node with running jobs unless
+  `--force` is given (then those jobs are marked `lost` exactly once),
+  retains the removed row for counting/audit, and writes a durable
+  admin audit event (target, action, time, force flag, outcome — no
+  secrets). Repeating a retire succeeds idempotently with no duplicate
+  transition, count or audit event.
 - **Expiry without replay** — `expireStaleNodes` marks a node `offline`
   and its running jobs `lost` after 60s without a heartbeat
   (`STALE_AFTER_MS`, boundary inclusive), and likewise expires running
@@ -976,6 +985,9 @@ AGENT_RUNNER_GRANT_ID=grant-leader-personal-edit-1 AGENT_RUNNER_GRANT_REFERENCE=
 # token only — no SSH into the node, and its credential never leaves it
 agent-runner admin drain mac-node-1
 agent-runner admin undrain mac-node-1
+# retired enrolment: offline for good, its credential is gone with the old
+# machine — retire it by exact ID (add --force only to retire it busy)
+agent-runner admin retire mac-node-1
 ```
 
 - Address: clients use `--dispatcher`, else `AGENT_RUNNER_DISPATCHER`,
@@ -1023,6 +1035,23 @@ agent-runner admin undrain mac-node-1
   `127.0.0.1:2210`. Each command prints the node record JSON. The
   node-credential drain paths (`/v1/node`, tailnet `node.drain` /
   `node.undrain`) are unchanged.
+- Retire from the dispatcher host: `agent-runner admin retire <node-id>
+  [--force]` (run it on the dispatcher host) removes a named node by
+  admin token alone (`POST /v1/admin/node-retire`, body
+  `{ nodeId, force }`) — the path for an enrolment whose node is gone
+  and whose credential is therefore unavailable. Without `--force` a
+  node with running jobs is refused (`node_busy`, naming them) and left
+  untouched; with `--force` its running jobs are marked `lost` exactly
+  once, on that node only. The removed record is retained: its
+  credential and peer binding are cleared (later heartbeat/claim and
+  legacy re-enrolment with the old credential fail `unauthorized` even
+  after a dispatcher restart), a fresh-token re-enrolment policy is
+  unchanged, and each first retirement writes one durable audit event
+  (`listAdminAuditEvents()`: node ID, `admin_retire_node` action, time,
+  force flag, outcome, lost-job count — never a secret). Repeating the
+  command exits `0` with the same removed record and no duplicate
+  transition, count or audit event. The node's own credentialed
+  `removeNode` self-removal path is unchanged.
 - Jobs launch through the adapter for the job's `clientId`. On Linux each
   job runs in a transient unit in `agent-deck-workers.slice` (no per-job
   `MemoryMax` or `CPUQuota`, `OOMScoreAdjust=1000`), which must pass the
@@ -1560,7 +1589,11 @@ readonly unsuccessful runs publish nothing.
 ## Fleet snapshots and health events
 
 `JobDispatcher.fleetSnapshot()` projects the enrolled nodes (healthy,
-drained, offline or removed, with stale heartbeats flagged), running
+drained or offline, with stale heartbeats flagged; removed nodes are
+retained only in `summary.removed` — omitted from `nodes` and from the
+active, total and health counts, and generating no `node_lost`
+incident, so `admin retire` clears a retired node's lost-node alert
+permanently), running
 jobs, queued jobs with their reasons, and per-account quota into one
 snapshot (also `GET /fleet`). Accounts are resolved once per
 `(client, account)` and include running and queued job counts.
