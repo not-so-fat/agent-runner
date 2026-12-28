@@ -24,7 +24,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
 SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/agent-runner-tack.XXXXXX")
-trap '[ -n "${DISPATCHER_PID:-}" ] && kill "$DISPATCHER_PID" 2>/dev/null; rm -rf "$SCRATCH"' EXIT
+trap '[ -n "${DISPATCHER_PID:-}" ] && kill -9 "$DISPATCHER_PID" 2>/dev/null; rm -rf "$SCRATCH"' EXIT
 mkdir -p "$SCRATCH/home" "$SCRATCH/tmp" "$SCRATCH/cache" "$SCRATCH/consumer" "$SCRATCH/ws"
 : > "$SCRATCH/empty.npmrc"
 
@@ -43,6 +43,34 @@ clean_env() {
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "ok: $*"; }
+
+# True while $1 is a live (non-zombie) process. `kill -0` alone reports a
+# zombie child as alive until bash reaps it, which would spin the bounded
+# polls below for their full grace on some shells/runners.
+pid_running() {
+  local st
+  st=$(ps -o stat= -p "$1" 2>/dev/null) || return 1
+  [ -n "$st" ] || return 1
+  case "$st" in *Z*) return 1 ;; *) return 0 ;; esac
+}
+
+# Stop a background pid with a bounded grace: SIGTERM, poll, then SIGKILL.
+# A bare unbounded `wait` on a daemon can hang the whole CI job until the
+# runner timeout cancels it (surfaced as a cancelled check with no failure
+# log), so every wait on a background process in this script is bounded.
+stop_bounded() {
+  local pid=$1 n=0
+  kill "$pid" 2>/dev/null || true
+  while [ "$n" -lt 20 ]; do
+    pid_running "$pid" || break
+    sleep 0.5
+    n=$((n + 1))
+  done
+  if pid_running "$pid"; then
+    kill -9 "$pid" 2>/dev/null || true
+  fi
+  wait "$pid" 2>/dev/null || true
+}
 
 command -v node >/dev/null 2>&1 || fail "node is required"
 command -v npm >/dev/null 2>&1 || fail "npm is required"
@@ -172,16 +200,26 @@ if clean_env "$VERSION_BIN" dispatcher >/dev/null 2>&1; then
 fi
 pass "no default listener: dispatcher without --bind refuses to serve"
 
-# A wildcard bind must be refused promptly, never serve.
+# A wildcard bind must be refused promptly, never serve. Poll (bounded)
+# rather than checking once after a fixed sleep: on a cold/slow runner the
+# process may still be starting at 3s and would be misjudged as serving,
+# while a truly serving process is still running after the full grace.
 PORT=$(node -e 'const net=require("net");const s=net.createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close();});')
 [ -n "$PORT" ] || fail "could not allocate a probe port"
 clean_env "$BIN" dispatcher --bind "0.0.0.0:$PORT" >"$SCRATCH/wildcard.log" 2>&1 &
 WILD_PID=$!
-sleep 3
-if kill -0 "$WILD_PID" 2>/dev/null; then
-  kill "$WILD_PID" 2>/dev/null || true
-  fail "dispatcher --bind 0.0.0.0:$PORT started an exposed listener (see $SCRATCH/wildcard.log)"
-fi
+_n=0
+while pid_running "$WILD_PID"; do
+  if [ "$_n" -ge 20 ]; then
+    echo "--- wildcard dispatcher log ---" >&2
+    cat "$SCRATCH/wildcard.log" >&2 2>/dev/null || true
+    kill -9 "$WILD_PID" 2>/dev/null || true
+    wait "$WILD_PID" 2>/dev/null || true
+    fail "dispatcher --bind 0.0.0.0:$PORT started an exposed listener (still running after 10s grace)"
+  fi
+  sleep 0.5
+  _n=$((_n + 1))
+done
 wait "$WILD_PID" 2>/dev/null && fail "dispatcher --bind 0.0.0.0:$PORT exited 0" || pass "wildcard dispatcher bind is refused (nonzero exit)"
 
 # A loopback bind serves locally and is the only supported HTTP bind.
@@ -194,15 +232,22 @@ env -i PATH="$PATH" HOME="$SCRATCH/home" TMPDIR="$SCRATCH/tmp" \
   "$BIN" dispatcher --bind "127.0.0.1:$PORT" >"$SCRATCH/dispatcher.log" 2>&1 &
 DISPATCHER_PID=$!
 HEALTH=""
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
-  if HEALTH=$(curl -fsS "http://127.0.0.1:$PORT/healthz" 2>/dev/null); then break; fi
+# Bounded probe: --max-time caps a stalled peer, --noproxy keeps an ambient
+# runner proxy from intercepting the loopback request, and a dead
+# dispatcher fails fast (with its log) instead of spinning to the timeout.
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60; do
+  if HEALTH=$(curl --max-time 5 --connect-timeout 3 --noproxy '*' -fsS "http://127.0.0.1:$PORT/healthz" 2>/dev/null); then break; fi
   HEALTH=""
-  sleep 1
+  pid_running "$DISPATCHER_PID" || break
+  sleep 0.5
 done
-[ -n "$HEALTH" ] || fail "loopback dispatcher did not serve /healthz (see dispatcher log in scratch)"
+if [ -z "$HEALTH" ]; then
+  echo "--- loopback dispatcher log ---" >&2
+  cat "$SCRATCH/dispatcher.log" >&2 2>/dev/null || true
+  fail "loopback dispatcher did not serve /healthz"
+fi
 case "$HEALTH" in *'"ok":true'*) ;; *) fail "unexpected /healthz payload: $HEALTH" ;; esac
-kill "$DISPATCHER_PID" 2>/dev/null || true
-wait "$DISPATCHER_PID" 2>/dev/null || true
+stop_bounded "$DISPATCHER_PID"
 DISPATCHER_PID=""
 pass "loopback dispatcher bind serves /healthz on 127.0.0.1:$PORT"
 

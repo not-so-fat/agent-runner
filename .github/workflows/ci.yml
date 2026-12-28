@@ -42,7 +42,9 @@ jobs:
           AGENT_BOX_TEST_SENTINEL: ambient
 
   tack-install:
-    timeout-minutes: 6
+    # 10 minutes of headroom for macOS runner provisioning + setup-node on a
+    # cold runner; the script itself bounds every wait and fails fast.
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:

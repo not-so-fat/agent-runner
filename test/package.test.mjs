@@ -108,6 +108,29 @@ test("CI runs on draft pull requests so [ci] criteria are judged on every head",
   assert.match(ci, /pull_request:/, "ci.yml must trigger on pull requests without a draft gate");
 });
 
+test("tack-install smoke bounds every network and background wait so a stalled runner fails instead of timing out", () => {
+  const script = readFileSync(join(root, "tests/tack-install.sh"), "utf8");
+  // The health probe must never wait forever on a peer that accepted the
+  // connection (or a runner proxy intercepting loopback): an unbounded curl
+  // burns the whole job timeout and CI reports the job as cancelled with
+  // no failure log.
+  assert.match(script, /curl[^\n]*--max-time/, "health probe curl must carry --max-time");
+  assert.match(script, /curl[^\n]*--noproxy/, "health probe curl must bypass any ambient proxy for loopback");
+  // Daemon shutdown must be bounded (SIGTERM, poll, SIGKILL), never a bare
+  // unbounded wait on a background dispatcher.
+  assert.match(script, /kill -9/, "tack-install must SIGKILL a daemon that ignores SIGTERM instead of waiting forever");
+  assert.ok(!/wait "\$DISPATCHER_PID"/.test(script), "tack-install must not wait unboundedly on the loopback dispatcher");
+  // The CI job itself needs headroom for macOS runner provisioning and
+  // setup-node before the script starts; 6 minutes was tight enough that a
+  // cold runner cancelled the job.
+  const ci = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
+  const job = ci.slice(ci.indexOf("tack-install:"));
+  const timeout = job.match(/timeout-minutes:\s*(\d+)/);
+  assert.ok(timeout, "tack-install job must set timeout-minutes");
+  assert.ok(Number(timeout[1]) >= 10, `tack-install timeout-minutes ${timeout[1]} must leave cold-runner headroom (>= 10)`);
+  assert.match(job, /macos-latest/, "tack-install matrix must keep a macOS cell");
+});
+
 test("test processes start without ambient Runner or Box configuration", () => {
   assert.deepEqual(Object.keys(process.env).filter((key) => /^AGENT_(RUNNER|BOX)_/.test(key)), []);
 });
