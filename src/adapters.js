@@ -1366,6 +1366,14 @@ function codexMcpArgs(n) {
       }
     }
   }
+  // Headless reviewers cannot answer MCP prompts. Nodes may have no
+  // Codex user config, so pin just the bootstrap reads on the job's
+  // explicit HTTP Deck server. Leave inherited servers and writes alone.
+  if (n.mode === "readonly" && isNonEmptyString(deck.deckId) && deckServer?.url) {
+    for (const tool of ["get_bound_deck", "get_session_context", "get_playbook"]) {
+      args.push("-c", `mcp_servers.${deckServer.name}.tools.${tool}.approval_mode="approve"`);
+    }
+  }
   // Inherited-config case: no Deck server entry in the launch config (or
   // one without scope headers) but Codex still resolves `agent-deck` from
   // its own config. Bind it to this job exactly as an explicit entry

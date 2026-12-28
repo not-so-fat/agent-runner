@@ -991,6 +991,12 @@ test("Deck node-grant HTTP server: bearer template never embeds the grant in arg
   // Codex maps the template to bearer_token_env_var (token stays in env).
   const codex = buildLaunchPlan(spec("codex"), { parentEnv: PARENT_ENV });
   assert.ok(codex.argv.includes('mcp_servers.agent-deck.bearer_token_env_var="AGENT_DECK_RUN_TOKEN"'));
+  const review = buildLaunchPlan({ ...spec("codex"), mode: "readonly", sandbox: "read-only" }, { parentEnv: PARENT_ENV });
+  assert.deepEqual(review.argv.filter(arg => arg.includes("approval_mode")), [
+    'mcp_servers.agent-deck.tools.get_bound_deck.approval_mode="approve"',
+    'mcp_servers.agent-deck.tools.get_session_context.approval_mode="approve"',
+    'mcp_servers.agent-deck.tools.get_playbook.approval_mode="approve"',
+  ]);
   // Scope headers are retained for Codex as env_var headers (values come
   // from the child env), never as literals embedding deck/workspace/token.
   assert.ok(codex.argv.includes('mcp_servers.agent-deck.env_http_headers.x-agent-deck-deck-id="AGENT_DECK_ID"'));
