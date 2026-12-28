@@ -46,6 +46,59 @@ function tempDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 
+test("public manifest is publishable anonymously: MIT, public access, no deps, no install hooks", () => {
+  const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  assert.notEqual(manifest.private, true, "manifest must not be private (npm publish must be possible)");
+  assert.equal(manifest.license, "MIT");
+  assert.equal(manifest.publishConfig?.access, "public");
+  for (const field of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
+    const deps = manifest[field];
+    assert.ok(!deps || Object.keys(deps).length === 0, `manifest must carry no ${field} (a stranger installs with no private fetches)`);
+  }
+  for (const hook of ["preinstall", "install", "postinstall", "prepublish", "preprepare", "prepare", "prepack", "postpack"]) {
+    assert.equal(manifest.scripts?.[hook], undefined, `manifest must have no install-time script ${hook} (--ignore-scripts compatible)`);
+  }
+});
+
+test("packed payload carries no owner data: synthetic fixture deck id, no device/home markers", () => {
+  const leaderEdit = JSON.parse(readFileSync(join(root, "contract/vectors/leader-edit.json"), "utf8"));
+  assert.equal(leaderEdit.job.deckId, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "golden deck id must be the synthetic fixture UUID");
+  const readme = readFileSync(join(root, "README.md"), "utf8");
+  assert.ok(!/macbook-pro/i.test(readme), "README must not ship a device-name example");
+});
+
+test("HTTP dispatcher listen is loopback-only and rejects exposed binds", async () => {
+  const { createRunnerHttpServer } = await import("../src/http.js");
+  for (const bind of ["0.0.0.0:0", "[::]:0", "100.64.0.1:0", "192.0.2.1:2210"]) {
+    const probe = createRunnerHttpServer({ dispatcher: {}, grants: {}, adminToken: "probe" });
+    try {
+      await assert.rejects(probe.listen(bind), /loopback/i, `bind ${bind} must be refused as non-loopback`);
+    } finally {
+      await probe.close();
+    }
+  }
+  const ok = createRunnerHttpServer({ dispatcher: {}, grants: {}, adminToken: "probe" });
+  const address = await ok.listen("127.0.0.1:0");
+  assert.equal(address.host, "127.0.0.1");
+  assert.ok(address.port > 0);
+  await ok.close();
+});
+
+test("standing Deck key database file is private (0600) on open", async () => {
+  const { createDeckKeyStore } = await import("../src/standing-keys.js");
+  const { statSync } = await import("node:fs");
+  const dir = tempDir("agent-runner-deckkey-mode-");
+  try {
+    const dbPath = join(dir, "dispatcher.db");
+    const store = createDeckKeyStore({ path: dbPath });
+    store.set({ deckId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", key: "adg_probe-key" });
+    store.close();
+    assert.equal(statSync(dbPath).mode & 0o777, 0o600, "the database holding raw Deck keys must be mode 0600");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("CI runs on draft pull requests so [ci] criteria are judged on every head", () => {
   const ci = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
   // Draft PR heads are the reviewable heads in the repair loop; a job-level
