@@ -24,4 +24,9 @@ test "$(node_modules/.bin/agent-runner protocol)" = "agent-runner/$version"
 node --input-type=module -e 'import "@not-so-fat/agent-runner"'
 cp "first/$file" "$out/"
 cd "$out"
-sha256sum "$file" | tee "$file.sha256"
+# sha256sum on Linux, shasum -a 256 on macOS (same "<hash>  <file>" format).
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256sum "$file" | tee "$file.sha256"
+else
+  shasum -a 256 "$file" | tee "$file.sha256"
+fi
