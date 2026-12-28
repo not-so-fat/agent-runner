@@ -25,7 +25,7 @@ import { requiredCapabilitiesForJob } from "../src/adapters.js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const NOW = 1_700_000_000_000;
-const DECK = "7eb62206-f3a3-44d1-99e5-8f40b39be084";
+const DECK = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 
 const schema = JSON.parse(readFileSync(join(root, "contract/job.schema.json"), "utf8"));
 const vectorFiles = readdirSync(join(root, "contract/vectors"))

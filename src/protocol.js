@@ -1761,7 +1761,7 @@ const goldenDeckReadonlyJob = {
   clientId: "claude",
   prompt: "Summarize the workspace README (read only).",
   mode: "readonly",
-  deckId: "7eb62206-f3a3-44d1-99e5-8f40b39be084",
+  deckId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
   workspace: { path: "/workspaces/deck-readonly", ref: "main" },
   wakeTarget: "callback-ref-deck-readonly-1",
 };
@@ -1772,7 +1772,7 @@ const goldenDeckEditJob = {
   clientId: "claude",
   prompt: "Update the workspace README and run the focused tests.",
   mode: "edit",
-  deckId: "7eb62206-f3a3-44d1-99e5-8f40b39be084",
+  deckId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
   workspace: { path: "/workspaces/deck-edit", ref: "main" },
   resumeSessionId: "session-deck-1",
   wakeTarget: "callback-ref-deck-edit-1",

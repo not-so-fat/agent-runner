@@ -974,8 +974,8 @@ AGENT_RUNNER_GRANT_ID=grant-leader-personal-edit-1 AGENT_RUNNER_GRANT_REFERENCE=
 
 # operator on the dispatcher host: drain/undrain a named node by admin
 # token only — no SSH into the node, and its credential never leaves it
-agent-runner admin drain macbook-pro-2021
-agent-runner admin undrain macbook-pro-2021
+agent-runner admin drain mac-node-1
+agent-runner admin undrain mac-node-1
 ```
 
 - Address: clients use `--dispatcher`, else `AGENT_RUNNER_DISPATCHER`,
@@ -1117,13 +1117,13 @@ state dir):
 ```sh
 # store (or replace) the standing key for one deck UUID; the key comes
 # from stdin only, never argv, and must be one non-empty token
-printf '%s' "$DECK_KEY" | agent-runner deck-key set --deck 7eb62206-f3a3-44d1-99e5-8f40b39be084
+printf '%s' "$DECK_KEY" | agent-runner deck-key set --deck aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
 
 # list deck UUIDs and the time each key was set (never a key)
 agent-runner deck-key list
 
 # remove a deck's stored key
-agent-runner deck-key remove --deck 7eb62206-f3a3-44d1-99e5-8f40b39be084
+agent-runner deck-key remove --deck aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
 ```
 
 `--deck` must be a deck UUID (the pattern `grant issue` already uses);

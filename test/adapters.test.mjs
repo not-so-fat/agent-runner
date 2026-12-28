@@ -898,7 +898,7 @@ test("boundaries: secrets stay out and unsupported combinations fail before spaw
 });
 
 test("Codex forwards the job deck and workspace over the inherited HTTP connection for names and UUIDs alike", () => {
-  for (const deckId of ["planner", "7eb62206-f3a3-44d1-99e5-8f40b39be084"]) {
+  for (const deckId of ["planner", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"]) {
     const spec = baseSpec({ runtime: "codex", deckId, scratchDir: undefined, extraMcpServers: [] });
     assert.equal(buildChildEnv("codex", spec, PARENT_ENV).AGENT_DECK_ID, deckId);
     for (const resumeId of [undefined, "session-1"]) {
@@ -929,7 +929,7 @@ test("local Deck MCP binds the job deck name or UUID on every runtime with no in
     AGENT_DECK_ID: "node-default-deck",
     AGENT_DECK_WORKSPACE_ROOT: "/node/default-workspace",
   };
-  for (const deckId of ["planner", "7eb62206-f3a3-44d1-99e5-8f40b39be084"]) {
+  for (const deckId of ["planner", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"]) {
     const server = localDeckMcpServer(url, { deckId, workspaceRoot: "/workspaces/fixture" });
     assert.deepEqual(server, { name: "agent-deck", url, headers }, deckId);
     for (const runtime of LAUNCH_RUNTIMES) {

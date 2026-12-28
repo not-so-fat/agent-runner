@@ -144,7 +144,7 @@ function submitJob(overrides = {}) {
     clientId: "codex",
     prompt: "do the thing",
     mode: "readonly",
-    deckId: "7eb62206-f3a3-44d1-99e5-8f40b39be084",
+    deckId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
     workspace: { path: "/tmp" },
     wakeTarget: "wake-1",
     ...overrides,
@@ -163,7 +163,7 @@ async function rig({ adapter, runtime = "codex", nowHolder }) {
   const workspace = join(root, "ws");
   mkdirSync(workspace, { recursive: true });
   const d = createJobDispatcher({ path: ":memory:", now: () => nowHolder.now });
-  seedDeckKey(d, "7eb62206-f3a3-44d1-99e5-8f40b39be084");
+  seedDeckKey(d, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
   const allCapabilities = discoverLocalCapabilities({
     env: {
       PATH: "/usr/bin:/bin", HOME: root,

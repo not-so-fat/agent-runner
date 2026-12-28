@@ -66,7 +66,7 @@ function makeJob(id, workspacePath, { outboxReturn } = {}) {
     clientId: "claude",
     prompt: "Say done.",
     mode: "edit",
-    deckId: "7eb62206-f3a3-44d1-99e5-8f40b39be084",
+    deckId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
     workspace: { path: workspacePath },
     wakeTarget: id,
   };
@@ -168,7 +168,7 @@ test("production services: portable job returns exact result bytes to the VPS ou
     outboxRoot: vpsOutboxRoot,
     outboxForbiddenRoots: [join(vpsRoot, "ledger")],
   });
-  seedDeckKey(service.dispatcher, "7eb62206-f3a3-44d1-99e5-8f40b39be084");
+  seedDeckKey(service.dispatcher, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
   assert.ok(service.outbox, "dispatcher service exposes the configured VPS outbox");
   const endpoint = `127.0.0.1:${service.address.port}`;
   const d = service.dispatcher;
@@ -839,7 +839,7 @@ test("portable job owned by leader:personal stages under the personal folder ins
     briefsRoot,
     outboxRoot: vpsOutboxRoot,
   });
-  seedDeckKey(service.dispatcher, "7eb62206-f3a3-44d1-99e5-8f40b39be084");
+  seedDeckKey(service.dispatcher, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
   const endpoint = `127.0.0.1:${service.address.port}`;
   const d = service.dispatcher;
   try {

@@ -27,7 +27,7 @@ import {
 } from "../src/usage-caps.js";
 import { seedDeckKey } from "./seed-deck-key.mjs";
 
-const DECK_ID = "7eb62206-f3a3-44d1-99e5-8f40b39be084";
+const DECK_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const HIT_AT = Date.UTC(2026, 11, 25, 20, 22, 0);
 // The stale record: "capped until" a day later.
 const STALE_RESET_AT = HIT_AT + 24 * 3_600_000;

@@ -24,7 +24,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
 SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/agent-runner-tack.XXXXXX")
-trap 'kill ${DISPATCHER_PID:-} 2>/dev/null; rm -rf "$SCRATCH"' EXIT
+trap '[ -n "${DISPATCHER_PID:-}" ] && kill "$DISPATCHER_PID" 2>/dev/null; rm -rf "$SCRATCH"' EXIT
 mkdir -p "$SCRATCH/home" "$SCRATCH/tmp" "$SCRATCH/cache" "$SCRATCH/consumer" "$SCRATCH/ws"
 : > "$SCRATCH/empty.npmrc"
 
@@ -125,7 +125,7 @@ for (const file of files) {
     // The documented rule names the *.ts.net suffix class generically; a
     // concrete host is a label immediately before .ts.net that is not the
     // wildcard/example forms in comments. Reject only concrete hosts.
-    if (pattern.source.includes("ts.net")) {
+    if (label.includes("ts.net")) {
       const concrete = text.match(/[A-Za-z0-9-]+\.ts\.net/g)?.filter((h) => h !== "example.ts.net") ?? [];
       if (concrete.length > 0) throw new Error(`${file} ships ${label}: ${concrete[0]}`);
       continue;
