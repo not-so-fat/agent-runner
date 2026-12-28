@@ -441,6 +441,16 @@ async function runDispatcherDaemon(flags) {
       bind: flags.bind,
       stateDir: stateDir(),
       dbPath: flags.db,
+      // The daemon's default host is the host it runs on, mirroring the
+      // pull node's enrolment labels (`defaultLabels` in src/service.js:
+      // mac on darwin, vps elsewhere). Without this the dispatcher would
+      // always default to vps, so a co-located dispatcher+node pair on a
+      // Mac could never schedule an unpinned job (host mismatch), while
+      // the same pair on Linux happened to match. Production VPS
+      // dispatchers are unaffected (linux still defaults to vps);
+      // programmatic `startDispatcherService` callers keep the explicit
+      // `dispatcherHost` option and its vps default.
+      dispatcherHost: process.platform === "darwin" ? "mac" : "vps",
     });
   } catch (error) {
     if (error instanceof TypeError) throw new CliError(error.message);

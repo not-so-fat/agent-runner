@@ -297,7 +297,12 @@ process.exit(1);
     // runs through the fake-systemd double below).
     const fixtureBin = join(root, "fixture-bin");
     mkdirSync(fixtureBin, { recursive: true });
-    writeFileSync(join(fixtureBin, "claude"), "#!/bin/sh\nexit 0\n");
+    // On Linux the fake-systemd double below writes ran.txt into the
+    // unit's WorkingDirectory and the fixture CLI is never executed;
+    // on darwin the node daemon uses the Darwin launcher (which ignores
+    // AGENT_RUNNER_SYSTEMD_RUNNER) and really spawns this CLI in the
+    // job workspace, so the CLI itself leaves the same marker there.
+    writeFileSync(join(fixtureBin, "claude"), "#!/bin/sh\nprintf 'ran\\n' > ran.txt\nexit 0\n");
     chmodSync(join(fixtureBin, "claude"), 0o755);
     const node = daemon(["node", "--name", "test-node"], {
       ...baseEnv,

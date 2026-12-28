@@ -1443,7 +1443,9 @@ test("admin retire: busy node refuses without force, force loses its jobs exactl
     assert.equal(retired.nodeId, "node-retire-old");
     assert.equal(retired.state, "removed");
     assert.equal(retired.credentialBound, false, "credential cleared");
-    assert.equal(retired.peerBound, false, "peer binding cleared");
+    // Peer-binding clearing is proven on a genuinely peer-bound fixture
+    // in the next test; node-retire-old enrols as a local node, so its
+    // peerBound was already false before retirement and proves nothing.
     assert.deepEqual(retired.lostJobIds, ["job-retire-1"]);
     assert.equal((await d.status({ principal: owner, jobId: "job-retire-1" })).status, "lost");
     assert.equal((await d.status({ principal: owner, jobId: "job-retire-2" })).status, "running", "the other node's job is untouched");
@@ -1482,6 +1484,93 @@ test("admin retire: busy node refuses without force, force loses its jobs exactl
       assert.equal((await d2.heartbeatNode({ nodeId: "node-retire-new", credential: newCredential })).state, "active", "replacement still authenticates");
       assert.equal((await d2.listAdminAuditEvents()).length, 1, "audit survives restart without duplication");
       assert.equal((await d2.fleetSnapshot()).summary.removed, 2, "both self-removed and retired nodes count once as removed");
+    } finally { d2.close(); }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("admin retire: genuinely peer-bound (tailnet-mac) fixture is peer-bound before retirement and unbound after", async () => {
+  // Peer binding exists only on a tailnet-mac enrolment: a peer-bound
+  // enrolment token plus the verified peer identity and a worker MCP
+  // endpoint, on a dispatcher explicitly configured with a tailnet
+  // bind. A local enrolment (like node-retire-old above) starts with
+  // peerBound=false, so only a fixture like this can prove retirement
+  // actually clears a real binding.
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-jobs-retire-peer-"));
+  const dbPath = join(dir, "jobs.sqlite");
+  const peerId = "peer-mac-retire-1";
+  const mcpEndpoint = "https://mac-retire.tailnet.example.test/mcp";
+  const tailnet = { bind: "100.64.1.2:8443", serverId: "dispatcher-vps-1", allowRemote: true };
+  const peerHarness = (path) => {
+    let t = NOW;
+    let n = 0;
+    const dispatcher = createJobDispatcher({
+      path,
+      now: () => t,
+      idGenerator: () => `id-${++n}`,
+      tailnet,
+    });
+    seedDeckKey(dispatcher, GOLDEN_VECTORS.deckEditJob.deckId);
+    return { dispatcher, tick(ms = 1_000) { t += ms; return t; } };
+  };
+  let peerCredential;
+  try {
+    const first = peerHarness(dbPath);
+    const d = first.dispatcher;
+    const token = await d.createEnrolmentToken({ nodeId: "node-retire-peer", peerId });
+    const enrolled = await d.enrolNodeWithToken({
+      enrolmentToken: token.enrolmentToken,
+      nodeId: "node-retire-peer",
+      kind: "tailnet-mac",
+      peerId,
+      mcpEndpoint,
+      capabilities: ["read", "write"],
+      labels: { host: "mac" },
+      os: "darwin/arm64",
+      freeCpu: 4, freeRamMb: 8192, freeSlots: 2, load: 0.1,
+      cliLogin: "mac-user", cliAccount: "acct-retire",
+      runnerVersion: PROTOCOL_VERSION,
+      runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+    });
+    peerCredential = enrolled.credential;
+    assert.equal(typeof peerCredential, "string");
+    // Bound before retirement — the precondition the local-node fixture
+    // in the previous test could not provide.
+    assert.equal(enrolled.peerBound, true, "tailnet-mac enrolment is peer-bound");
+    assert.equal(enrolled.peerId, peerId);
+    const before = await d.getNode({ nodeId: "node-retire-peer" });
+    assert.equal(before.peerBound, true, "peer-bound before retirement");
+    assert.equal(before.credentialBound, true);
+    assert.equal((await d.heartbeatNode({ nodeId: "node-retire-peer", credential: peerCredential, peerId })).state, "active", "peer-bound credential authenticates before retirement");
+
+    const retired = await d.adminRetireNode({ nodeId: "node-retire-peer" });
+    assert.equal(retired.state, "removed");
+    assert.equal(retired.peerBound, false, "peer binding cleared by retirement");
+    assert.equal(retired.credentialBound, false, "credential cleared by retirement");
+    const after = await d.getNode({ nodeId: "node-retire-peer" });
+    assert.equal(after.state, "removed", "removed record retained");
+    assert.equal(after.peerBound, false, "peer binding stays cleared");
+    assert.equal(after.credentialBound, false);
+    await assert.rejects(
+      d.heartbeatNode({ nodeId: "node-retire-peer", credential: peerCredential, peerId }),
+      isCode("unauthorized"),
+      "old peer-bound credential is dead after retirement",
+    );
+    d.close();
+
+    // The cleared binding and the dead credential survive a restart.
+    const second = peerHarness(dbPath);
+    const d2 = second.dispatcher;
+    try {
+      const reopened = await d2.getNode({ nodeId: "node-retire-peer" });
+      assert.equal(reopened.state, "removed");
+      assert.equal(reopened.peerBound, false, "peer binding remains cleared across restart");
+      assert.equal(reopened.credentialBound, false);
+      await assert.rejects(
+        d2.heartbeatNode({ nodeId: "node-retire-peer", credential: peerCredential, peerId }),
+        isCode("unauthorized"),
+      );
     } finally { d2.close(); }
   } finally {
     rmSync(dir, { recursive: true, force: true });
