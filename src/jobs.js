@@ -2128,6 +2128,17 @@ export class JobDispatcher {
         }
       } catch { /* diagnostics are best-effort evidence */ }
     }
+    // Distinct non-null accounts per runtime among the pairs: an
+    // unattributed node login (no cliAccount) proves availability for
+    // the shared-login case only while every pair for that runtime
+    // names the one account it could be; with several distinct
+    // accounts it must not mark them all active/capped.
+    const accountsByRuntime = new Map();
+    for (const [clientId, accountId] of pairs.values()) {
+      if (!clientId || !accountId) continue;
+      if (!accountsByRuntime.has(clientId)) accountsByRuntime.set(clientId, new Set());
+      accountsByRuntime.get(clientId).add(accountId);
+    }
     const capabilityEvidence = new Map();
     for (const node of nodes) {
       // Only a live node's report is evidence: a removed, offline,
@@ -2152,11 +2163,19 @@ export class JobDispatcher {
             ? { status: "active", resetAt: null, probedAt: node.heartbeatAt ?? null }
             : null;
         if (!evidence) continue;
-        const existing = capabilityEvidence.get(runtime);
+        // Attribute the evidence to the account this node names
+        // (cliAccount) when it does; unattributed evidence is keyed
+        // under a null account and only fills a pair per the
+        // shared-login rule at lookup time below.
+        const evidenceKey = JSON.stringify([
+          runtime,
+          typeof node.cliAccount === "string" && node.cliAccount.length > 0 ? node.cliAccount : null,
+        ]);
+        const existing = capabilityEvidence.get(evidenceKey);
         if (!existing || (existing.status !== "capped" && evidence.status === "capped")
           || (existing.status === "capped" && evidence.status === "capped"
             && evidence.resetAt < existing.resetAt)) {
-          capabilityEvidence.set(runtime, evidence);
+          capabilityEvidence.set(evidenceKey, evidence);
         }
       }
     }
@@ -2182,7 +2201,17 @@ export class JobDispatcher {
         }
       }
       if (view === null || (view.fresh !== true && view.status === "unknown")) {
-        const capability = clientId ? capabilityEvidence.get(clientId) ?? null : null;
+        let capability = null;
+        if (clientId) {
+          capability = capabilityEvidence.get(JSON.stringify([clientId, accountId ?? null])) ?? null;
+          if (capability === null && accountId) {
+            const unattributed = capabilityEvidence.get(JSON.stringify([clientId, null])) ?? null;
+            const namedAccounts = accountsByRuntime.get(clientId);
+            if (unattributed !== null && namedAccounts !== undefined && namedAccounts.size === 1) {
+              capability = unattributed;
+            }
+          }
+        }
         if (capability) {
           view = { ...capability, fresh: capability.probedAt !== null, evidence: "capability" };
         }
@@ -4069,6 +4098,23 @@ export class JobDispatcher {
       row.fencing_token += 1;
         row.status = "queued";
       row.status_reason = waitReason;
+      // A pressure refusal (awaiting memory/headroom) happens before
+      // spawn, so no session was started on this node. The first claim
+      // stamped this node as `original_node_id`, which eligibility
+      // check 6 otherwise reads as resume affinity — permanently
+      // excluding every peer. Clear that stamp unless the job is
+      // genuinely pinned: an explicit resume session/affinity in the
+      // submitted job, or a linked predecessor attempt (the NOT-1318
+      // affinity the yield logic keys on). An unpinned job then runs
+      // on any peer with headroom; a pinned job keeps its node.
+      if (waitReason.startsWith("awaiting memory") || waitReason.startsWith("awaiting headroom")) {
+        let submitted = null;
+        try { submitted = JSON.parse(row.job_json); } catch { submitted = null; }
+        const genuinelyPinned = ["resumeSessionId", "originalNodeId", "affinityNodeId", "resumeNodeId"]
+          .some((field) => typeof submitted?.[field] === "string" && submitted[field].length > 0)
+          || this.#linkedYieldNodeId(row, submitted) !== null;
+        if (!genuinelyPinned) row.original_node_id = null;
+      }
       // Back to queued, not necessarily blocked: clear the stamp so
       // the first sweep observing blocked stamps the transition time.
       row.blocked_since = null;

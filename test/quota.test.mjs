@@ -530,3 +530,38 @@ test("fleet accounts: capability evidence from offline or stale nodes reads unkn
     d.close?.();
   }
 });
+
+test("fleet accounts: capability evidence is attributed per account, not broadcast to every account of a runtime", async () => {
+  let t = NOW;
+  let n = 0;
+  const d = createJobDispatcher({
+    now: () => t,
+    idGenerator: () => `id-${++n}`,
+  });
+  seedDeckKey(d, api.GOLDEN_VECTORS.deckEditJob.deckId);
+  try {
+    await d.submit({ principal: OWNER_A, grant: grantWithAccount(), job: makeJob("job-quota-attr-1") });
+    await d.submit({
+      principal: OWNER_A,
+      grant: { ...clone(api.GOLDEN_VECTORS.deckEditGrant), accountId: "acct-other" },
+      job: makeJob("job-quota-attr-2"),
+    });
+    // The node's report names ACCOUNT as its login (cliAccount in
+    // NODE_SNAPSHOT): only that pair may read active from capability
+    // evidence; the other account has no evidence of its own.
+    await d.enrollNode({
+      nodeId: "node-attr-1",
+      ...NODE_SNAPSHOT,
+      runnerVersion: PROTOCOL_VERSION,
+      runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+    });
+    const snapshot = await d.fleetSnapshot({ principal: OWNER_A });
+    const byAccount = Object.fromEntries(snapshot.accounts.map((a) => [a.accountId, a]));
+    assert.equal(byAccount[ACCOUNT].status, "active", "the node's own account reads active");
+    assert.equal(byAccount[ACCOUNT].evidence, "capability");
+    assert.equal(byAccount["acct-other"].status, "unknown", "a different account is not marked active by another login's report");
+    assert.equal(byAccount["acct-other"].evidence, "unknown");
+  } finally {
+    d.close?.();
+  }
+});

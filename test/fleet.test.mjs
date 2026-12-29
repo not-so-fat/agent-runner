@@ -712,6 +712,21 @@ test("headroom round-trip: Linux and macOS samples persist through heartbeat and
     // The published contract example is itself a valid v1 sample.
     const contractExample = JSON.parse(readFileSync(join(root, "contract", "runner.fleet.headroom.v1.json"), "utf8"));
     assert.equal(validateHeadroomSample(contractExample.example.heartbeatSample).ok, true);
+    // The published schema (additionalProperties:false) must admit every
+    // field a real validated sample and the real fleet projection carry,
+    // and its own examples — a strict agent-box validator rejects
+    // anything undeclared.
+    const declaredKeys = (schema) => new Set(Object.keys(schema.properties ?? {}));
+    assert.deepEqual(
+      Object.keys(contractExample.example.heartbeatSample).filter((k) => !declaredKeys(contractExample.properties.heartbeatSample).has(k)),
+      [],
+      "the heartbeat example satisfies its own schema",
+    );
+    assert.deepEqual(
+      Object.keys(contractExample.example.fleetProjection).filter((k) => !declaredKeys(contractExample.properties.fleetProjection).has(k)),
+      [],
+      "the fleet projection example satisfies its own schema",
+    );
 
     const linuxSample = parseLinuxHeadroomSample({
       meminfoText: LINUX_MEMINFO, load1: 1.8, cpuCount: 4, observedAt: now(),
@@ -782,6 +797,23 @@ test("headroom round-trip: Linux and macOS samples persist through heartbeat and
     assert.deepEqual(byId["node-mac"].accounts, [
       { clientId: "codex", accountId: null, status: "capped", resetAt: NOW + 3_600_000 },
     ]);
+    // Every field a real validated sample and the real fleet projection
+    // carry is declared in the published schemas (additionalProperties:
+    // false) — a strict agent-box validator rejects anything undeclared.
+    for (const sample of [linuxSample, macSample, linuxBeat, macBeat]) {
+      assert.deepEqual(
+        Object.keys(sample).filter((k) => !declaredKeys(contractExample.properties.heartbeatSample).has(k)),
+        [],
+        "every validated heartbeat sample field is declared in the contract schema",
+      );
+    }
+    for (const projected of Object.values(byId)) {
+      assert.deepEqual(
+        Object.keys(projected).filter((k) => !declaredKeys(contractExample.properties.fleetProjection).has(k)),
+        [],
+        "every fleet projection field is declared in the contract schema",
+      );
+    }
   } finally { d.close(); }
 });
 
