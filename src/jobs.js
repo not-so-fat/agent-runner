@@ -4068,8 +4068,9 @@ export class JobDispatcher {
 
   /**
    * Release a claimed job back to the queue without a terminal record:
-   * the holding worker's claim was refused only for insufficient memory,
-   * so the job must wait, never fail. Under the current fence + node
+   * the holding worker's claim was refused pre-launch (insufficient
+   * memory/headroom, or a usage-limit cap learned locally), so the job
+   * must wait, never fail. Under the current fence + node
    * credential the claim is unwound in one transaction — fencing token
    * bumped (late worker writes fail `stale_fence`), lease and holding
    * node cleared — and the job returns to `queued` with
@@ -4098,16 +4099,20 @@ export class JobDispatcher {
       row.fencing_token += 1;
         row.status = "queued";
       row.status_reason = waitReason;
-      // A pressure refusal (awaiting memory/headroom) happens before
-      // spawn, so no session was started on this node. The first claim
-      // stamped this node as `original_node_id`, which eligibility
-      // check 6 otherwise reads as resume affinity — permanently
-      // excluding every peer. Clear that stamp unless the job is
-      // genuinely pinned: an explicit resume session/affinity in the
-      // submitted job, or a linked predecessor attempt (the NOT-1318
-      // affinity the yield logic keys on). An unpinned job then runs
-      // on any peer with headroom; a pinned job keeps its node.
-      if (waitReason.startsWith("awaiting memory") || waitReason.startsWith("awaiting headroom")) {
+      // A pre-launch refusal (awaiting memory/headroom/usage limit)
+      // happens before spawn, so no session was started on this node.
+      // The first claim stamped this node as `original_node_id`, which
+      // eligibility check 6 otherwise reads as resume affinity —
+      // permanently excluding every peer (a usage-limit refusal is
+      // the same trap: the node promises the job "becomes eligible
+      // elsewhere", which the stamp would silently void). Clear that
+      // stamp unless the job is genuinely pinned: an explicit resume
+      // session/affinity in the submitted job, or a linked predecessor
+      // attempt (the NOT-1318 affinity the yield logic keys on). An
+      // unpinned job then runs on any peer with headroom; a pinned
+      // job keeps its node.
+      if (waitReason.startsWith("awaiting memory") || waitReason.startsWith("awaiting headroom")
+        || waitReason.startsWith("awaiting usage limit")) {
         let submitted = null;
         try { submitted = JSON.parse(row.job_json); } catch { submitted = null; }
         const genuinelyPinned = ["resumeSessionId", "originalNodeId", "affinityNodeId", "resumeNodeId"]

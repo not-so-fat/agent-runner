@@ -809,6 +809,36 @@ test("headroom: a genuinely pinned (resume session) job never migrates after a p
   } finally { d.close(); }
 });
 
+test("headroom: a usage-limit refused unpinned job runs on a healthy peer exactly once (first-claim stamp does not pin it)", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  let now = NOW;
+  try {
+    await enrollHeadroomNode(d, "node-a", "vps", headroomSample(now, { load1: 0.4, cpuCount: 4 }));
+    await enrollHeadroomNode(d, "node-b", "vps", headroomSample(now, { load1: 3.6, cpuCount: 4 }));
+    const job = portableJob("headroom-usage-refused", { host: "vps" });
+    await d.submit({ principal: owner, job });
+    now = tick();
+    const claimed = await d.claimNext({ nodeId: "node-a" });
+    assert.equal(claimed?.jobId, job.id, "least-loaded node-a claims first");
+    assert.equal(claimed.originalNodeId, "node-a", "first claim stamps the claiming node");
+    // The node learns its login is usage-capped after the claim and
+    // refuses before spawn (same shape as the node-local usage wait:
+    // "becomes eligible elsewhere or here after the reset"). No
+    // session started on node-a, so the stamp must not pin the job.
+    await d.releaseClaim({
+      jobId: claimed.jobId, nodeId: "node-a", attemptId: claimed.attemptId,
+      fencingToken: claimed.fencingToken, reason: "awaiting usage limit reset: claude capped until 2023-11-14T23:13:20.000Z",
+    });
+    now = tick();
+    await d.heartbeatNode({ nodeId: "node-b", headroom: headroomSample(now, { load1: 0, cpuCount: 4 }) });
+    const peerClaim = await d.claimNext({ nodeId: "node-b" });
+    assert.equal(peerClaim?.jobId, job.id, "usage-refused unpinned job migrates to the healthy peer");
+    assert.equal(await d.claimNext({ nodeId: "node-b" }), null, "and runs exactly once");
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "the capped node cannot also take it");
+  } finally { d.close(); }
+});
+
 test("headroom admission: with explicit limits an unmeasured node cannot claim (sampled peer full or absent)", async () => {
   const { dispatcher: d, tick } = harness(":memory:", {
     headroomLimits: { minAvailableMemoryMiB: 512, maxLoadPerCore: 4, maxSwapUsedMiB: 8192 },
