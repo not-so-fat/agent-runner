@@ -183,7 +183,16 @@ import {
 import { USAGE_LIMIT_DEFAULT_BACKOFF_MS, USAGE_LIMIT_FAILURE_CODE, normalizeFailure, parseUsageLimitReset } from "./failure.js";
 import {
   sanitizeRuntimeCapabilities,
+  activeCappedUntil,
+  clientCapApplies,
 } from "./adapters.js";
+import {
+  resolveHeadroomConfig,
+  validateHeadroomSample,
+  projectHeadroomSample,
+  compareHeadroomRank,
+  headroomRankKeys,
+} from "./headroom.js";
 import {
   BLOCKED_EXPIRY_MS,
   MIN_RUNNER_VERSION,
@@ -234,14 +243,12 @@ export const LEASE_MS = 60_000;
 /** Default single-use enrolment token lifetime in milliseconds (10m). */
 export const ENROLMENT_TOKEN_TTL_MS = 600_000;
 /**
- * How long a queued job yields to a less busy eligible node before any
- * eligible claiming node may take it (30s): the least-busy comparison in
- * `#claimNextTx` is skipped once a job has been queued this long, so a
- * job never waits indefinitely for the busiest node's rival to poll.
- * The same window bounds the linked-retry yield below (NOT-1318): a
- * node whose immediately preceding attempt for the same owner, issue
- * and role ended in an infrastructure failure yields to every other
- * eligible node for that long, then may claim again.
+ * How long a node whose immediately preceding linked attempt ended in
+ * an infrastructure failure (NOT-1318) yields to every other eligible
+ * node (30s), then may claim again. This window bounds only that
+ * retry-safety yield: the headroom placement ordering in
+ * `#claimNextTx` always applies, at any queue age — there is no
+ * elapsed-time bypass for load ranking (NOT-1728 removed it).
  */
 export const CLAIM_YIELD_WINDOW_MS = 30_000;
 
@@ -431,7 +438,8 @@ CREATE TABLE IF NOT EXISTS nodes (
   peer_id TEXT,
   mcp_endpoint TEXT,
   runtime_capabilities_json TEXT,
-  runner_version TEXT
+  runner_version TEXT,
+  headroom_json TEXT
 );
 CREATE TABLE IF NOT EXISTS enrolment_tokens (
   token_hash TEXT PRIMARY KEY,
@@ -520,6 +528,17 @@ export class JobDispatcher {
   #waiters = new Map();
   #closed = false;
   #quotaRegistry = null;
+  #headroomLimits = null;
+  #headroomFreshAfterMs = null;
+  // Headroom admission is *required* (a node with no sample waits)
+  // when the caller explicitly configured headroom here, when
+  // `headroomRequired: true` was passed, or — computed per verdict —
+  // when any enrolled peer reports a sample. A bare legacy
+  // dispatcher over a fleet with no samples at all keeps the legacy
+  // unmeasured pass. Production dispatchers (service/bin) always
+  // pass explicit limits, so they always require samples.
+  #headroomExplicit = false;
+  #headroomRequiredOption = undefined;
   #dispatcherHost = DISPATCHER_DEFAULT_HOST;
   #minRunnerVersion = MIN_RUNNER_VERSION;
   #preTerminalHook = null;
@@ -555,6 +574,10 @@ export class JobDispatcher {
     dispatcherHost = DISPATCHER_DEFAULT_HOST,
     minRunnerVersion = MIN_RUNNER_VERSION,
     quotaRegistry = null,
+    headroomLimits = null,
+    headroomProfile = undefined,
+    headroomFreshAfterMs = undefined,
+    headroomRequired = undefined,
     tailnet = null,
     outbox = null,
     outboxDestination = "briefs",
@@ -696,6 +719,24 @@ export class JobDispatcher {
       }
       this.#quotaRegistry = quotaRegistry;
     }
+    // Dispatcher-default headroom admission limits (NOT-1728): a node
+    // sample may carry its own per-node limits; samples without them
+    // are judged against these. Invalid config fails construction.
+    const headroomConfig = resolveHeadroomConfig({
+      profile: headroomProfile,
+      ...(headroomLimits !== null && headroomLimits !== undefined ? { limits: headroomLimits } : {}),
+      ...(headroomFreshAfterMs !== undefined ? { freshAfterMs: headroomFreshAfterMs } : {}),
+    });
+    this.#headroomLimits = headroomConfig.limits;
+    this.#headroomFreshAfterMs = headroomConfig.freshAfterMs;
+    if (headroomRequired !== undefined && typeof headroomRequired !== "boolean") {
+      throw new TypeError("headroomRequired must be a boolean when present");
+    }
+    this.#headroomRequiredOption = headroomRequired;
+    this.#headroomExplicit = (headroomLimits !== null && headroomLimits !== undefined)
+      || headroomProfile !== undefined
+      || headroomFreshAfterMs !== undefined
+      || headroomRequired === true;
     if (typeof dispatcherHost !== "string" || dispatcherHost.length === 0) {
       throw new TypeError("dispatcherHost must be a non-empty string");
     }
@@ -715,6 +756,12 @@ export class JobDispatcher {
 
   /** The centralized quota registry feeding the fleet snapshot, or null. */
   get quotaRegistry() { return this.#quotaRegistry; }
+
+  /** Dispatcher-default headroom limits for samples without their own. */
+  get headroomLimits() { return this.#headroomLimits; }
+
+  /** Headroom sample freshness window in ms. */
+  get headroomFreshAfterMs() { return this.#headroomFreshAfterMs; }
 
   /** The configured pre-terminal hook, or null when none is configured. */
   get preTerminalHook() { return this.#preTerminalHook; }
@@ -1063,6 +1110,7 @@ export class JobDispatcher {
       ["mcp_endpoint", "TEXT"],
       ["runtime_capabilities_json", "TEXT"],
       ["runner_version", "TEXT"],
+      ["headroom_json", "TEXT"],
     ];
     for (const [name, type] of additions) {
       if (!columns.has(name)) this.#db.exec(`ALTER TABLE nodes ADD COLUMN ${name} ${type}`);
@@ -1211,6 +1259,13 @@ export class JobDispatcher {
       peerBound: row.peer_id != null,
       mcpEndpoint: row.mcp_endpoint ?? null,
       runtimeCapabilities: this.#runtimeCapabilitiesOf(row),
+      headroom: (() => {
+        try {
+          return row.headroom_json ? projectHeadroomSample(JSON.parse(row.headroom_json)) : null;
+        } catch {
+          return null;
+        }
+      })(),
     };
   }
 
@@ -1247,6 +1302,13 @@ export class JobDispatcher {
     bad(fields.runnerVersion !== undefined && fields.runnerVersion !== null
       && !(typeof fields.runnerVersion === "string" && fields.runnerVersion.length > 0),
     "runnerVersion must be a non-empty string or null when present");
+    // Headroom (runner.fleet.headroom.v1): a present sample must be a
+    // valid contract sample — an invalid reading is refused here so
+    // it can never be stored as implied spare capacity.
+    if (fields.headroom !== undefined && fields.headroom !== null) {
+      const verdict = validateHeadroomSample(fields.headroom);
+      if (!verdict.ok) errors.push(...verdict.errors);
+    }
     if (errors.length > 0) fail("validation", errors.join("; "));
   }
 
@@ -1417,6 +1479,38 @@ export class JobDispatcher {
         : null);
     if (nodeId === null) return null;
     return this.#isInfrastructureFailure(predecessor.row, terminalEvent) ? nodeId : null;
+  }
+
+  // True when a session for this job really ran on its recorded node:
+  // any streamed log/artifact event, or a resume (a `running` status
+  // that follows another `running` with no release in between). A
+  // claim that was released before spawn (awaiting memory/headroom/
+  // usage limit) is never evidence, however many times it repeats, so
+  // repeated pressure refusals on one node never pin a job there.
+  // Only such evidence keeps `original_node_id` as resume affinity
+  // across a pre-spawn release (NOT-1728).
+  #jobHasSessionEvidence(jobId) {
+    let rows;
+    try {
+      rows = this.#db.prepare(
+        "SELECT kind, event_json FROM events WHERE job_id = ? ORDER BY seq ASC",
+      ).all(jobId);
+    } catch {
+      return true;
+    }
+    let lastStatus = null;
+    for (const eventRow of rows) {
+      if (eventRow.kind === "log" || eventRow.kind === "artifact") return true;
+      if (eventRow.kind !== "status") continue;
+      let status = null;
+      try {
+        const event = JSON.parse(eventRow.event_json);
+        status = event?.payload?.status ?? event?.status ?? null;
+      } catch { status = null; }
+      if (status === "running" && lastStatus === "running") return true;
+      if (status !== null) lastStatus = status;
+    }
+    return false;
   }
 
   #record(row, extra = {}) {
@@ -1751,8 +1845,27 @@ export class JobDispatcher {
 
   // -- eligibility (the one rule for submit, claim and status) ---------
 
-  #eligibilityOptions() {
-    return { dispatcherHost: this.#dispatcherHost, minRunnerVersion: this.#minRunnerVersion, now: this.#now };
+  #eligibilityOptions(nodes) {
+    // Required-sample computation (NOT-1728): an explicit
+    // `headroomRequired` option wins; otherwise admission is
+    // required when this dispatcher was explicitly configured with
+    // headroom (production service/bin always are) or when any node
+    // in the evaluated set already reports a sample — so in a mixed
+    // fleet an unmeasured node can never claim while its measured
+    // peers are full or stale. A bare dispatcher over a fleet with
+    // no samples anywhere stays legacy.
+    const evaluated = nodes ?? this.#nodeRecords();
+    const headroomRequired = this.#headroomRequiredOption
+      ?? (this.#headroomExplicit
+        || evaluated.some((record) => record?.headroom !== null && record?.headroom !== undefined));
+    return {
+      dispatcherHost: this.#dispatcherHost,
+      minRunnerVersion: this.#minRunnerVersion,
+      now: this.#now,
+      headroomLimits: this.#headroomLimits,
+      headroomFreshAfterMs: this.#headroomFreshAfterMs,
+      headroomRequired,
+    };
   }
 
   // Enrolled, non-removed node records, oldest enrolment first.
@@ -1771,10 +1884,11 @@ export class JobDispatcher {
   // row's recorded claiming node carried as resume affinity.
   #verdictsForRow(row, job) {
     const parsed = job ?? JSON.parse(row.job_json);
+    const nodes = this.#nodeRecords();
     return eligibilityAcrossNodes(
       { ...parsed, originalNodeId: row.original_node_id ?? parsed.originalNodeId ?? undefined },
-      this.#nodeRecords(),
-      this.#eligibilityOptions(),
+      nodes,
+      this.#eligibilityOptions(nodes),
     );
   }
 
@@ -1783,7 +1897,7 @@ export class JobDispatcher {
   // A memory-released claim keeps its awaiting-memory reason (the node
   // budget, not the dispatcher snapshot, owns that wait).
   #effectiveQueuedReason(row) {
-    if (typeof row.status_reason === "string" && (row.status_reason.startsWith("awaiting memory") || row.status_reason.startsWith("awaiting usage limit") || row.status_reason.startsWith("blocked: worker_deck_"))) {
+    if (typeof row.status_reason === "string" && (row.status_reason.startsWith("awaiting memory") || row.status_reason.startsWith("awaiting headroom") || row.status_reason.startsWith("awaiting usage limit") || row.status_reason.startsWith("blocked: worker_deck_"))) {
       return row.status_reason;
     }
     try {
@@ -1952,7 +2066,7 @@ export class JobDispatcher {
     };
     const nodes = this.#nodeRecords();
     const verdicts = nodes.map((node) => {
-      const verdict = eligibility(job, node, this.#eligibilityOptions());
+      const verdict = eligibility(job, node, this.#eligibilityOptions(nodes));
       return {
         nodeId: node.nodeId,
         eligible: verdict.ok === true,
@@ -2028,15 +2142,122 @@ export class JobDispatcher {
       }
     }
     const accounts = [];
+    // Quota evidence outranks capability evidence; capability
+    // evidence (the nodes' own runtime reports: signed-in `yes`, or a
+    // login-bound usage cap with its reset) fills pairs the quota
+    // registry has never probed, so a valid login with confirmed
+    // availability reads `active` instead of `unknown` (NOT-1728,
+    // preserving NOT-1721's active/capped semantics). Pairs with
+    // neither stay explicitly `unknown`. A registry entry that has
+    // gone stale also reads `unknown` — unless fresh capability
+    // evidence on a live node confirms availability/cap, which is
+    // reported as its own evidence source.
+    const registryViews = new Map();
+    if (this.#quotaRegistry) {
+      try {
+        for (const entry of this.#quotaRegistry.diagnostics().accounts ?? []) {
+          registryViews.set(JSON.stringify([entry.clientId ?? null, entry.accountId ?? null]), entry);
+        }
+      } catch { /* diagnostics are best-effort evidence */ }
+    }
+    // Distinct non-null accounts per runtime among the pairs: an
+    // unattributed node login (no cliAccount) proves availability for
+    // the shared-login case only while every pair for that runtime
+    // names the one account it could be; with several distinct
+    // accounts it must not mark them all active/capped.
+    const accountsByRuntime = new Map();
     for (const [clientId, accountId] of pairs.values()) {
-      let status = "unknown";
-      if (this.#quotaRegistry) {
-        try { status = this.#quotaRegistry.accountProvider(clientId, accountId)?.status ?? "unknown"; } catch { status = "unknown"; }
+      if (!clientId || !accountId) continue;
+      if (!accountsByRuntime.has(clientId)) accountsByRuntime.set(clientId, new Set());
+      accountsByRuntime.get(clientId).add(accountId);
+    }
+    const capabilityEvidence = new Map();
+    for (const node of nodes) {
+      // Only a live node's report is evidence: a removed, offline,
+      // unavailable or heartbeat-stale node's old signed-in/capped
+      // report must not keep an account reading active/fresh after
+      // its real evidence expires — it reads explicitly `unknown`
+      // until the node heartbeats again (NOT-1728).
+      const nodeState = typeof node.state === "string" ? node.state.toLowerCase() : null;
+      if (nodeState === "removed" || nodeState === "offline" || node.available === false) continue;
+      const heartbeatAt = node.heartbeatAt ?? node.lastHeartbeatAt ?? null;
+      if (heartbeatAt === null || at - heartbeatAt >= STALE_AFTER_MS) continue;
+      const report = node.runtimeCapabilities;
+      if (!report || typeof report !== "object") continue;
+      for (const [runtime, client] of Object.entries(report.clients ?? {})) {
+        const cappedUntil = activeCappedUntil(client, at);
+        const capApplies = cappedUntil !== null && clientCapApplies(client)
+          && (typeof client?.capNodeId !== "string" || client.capNodeId.length === 0
+            || client.capNodeId === node.nodeId);
+        const evidence = capApplies
+          ? { status: "capped", resetAt: cappedUntil, probedAt: node.heartbeatAt ?? null }
+          : client?.state === "yes"
+            ? { status: "active", resetAt: null, probedAt: node.heartbeatAt ?? null }
+            : null;
+        if (!evidence) continue;
+        // Attribute the evidence to the account this node names
+        // (cliAccount) when it does; unattributed evidence is keyed
+        // under a null account and only fills a pair per the
+        // shared-login rule at lookup time below.
+        const evidenceKey = JSON.stringify([
+          runtime,
+          typeof node.cliAccount === "string" && node.cliAccount.length > 0 ? node.cliAccount : null,
+        ]);
+        const existing = capabilityEvidence.get(evidenceKey);
+        if (!existing || (existing.status !== "capped" && evidence.status === "capped")
+          || (existing.status === "capped" && evidence.status === "capped"
+            && evidence.resetAt < existing.resetAt)) {
+          capabilityEvidence.set(evidenceKey, evidence);
+        }
       }
-      accounts.push({ clientId, accountId, status });
+    }
+    for (const [clientId, accountId] of pairs.values()) {
+      const key = JSON.stringify([clientId ?? null, accountId ?? null]);
+      const registryView = registryViews.get(key) ?? null;
+      let view = null;
+      if (this.#quotaRegistry) {
+        let provided = null;
+        try {
+          provided = typeof this.#quotaRegistry.observation === "function"
+            ? this.#quotaRegistry.observation(clientId, accountId)
+            : this.#quotaRegistry.accountProvider(clientId, accountId);
+        } catch { provided = null; }
+        if (provided && (registryView !== null || provided.fresh === true)) {
+          view = {
+            status: provided.status ?? "unknown",
+            resetAt: provided.resetAt ?? registryView?.resetAt ?? null,
+            probedAt: provided.probedAt ?? registryView?.probedAt ?? null,
+            fresh: provided.fresh ?? registryView?.fresh ?? false,
+            evidence: "quota",
+          };
+        }
+      }
+      if (view === null || (view.fresh !== true && view.status === "unknown")) {
+        let capability = null;
+        if (clientId) {
+          capability = capabilityEvidence.get(JSON.stringify([clientId, accountId ?? null])) ?? null;
+          if (capability === null && accountId) {
+            const unattributed = capabilityEvidence.get(JSON.stringify([clientId, null])) ?? null;
+            const namedAccounts = accountsByRuntime.get(clientId);
+            if (unattributed !== null && namedAccounts !== undefined && namedAccounts.size === 1) {
+              capability = unattributed;
+            }
+          }
+        }
+        if (capability) {
+          view = { ...capability, fresh: capability.probedAt !== null, evidence: "capability" };
+        }
+      }
+      if (view === null) {
+        view = {
+          status: "unknown", resetAt: null, probedAt: null, fresh: false, evidence: "unknown",
+        };
+      }
+      accounts.push({ clientId, accountId, ...view });
     }
     return projectFleetSnapshot({
       nodes, jobs, accounts, now: at, minRunnerVersion: this.#minRunnerVersion,
+      headroomLimits: this.#headroomLimits, headroomFreshAfterMs: this.#headroomFreshAfterMs,
     });
   }
 
@@ -2277,7 +2498,7 @@ export class JobDispatcher {
       // the existing job regardless of later changes). With no enrolled
       // nodes the job queues as waiting for enrolment.
       const nodes = this.#nodeRecords();
-      const aggregate = eligibilityAcrossNodes(job, nodes, this.#eligibilityOptions());
+      const aggregate = eligibilityAcrossNodes(job, nodes, this.#eligibilityOptions(nodes));
       if (nodes.length > 0 && aggregate.state === "blocked") {
         fail(
           "unschedulable",
@@ -2400,7 +2621,8 @@ export class JobDispatcher {
         }
       }
     }
-    const aggregate = eligibilityAcrossNodes(door.job, this.#nodeRecords(), this.#eligibilityOptions());
+    const dryRunNodes = this.#nodeRecords();
+    const aggregate = eligibilityAcrossNodes(door.job, dryRunNodes, this.#eligibilityOptions(dryRunNodes));
     return {
       accept: true,
       jobId: door.job.id,
@@ -2658,17 +2880,18 @@ export class JobDispatcher {
   async enrolNodeWithToken({
     enrolmentToken, nodeId, capabilities = [], labels = {}, os, kind,
     freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, peerId, mcpEndpoint,
-    runtimeCapabilities, runnerVersion,
+    runtimeCapabilities, runnerVersion, headroom,
   } = {}) {
     if (typeof enrolmentToken !== "string" || enrolmentToken.length === 0) {
       fail("validation", "enrolmentToken must be a non-empty string");
     }
     if (typeof nodeId !== "string" || nodeId.length === 0) fail("validation", "nodeId must be a non-empty string");
-    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind, runtimeCapabilities, runnerVersion });
+    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind, runtimeCapabilities, runnerVersion, headroom });
     this.#requireRemoteEnrolment(kind, peerId, mcpEndpoint);
     const boundPeerId = kind === TAILNET_NODE_KIND ? peerId : null;
     const boundMcpEndpoint = kind === TAILNET_NODE_KIND ? mcpEndpoint : null;
     const safeRuntimeCapabilities = sanitizeRuntimeCapabilities(runtimeCapabilities);
+    const headroomJson = headroom ? JSON.stringify(projectHeadroomSample(headroom)) : null;
     const at = this.#now();
     const enrolCheck = validateNodeEnrol({
       contractVersion: CONTRACT_VERSION, nodeId, capabilities, labels, enrolledAt: at,
@@ -2712,24 +2935,25 @@ export class JobDispatcher {
           `UPDATE nodes SET capabilities_json = ?, labels_json = ?, kind = ?, os = ?,
              free_cpu = ?, free_ram_mb = ?, free_slots = ?, load = ?, cli_login = ?, cli_account = ?,
              credential_hash = ?, peer_id = ?, mcp_endpoint = ?, runtime_capabilities_json = ?, runner_version = ?,
+             headroom_json = ?,
              state = 'active', draining = 0, available = 1,
              enrolled_at = ?, heartbeat_at = ?
            WHERE node_id = ?`,
         ).run(JSON.stringify(capabilities), snap.labelsJson, snap.kind, snap.os,
           snap.freeCpu, snap.freeRamMb, snap.freeSlots, snap.load, snap.cliLogin, snap.cliAccount,
           credentialHash, boundPeerId, boundMcpEndpoint,
-          safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null, runnerVersion ?? null, at, at, nodeId);
+          safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null, runnerVersion ?? null, headroomJson, at, at, nodeId);
       } else {
         this.#db.prepare(
           `INSERT INTO nodes (node_id, capabilities_json, available,
              enrolled_at, heartbeat_at, credential_hash, state, kind, labels_json, os,
              free_cpu, free_ram_mb, free_slots, load, cli_login, cli_account, peer_id, mcp_endpoint,
-             runtime_capabilities_json, runner_version)
-           VALUES (?, ?, 1, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             runtime_capabilities_json, runner_version, headroom_json)
+           VALUES (?, ?, 1, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(nodeId, JSON.stringify(capabilities), at, at, credentialHash, snap.kind,
           snap.labelsJson, snap.os, snap.freeCpu, snap.freeRamMb, snap.freeSlots, snap.load,
           snap.cliLogin, snap.cliAccount, boundPeerId, boundMcpEndpoint,
-          safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null, runnerVersion ?? null);
+          safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null, runnerVersion ?? null, headroomJson);
       }
       return { ...this.#nodeRecord(this.#requireNodeRow(nodeId)), credential };
     });
@@ -2745,9 +2969,9 @@ export class JobDispatcher {
    * single-use token (`unauthorized`). New pull nodes should use
    * `createEnrolmentToken` + `enrolNodeWithToken` instead.
    */
-  async enrollNode({ nodeId, capabilities = [], labels, os, kind, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, peerId, mcpEndpoint, runtimeCapabilities, runnerVersion } = {}) {
+  async enrollNode({ nodeId, capabilities = [], labels, os, kind, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, peerId, mcpEndpoint, runtimeCapabilities, runnerVersion, headroom } = {}) {
     if (typeof nodeId !== "string" || nodeId.length === 0) fail("validation", "nodeId must be a non-empty string");
-    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind, runtimeCapabilities, runnerVersion });
+    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind, runtimeCapabilities, runnerVersion, headroom });
     this.#requireRemoteEnrolment(kind, peerId, mcpEndpoint);
     const safeRuntimeCapabilities = sanitizeRuntimeCapabilities(runtimeCapabilities);
     const at = this.#now();
@@ -2757,10 +2981,11 @@ export class JobDispatcher {
         fail("unauthorized", `node ${nodeId} has been removed; enrol again with a fresh enrolment token`);
       }
       const snap = this.#snapshotColumns({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind });
+      const headroomJson = headroom ? JSON.stringify(projectHeadroomSample(headroom)) : null;
       this.#db.prepare(
         `INSERT INTO nodes (node_id, capabilities_json, available, enrolled_at, heartbeat_at,
-           state, kind, labels_json, os, free_cpu, free_ram_mb, free_slots, load, cli_login, cli_account, peer_id, mcp_endpoint, runtime_capabilities_json, runner_version)
-         VALUES (?, ?, 1, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           state, kind, labels_json, os, free_cpu, free_ram_mb, free_slots, load, cli_login, cli_account, peer_id, mcp_endpoint, runtime_capabilities_json, runner_version, headroom_json)
+         VALUES (?, ?, 1, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(node_id) DO UPDATE SET capabilities_json = excluded.capabilities_json,
            available = 1, state = 'active', draining = 0,
            heartbeat_at = excluded.heartbeat_at,
@@ -2770,13 +2995,14 @@ export class JobDispatcher {
            cli_login = excluded.cli_login, cli_account = excluded.cli_account,
            peer_id = excluded.peer_id, mcp_endpoint = excluded.mcp_endpoint,
            runner_version = excluded.runner_version,
+           headroom_json = excluded.headroom_json,
            runtime_capabilities_json = excluded.runtime_capabilities_json`,
       ).run(nodeId, JSON.stringify(capabilities), at, at, snap.kind,
         snap.labelsJson ?? "{}", snap.os, snap.freeCpu, snap.freeRamMb, snap.freeSlots,
         snap.load, snap.cliLogin, snap.cliAccount,
         kind === TAILNET_NODE_KIND ? peerId : null,
         kind === TAILNET_NODE_KIND ? mcpEndpoint : null,
-        safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null, runnerVersion ?? null);
+        safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null, runnerVersion ?? null, headroomJson);
       return this.#nodeRecord(this.#requireNodeRow(nodeId));
     });
     // Enrolment is a recovery observation for a returning node.
@@ -3020,13 +3246,13 @@ export class JobDispatcher {
    */
   async heartbeatNode({
     nodeId, credential, peerId, runningJobIds = [], os, labels, freeCpu, freeRamMb,
-    freeSlots, load, cliLogin, cliAccount, ts, runtimeCapabilities, runnerVersion,
+    freeSlots, load, cliLogin, cliAccount, ts, runtimeCapabilities, runnerVersion, headroom,
   } = {}) {
     if (ts !== undefined && !Number.isFinite(ts)) fail("validation", "ts must be a finite number when present");
     if (!Array.isArray(runningJobIds) || runningJobIds.some((v) => typeof v !== "string" || v.length === 0)) {
       fail("validation", "runningJobIds must be an array of non-empty strings");
     }
-    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, runtimeCapabilities, runnerVersion });
+    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, runtimeCapabilities, runnerVersion, headroom });
     const at = this.#now();
     const record = this.#tx(() => {
       const row = this.#requireNodeRow(nodeId);
@@ -3047,6 +3273,10 @@ export class JobDispatcher {
       put("cli_login", cliLogin);
       put("cli_account", cliAccount);
       put("runner_version", runnerVersion);
+      if (headroom !== undefined) {
+        sets.push("headroom_json = ?");
+        params.push(headroom === null ? null : JSON.stringify(projectHeadroomSample(headroom)));
+      }
       if (runtimeCapabilities !== undefined) {
         // Refresh the reported capability view (sanitized: booleans and
         // provider names only); an explicit null clears it.
@@ -3198,20 +3428,22 @@ export class JobDispatcher {
         "SELECT * FROM jobs WHERE status = 'queued' ORDER BY created_at ASC, job_id ASC",
       ).all();
       const nodeRecord = this.#nodeRecord(node);
-      // Least-busy assignment: a job goes to the eligible node with the
-      // fewest running jobs (on a tie, a node not on the
-      // dispatcher's host first, then the lowest node ID), not to whichever
-      // eligible node polls first. The claiming node therefore skips a
-      // job when another node answering ok for it would win that
-      // ordering; running jobs are the `running` rows held by each node.
-      // A job queued CLAIM_YIELD_WINDOW_MS or longer skips the comparison
-      // entirely, so it is taken by the next eligible node to poll.
+      // Headroom placement (NOT-1728): a job goes to the eligible node
+      // with the lowest load per core, then more available memory,
+      // then fewer running jobs, then the stable node ID — not to
+      // whichever eligible node polls first, never by host, and at
+      // any queue age (the former 30s elapsed-time bypass is gone: a
+      // healthy VPS can win immediately, and an aged job still waits
+      // for its least-loaded eligible peer). Eligibility (including
+      // the headroom gate) decides who may take work at all; running
+      // jobs are the `running` rows held by each node. A node with no
+      // headroom sample ranks behind every sampled node.
       //
       // Linked-retry yield (NOT-1318): when the immediately preceding
       // attempt for the same owner/issue/role (see #linkedYieldNodeId)
       // ended in an infrastructure failure on some node, that node ranks
       // behind every other eligible node for this fresh attempt —
-      // however busy they are — while the load/host/ID ordering still
+      // however busy they are — while the headroom ordering still
       // decides within each group. Eligibility stays authoritative: a
       // rival that is offline, draining, incompatible or affinity-
       // excluded never holds the job back, so the failed node claims
@@ -3224,20 +3456,14 @@ export class JobDispatcher {
         runningCounts.set(countRow.current_node_id, Number(countRow.n));
       }
       const runningCountOf = (id) => runningCounts.get(id) ?? 0;
-      const isOffDispatcherHost = (record) =>
-        (typeof record?.host === "string" && record.host.length > 0 && record.host !== this.#dispatcherHost)
-        || record?.kind === TAILNET_NODE_KIND;
-      const claimantOffDispatcher = isOffDispatcherHost(nodeRecord);
-      const claimantBeatenBy = (other) => {
-        const otherCount = runningCountOf(other.nodeId);
-        const claimantCount = runningCountOf(nodeId);
-        if (otherCount !== claimantCount) return otherCount < claimantCount;
-        const otherOffDispatcher = isOffDispatcherHost(other);
-        if (otherOffDispatcher !== claimantOffDispatcher) return otherOffDispatcher;
-        return String(other.nodeId) < String(nodeId);
-      };
+      const claimantKeys = headroomRankKeys(nodeRecord, { runningJobCount: runningCountOf(nodeId) });
+      const claimantBeatenBy = (other) =>
+        compareHeadroomRank(
+          headroomRankKeys(other, { runningJobCount: runningCountOf(other.nodeId) }),
+          claimantKeys,
+        ) < 0;
       const otherNodes = this.#nodeRecords().filter((record) => record.nodeId !== nodeId);
-      const eligibilityOptions = this.#eligibilityOptions();
+      const eligibilityOptions = this.#eligibilityOptions([nodeRecord, ...otherNodes]);
       for (const candidate of candidates) {
         const job = JSON.parse(candidate.job_json);
         // Shared worker-deck policy recheck at claim (NOT-1485): a job
@@ -3265,23 +3491,28 @@ export class JobDispatcher {
         // The one eligibility rule at claim: this node takes the oldest
         // queued job for which it answers ok (compatibility, host,
         // remote opt-in, runtime sign-in, Ember Meta key, resume
-        // affinity, online/draining, memory headroom) and, within the
-        // yield window, no less busy eligible rival beats it to.
-        const claimJob = { ...job, originalNodeId: candidate.original_node_id ?? undefined };
+        // affinity, online/draining, headroom) and no better-ranked
+        // eligible rival beats it to — at any queue age. The linked-
+        // retry yield keeps its own window (see above).
+        const claimJob = {
+          ...job,
+          originalNodeId: candidate.original_node_id
+            ?? job.originalNodeId ?? job.affinityNodeId ?? job.resumeNodeId ?? undefined,
+        };
         const verdict = eligibility(claimJob, nodeRecord, eligibilityOptions);
         if (!verdict.ok) continue;
-        if (this.#now() - candidate.created_at < CLAIM_YIELD_WINDOW_MS) {
-          const yieldNodeId = this.#linkedYieldNodeId(candidate, job);
-          const beaten = otherNodes.some((other) => {
-            if (!eligibility(claimJob, other, eligibilityOptions).ok) return false;
-            if (yieldNodeId !== null && nodeId === yieldNodeId && other.nodeId !== yieldNodeId) {
-              return true;
-            }
-            if (yieldNodeId !== null && other.nodeId === yieldNodeId) return false;
-            return claimantBeatenBy(other);
-          });
-          if (beaten) continue;
-        }
+        const yieldNodeId = this.#now() - candidate.created_at < CLAIM_YIELD_WINDOW_MS
+          ? this.#linkedYieldNodeId(candidate, job)
+          : null;
+        const beaten = otherNodes.some((other) => {
+          if (!eligibility(claimJob, other, eligibilityOptions).ok) return false;
+          if (yieldNodeId !== null && nodeId === yieldNodeId && other.nodeId !== yieldNodeId) {
+            return true;
+          }
+          if (yieldNodeId !== null && other.nodeId === yieldNodeId) return false;
+          return claimantBeatenBy(other);
+        });
+        if (beaten) continue;
         const row = { ...candidate };
         row.fencing_token += 1;
         row.attempt_id = this.#generateId("attempt");
@@ -3903,6 +4134,39 @@ export class JobDispatcher {
       row.fencing_token += 1;
         row.status = "queued";
       row.status_reason = waitReason;
+      // A pre-launch refusal (awaiting memory/headroom/usage limit)
+      // happens before spawn, so no session was started by THIS claim
+      // on this node. The claim stamped this node as
+      // `original_node_id`, which eligibility check 6 otherwise reads
+      // as resume affinity — permanently excluding every peer. Clear
+      // that stamp unless the job is genuinely pinned to a node:
+      //   - an explicit node affinity in the submitted job
+      //     (originalNodeId/affinityNodeId/resumeNodeId — the fields
+      //     check 6 reads), in which case the stamp is set to that
+      //     node; or
+      //   - a session really ran on the stamped node (a resume of it,
+      //     or any streamed log/artifact — see #jobHasSessionEvidence).
+      //     Earlier claims that were also released before spawn are
+      //     not evidence: repeated refusals never pin a job.
+      // A submitted `resumeSessionId` alone is NOT a pin (eligibility
+      // never reads it; ordinary deck jobs carry one and claim on any
+      // capable node). A NOT-1318 linked retry is NOT a pin either:
+      // that yield steers the retry AWAY from the node whose previous
+      // attempt failed, so it must never stamp that node (or the node
+      // that just refused it) as affinity. An unpinned job then runs
+      // on any peer with headroom; a genuinely pinned job keeps its
+      // node.
+      if (waitReason.startsWith("awaiting memory") || waitReason.startsWith("awaiting headroom") || waitReason.startsWith("awaiting usage limit")) {
+        let submitted = null;
+        try { submitted = JSON.parse(row.job_json); } catch { submitted = null; }
+        const explicitPinField = ["originalNodeId", "affinityNodeId", "resumeNodeId"]
+          .find((field) => typeof submitted?.[field] === "string" && submitted[field].length > 0);
+        if (explicitPinField !== undefined) {
+          row.original_node_id = submitted[explicitPinField];
+        } else if (!this.#jobHasSessionEvidence(row.job_id)) {
+          row.original_node_id = null;
+        }
+      }
       // Back to queued, not necessarily blocked: clear the stamp so
       // the first sweep observing blocked stamps the transition time.
       row.blocked_since = null;

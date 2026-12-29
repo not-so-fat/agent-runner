@@ -1054,6 +1054,12 @@ function checkNodeSnapshotFields(obj, errors) {
   if (obj.runnerVersion !== undefined && obj.runnerVersion !== null && !isNonEmptyString(obj.runnerVersion)) {
     errors.push("runnerVersion must be a non-empty string or null when present");
   }
+  // Headroom sample (runner.fleet.headroom.v1, NOT-1728): shape-only
+  // here (object or null); the contract fields/units are validated
+  // and projected by src/headroom.js before storage.
+  if (obj.headroom !== undefined && obj.headroom !== null && !isObject(obj.headroom)) {
+    errors.push("headroom must be an object or null when present");
+  }
   // Runtime capability view: booleans/provider names only (binary/auth/
   // available per client, meta source name). Shape-only here; the
   // allowlist sanitization happens before storage in jobs.js/adapters.js.

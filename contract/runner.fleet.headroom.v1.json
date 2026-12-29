@@ -1,0 +1,156 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agent-runner/runner.fleet.headroom.v1.example.json",
+  "title": "runner.fleet.headroom.v1 example (for agent-box)",
+  "description": "Versioned example of the headroom contract a node reports with every 15s heartbeat, and the fleet-snapshot projection agent-box reads. Available memory is Linux MemAvailable or the macOS free+inactive+speculative equivalent; swap is swap used. See src/headroom.js for the validator and docs/fleet-headroom.md for admission semantics.",
+  "type": "object",
+  "properties": {
+    "heartbeatSample": {
+      "type": "object",
+      "description": "The validated sample carried on the node heartbeat (field `headroom`): exactly the fields src/headroom.js validateHeadroomSample projects, including derived loadPerCore, runningJobCount and the node's own admission limits (null when the node reports none).",
+      "additionalProperties": false,
+      "required": ["contract", "observedAt", "load1", "cpuCount", "availableMemoryMiB", "swapUsedMiB", "runningJobIds"],
+      "properties": {
+        "contract": { "const": "runner.fleet.headroom.v1" },
+        "observedAt": { "type": "integer", "description": "Epoch milliseconds when the OS figures were read." },
+        "load1": { "type": "number", "minimum": 0, "description": "1-minute load average." },
+        "cpuCount": { "type": "integer", "minimum": 1, "description": "Logical cores." },
+        "loadPerCore": { "type": "number", "minimum": 0, "description": "load1 / cpuCount, derived by the sampler." },
+        "availableMemoryMiB": { "type": "number", "minimum": 0, "description": "Available memory in MiB (Linux MemAvailable; macOS free+inactive+speculative pages)." },
+        "swapUsedMiB": { "type": "number", "minimum": 0, "description": "Swap in use in MiB." },
+        "runningJobIds": { "type": "array", "items": { "type": "string" } },
+        "runningJobCount": { "type": "integer", "minimum": 0, "description": "Running job count; always equals runningJobIds length." },
+        "limits": {
+          "type": ["object", "null"],
+          "description": "The node's own admission limits when configured per node; null when it reports none (dispatcher defaults then apply). A null field disables that dimension.",
+          "additionalProperties": false,
+          "properties": {
+            "minAvailableMemoryMiB": { "type": ["number", "null"], "minimum": 0 },
+            "maxLoadPerCore": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+            "maxSwapUsedMiB": { "type": ["number", "null"], "minimum": 0 }
+          }
+        },
+        "accounts": {
+          "type": "array",
+          "description": "Account/client attribution for the logins this node can serve.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["clientId", "accountId", "status"],
+            "properties": {
+              "clientId": { "type": ["string", "null"] },
+              "accountId": { "type": ["string", "null"] },
+              "status": { "enum": ["active", "capped", "unknown"] },
+              "resetAt": { "type": ["number", "null"], "description": "Quota reset epoch ms when capped and reported." }
+            }
+          }
+        }
+      }
+    },
+    "fleetProjection": {
+      "type": "object",
+      "description": "How the same sample appears under nodes[].headroom in the fleet snapshot (src/fleet.js projectHeadroom): derived loadPerCore, freshness, units, effective limits and the refusal reason (null when admissible). Sample-derived fields are null when no valid sample has been reported.",
+      "additionalProperties": false,
+      "properties": {
+        "contract": { "const": "runner.fleet.headroom.v1" },
+        "status": { "enum": ["fresh", "stale", "unknown"] },
+        "fresh": { "type": "boolean" },
+        "stale": { "type": "boolean" },
+        "observedAt": { "type": ["integer", "null"], "description": "Epoch ms of the sample, or null when none reported." },
+        "ageMs": { "type": ["number", "null"], "description": "Snapshot time minus observedAt in ms, or null when none reported." },
+        "load1": { "type": ["number", "null"] },
+        "cpuCount": { "type": ["integer", "null"] },
+        "loadPerCore": { "type": ["number", "null"] },
+        "availableMemoryMiB": { "type": ["number", "null"] },
+        "swapUsedMiB": { "type": ["number", "null"] },
+        "runningJobIds": { "type": "array", "items": { "type": "string" }, "description": "The node's currently running jobs from the dispatcher store (may differ from the sample's own list)." },
+        "runningJobCount": { "type": "integer", "minimum": 0 },
+        "units": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "load1": { "const": "loadavg-1min" },
+            "cpuCount": { "const": "logical-cores" },
+            "loadPerCore": { "const": "loadavg-1min per logical core" },
+            "availableMemoryMiB": { "const": "MiB" },
+            "swapUsedMiB": { "const": "MiB" },
+            "runningJobCount": { "const": "jobs" }
+          }
+        },
+        "limits": {
+          "type": "object",
+          "description": "Effective admission limits (the sample's own per-node limits when reported, else the dispatcher's). A null field disables that dimension.",
+          "additionalProperties": false,
+          "properties": {
+            "minAvailableMemoryMiB": { "type": ["number", "null"], "minimum": 0 },
+            "maxLoadPerCore": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+            "maxSwapUsedMiB": { "type": ["number", "null"], "minimum": 0 }
+          }
+        },
+        "refusalReason": { "type": ["string", "null"], "description": "Why admission refuses this node (stale/unknown/below minimum/above maximum), or null when admissible." },
+        "accounts": {
+          "type": "array",
+          "description": "Account/client attribution carried by the sample; empty when no valid sample.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["clientId", "accountId", "status"],
+            "properties": {
+              "clientId": { "type": ["string", "null"] },
+              "accountId": { "type": ["string", "null"] },
+              "status": { "enum": ["active", "capped", "unknown"] },
+              "resetAt": { "type": ["number", "null"], "description": "Quota reset epoch ms when capped and reported." }
+            }
+          }
+        }
+      }
+    }
+  },
+  "example": {
+    "heartbeatSample": {
+      "contract": "runner.fleet.headroom.v1",
+      "observedAt": 1700000000000,
+      "load1": 1.8,
+      "cpuCount": 4,
+      "loadPerCore": 0.45,
+      "availableMemoryMiB": 6144,
+      "swapUsedMiB": 256,
+      "runningJobIds": ["job-1"],
+      "runningJobCount": 1,
+      "limits": { "minAvailableMemoryMiB": 512, "maxLoadPerCore": 4, "maxSwapUsedMiB": 8192 },
+      "accounts": [
+        { "clientId": "claude", "accountId": null, "status": "active", "resetAt": null },
+        { "clientId": "codex", "accountId": null, "status": "capped", "resetAt": 1700003600000 }
+      ]
+    },
+    "fleetProjection": {
+      "contract": "runner.fleet.headroom.v1",
+      "status": "fresh",
+      "fresh": true,
+      "stale": false,
+      "observedAt": 1700000000000,
+      "ageMs": 5000,
+      "load1": 1.8,
+      "cpuCount": 4,
+      "loadPerCore": 0.45,
+      "availableMemoryMiB": 6144,
+      "swapUsedMiB": 256,
+      "runningJobIds": ["job-1"],
+      "runningJobCount": 1,
+      "units": {
+        "load1": "loadavg-1min",
+        "cpuCount": "logical-cores",
+        "loadPerCore": "loadavg-1min per logical core",
+        "availableMemoryMiB": "MiB",
+        "swapUsedMiB": "MiB",
+        "runningJobCount": "jobs"
+      },
+      "limits": { "minAvailableMemoryMiB": 512, "maxLoadPerCore": 4, "maxSwapUsedMiB": 8192 },
+      "refusalReason": null,
+      "accounts": [
+        { "clientId": "claude", "accountId": null, "status": "active", "resetAt": null },
+        { "clientId": "codex", "accountId": null, "status": "capped", "resetAt": 1700003600000 }
+      ]
+    }
+  }
+}

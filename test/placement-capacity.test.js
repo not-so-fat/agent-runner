@@ -58,6 +58,20 @@ async function setup(t) {
   const proxy = createHttpNodeDispatcher({ endpoint });
   const enrol = async (nodeId, labels, os) => {
     const token = await adminProxy.createEnrolmentToken({ nodeId });
+    // A production dispatcher is headroom-configured (NOT-1728), so an
+    // enrolled node must report a fresh runner.fleet.headroom.v1 sample
+    // or required-sample admission refuses its claims. Report a healthy
+    // sample at enrolment like a real updated node does.
+    const headroom = {
+      contract: "runner.fleet.headroom.v1",
+      observedAt: Date.now(),
+      load1: 0.8,
+      cpuCount: 4,
+      availableMemoryMiB: 4096,
+      swapUsedMiB: 0,
+      runningJobIds: [],
+      accounts: [{ clientId: "claude", accountId: null, status: "active", resetAt: null }],
+    };
     const enrolled = await proxy.enrolNodeWithToken({
       enrolmentToken: token.enrolmentToken,
       nodeId,
@@ -65,6 +79,7 @@ async function setup(t) {
       runtimeCapabilities: CLAUDE_ANTHROPIC_CAPABILITIES,
       labels,
       os,
+      headroom,
     });
     return enrolled.credential;
   };

@@ -43,6 +43,7 @@ import { USAGE_CAP_RECHECK_INTERVAL_MS, createLiveUsageProbe, createLoginFingerp
 import { LAUNCH_RUNTIMES, activeCappedUntil, capabilityStringsForView, clientCapApplies, createLaunchAdapter, discoverLocalCapabilities, localDeckMcpServer, missingCapabilities, requiredCapabilitiesForLaunch, sanitizeRuntimeCapabilities } from "./adapters.js";
 import { PROTOCOL_VERSION } from "./protocol.js";
 import { DECK_TOKEN_TEMPLATE, claimDeckKey, createLocalDeckPreflightClient, ignoredDeckTokenFileNotice, normalizeDeckMcpUrl, resolveNodeDeckEndpoint } from "./private-features.js";
+import { createLocalAdmissionGate, createOsHeadroomSampler, resolveHeadroomConfig } from "./headroom.js";
 import { createFencedOutbox, sha256Hex, stagedArtifactRef } from "./private-features.js";
 
 /**
@@ -250,6 +251,9 @@ export async function startDispatcherService({
   outboxDestination = "briefs",
   outboxForbiddenRoots = [],
   dispatcherHost,
+  headroomLimits,
+  headroomProfile,
+  headroomFreshAfterMs,
 } = {}) {
   ensurePrivateDir(stateDir);
   const path = dbPath ?? dispatcherDbPath(stateDir);
@@ -274,8 +278,16 @@ export async function startDispatcherService({
       ...(typeof now === "function" ? { now } : {}),
     });
   }
+  const dispatcherHeadroom = resolveHeadroomConfig({
+    env: process.env,
+    profile: headroomProfile,
+    ...(headroomLimits !== undefined ? { limits: headroomLimits } : {}),
+    ...(headroomFreshAfterMs !== undefined ? { freshAfterMs: headroomFreshAfterMs } : {}),
+  });
   const dispatcher = createJobDispatcher({
     path, callbackHook, outbox: resolvedOutbox, outboxDestination,
+    headroomLimits: dispatcherHeadroom.limits,
+    headroomFreshAfterMs: dispatcherHeadroom.freshAfterMs,
     ...(dispatcherHost !== undefined ? { dispatcherHost } : {}),
     ...(typeof log === "function" ? { log } : {}),
     ...(typeof now === "function" ? { now } : {}),
@@ -1105,6 +1117,10 @@ export async function runNodeService({
   usageProbe,
   usageRecheckIntervalMs = USAGE_CAP_RECHECK_INTERVAL_MS,
   loginFingerprintFor,
+  headroomSampler,
+  headroomProfile,
+  headroomLimits,
+  headroomFreshAfterMs,
   log = (line) => process.stderr.write(`${line}\n`),
 } = {}) {
   if (runGrantCredentialFor !== undefined && runGrantCredentialFor !== null
@@ -1169,6 +1185,38 @@ export async function runNodeService({
       }
     }
   }
+  // Fleet headroom (NOT-1728): this node's fresh OS sample, stamped
+  // into every heartbeat (15s cadence) and checked locally before
+  // claim and again before launch. The OS sampler is the default for
+  // real nodes; with an injected `spawnFn` double the host figures do
+  // not govern launches (doubles/contained practice, like capability
+  // discovery below) unless a sampler is supplied explicitly.
+  // `headroomSampler: null` disables local sampling entirely. Limits
+  // come from options or AGENT_RUNNER_HEADROOM_* env (validated).
+  const resolvedHeadroom = resolveHeadroomConfig({
+    env,
+    profile: headroomProfile,
+    ...(headroomLimits !== undefined ? { limits: headroomLimits } : {}),
+    ...(headroomFreshAfterMs !== undefined ? { freshAfterMs: headroomFreshAfterMs } : {}),
+  });
+  const resolvedHeadroomSampler = headroomSampler !== undefined
+    ? headroomSampler
+    : spawnFn
+      ? null
+      : createOsHeadroomSampler({ limits: resolvedHeadroom.limits });
+  // Heartbeat reporting is separate from the local launch gate: with
+  // an injected `spawnFn` double the host figures must not govern
+  // launches (gate stays null above), but the node must still REPORT
+  // a fresh sample. A production dispatcher is headroom-configured,
+  // so its required-sample admission refuses an unmeasured node
+  // outright — reporting nothing would strand every job queued
+  // forever behind a healthy double. An explicit
+  // `headroomSampler: null` still disables reporting entirely.
+  const heartbeatHeadroomSampler = resolvedHeadroomSampler
+    ?? (headroomSampler === undefined
+      ? createOsHeadroomSampler({ limits: resolvedHeadroom.limits })
+      : null);
+  const admissionGate = createLocalAdmissionGate();
   const snapshot = () => ({ runningJobIds: budget.runningJobIds() });
   // Live capability discovery: each CLI is asked whether it is signed
   // in (`claude auth status`, `codex login status`, `cursor-agent
@@ -1268,17 +1316,54 @@ export async function runNodeService({
     }
     return applyAuthFailures(applyUsageLimits(base));
   };
-  const liveSnapshot = () => ({
-    ...snapshot(),
-    runnerVersion: PROTOCOL_VERSION,
-    ...(discoverCapabilities ? { runtimeCapabilities: discoverCapabilities() } : {}),
-  });
+  // Account/client attribution for the headroom sample: one row per
+  // runtime this node can serve, with usage-cap evidence (capped +
+  // reset) outranking sign-in state (active/unknown).
+  const headroomAccounts = () => {
+    if (!discoverCapabilities) return [];
+    try {
+      const report = discoverCapabilities();
+      return Object.entries(report?.clients ?? {}).map(([runtime, client]) => {
+        const cappedUntil = usageCaps.cappedUntil(runtime) ?? activeCappedUntil(client);
+        return {
+          clientId: runtime,
+          accountId: null,
+          status: cappedUntil !== null ? "capped" : client?.state === "yes" ? "active" : "unknown",
+          resetAt: cappedUntil,
+        };
+      });
+    } catch {
+      return [];
+    }
+  };
+  const sampleHeadroom = (runningJobIds) => {
+    if (heartbeatHeadroomSampler === null || heartbeatHeadroomSampler === undefined) return null;
+    try {
+      return heartbeatHeadroomSampler({ runningJobIds, accounts: headroomAccounts() }) ?? null;
+    } catch {
+      return null;
+    }
+  };
+  const liveSnapshot = () => {
+    const runningJobIds = budget.runningJobIds();
+    const headroom = sampleHeadroom(runningJobIds);
+    return {
+      ...snapshot(),
+      runnerVersion: PROTOCOL_VERSION,
+      ...(discoverCapabilities ? { runtimeCapabilities: discoverCapabilities() } : {}),
+      ...(headroom ? { headroom } : {}),
+    };
+  };
   const enrolFields = {
     capabilities: ["read", "write"],
     labels: defaultLabels(),
     os: `${process.platform}/${process.arch}`,
     runnerVersion: PROTOCOL_VERSION,
     ...(discoverCapabilities ? { runtimeCapabilities: discoverCapabilities() } : {}),
+    ...(() => {
+      const headroom = sampleHeadroom(budget.runningJobIds());
+      return headroom ? { headroom } : {};
+    })(),
   };
   const credential = await nodeCredential({ name, endpoint, stateDir, enrolFields, env, log, signal });
   const adminToken = env.AGENT_RUNNER_ADMIN_TOKEN || readSecret(join(stateDir, "admin-token"));
@@ -1286,6 +1371,13 @@ export async function runNodeService({
   const pull = createPullNode({
     dispatcher, nodeId: name, credential, snapshot: liveSnapshot,
     heartbeatIntervalMs: resolvedHeartbeatIntervalMs,
+    ...(resolvedHeadroomSampler
+      ? {
+        headroomSampler: resolvedHeadroomSampler,
+        headroomLimits: resolvedHeadroom.limits,
+        headroomFreshAfterMs: resolvedHeadroom.freshAfterMs,
+      }
+      : {}),
   });
   // Portable outbox return: jobs declaring `outboxReturn` stage their
   // result + transcript through this remote client over the
@@ -1327,6 +1419,16 @@ export async function runNodeService({
     // with this job's scope headers before any CLI starts.
     ...nodeDeckOptions(runtime, deckEndpoint),
     outbox: remoteOutbox,
+    // Shared sampler + admission gate across every per-claim worker:
+    // concurrent admissions serialize check+reserve on this node.
+    ...(resolvedHeadroomSampler
+      ? {
+        headroomSampler: resolvedHeadroomSampler,
+        headroomLimits: resolvedHeadroom.limits,
+        headroomFreshAfterMs: resolvedHeadroom.freshAfterMs,
+        admissionGate,
+      }
+      : {}),
     // Setup capability re-check through the shared discovery resolver
     // (only when this node reports a live view; see above).
     ...(discoverCapabilities

@@ -45,13 +45,14 @@ const ALL_RUNTIME_CAPABILITIES = discoverLocalCapabilities({
 
 const NOW = 1_700_000_000_000;
 
-function harness(path = ":memory:") {
+function harness(path = ":memory:", options = {}) {
   let t = NOW;
   let n = 0;
   const dispatcher = createJobDispatcher({
     path,
     now: () => t,
     idGenerator: () => `id-${++n}`,
+    ...options,
   });
   seedDeckKey(dispatcher, GOLDEN_VECTORS.deckEditJob.deckId);
   return {
@@ -544,7 +545,7 @@ test("least busy first: a busier VPS node skips a portable job its idle Mac node
   } finally { d.close(); }
 });
 
-test("tie-break: with equal running counts the non-dispatcher-host node gets the job", async () => {
+test("tie-break: with equal headroom ranking the stable node ID gets the job (no host preference)", async () => {
   const { dispatcher: d, tick } = harness();
   const owner = { ownerId: "owner-a" };
   try {
@@ -552,9 +553,9 @@ test("tie-break: with equal running counts the non-dispatcher-host node gets the
     const target = portableJob("portable-tie");
     await d.submit({ principal: owner, job: target });
     tick();
-    assert.equal(await d.claimNext({ nodeId: "node-vps" }), null, "equal counts: the dispatcher-host node yields");
+    assert.equal(await d.claimNext({ nodeId: "node-vps" }), null, "equal ranking: the higher node ID yields, whatever the host");
     const claimed = await d.claimNext({ nodeId: "node-mac" });
-    assert.equal(claimed.jobId, target.id, "equal counts: the non-dispatcher-host node wins");
+    assert.equal(claimed.jobId, target.id, "equal ranking: the lowest node ID wins");
   } finally { d.close(); }
 });
 
@@ -591,7 +592,7 @@ test("least busy first: with the Mac node offline the VPS node gets the portable
   } finally { d.close(); }
 });
 
-test("least busy first: after 30000 ms queued the comparison is skipped and the VPS node gets the job", async () => {
+test("least busy first: queue age never bypasses ranking at 30s or 10min — the idle peer still wins", async () => {
   const { dispatcher: d, tick } = harness();
   const owner = { ownerId: "owner-a" };
   try {
@@ -601,8 +602,397 @@ test("least busy first: after 30000 ms queued the comparison is skipped and the 
     tick();
     assert.equal(await d.claimNext({ nodeId: "node-vps" }), null, "fresh job: the idle Mac node wins the tie");
     tick(30_000);
-    const claimed = await d.claimNext({ nodeId: "node-vps" });
-    assert.equal(claimed.jobId, target.id, "queued 30000 ms: the VPS node no longer yields");
+    assert.equal(await d.claimNext({ nodeId: "node-vps" }), null, "queued 30000 ms: still no elapsed-time bypass");
+    tick(570_000);
+    assert.equal(await d.claimNext({ nodeId: "node-vps" }), null, "queued 600000 ms: the least-loaded peer still wins");
+    const claimed = await d.claimNext({ nodeId: "node-mac" });
+    assert.equal(claimed.jobId, target.id, "the winning peer claims the aged job");
+  } finally { d.close(); }
+});
+
+// -- headroom admission & placement (NOT-1728) ------------------------------
+
+function headroomSample(observedAt, overrides = {}) {
+  return {
+    contract: "runner.fleet.headroom.v1",
+    observedAt,
+    load1: 0.8,
+    cpuCount: 4,
+    availableMemoryMiB: 4096,
+    swapUsedMiB: 0,
+    runningJobIds: [],
+    accounts: [{ clientId: "claude", accountId: null, status: "active", resetAt: null }],
+    ...overrides,
+  };
+}
+
+async function enrollHeadroomNode(d, nodeId, host, sample) {
+  await d.enrollNode({
+    nodeId, capabilities: ["read", "write"], labels: { host },
+    runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+    headroom: sample,
+  });
+}
+
+test("headroom placement: least loaded eligible peer wins immediately in both load directions and poll orders, aged 30s and 10min, offline/incompatible peers ignored", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  let now = NOW;
+  try {
+    // Mac lightly loaded (0.4/8 = 0.05/core), VPS busy (7.2/4 = 1.8/core).
+    await enrollHeadroomNode(d, "node-mac", "mac", headroomSample(now, { load1: 0.4, cpuCount: 8, availableMemoryMiB: 16384 }));
+    await enrollHeadroomNode(d, "node-vps", "vps", headroomSample(now, { load1: 7.2, cpuCount: 4, availableMemoryMiB: 2048 }));
+    // An offline node and an incompatible node with the lightest samples
+    // must never hold or win the job.
+    await enrollHeadroomNode(d, "node-off", "mac", headroomSample(now, { load1: 0, cpuCount: 16, availableMemoryMiB: 32768 }));
+    await d.setNodeAvailable("node-off", false);
+    await d.enrollNode({
+      nodeId: "node-incompat", capabilities: ["read", "write"], labels: { host: "mac" },
+      headroom: headroomSample(now, { load1: 0, cpuCount: 16, availableMemoryMiB: 32768 }),
+    });
+
+    // Direction 1: poll the VPS first, at fresh age and again after the
+    // old 30s bypass window — the Mac (least loaded) wins every time.
+    const job1 = portableJob("headroom-job-1");
+    await d.submit({ principal: owner, job: job1 });
+    now = tick();
+    assert.equal(await d.claimNext({ nodeId: "node-vps" }), null, "busy VPS yields to the least-loaded Mac");
+    assert.equal((await d.claimNext({ nodeId: "node-mac" }))?.jobId, job1.id, "Mac wins immediately");
+
+    // Reverse the loads: VPS becomes the idle peer (0.2/4 = 0.05/core),
+    // Mac saturates (14.4/8 = 1.8/core). Poll order reversed too.
+    now = tick();
+    await d.heartbeatNode({ nodeId: "node-vps", headroom: headroomSample(now, { load1: 0.2, cpuCount: 4, availableMemoryMiB: 2048 }) });
+    await d.heartbeatNode({ nodeId: "node-mac", headroom: headroomSample(now, { load1: 14.4, cpuCount: 8, availableMemoryMiB: 16384 }) });
+    const job2 = portableJob("headroom-job-2");
+    await d.submit({ principal: owner, job: job2 });
+    now = tick();
+    assert.equal(await d.claimNext({ nodeId: "node-mac" }), null, "now-busy Mac yields");
+    assert.equal((await d.claimNext({ nodeId: "node-vps" }))?.jobId, job2.id, "idle VPS wins immediately — a healthy VPS can win");
+
+    // Aged queue: submit, wait 30s, refresh samples, poll the loser
+    // first — still no bypass. Then 10 minutes the same.
+    const job3 = portableJob("headroom-job-3");
+    await d.submit({ principal: owner, job: job3 });
+    now = tick(30_000);
+    await d.heartbeatNode({ nodeId: "node-vps", headroom: headroomSample(now, { load1: 0.2, cpuCount: 4 }) });
+    await d.heartbeatNode({ nodeId: "node-mac", headroom: headroomSample(now, { load1: 14.4, cpuCount: 8 }) });
+    assert.equal(await d.claimNext({ nodeId: "node-mac" }), null, "at 30s queued the least-loaded VPS still wins");
+    now = tick(570_000);
+    await d.heartbeatNode({ nodeId: "node-vps", headroom: headroomSample(now, { load1: 0.2, cpuCount: 4 }) });
+    await d.heartbeatNode({ nodeId: "node-mac", headroom: headroomSample(now, { load1: 14.4, cpuCount: 8 }) });
+    assert.equal(await d.claimNext({ nodeId: "node-mac" }), null, "at 10min queued the least-loaded VPS still wins");
+    assert.equal((await d.claimNext({ nodeId: "node-vps" }))?.jobId, job3.id, "aged job runs once on the winner");
+  } finally { d.close(); }
+});
+
+test("headroom boundaries: equality admits on memory/load/swap, epsilon beyond refuses with the job queued and no attempt burned, recovery launches once", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  let now = NOW;
+  try {
+    // Exactly at every light-default boundary: 512 MiB available,
+    // loadPerCore 4 (16/4), swap 8192 MiB. Equality admits.
+    await enrollHeadroomNode(d, "node-1", "vps", headroomSample(now, {
+      load1: 16, cpuCount: 4, availableMemoryMiB: 512, swapUsedMiB: 8192,
+    }));
+    const job = portableJob("headroom-boundary", { host: "vps" });
+    await d.submit({ principal: owner, job });
+    now = tick();
+    const claimed = await d.claimNext({ nodeId: "node-1" });
+    assert.equal(claimed?.jobId, job.id, "boundary equality admits");
+    // Release it back (as a local refusal would), then cross each
+    // boundary in turn: the job stays queued, never claimed again.
+    await d.releaseClaim({
+      jobId: claimed.jobId, nodeId: "node-1", attemptId: claimed.attemptId,
+      fencingToken: claimed.fencingToken, reason: "awaiting headroom: test release",
+    });
+    const runningEventsBefore = (await d.readEvents({ principal: owner, jobId: job.id }))
+      .events.filter((e) => e.payload?.status === "running").length;
+    for (const beyond of [
+      { availableMemoryMiB: 511 },
+      { load1: 16.04 }, // 4.01/core
+      { swapUsedMiB: 8193 },
+    ]) {
+      now = tick();
+      await d.heartbeatNode({
+        nodeId: "node-1",
+        headroom: headroomSample(now, {
+          load1: 16, cpuCount: 4, availableMemoryMiB: 512, swapUsedMiB: 8192, ...beyond,
+        }),
+      });
+      assert.equal(await d.claimNext({ nodeId: "node-1" }), null, `beyond boundary refuses: ${JSON.stringify(beyond)}`);
+      const status = await d.status({ principal: owner, jobId: job.id });
+      assert.equal(status.status, "queued", "job stays queued while every node is full");
+    }
+    const runningEventsAfter = (await d.readEvents({ principal: owner, jobId: job.id }))
+      .events.filter((e) => e.payload?.status === "running").length;
+    assert.equal(runningEventsAfter, runningEventsBefore, "refusals burned no claim attempts");
+
+    // Recovery: a fresh healthy sample launches the same ID once.
+    now = tick();
+    await d.heartbeatNode({ nodeId: "node-1", headroom: headroomSample(now, { load1: 0.4, cpuCount: 4, availableMemoryMiB: 4096, swapUsedMiB: 0 }) });
+    const recovered = await d.claimNext({ nodeId: "node-1" });
+    assert.equal(recovered?.jobId, job.id, "same job ID launches on recovery");
+  } finally { d.close(); }
+});
+
+test("headroom stricter VPS profile: a sample's own per-node limits refuse what light defaults admit", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  let now = NOW;
+  try {
+    await enrollHeadroomNode(d, "node-vps", "vps", headroomSample(now, {
+      load1: 0.8, cpuCount: 4, availableMemoryMiB: 768, swapUsedMiB: 512,
+      limits: { minAvailableMemoryMiB: 1024, maxLoadPerCore: 1.5, maxSwapUsedMiB: 1024 },
+    }));
+    const job = portableJob("headroom-vps-profile", { host: "vps" });
+    await d.submit({ principal: owner, job });
+    now = tick();
+    assert.equal(await d.claimNext({ nodeId: "node-vps" }), null, "768 MiB passes the light floor but not the node's stricter VPS limits");
+    const status = await d.status({ principal: owner, jobId: job.id });
+    assert.equal(status.status, "queued");
+    assert.match(status.reason ?? status.snapshot?.reason ?? "", /headroom/);
+  } finally { d.close(); }
+});
+
+test("headroom: a refused unpinned job runs on a healthy peer exactly once (first-claim stamp does not pin it)", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  let now = NOW;
+  try {
+    await enrollHeadroomNode(d, "node-a", "vps", headroomSample(now, { load1: 0.4, cpuCount: 4 }));
+    await enrollHeadroomNode(d, "node-b", "vps", headroomSample(now, { load1: 3.6, cpuCount: 4 }));
+    const job = portableJob("headroom-unpinned-refused", { host: "vps" });
+    await d.submit({ principal: owner, job });
+    now = tick();
+    const claimed = await d.claimNext({ nodeId: "node-a" });
+    assert.equal(claimed?.jobId, job.id, "least-loaded node-a claims first");
+    assert.equal(claimed.originalNodeId, "node-a", "first claim stamps the claiming node");
+    // Last-second local pressure refuses before spawn and releases the
+    // claim. The stamp is not a pin for an ordinary portable job: the
+    // same job must run on the peer that now has headroom.
+    await d.releaseClaim({
+      jobId: claimed.jobId, nodeId: "node-a", attemptId: claimed.attemptId,
+      fencingToken: claimed.fencingToken, reason: "awaiting headroom: available memory 128 MiB below minimum 512 MiB",
+    });
+    now = tick();
+    await d.heartbeatNode({ nodeId: "node-a", headroom: headroomSample(now, { load1: 16, cpuCount: 4, availableMemoryMiB: 128 }) });
+    await d.heartbeatNode({ nodeId: "node-b", headroom: headroomSample(now, { load1: 0, cpuCount: 4 }) });
+    const peerClaim = await d.claimNext({ nodeId: "node-b" });
+    assert.equal(peerClaim?.jobId, job.id, "refused unpinned job migrates to the healthy peer");
+    assert.equal(await d.claimNext({ nodeId: "node-b" }), null, "and runs exactly once");
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "the saturated node cannot also take it");
+  } finally { d.close(); }
+});
+
+test("headroom: a refused job carrying a resumeSessionId (the ordinary deck-job shape) still runs on a healthy peer", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  let now = NOW;
+  try {
+    await enrollHeadroomNode(d, "node-a", "vps", headroomSample(now, { load1: 0.4, cpuCount: 4 }));
+    await enrollHeadroomNode(d, "node-b", "vps", headroomSample(now, { load1: 3.6, cpuCount: 4 }));
+    // Most submitted deck jobs carry a resumeSessionId. Eligibility
+    // never reads it as a node pin and this job has never run
+    // anywhere, so a pre-launch pressure refusal must not pin it to
+    // the refusing node either.
+    const job = { ...portableJob("headroom-resumeid-refused", { host: "vps" }), resumeSessionId: "session-deck-1" };
+    await d.submit({ principal: owner, job });
+    now = tick();
+    const claimed = await d.claimNext({ nodeId: "node-a" });
+    assert.equal(claimed?.jobId, job.id, "least-loaded node-a claims first");
+    await d.releaseClaim({
+      jobId: claimed.jobId, nodeId: "node-a", attemptId: claimed.attemptId,
+      fencingToken: claimed.fencingToken, reason: "awaiting headroom: available memory 128 MiB below minimum 512 MiB",
+    });
+    now = tick();
+    await d.heartbeatNode({ nodeId: "node-a", headroom: headroomSample(now, { load1: 16, cpuCount: 4, availableMemoryMiB: 128 }) });
+    await d.heartbeatNode({ nodeId: "node-b", headroom: headroomSample(now, { load1: 0, cpuCount: 4 }) });
+    const peerClaim = await d.claimNext({ nodeId: "node-b" });
+    assert.equal(peerClaim?.jobId, job.id, "refused resumeSessionId job runs on the healthy peer");
+    assert.equal(peerClaim.originalNodeId, "node-b", "the peer claim re-stamps the running node");
+    assert.equal(await d.claimNext({ nodeId: "node-b" }), null, "and runs exactly once");
+  } finally { d.close(); }
+});
+
+test("headroom: repeated pressure refusals on one node never pin the job there (no session ever ran)", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  let now = NOW;
+  try {
+    await enrollHeadroomNode(d, "node-a", "vps", headroomSample(now, { load1: 0.4, cpuCount: 4 }));
+    await enrollHeadroomNode(d, "node-b", "vps", headroomSample(now, { load1: 3.6, cpuCount: 4 }));
+    const job = portableJob("headroom-repeat-refused", { host: "vps" });
+    await d.submit({ principal: owner, job });
+    // node-a claims and refuses before spawn twice in a row.
+    for (let i = 0; i < 2; i += 1) {
+      now = tick();
+      const claimed = await d.claimNext({ nodeId: "node-a" });
+      assert.equal(claimed?.jobId, job.id, `node-a claims attempt ${i + 1}`);
+      await d.releaseClaim({
+        ...fenceOf(claimed, "node-a"), reason: "awaiting headroom: available memory 128 MiB below minimum 512 MiB",
+      });
+    }
+    now = tick();
+    await d.heartbeatNode({ nodeId: "node-a", headroom: headroomSample(now, { load1: 16, cpuCount: 4, availableMemoryMiB: 128 }) });
+    await d.heartbeatNode({ nodeId: "node-b", headroom: headroomSample(now, { load1: 0, cpuCount: 4 }) });
+    const peerClaim = await d.claimNext({ nodeId: "node-b" });
+    assert.equal(peerClaim?.jobId, job.id, "the twice-refused job runs on the healthy peer");
+    assert.equal(await d.claimNext({ nodeId: "node-b" }), null, "and runs exactly once");
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "the saturated node cannot also take it");
+  } finally { d.close(); }
+});
+
+test("headroom: a linked retry after an infra failure is not pinned to either node after a pressure refusal", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  let now = NOW;
+  try {
+    await enrollHeadroomNode(d, "node-a", "vps", headroomSample(now, { load1: 0.8, cpuCount: 4 }));
+    await enrollHeadroomNode(d, "node-b", "vps", headroomSample(now, { load1: 0.4, cpuCount: 4 }));
+    await enrollHeadroomNode(d, "node-c", "vps", headroomSample(now, { load1: 2.0, cpuCount: 4 }));
+    // First linked attempt runs on node-b and ends in an infra failure.
+    const first = linkedAttemptJob("headroom-linked-first", "attempt-1");
+    await d.submit({ principal: owner, job: first });
+    now = tick();
+    const claimed1 = await d.claimNext({ nodeId: "node-b" });
+    assert.equal(claimed1?.jobId, first.id);
+    now = tick();
+    await completeOn(d, claimed1, "node-b", deckBindFailure);
+    // The fresh linked retry yields node-b, so node-a claims it, then
+    // refuses at launch for pressure and releases it.
+    const retry = linkedAttemptJob("headroom-linked-retry", "attempt-2");
+    await d.submit({ principal: owner, job: retry });
+    now = tick();
+    const claimed2 = await d.claimNext({ nodeId: "node-a" });
+    assert.equal(claimed2?.jobId, retry.id, "node-a claims the linked retry");
+    await d.releaseClaim({
+      ...fenceOf(claimed2, "node-a"), reason: "awaiting headroom: available memory 128 MiB below minimum 512 MiB",
+    });
+    now = tick();
+    await d.heartbeatNode({ nodeId: "node-a", headroom: headroomSample(now, { load1: 16, cpuCount: 4, availableMemoryMiB: 128 }) });
+    await d.heartbeatNode({ nodeId: "node-b", headroom: headroomSample(now, { load1: 0, cpuCount: 4 }) });
+    await d.heartbeatNode({ nodeId: "node-c", headroom: headroomSample(now, { load1: 0.4, cpuCount: 4 }) });
+    // Within the yield window node-b (the failed node) still yields to
+    // the healthy node-c; the refusing node-a holds no pin.
+    assert.equal(await d.claimNext({ nodeId: "node-b" }), null, "the failed node still yields to a healthy peer");
+    const peerClaim = await d.claimNext({ nodeId: "node-c" });
+    assert.equal(peerClaim?.jobId, retry.id, "the refused linked retry runs on the healthy non-failed peer");
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "and only once");
+  } finally { d.close(); }
+});
+
+test("headroom: a resumed session stays pinned to its node after a pressure refusal", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  let now = NOW;
+  try {
+    await enrollHeadroomNode(d, "node-a", "vps", headroomSample(now, { load1: 0.4, cpuCount: 4 }));
+    await enrollHeadroomNode(d, "node-b", "vps", headroomSample(now, { load1: 3.6, cpuCount: 4 }));
+    const job = portableJob("headroom-resumed-pinned", { host: "vps" });
+    await d.submit({ principal: owner, job });
+    now = tick();
+    const claimed = await d.claimNext({ nodeId: "node-a" });
+    assert.equal(claimed?.jobId, job.id);
+    now = tick();
+    const resumed = await d.resume({ principal: owner, jobId: job.id });
+    assert.equal(resumed.nodeId, "node-a");
+    await d.releaseClaim({
+      ...fenceOf(resumed, "node-a"), reason: "awaiting headroom: available memory 128 MiB below minimum 512 MiB",
+    });
+    now = tick();
+    await d.heartbeatNode({ nodeId: "node-a", headroom: headroomSample(now, { load1: 16, cpuCount: 4, availableMemoryMiB: 128 }) });
+    await d.heartbeatNode({ nodeId: "node-b", headroom: headroomSample(now, { load1: 0, cpuCount: 4 }) });
+    assert.equal(await d.claimNext({ nodeId: "node-b" }), null, "a resumed session never migrates");
+    await d.heartbeatNode({ nodeId: "node-a", headroom: headroomSample(now, { load1: 0.4, cpuCount: 4 }) });
+    assert.equal((await d.claimNext({ nodeId: "node-a" }))?.jobId, job.id, "its node reclaims it on recovery");
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "and it runs exactly once");
+  } finally { d.close(); }
+});
+
+test("headroom: a job that streamed session output stays pinned to its node after a pressure refusal", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  let now = NOW;
+  try {
+    await enrollHeadroomNode(d, "node-a", "vps", headroomSample(now, { load1: 0.4, cpuCount: 4 }));
+    await enrollHeadroomNode(d, "node-b", "vps", headroomSample(now, { load1: 3.6, cpuCount: 4 }));
+    const job = portableJob("headroom-logged-pinned", { host: "vps" });
+    await d.submit({ principal: owner, job });
+    now = tick();
+    const claimed = await d.claimNext({ nodeId: "node-a" });
+    assert.equal(claimed?.jobId, job.id);
+    await d.appendLog({ ...fenceOf(claimed, "node-a"), stream: "stdout", text: "session started" });
+    await d.releaseClaim({
+      ...fenceOf(claimed, "node-a"), reason: "awaiting memory: test release after output",
+    });
+    now = tick();
+    await d.heartbeatNode({ nodeId: "node-b", headroom: headroomSample(now, { load1: 0, cpuCount: 4 }) });
+    assert.equal(await d.claimNext({ nodeId: "node-b" }), null, "a job with session output never migrates");
+    assert.equal((await d.claimNext({ nodeId: "node-a" }))?.jobId, job.id, "its node reclaims it");
+  } finally { d.close(); }
+});
+
+test("headroom admission: with explicit limits an unmeasured node cannot claim (sampled peer full or absent)", async () => {
+  const { dispatcher: d, tick } = harness(":memory:", {
+    headroomLimits: { minAvailableMemoryMiB: 512, maxLoadPerCore: 4, maxSwapUsedMiB: 8192 },
+  });
+  const owner = { ownerId: "owner-a" };
+  let now = NOW;
+  try {
+    await d.enrollNode({
+      nodeId: "node-unmeasured", capabilities: ["read", "write"], labels: { host: "vps" },
+      runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+    });
+    await enrollHeadroomNode(d, "node-full", "vps", headroomSample(now, {
+      load1: 17.7, cpuCount: 4, availableMemoryMiB: 128, swapUsedMiB: 9000,
+    }));
+    const job = portableJob("headroom-unmeasured-job", { host: "vps" });
+    await d.submit({ principal: owner, job });
+    now = tick();
+    assert.equal(await d.claimNext({ nodeId: "node-full" }), null, "saturated sampled peer is refused");
+    assert.equal(
+      await d.claimNext({ nodeId: "node-unmeasured" }),
+      null,
+      "a node with no sample cannot claim while headroom admission is required",
+    );
+    const status = await d.status({ principal: owner, jobId: job.id });
+    assert.equal(status.status, "queued", "job stays queued while no eligible node has room");
+    assert.match(status.snapshot.reason ?? status.reason ?? "", /headroom unknown/);
+    // Recovery: the unmeasured node reports a fresh healthy sample and
+    // the same job ID launches on it exactly once.
+    await d.heartbeatNode({
+      nodeId: "node-unmeasured",
+      headroom: headroomSample(now, { load1: 0.4, cpuCount: 4, availableMemoryMiB: 4096 }),
+    });
+    assert.equal((await d.claimNext({ nodeId: "node-unmeasured" }))?.jobId, job.id, "same ID launches once the node measures headroom");
+    assert.equal(await d.claimNext({ nodeId: "node-unmeasured" }), null, "and not twice");
+  } finally { d.close(); }
+});
+
+test("headroom admission: in a mixed fleet an unmeasured node cannot take work from a saturated sampled peer", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  let now = NOW;
+  try {
+    await enrollHeadroomNode(d, "node-full", "vps", headroomSample(now, {
+      load1: 17.7, cpuCount: 4, availableMemoryMiB: 128, swapUsedMiB: 9000,
+    }));
+    await d.enrollNode({
+      nodeId: "node-unmeasured", capabilities: ["read", "write"], labels: { host: "vps" },
+      runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+    });
+    const job = portableJob("headroom-mixed-job", { host: "vps" });
+    await d.submit({ principal: owner, job });
+    now = tick();
+    assert.equal(
+      await d.claimNext({ nodeId: "node-unmeasured" }),
+      null,
+      "once any peer reports samples, an unmeasured node implies no spare capacity",
+    );
+    const status = await d.status({ principal: owner, jobId: job.id });
+    assert.equal(status.status, "queued");
   } finally { d.close(); }
 });
 
@@ -1069,6 +1459,35 @@ test("a newer task failure clears the yield preference (never searches past it)"
   } finally { d.close(); }
 });
 
+test("fallback by affinity: a pre-spawn release with no session clears the first-claim stamp, so the failed node still yields (NOT-1728)", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    await enrollVpsPair(d);
+    const first = linkedAttemptJob("aff-free-first", "attempt-1");
+    await d.submit({ principal: owner, job: first });
+    tick();
+    const claimed1 = await d.claimNext({ nodeId: "node-a" });
+    tick();
+    await completeOn(d, claimed1, "node-a", deckBindFailure);
+    const retry = linkedAttemptJob("aff-free-second", "attempt-2");
+    await d.submit({ principal: owner, job: retry });
+    tick();
+    await d.setNodeAvailable("node-b", false);
+    const claimed2 = await d.claimNext({ nodeId: "node-a" });
+    assert.equal(claimed2.jobId, retry.id);
+    tick();
+    await d.releaseClaim({
+      ...fenceOf(claimed2, "node-a"),
+      reason: "awaiting memory: slice headroom below the floor",
+    });
+    await d.setNodeAvailable("node-b", true);
+    tick();
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "the failed node yields to node-b again");
+    assert.equal((await d.claimNext({ nodeId: "node-b" }))?.jobId, retry.id, "node-b takes the unpinned retry");
+  } finally { d.close(); }
+});
+
 test("fallback by affinity: a released job pinned to node-a never moves to node-b", async () => {
   const { dispatcher: d, tick } = harness();
   const owner = { ownerId: "owner-a" };
@@ -1083,11 +1502,13 @@ test("fallback by affinity: a released job pinned to node-a never moves to node-
     const retry = linkedAttemptJob("aff-second", "attempt-2");
     await d.submit({ principal: owner, job: retry });
     tick();
-    // Claim on node-a while node-b is down, then release back to queued:
-    // the row's recorded node pins it (resume affinity).
+    // Claim on node-a while node-b is down; the session streams output
+    // there, then the claim is released back to queued: the row's
+    // recorded node pins it (resume affinity — a session ran there).
     await d.setNodeAvailable("node-b", false);
     const claimed2 = await d.claimNext({ nodeId: "node-a" });
     assert.equal(claimed2.jobId, retry.id);
+    await d.appendLog({ ...fenceOf(claimed2, "node-a"), stream: "stdout", text: "session started" });
     tick();
     await d.releaseClaim({
       ...fenceOf(claimed2, "node-a"),

@@ -28,6 +28,12 @@ import { USAGE_LIMIT_DEFAULT_BACKOFF_MS, USAGE_LIMIT_FAILURE_CODE, buildFailure,
 import { WorkspaceError } from "./workspace.js";
 import { claimDeckKey } from "./private-features.js";
 import { shortLoginFingerprint } from "./usage-caps.js";
+import {
+  createLocalAdmissionGate,
+  evaluateHeadroom,
+  projectHeadroomSample,
+  resolveHeadroomLimits,
+} from "./headroom.js";
 
 /** Default heartbeat cadence for worker nodes (15s). */
 export const HEARTBEAT_INTERVAL_MS = 15_000;
@@ -304,6 +310,9 @@ export function isMemoryOnlyRefusal(error) {
   const message = chain.map((e) => e?.message ?? String(e ?? "")).join("; ");
   if (NON_MEMORY_REFUSAL_RE.test(message)) return false;
   if (chain.some((e) => e?.code === "insufficient_memory")) return true;
+  // A pre-launch headroom refusal (NOT-1728) is the same wait shape:
+  // nothing launched, the claim releases back to queued.
+  if (chain.some((e) => e?.code === "headroom_refused")) return true;
   return /refused claim/.test(message) && MEMORY_REFUSAL_RE.test(message);
 }
 
@@ -315,6 +324,7 @@ export function isMemoryOnlyRefusal(error) {
  */
 export function awaitingMemoryReason(error) {
   const message = String(error?.message ?? error ?? "insufficient memory");
+  if (message.startsWith("awaiting headroom")) return message.slice(0, 500);
   const detail = message.replace(
     /^refused claim.*?:\s*(?=(?:insufficient memory:|memory pressure is |no measured memory))/,
     "",
@@ -454,6 +464,15 @@ export class LocalWorker {
   // claim attempt — the node loop's poll interval and its wake on job
   // completion — so the claim retries as soon as headroom recovers.
   #waitingForMemory = null;
+  // Fresh local headroom (NOT-1728): sampler + limits + the gate
+  // serializing check+reserve admissions across this node's workers.
+  // After a headroom release, claimNext re-evaluates the sampler on
+  // every poll instead of claiming into the same refusal.
+  #headroomSampler = null;
+  #headroomLimits = undefined;
+  #headroomFreshAfterMs = undefined;
+  #admissionGate = null;
+  #waitingForHeadroom = null;
   lastHeartbeatError = null;
 
   constructor({
@@ -466,6 +485,8 @@ export class LocalWorker {
     now = Date.now,
     setIntervalFn = setInterval, clearIntervalFn = clearInterval,
     cancelPollMs = 1_000, resultFileName = "result.json", outbox = null,
+    headroomSampler = null, headroomLimits = undefined, headroomFreshAfterMs = undefined,
+    admissionGate = null,
   } = {}) {
     for (const method of ["claimNext", "heartbeatNow", "complete", "appendLog", "appendArtifact"]) {
       if (typeof pullNode?.[method] !== "function") {
@@ -488,6 +509,12 @@ export class LocalWorker {
         typeof outbox?.publish !== "function")
     ) {
       throw new TypeError("outbox must be a FencedOutbox (stage/inspect/publish)");
+    }
+    if (headroomSampler !== null && headroomSampler !== undefined && typeof headroomSampler !== "function") {
+      throw new TypeError("headroomSampler must be a function when present");
+    }
+    if (admissionGate !== null && admissionGate !== undefined && typeof admissionGate?.runExclusive !== "function") {
+      throw new TypeError("admissionGate must provide runExclusive(fn) when present");
     }
     if (workspacePreparer !== null && typeof workspacePreparer?.prepare !== "function") {
       throw new TypeError("workspacePreparer must provide prepare(job, options) (see createWorkspacePreparer)");
@@ -542,6 +569,13 @@ export class LocalWorker {
     this.#cancelPollMs = cancelPollMs;
     this.#resultFileName = resultFileName;
     this.#outbox = outbox;
+    this.#headroomSampler = typeof headroomSampler === "function" ? headroomSampler : null;
+    // Validated eagerly: a bad limit fails construction, not a claim.
+    this.#headroomLimits = headroomLimits !== undefined
+      ? resolveHeadroomLimits({ limits: headroomLimits })
+      : undefined;
+    this.#headroomFreshAfterMs = headroomFreshAfterMs;
+    this.#admissionGate = admissionGate ?? createLocalAdmissionGate();
     this.draining = false;
   }
 
@@ -636,6 +670,29 @@ export class LocalWorker {
     return resetAt;
   }
 
+  // Fresh local headroom verdict (NOT-1728): sample now and evaluate
+  // against this worker's limits. The sample is forced fresh
+  // (`fresh: true` bypasses any sampler cache): pressure that landed
+  // since an earlier read must refuse here, at claim and again at
+  // launch, instead of riding a cached healthy reading. No sampler
+  // configured means no local gate (legacy doubles keep working); a
+  // configured sampler that cannot produce a valid fresh sample
+  // refuses — unknown resources never imply spare capacity.
+  #headroomVerdict() {
+    if (this.#headroomSampler === null) return { ok: true, refusalReason: null };
+    let sample = null;
+    try {
+      sample = projectHeadroomSample(this.#headroomSampler({ runningJobIds: this.runningJobIds, fresh: true }));
+    } catch {
+      sample = null;
+    }
+    return evaluateHeadroom(sample, {
+      now: this.#now,
+      limits: this.#headroomLimits,
+      ...(this.#headroomFreshAfterMs !== undefined ? { freshAfterMs: this.#headroomFreshAfterMs } : {}),
+    });
+  }
+
   claimNext() {
     if (this.draining) {
       throw new WorkerError("node_unavailable", `node ${this.nodeId} is draining; it accepts no new claims`);
@@ -644,6 +701,14 @@ export class LocalWorker {
       if (this.#budgetMemoryWait()) return null;
       this.#waitingForMemory = null;
     }
+    if (this.#waitingForHeadroom !== null) {
+      if (!this.#headroomVerdict().ok) return null;
+      this.#waitingForHeadroom = null;
+    }
+    // Fresh resources before claim: refuse locally (claim nothing,
+    // burn no attempt) while this node's own sample is beyond its
+    // limits. The dispatcher re-checks the last heartbeat sample.
+    if (this.#headroomSampler !== null && !this.#headroomVerdict().ok) return null;
     // This worker's runtime is inside a usage-limit window learned
     // from its own last launch: claim nothing until the reset (the
     // dispatcher's eligibility verdict says the same from the marked
@@ -953,6 +1018,7 @@ export class LocalWorker {
       heartbeatError: null,
       deckPreflight: null,
       memoryWait: null,
+      headroomWait: null,
       usageWait: null,
       usageLimited: null,
     };
@@ -1035,6 +1101,11 @@ export class LocalWorker {
     // memory wait, nothing launches and the claim is released back to
     // the queue (eligible elsewhere, or here after the reset).
     let usageWait = null;
+    // Set only when a fresh local headroom sample (NOT-1728) refuses
+    // admission before launch: same release-back-to-queued wait as a
+    // memory refusal, with the headroom reason. Mirrored into
+    // `memoryWait` so the existing wait/release plumbing applies.
+    let headroomWait = null;
     let status = "failed";
     let reason = null;
     let exitCode = 1;
@@ -1302,6 +1373,17 @@ export class LocalWorker {
         if (activeCap !== null) {
           usageWait = `awaiting usage limit reset: ${spec.runtime} capped until ${new Date(activeCap).toISOString()}`;
         }
+        // Fresh headroom before launch (NOT-1728): re-sample locally
+        // at admission time — pressure may have landed between the
+        // dispatcher's claim check and this launch. A refusal here
+        // launches nothing and releases the claim back to queued.
+        if (usageWait === null && this.#headroomSampler !== null) {
+          const verdict = this.#headroomVerdict();
+          if (!verdict.ok) {
+            headroomWait = `awaiting headroom: ${verdict.refusalReason}`;
+            memoryWait = headroomWait;
+          }
+        }
         // Capability re-check at setup, sharing discovery's resolver: a
         // binary/auth/model capability lost since the claim fails the run
         // setup closed (naming the missing capability) before any spawn,
@@ -1322,8 +1404,21 @@ export class LocalWorker {
             );
           }
         }
-        if (usageWait === null && !this.#launcher && this.#budget) {
-          reservation = this.#budget.reserve({ jobId });
+        if (usageWait === null && headroomWait === null && !this.#launcher && this.#budget) {
+          if (this.#headroomSampler !== null) {
+            // Serialize check+reserve: concurrent admissions on this
+            // node decide one at a time against post-reserve resources,
+            // never both against the same stale sample (NOT-1728).
+            reservation = await this.#admissionGate.runExclusive(() => {
+              const verdict = this.#headroomVerdict();
+              if (!verdict.ok) {
+                throw new WorkerError("headroom_refused", `awaiting headroom: ${verdict.refusalReason}`);
+              }
+              return this.#budget.reserve({ jobId });
+            });
+          } else {
+            reservation = this.#budget.reserve({ jobId });
+          }
         }
       } catch (error) {
         // A memory-only refusal at reservation time is a wait, not a
@@ -1331,6 +1426,7 @@ export class LocalWorker {
         // to queued below instead of completing failed.
         if (isMemoryOnlyRefusal(error)) {
           memoryWait = awaitingMemoryReason(error);
+          if (memoryWait.startsWith("awaiting headroom")) headroomWait = memoryWait;
         } else if (error?.code === "runtime_auth_failed") {
           reason = `runtime_auth_failed: ${error?.message ?? String(error)}`;
           noteRuntimeAuthFailed(spec?.runtime, reason);
@@ -1415,13 +1511,28 @@ export class LocalWorker {
         // land during execution — not only when `done` settles.
         let streamedStdout = false;
         let streamedStderr = false;
-        handle = await this.#launcher.launch({
+        const launchOnce = () => this.#launcher.launch({
           jobId,
           command: plan.argv, plan, cwd: plan.cwd, workingDirectory: plan.cwd, env: plan.env,
           wait: true, signal: controller.signal, helpers,
           onStdout: (chunk) => { streamedStdout = true; helpers.push?.(chunk); },
           onStderr: (chunk) => { streamedStderr = true; helpers.push?.(chunk, { stream: "stderr" }); },
         });
+        // Last-second admission (NOT-1728): with a sampler configured,
+        // re-sample inside the serialized gate immediately before the
+        // contained launch reserves its unit, so a pressure change
+        // since setup cannot slip a launch through. A refusal throws
+        // `headroom_refused` before any unit starts and releases as a
+        // wait below. Without a sampler the launch path is unchanged.
+        handle = this.#headroomSampler !== null
+          ? await this.#admissionGate.runExclusive(async () => {
+            const verdict = this.#headroomVerdict();
+            if (!verdict.ok) {
+              throw new WorkerError("headroom_refused", `awaiting headroom: ${verdict.refusalReason}`);
+            }
+            return launchOnce();
+          })
+          : await launchOnce();
         reservation = handle?.reservation ?? reservation;
         outcome.reservation = reservation;
         if (handle?.unitName) outcome.unitName = handle.unitName;
@@ -1624,6 +1735,7 @@ export class LocalWorker {
         // adapter failure — the job is requeued below.
         if (!handle && isMemoryOnlyRefusal(runError)) {
           memoryWait = awaitingMemoryReason(runError);
+          if (memoryWait.startsWith("awaiting headroom")) headroomWait = memoryWait;
         }
       } else if (runResult?.exitCode === 0) {
         status = "completed";
@@ -1995,6 +2107,7 @@ export class LocalWorker {
       adapterFailure = null;
     }
     outcome.memoryWait = memoryWait;
+    outcome.headroomWait = headroomWait;
     outcome.usageWait = usageWait;
     outcome.intendedStatus = status;
     // One shape on every terminal job: a failed job carries
@@ -2140,6 +2253,7 @@ export class LocalWorker {
         outcome.status = record?.status ?? "queued";
         outcome.seq = record?.seq ?? record?.lastSeq ?? null;
         if (memoryWait !== null) this.#waitingForMemory = true;
+        if (headroomWait !== null) this.#waitingForHeadroom = headroomWait;
       } catch (error) {
         outcome.completionError = { code: error?.code ?? "error", message: error?.message ?? String(error) };
         if (STALE_CODES.has(error?.code)) {

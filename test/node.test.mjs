@@ -2119,3 +2119,224 @@ test("input files: a job with no inputFiles makes no readInputFile call and its 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// -- local headroom gate (NOT-1728) -------------------------------------------
+
+test("headroom local gate: saturated sample blocks the claim, last-second pressure refuses before spawn, recovery launches once", async () => {
+  const root = tempRoot("headroom");
+  const workspace = join(root, "ws");
+  const scratchRoot = join(root, "scratch");
+  const { dispatcher: d, tick } = harness();
+  const intervals = intervalCapture();
+  const order = [];
+  const budget = createLinuxBudget();
+  const plans = [];
+  const cli = fakeCli({ onPlan: (plan) => plans.push(plan) });
+  const launcher = fakeLauncher(budget, order, cli);
+  const adapter = createLaunchAdapter("claude", { parentEnv: PARENT_ENV, spawnFn: cli });
+
+  // Mutable sampler double: healthy unless the test saturates it.
+  // `flipAtCall` simulates pressure landing between the pre-claim
+  // check (healthy) and the pre-launch re-check (saturated).
+  let saturated = true;
+  let calls = 0;
+  let flipAtCall = Number.POSITIVE_INFINITY;
+  const headroomSampler = () => {
+    calls += 1;
+    const over = saturated || calls >= flipAtCall;
+    return {
+      contract: "runner.fleet.headroom.v1",
+      observedAt: Date.now(),
+      load1: over ? 17.7 : 0.4,
+      cpuCount: 4,
+      availableMemoryMiB: over ? 128 : 4096,
+      swapUsedMiB: over ? 9000 : 0,
+      runningJobIds: [],
+      accounts: [],
+    };
+  };
+
+  try {
+    const token = await d.createEnrolmentToken({ nodeId: "node-vps-1" });
+    const pull = createPullNode({
+      dispatcher: d,
+      nodeId: "node-vps-1",
+      enrolmentToken: token.enrolmentToken,
+      enrol: {
+        capabilities: ["read", "write"],
+        labels: { host: "vps" },
+        os: "linux/x64",
+        runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+      },
+      snapshot: () => ({ runtimeCapabilities: ALL_RUNTIME_CAPABILITIES }),
+      setIntervalFn: intervals.setIntervalFn,
+      clearIntervalFn: intervals.clearIntervalFn,
+    });
+    await pull.enrol();
+    const worker = createLocalWorker({
+      pullNode: pull,
+      adapter,
+      dispatcher: d,
+      budget,
+      launcher,
+      workspaces: [root],
+      scratchRoot,
+      deck: { url: "https://deck.example.test", deckId: "node-default" },
+      skillServers: [{ name: "agent-deck", command: "deck-mcp" }],
+      grantReferences: { "grant-deck-edit-1": "grant-ref-deck-edit-1" },
+      setIntervalFn: intervals.setIntervalFn,
+      clearIntervalFn: intervals.clearIntervalFn,
+      cancelPollMs: 1_000,
+      headroomSampler,
+    });
+
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-headroom-1", "idem-headroom-1", workspace) });
+    tick();
+
+    // Saturated at claim time: nothing claimed, nothing launched,
+    // no attempt burned — the job simply stays queued.
+    assert.equal(await worker.runNext(), null, "saturated node does not claim");
+    assert.equal(plans.length, 0, "nothing spawned while saturated");
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-headroom-1" })).status, "queued");
+
+    // Healthy at claim, pressure lands before launch: the claim is
+    // refused before spawn and released back to queued.
+    saturated = false;
+    flipAtCall = calls + 2; // pre-claim verdict passes, pre-launch verdict refuses
+    const refused = await worker.runNext();
+    assert.equal(refused.status, "queued", "last-second refusal requeues instead of failing");
+    assert.match(refused.headroomWait ?? "", /awaiting headroom/);
+    assert.equal(plans.length, 0, "refusal happened before spawn");
+    const queued = await d.status({ principal: OWNER, jobId: "job-headroom-1" });
+    assert.equal(queued.status, "queued");
+    assert.match(queued.snapshot.reason ?? "", /awaiting headroom/);
+
+    // Recovery: the same job ID launches exactly once.
+    flipAtCall = Number.POSITIVE_INFINITY;
+    const recovered = await worker.runNext();
+    assert.equal(recovered.status, "completed", recovered.reason);
+    assert.equal(plans.length, 1, "launched exactly once after recovery");
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-headroom-1" })).status, "completed");
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("headroom OS sampler: cached reading keeps its observedAt and a fresh gate re-read catches last-second pressure", async () => {
+  const { createOsHeadroomSampler, evaluateHeadroom } = await import("../src/headroom.js");
+  const meminfo = (availableKb) => [
+    "MemTotal:       16384000 kB",
+    `MemAvailable:    ${availableKb} kB`,
+    "SwapTotal:       2097152 kB",
+    "SwapFree:        2097152 kB",
+    "",
+  ].join("\n");
+  let t = NOW;
+  let text = meminfo(4194304); // 4096 MiB available
+  const sampler = createOsHeadroomSampler({
+    platform: "linux",
+    now: () => t,
+    readFile: () => text,
+    load1Of: () => 0.4,
+    cpuCountOf: () => 4,
+  });
+  const first = sampler({ runningJobIds: [] });
+  assert.equal(first.availableMemoryMiB, 4096);
+  assert.equal(first.observedAt, NOW);
+
+  // Pressure lands inside the cache window. A plain call serves the
+  // cache unchanged — crucially WITHOUT restamping observedAt, so the
+  // reading ages honestly instead of looking freshly measured.
+  t += 4_000;
+  text = meminfo(131072); // 128 MiB available: below the 512 MiB floor
+  const cached = sampler({ runningJobIds: [] });
+  assert.equal(cached.observedAt, NOW, "cached reading keeps its original observedAt (never restamped)");
+  assert.equal(cached.availableMemoryMiB, 4096, "within the cache window the cached figure is served unchanged");
+
+  // The admission gates (pre-claim / pre-launch) demand a fresh
+  // re-read: the crossed boundary shows up immediately.
+  const fresh = sampler({ runningJobIds: [], fresh: true });
+  assert.equal(fresh.availableMemoryMiB, 128, "fresh gate re-reads the OS figures past the cache");
+  assert.equal(fresh.observedAt, NOW + 4_000);
+  const verdict = evaluateHeadroom(fresh, { now: () => t });
+  assert.equal(verdict.ok, false, "last-second pressure refuses");
+  assert.match(verdict.refusalReason, /below minimum/);
+});
+
+test("headroom local gate: real OS sampler cache cannot hide last-second pressure from the PullNode claim gate", async () => {
+  const { createOsHeadroomSampler } = await import("../src/headroom.js");
+  const root = tempRoot("headroom-cache");
+  const workspace = join(root, "ws");
+  mkdirSync(workspace, { recursive: true });
+  const { dispatcher: d, tick } = harness();
+  const intervals = intervalCapture();
+  const meminfo = (availableKb) => [
+    "MemTotal:       16384000 kB",
+    `MemAvailable:    ${availableKb} kB`,
+    "SwapTotal:       2097152 kB",
+    "SwapFree:        2097152 kB",
+    "",
+  ].join("\n");
+  let text = meminfo(4194304);
+  const headroomSampler = createOsHeadroomSampler({
+    platform: "linux",
+    readFile: () => text,
+    load1Of: () => 0.4,
+    cpuCountOf: () => 4,
+  });
+
+  try {
+    // Warm the sampler cache with the healthy reading (as an earlier
+    // heartbeat/poll would), then enrol the pull node over it.
+    assert.equal(headroomSampler({ runningJobIds: [] }).availableMemoryMiB, 4096);
+    const token = await d.createEnrolmentToken({ nodeId: "node-vps-1" });
+    const pull = createPullNode({
+      dispatcher: d,
+      nodeId: "node-vps-1",
+      enrolmentToken: token.enrolmentToken,
+      enrol: {
+        capabilities: ["read", "write"],
+        labels: { host: "vps" },
+        os: "linux/x64",
+        runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+      },
+      snapshot: () => ({ runtimeCapabilities: ALL_RUNTIME_CAPABILITIES }),
+      headroomSampler,
+      setIntervalFn: intervals.setIntervalFn,
+      clearIntervalFn: intervals.clearIntervalFn,
+    });
+    await pull.enrol();
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-headroom-cache-1", "idem-headroom-cache-1", workspace) });
+    tick();
+
+    // Memory collapses inside the sampler's cache window: the cached
+    // healthy figure must not admit the claim.
+    text = meminfo(131072);
+    assert.equal(await pull.claimNext(), null, "fresh pre-claim gate re-reads past the cache and refuses");
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-headroom-cache-1" })).status, "queued");
+
+    // Recovery: the same job ID claims once the pressure clears.
+    text = meminfo(4194304);
+    assert.equal((await pull.claimNext())?.jobId, "job-headroom-cache-1", "same ID claims once on recovery");
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("local admission gate serializes exclusive admission sections", async () => {
+  const { createLocalAdmissionGate } = await import("../src/headroom.js");
+  const gate = createLocalAdmissionGate();
+  const order = [];
+  const first = gate.runExclusive(async () => {
+    order.push("first:start");
+    await new Promise((resolve) => { setTimeout(resolve, 10); });
+    order.push("first:end");
+  });
+  const second = gate.runExclusive(async () => {
+    order.push("second:start");
+  });
+  await Promise.all([first, second]);
+  assert.deepEqual(order, ["first:start", "first:end", "second:start"]);
+});

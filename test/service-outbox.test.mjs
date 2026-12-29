@@ -44,6 +44,27 @@ const RESULT_BYTES_A = `${JSON.stringify({ phase: "A", ok: true })}\n`;
 const SECRET = "SECRET-LEDGER-BYTES-DO-NOT-DELIVER";
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
+// Healthy fresh headroom sample (NOT-1728): a production dispatcher is
+// headroom-configured, so fixture nodes must report a
+// runner.fleet.headroom.v1 sample (at enrolment and on each heartbeat)
+// or required-sample admission refuses their claims. The spawnFn
+// doubles here are not governed by host figures, so the sampler is a
+// healthy double rather than the host OS sampler.
+function healthyHeadroomSample(observedAt = Date.now(), runningJobIds = []) {
+  return {
+    contract: "runner.fleet.headroom.v1",
+    observedAt,
+    load1: 0.8,
+    cpuCount: 4,
+    availableMemoryMiB: 4096,
+    swapUsedMiB: 0,
+    runningJobIds: [...runningJobIds],
+    accounts: [{ clientId: "claude", accountId: null, status: "active", resetAt: null }],
+  };
+}
+const healthyHeadroomSampler = (nowFn = Date.now) => ({ runningJobIds = [] } = {}) =>
+  healthyHeadroomSample(nowFn(), runningJobIds);
+
 // Safe capability view for a node that can run Anthropic Claude work.
 // The spawnFn doubles govern launches, so fixtures report this view
 // explicitly (enrolment field / capabilityDiscovery override), exactly
@@ -204,6 +225,7 @@ test("production services: portable job returns exact result bytes to the VPS ou
       capacity: { totalWeight: 10, availableWeight: 10 },
       labels: { host: "vps" },
       os: "linux/x64",
+      headroom: healthyHeadroomSample(virtualNow),
     });
     const credential = enrolled.credential;
     assert.equal(typeof credential, "string");
@@ -325,7 +347,7 @@ test("production services: portable job returns exact result bytes to the VPS ou
       sourcePath: expiredSrc, destination: "briefs", resultFileName: "result.json",
     }), "stale_fence");
     assert.equal(service.outbox.inspect({ jobId: "job-expired" }), null, "expired-lease upload staged nothing");
-    virtualNow = Math.max(virtualNow, Date.now());
+    virtualNow = Date.now(); // realign with real time for the production-node phases (their sampler stamps real time)
 
     // -- Phase B: the production node daemon end to end -------------
     const stopObserved = {};
@@ -427,6 +449,7 @@ exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=htt
         }
       }),
       spawnFn: cli,
+      headroomSampler: healthyHeadroomSampler(),
       capabilityDiscovery: () => structuredClone(CLAUDE_ANTHROPIC_CAPABILITIES),
       env: { ...process.env, NODE_NO_WARNINGS: "1", AGENT_RUNNER_CLAUDE_MCP_URL: deckUrl, GH_CONFIG_DIR: nodeRoot, GH_TOKEN: "github_pat_ambient" },
       signal: controller.signal,
@@ -855,6 +878,7 @@ test("portable job owned by leader:personal stages under the personal folder ins
       capacity: { totalWeight: 10, availableWeight: 10 },
       labels: { host: "vps" },
       os: "linux/x64",
+      headroom: healthyHeadroomSample(),
     });
     const credential = enrolled.credential;
     assert.equal(typeof credential, "string");

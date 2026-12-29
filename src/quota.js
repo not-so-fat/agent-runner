@@ -269,7 +269,12 @@ export class AccountQuotaRegistry {
 
   accountProvider(clientId, accountId) {
     const view = this.observation(clientId, accountId);
-    return { status: view.status };
+    return {
+      status: view.status,
+      resetAt: view.resetAt,
+      probedAt: view.probedAt,
+      fresh: view.fresh,
+    };
   }
 
   /**
