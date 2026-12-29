@@ -129,7 +129,7 @@ for (const hook of ["preinstall", "install", "postinstall", "prepublish", "prepr
   if (manifest.scripts?.[hook]) throw new Error(`packed manifest has an install-time script: ${hook}`);
 }
 if (manifest.bin?.["agent-runner"] !== "./bin/agent-runner.js") throw new Error("packed manifest lost the agent-runner bin");
-for (const subpath of ["./outbox", "./tailnet", "./mcp-endpoint", "./deck-keys"]) {
+for (const subpath of ["./outbox", "./tailnet", "./mcp-endpoint"]) {
   if (manifest.exports?.[subpath] !== undefined) throw new Error(`packed manifest still exports private module ${subpath}`);
 }
 for (const target of Object.values(manifest.exports ?? {})) {
@@ -199,8 +199,10 @@ GOT_PROTOCOL=$(clean_env "$BIN" protocol) || fail "agent-runner protocol exited 
 pass "agent-runner --version and protocol work from node_modules/.bin with no credentials"
 
 # The private owner modules must be unreachable from the installed public
-# package: no subpath export resolves, while the public core loads.
-for PRIV_SUB in outbox tailnet mcp-endpoint deck-keys; do
+# package: no subpath export resolves, while the public core loads. (The
+# Deck binding modules are public core since NOT-1671 — ./deck-mcp and
+# ./deck-keys resolve — but their old private names do not.)
+for PRIV_SUB in outbox tailnet mcp-endpoint; do
   if (cd "$SCRATCH/consumer" && clean_env node --input-type=module -e "import('@not-so-fat/agent-runner/$PRIV_SUB')" >/dev/null 2>&1); then
     fail "installed public package still resolves private subpath @$PRIV_SUB"
   fi
@@ -220,11 +222,24 @@ case "$RUN_ONE" in *'"status":"completed"'*) ;; *) fail "fixture node run-one di
 pass "local dispatch preserved without private modules (fixture submit + worker run-one)"
 
 # --- 5. No exposed default listener -------------------------------------------
-VERSION_BIN="$BIN"
-if clean_env "$VERSION_BIN" dispatcher >/dev/null 2>&1; then
-  fail "bare 'agent-runner dispatcher' (no --bind) must not start a listener"
-fi
-pass "no default listener: dispatcher without --bind refuses to serve"
+# Bounded like every other background probe below: a bare dispatcher that
+# started serving would otherwise hang this foreground call until the job
+# timeout cancels the run with no failure log to diagnose.
+clean_env "$BIN" dispatcher >"$SCRATCH/no-bind.log" 2>&1 &
+NO_BIND_PID=$!
+_n=0
+while pid_running "$NO_BIND_PID"; do
+  if [ "$_n" -ge 20 ]; then
+    echo "--- no-bind dispatcher log ---" >&2
+    cat "$SCRATCH/no-bind.log" >&2 2>/dev/null || true
+    stop_bounded "$NO_BIND_PID"
+    fail "bare 'agent-runner dispatcher' (no --bind) started a listener (still running after 10s grace)"
+  fi
+  sleep 0.5
+  _n=$((_n + 1))
+done
+wait "$NO_BIND_PID" 2>/dev/null && fail "bare 'agent-runner dispatcher' (no --bind) exited 0" \
+  || pass "no default listener: dispatcher without --bind refuses to serve"
 
 # A wildcard bind must be refused promptly, never serve. Poll (bounded)
 # rather than checking once after a fixed sleep: on a cold/slow runner the

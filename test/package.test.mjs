@@ -62,10 +62,15 @@ test("public manifest is publishable anonymously: MIT, public access, no deps, n
 
 test("private owner modules are excluded from the public tarball, exports and dependency graph", () => {
   const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-  // The concerning owner features must not be reachable from the public
+  // The concerning owner features that remain private (fenced outbox,
+  // signed tailnet transport) must not be reachable from the public
   // package at all: no subpath exports for them, no export target naming
   // their files, and no `files` entry that ships the private directory.
-  for (const subpath of ["./outbox", "./tailnet", "./mcp-endpoint", "./deck-keys"]) {
+  // The Deck MCP endpoint client and standing key store are public core
+  // since NOT-1671 (src/deck-mcp.js, src/deck-keys.js), so `./deck-mcp`
+  // and `./deck-keys` are exported while the old private names
+  // (`./mcp-endpoint`) stay unexported.
+  for (const subpath of ["./outbox", "./tailnet", "./mcp-endpoint"]) {
     assert.equal(manifest.exports?.[subpath], undefined, `public manifest must not export ${subpath}`);
   }
   const privateBasenames = new Set(["outbox.js", "tailnet.js", "mcp-endpoint.js", "standing-keys.js"]);
@@ -368,6 +373,10 @@ test("production import graph has no forbidden imports and protocol starts no se
   for (const file of prodFiles) {
     const source = readFileSync(file, "utf8");
     for (const match of source.matchAll(specifierRe)) {
+      // Same-directory relative specifiers are this package's own modules
+      // (e.g. ./deck-mcp.js, public core since NOT-1671), not imports of
+      // an owner product; bare/external specifiers naming one are banned.
+      if (match[1].startsWith("./")) continue;
       assert.ok(!forbidden.test(match[1]), `${file} imports forbidden specifier: ${match[1]}`);
     }
   }
