@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agent-runner/runner.fleet.headroom.v1.example.json",
+  "title": "runner.fleet.headroom.v1 example (for agent-box)",
+  "description": "Versioned example of the headroom contract a node reports with every 15s heartbeat, and the fleet-snapshot projection agent-box reads. Available memory is Linux MemAvailable or the macOS free+inactive+speculative equivalent; swap is swap used. See src/headroom.js for the validator and docs/fleet-headroom.md for admission semantics.",
+  "type": "object",
+  "properties": {
+    "heartbeatSample": {
+      "type": "object",
+      "description": "The sample carried on the node heartbeat (field `headroom`).",
+      "additionalProperties": false,
+      "required": ["contract", "observedAt", "load1", "cpuCount", "availableMemoryMiB", "swapUsedMiB", "runningJobIds"],
+      "properties": {
+        "contract": { "const": "runner.fleet.headroom.v1" },
+        "observedAt": { "type": "integer", "description": "Epoch milliseconds when the OS figures were read." },
+        "load1": { "type": "number", "minimum": 0, "description": "1-minute load average." },
+        "cpuCount": { "type": "integer", "minimum": 1, "description": "Logical cores." },
+        "availableMemoryMiB": { "type": "number", "minimum": 0, "description": "Available memory in MiB (Linux MemAvailable; macOS free+inactive+speculative pages)." },
+        "swapUsedMiB": { "type": "number", "minimum": 0, "description": "Swap in use in MiB." },
+        "runningJobIds": { "type": "array", "items": { "type": "string" } },
+        "accounts": {
+          "type": "array",
+          "description": "Account/client attribution for the logins this node can serve.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["clientId", "accountId", "status"],
+            "properties": {
+              "clientId": { "type": ["string", "null"] },
+              "accountId": { "type": ["string", "null"] },
+              "status": { "enum": ["active", "capped", "unknown"] },
+              "resetAt": { "type": ["number", "null"], "description": "Quota reset epoch ms when capped and reported." }
+            }
+          }
+        }
+      }
+    },
+    "fleetProjection": {
+      "type": "object",
+      "description": "How the same sample appears under nodes[].headroom in the fleet snapshot: derived loadPerCore, freshness, units, effective limits and the refusal reason (null when admissible).",
+      "additionalProperties": false
+    }
+  },
+  "example": {
+    "heartbeatSample": {
+      "contract": "runner.fleet.headroom.v1",
+      "observedAt": 1700000000000,
+      "load1": 1.8,
+      "cpuCount": 4,
+      "availableMemoryMiB": 6144,
+      "swapUsedMiB": 256,
+      "runningJobIds": ["job-1"],
+      "accounts": [
+        { "clientId": "claude", "accountId": null, "status": "active", "resetAt": null },
+        { "clientId": "codex", "accountId": null, "status": "capped", "resetAt": 1700003600000 }
+      ]
+    },
+    "fleetProjection": {
+      "contract": "runner.fleet.headroom.v1",
+      "status": "fresh",
+      "fresh": true,
+      "stale": false,
+      "observedAt": 1700000000000,
+      "ageMs": 5000,
+      "load1": 1.8,
+      "cpuCount": 4,
+      "loadPerCore": 0.45,
+      "availableMemoryMiB": 6144,
+      "swapUsedMiB": 256,
+      "runningJobIds": ["job-1"],
+      "runningJobCount": 1,
+      "units": {
+        "load1": "loadavg-1min",
+        "cpuCount": "logical-cores",
+        "loadPerCore": "loadavg-1min per logical core",
+        "availableMemoryMiB": "MiB",
+        "swapUsedMiB": "MiB",
+        "runningJobCount": "jobs"
+      },
+      "limits": { "minAvailableMemoryMiB": 512, "maxLoadPerCore": 4, "maxSwapUsedMiB": 8192 },
+      "refusalReason": null,
+      "accounts": [
+        { "clientId": "claude", "accountId": null, "status": "active", "resetAt": null },
+        { "clientId": "codex", "accountId": null, "status": "capped", "resetAt": 1700003600000 }
+      ]
+    }
+  }
+}

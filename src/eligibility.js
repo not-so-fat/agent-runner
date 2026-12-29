@@ -19,6 +19,11 @@
 //   5. Ember models need the Meta key on that node
 //   6. resume only on the node that ran the session
 //   7. node online and not draining
+//   8. fleet headroom (runner.fleet.headroom.v1): a node reporting a
+//      sample must be fresh and within its admission limits
+//      (memory/load/swap); a stale or refused sample waits
+//      (`not_now`). A legacy node with no sample is judged by the
+//      checks above and ranks behind sampled peers at claim.
 //
 // Compatibility (check 1) is the first, unconditional gate: a node with
 // no capability report, or a `runnerVersion` below the dispatcher's
@@ -43,6 +48,7 @@ import {
 } from "./adapters.js";
 import { DEFAULT_HOST } from "./contract.js";
 import { PROTOCOL_VERSION, TAILNET_NODE_KIND } from "./protocol.js";
+import { evaluateHeadroom } from "./headroom.js";
 
 /** The dispatcher's own host — the only default host (was placement's). */
 export const DISPATCHER_DEFAULT_HOST = DEFAULT_HOST;
@@ -143,6 +149,8 @@ export function eligibility(job, node, {
   dispatcherHost = DISPATCHER_DEFAULT_HOST,
   minRunnerVersion = MIN_RUNNER_VERSION,
   now = Date.now,
+  headroomLimits,
+  headroomFreshAfterMs,
 } = {}) {
   const report = isObject(node?.runtimeCapabilities) ? node.runtimeCapabilities : null;
   const runtime = runtimeOfJob(job);
@@ -283,6 +291,22 @@ export function eligibility(job, node, {
   }
   if (rawState === "offline" || node?.available === false) {
     return notNow(`node ${nodeId} offline`);
+  }
+
+  // 8. Fleet headroom: only a node that reports a v1 sample is gated
+  // here — strictly. A fresh sample within its (per-node or
+  // dispatcher-default) limits admits; a stale sample or a value
+  // beyond a maximum waits (`not_now`, the job stays queued and no
+  // attempt is burned). A legacy node with no sample passes this
+  // check and ranks behind sampled peers at claim time, so missing
+  // evidence never implies spare capacity over a measured node.
+  if (node?.headroom !== null && node?.headroom !== undefined) {
+    const verdict = evaluateHeadroom(node.headroom, {
+      now,
+      limits: headroomLimits,
+      ...(headroomFreshAfterMs !== undefined ? { freshAfterMs: headroomFreshAfterMs } : {}),
+    });
+    if (!verdict.ok) return notNow(`node ${nodeId} ${verdict.refusalReason}`);
   }
 
   return { ok: true };

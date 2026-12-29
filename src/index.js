@@ -222,6 +222,27 @@ export {
   createAccountQuotaRegistry,
 } from "./quota.js";
 export {
+  HEADROOM_CONTRACT,
+  HEADROOM_CONTRACT_MAJOR,
+  HEADROOM_FRESH_AFTER_MS,
+  HEADROOM_UNITS,
+  DEFAULT_HEADROOM_LIMITS,
+  VPS_HEADROOM_LIMITS,
+  HEADROOM_PROFILES,
+  resolveHeadroomLimits,
+  resolveHeadroomConfig,
+  validateHeadroomSample,
+  projectHeadroomSample,
+  evaluateHeadroom,
+  headroomRankKeys,
+  compareHeadroomRank,
+  parseLinuxHeadroomSample,
+  parseMacosHeadroomSample,
+  parseMacosSwapUsedMiB,
+  createOsHeadroomSampler,
+  createLocalAdmissionGate,
+} from "./headroom.js";
+export {
   MCP_PROTOCOL_VERSION,
   MCP_TOOLS,
   createMcpHandler,

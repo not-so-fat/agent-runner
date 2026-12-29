@@ -16,6 +16,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -31,6 +32,11 @@ import {
 } from "../src/fleet.js";
 import { createFleetFixtureSnapshot } from "../src/fixture.js";
 import { discoverLocalCapabilities, sanitizeRuntimeCapabilities } from "../src/adapters.js";
+import {
+  parseLinuxHeadroomSample,
+  parseMacosHeadroomSample,
+  validateHeadroomSample,
+} from "../src/headroom.js";
 import { PROTOCOL_VERSION } from "../src/protocol.js";
 
 // Compatible node report (see jobs.test.mjs): the snapshot fixture
@@ -54,6 +60,37 @@ const FLEET_CLIENTS = Object.fromEntries(
     reason: client.reason,
   }]),
 );
+
+// Legacy nodes report no v1 headroom sample: the projection says so
+// explicitly (units + refusal reason) instead of implying capacity.
+function headroomUnknown(runningJobIds) {
+  return {
+    contract: "runner.fleet.headroom.v1",
+    status: "unknown",
+    fresh: false,
+    stale: false,
+    observedAt: null,
+    ageMs: null,
+    load1: null,
+    cpuCount: null,
+    loadPerCore: null,
+    availableMemoryMiB: null,
+    swapUsedMiB: null,
+    runningJobIds,
+    runningJobCount: runningJobIds.length,
+    units: {
+      load1: "loadavg-1min",
+      cpuCount: "logical-cores",
+      loadPerCore: "loadavg-1min per logical core",
+      availableMemoryMiB: "MiB",
+      swapUsedMiB: "MiB",
+      runningJobCount: "jobs",
+    },
+    limits: { minAvailableMemoryMiB: 512, maxLoadPerCore: 4, maxSwapUsedMiB: 8192 },
+    refusalReason: "headroom unknown: no runner.fleet.headroom.v1 sample reported",
+    accounts: [],
+  };
+}
 
 const NOW = 1_700_000_000_000;
 const CLIENT = "claude";
@@ -203,6 +240,7 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
           enrolledAt: NOW,
           heartbeatAt: NOW,
           runningJobIds: ["job-fleet-1"],
+          headroom: headroomUnknown(["job-fleet-1"]),
           runtimeCapabilities: FLEET_REPORT,
           clients: FLEET_CLIENTS,
           modelConstraints: [{
@@ -235,6 +273,7 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
           enrolledAt: NOW,
           heartbeatAt: NOW,
           runningJobIds: [],
+          headroom: headroomUnknown([]),
           runtimeCapabilities: FLEET_REPORT,
           clients: FLEET_CLIENTS,
           modelConstraints: [{
@@ -265,6 +304,7 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
       accounts: [
         {
           clientId: CLIENT, accountId: ACCOUNT, status: "active",
+          resetAt: null, probedAt: null, fresh: false, evidence: "quota",
           runningJobCount: 1, queuedJobCount: 2,
         },
       ],
@@ -446,6 +486,7 @@ test("client, MCP and fleet --json over the fixture return the same snapshot and
     {
       // The fixture snapshot's account is its own hardcoded pair.
       clientId: "client-deck-1", accountId: ACCOUNT, status: "active",
+      resetAt: null, probedAt: null, fresh: false, evidence: "reported",
       runningJobCount: 1, queuedJobCount: 1,
     },
   ]);
@@ -639,4 +680,154 @@ test("admin retire clears a lost-node incident: removed nodes leave fleet.nodes 
   } finally {
     d.close();
   }
+});
+
+// -- fleet headroom round-trip (NOT-1728) ------------------------------------
+
+const LINUX_MEMINFO = [
+  "MemTotal:       16384000 kB",
+  "MemFree:         1048576 kB",
+  "MemAvailable:    6291456 kB",
+  "SwapTotal:       2097152 kB",
+  "SwapFree:        1835008 kB",
+  "",
+].join("\n");
+
+const MAC_VM_STAT = [
+  "Mach Virtual Memory Statistics: (page size of 16384 bytes)",
+  "Pages free:                             100000.",
+  "Pages active:                           200000.",
+  "Pages inactive:                         150000.",
+  "Pages speculative:                       50000.",
+  "Pages wired down:                        80000.",
+  "",
+].join("\n");
+const MAC_SWAPUSAGE = "vm.swapusage: total = 2048.00M  used = 512.25M  free = 1535.75M  (encrypted)";
+
+test("headroom round-trip: Linux and macOS samples persist through heartbeat and publish in the fleet snapshot with units", async () => {
+  const { dispatcher: d, tick, now } = harness();
+  try {
+    // The published contract example is itself a valid v1 sample.
+    const contractExample = JSON.parse(readFileSync(join(root, "contract", "runner.fleet.headroom.v1.json"), "utf8"));
+    assert.equal(validateHeadroomSample(contractExample.example.heartbeatSample).ok, true);
+
+    const linuxSample = parseLinuxHeadroomSample({
+      meminfoText: LINUX_MEMINFO, load1: 1.8, cpuCount: 4, observedAt: now(),
+      runningJobIds: [],
+      accounts: [{ clientId: "claude", accountId: ACCOUNT, status: "active", resetAt: null }],
+    });
+    assert.equal(linuxSample.availableMemoryMiB, 6144, "MemAvailable kB converts to MiB");
+    assert.equal(linuxSample.swapUsedMiB, 256, "SwapTotal-SwapFree converts to MiB");
+    assert.equal(linuxSample.loadPerCore, 0.45);
+
+    const macSample = parseMacosHeadroomSample({
+      vmStatText: MAC_VM_STAT, swapUsageText: MAC_SWAPUSAGE,
+      load1: 0.9, cpuCount: 8, observedAt: now(),
+      accounts: [{ clientId: "codex", accountId: null, status: "capped", resetAt: NOW + 3_600_000 }],
+    });
+    assert.equal(macSample.availableMemoryMiB, 4687.5, "free+inactive+speculative pages at 16KiB");
+    assert.equal(macSample.swapUsedMiB, 512.25);
+    assert.equal(macSample.loadPerCore, 0.1125);
+
+    await d.enrollNode({
+      nodeId: "node-linux", capabilities: ["read", "write"], labels: { host: "vps" },
+      os: "linux/x64", runnerVersion: PROTOCOL_VERSION,
+      runtimeCapabilities: ALL_RUNTIME_CAPABILITIES, headroom: linuxSample,
+    });
+    await d.enrollNode({
+      nodeId: "node-mac", capabilities: ["read", "write"], labels: { host: "vps" },
+      os: "darwin/arm64", runnerVersion: PROTOCOL_VERSION,
+      runtimeCapabilities: ALL_RUNTIME_CAPABILITIES, headroom: macSample,
+    });
+
+    await d.submit({ principal: OWNER_A, job: makeJob("job-headroom-1") });
+    tick();
+    const claimed = await d.claimNext({ nodeId: "node-mac" });
+    assert.equal(claimed?.jobId, "job-headroom-1", "least loadPerCore (macOS sample) wins the claim");
+
+    // Refresh both samples through real heartbeats carrying the running job.
+    const linuxBeat = parseLinuxHeadroomSample({
+      meminfoText: LINUX_MEMINFO, load1: 1.8, cpuCount: 4, observedAt: now(),
+      runningJobIds: [],
+      accounts: [{ clientId: "claude", accountId: ACCOUNT, status: "active", resetAt: null }],
+    });
+    await d.heartbeatNode({ nodeId: "node-linux", runningJobIds: [], headroom: linuxBeat });
+    const macBeat = parseMacosHeadroomSample({
+      vmStatText: MAC_VM_STAT, swapUsageText: MAC_SWAPUSAGE,
+      load1: 0.9, cpuCount: 8, observedAt: now(),
+      runningJobIds: ["job-headroom-1"],
+      accounts: [{ clientId: "codex", accountId: null, status: "capped", resetAt: NOW + 3_600_000 }],
+    });
+    await d.heartbeatNode({ nodeId: "node-mac", runningJobIds: ["job-headroom-1"], headroom: macBeat });
+
+    assert.deepEqual((await d.getNode({ nodeId: "node-linux" })).headroom, linuxBeat);
+    assert.deepEqual((await d.getNode({ nodeId: "node-mac" })).headroom, macBeat);
+
+    const snapshot = await d.fleetSnapshot({ principal: OWNER_A });
+    assert.deepEqual(validateFleetSnapshot(snapshot), { ok: true, errors: [] });
+    const byId = Object.fromEntries(snapshot.nodes.map((n) => [n.nodeId, n.headroom]));
+    assert.equal(byId["node-linux"].availableMemoryMiB, 6144);
+    assert.equal(byId["node-linux"].swapUsedMiB, 256);
+    assert.equal(byId["node-linux"].loadPerCore, 0.45);
+    assert.equal(byId["node-linux"].status, "fresh");
+    assert.equal(byId["node-linux"].refusalReason, null);
+    assert.equal(byId["node-linux"].units.availableMemoryMiB, "MiB");
+    assert.equal(byId["node-linux"].units.loadPerCore, "loadavg-1min per logical core");
+    assert.equal(byId["node-mac"].availableMemoryMiB, 4687.5);
+    assert.equal(byId["node-mac"].swapUsedMiB, 512.25);
+    assert.deepEqual(byId["node-mac"].runningJobIds, ["job-headroom-1"]);
+    assert.equal(byId["node-mac"].runningJobCount, 1);
+    assert.deepEqual(byId["node-mac"].accounts, [
+      { clientId: "codex", accountId: null, status: "capped", resetAt: NOW + 3_600_000 },
+    ]);
+  } finally { d.close(); }
+});
+
+test("headroom invalid/stale readings refuse and recovery restores eligibility", async () => {
+  const { dispatcher: d, tick, now } = harness();
+  try {
+    const good = parseLinuxHeadroomSample({
+      meminfoText: LINUX_MEMINFO, load1: 0.4, cpuCount: 4, observedAt: now(),
+    });
+    await d.enrollNode({
+      nodeId: "node-1", capabilities: ["read", "write"], labels: { host: "vps" },
+      os: "linux/x64", runnerVersion: PROTOCOL_VERSION,
+      runtimeCapabilities: ALL_RUNTIME_CAPABILITIES, headroom: good,
+    });
+    await d.submit({ principal: OWNER_A, job: makeJob("job-headroom-2") });
+
+    // Invalid readings are refused at the heartbeat door and never stored.
+    await assert.rejects(
+      d.heartbeatNode({ nodeId: "node-1", headroom: { ...good, cpuCount: 0, observedAt: now() } }),
+      (error) => error.code === "validation",
+    );
+    await assert.rejects(
+      d.heartbeatNode({ nodeId: "node-1", headroom: { ...good, load1: -1, observedAt: now() } }),
+      (error) => error.code === "validation",
+    );
+    assert.deepEqual((await d.getNode({ nodeId: "node-1" })).headroom, good, "prior valid sample retained");
+
+    // Stale: past the 30s freshness window the sample implies nothing.
+    tick(31_000);
+    assert.equal(await d.claimNext({ nodeId: "node-1" }), null, "stale sample cannot claim");
+    let snapshot = await d.fleetSnapshot({ principal: OWNER_A });
+    let projected = snapshot.nodes.find((n) => n.nodeId === "node-1").headroom;
+    assert.equal(projected.status, "stale");
+    assert.equal(projected.fresh, false);
+    assert.match(projected.refusalReason, /headroom stale/);
+    const queued = await d.status({ principal: OWNER_A, jobId: "job-headroom-2" });
+    assert.equal(queued.status, "queued");
+    assert.match(queued.snapshot.reason ?? queued.reason ?? "", /headroom/);
+
+    // Recovery: a fresh sample restores eligibility and the claim lands once.
+    const recovered = parseLinuxHeadroomSample({
+      meminfoText: LINUX_MEMINFO, load1: 0.4, cpuCount: 4, observedAt: now(),
+    });
+    await d.heartbeatNode({ nodeId: "node-1", headroom: recovered });
+    snapshot = await d.fleetSnapshot({ principal: OWNER_A });
+    projected = snapshot.nodes.find((n) => n.nodeId === "node-1").headroom;
+    assert.equal(projected.status, "fresh");
+    assert.equal(projected.refusalReason, null);
+    assert.equal((await d.claimNext({ nodeId: "node-1" }))?.jobId, "job-headroom-2");
+  } finally { d.close(); }
 });

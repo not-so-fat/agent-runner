@@ -27,6 +27,11 @@
 import { CONTRACT_VERSION, CONTRACT_MAJOR, isSupportedContractVersion } from "./protocol.js";
 import { sanitizeRuntimeCapabilities } from "./adapters.js";
 import { nodeCompatibility } from "./eligibility.js";
+import {
+  HEADROOM_CONTRACT,
+  HEADROOM_UNITS,
+  evaluateHeadroom,
+} from "./headroom.js";
 
 /** Silence after which a node snapshot counts as lost for fleet health. */
 export const FLEET_STALE_AFTER_MS = 60_000;
@@ -105,7 +110,40 @@ export function fleetNodeHealth(node, { now = Date.now, staleAfterMs = FLEET_STA
   return { health, state, draining, stale };
 }
 
-function projectNode(node, now, staleAfterMs, runningJobIds, { minRunnerVersion } = {}) {
+function projectHeadroom(node, at, runningJobIds, headroomLimits, headroomFreshAfterMs) {
+  const raw = node?.headroom ?? null;
+  const verdict = evaluateHeadroom(raw, {
+    now: at,
+    limits: headroomLimits,
+    ...(headroomFreshAfterMs !== undefined ? { freshAfterMs: headroomFreshAfterMs } : {}),
+  });
+  const sample = verdict.sample;
+  return {
+    contract: HEADROOM_CONTRACT,
+    status: sample ? (verdict.fresh ? "fresh" : "stale") : "unknown",
+    fresh: verdict.fresh,
+    stale: verdict.stale,
+    observedAt: sample?.observedAt ?? null,
+    ageMs: sample ? Math.max(0, at - sample.observedAt) : null,
+    load1: sample?.load1 ?? null,
+    cpuCount: sample?.cpuCount ?? null,
+    loadPerCore: sample?.loadPerCore ?? null,
+    availableMemoryMiB: sample?.availableMemoryMiB ?? null,
+    swapUsedMiB: sample?.swapUsedMiB ?? null,
+    runningJobIds: [...runningJobIds],
+    runningJobCount: runningJobIds.length,
+    units: { ...HEADROOM_UNITS },
+    limits: verdict.limits,
+    refusalReason: verdict.ok
+      ? null
+      : raw === null
+        ? `headroom unknown: no ${HEADROOM_CONTRACT} sample reported`
+        : verdict.refusalReason,
+    accounts: sample?.accounts ?? [],
+  };
+}
+
+function projectNode(node, now, staleAfterMs, runningJobIds, { minRunnerVersion, headroomLimits, headroomFreshAfterMs } = {}) {
   const { health, state, draining, stale } = fleetNodeHealth(node, { now, staleAfterMs });
   const cliLogin = typeof node?.cliLogin === "string" ? node.cliLogin : null;
   const report = sanitizeRuntimeCapabilities(node?.runtimeCapabilities);
@@ -139,6 +177,7 @@ function projectNode(node, now, staleAfterMs, runningJobIds, { minRunnerVersion 
     enrolledAt: isFiniteNumber(node?.enrolledAt) ? node.enrolledAt : null,
     heartbeatAt: lastSeenOf(node),
     runningJobIds: [...runningJobIds],
+    headroom: projectHeadroom(node, now, runningJobIds, headroomLimits, headroomFreshAfterMs),
     runtimeCapabilities: report,
     // Feasibility read for a leader choosing a client: each client's
     // sign-in state + reason, and the model constraints this node
@@ -185,16 +224,42 @@ function accountKey(clientId, accountId) {
 const ACCOUNT_STATUS_RANK = { unknown: 1, active: 2, capped: 3 };
 
 function mergeAccountEntry(existing, entry) {
+  const status = ["active", "capped", "unknown"].includes(entry.status) ? entry.status : "unknown";
+  const incoming = {
+    status,
+    resetAt: isFiniteNumber(entry.resetAt) && entry.resetAt >= 0 ? entry.resetAt : null,
+    probedAt: isFiniteNumber(entry.probedAt) && entry.probedAt >= 0 ? entry.probedAt : null,
+    fresh: entry.fresh === true,
+    evidence: isNonEmptyString(entry.evidence) ? entry.evidence : (status === "unknown" ? "unknown" : "reported"),
+  };
   if (!existing) {
     return {
       clientId: entry.clientId ?? null,
       accountId: entry.accountId ?? null,
-      status: ["active", "capped", "unknown"].includes(entry.status) ? entry.status : "unknown",
+      ...incoming,
     };
   }
-  const status = ["active", "capped", "unknown"].includes(entry.status) ? entry.status : "unknown";
-  if ((ACCOUNT_STATUS_RANK[status] ?? 0) > (ACCOUNT_STATUS_RANK[existing.status] ?? 0)) {
-    existing.status = status;
+  const rank = ACCOUNT_STATUS_RANK[incoming.status] ?? 0;
+  const currentRank = ACCOUNT_STATUS_RANK[existing.status] ?? 0;
+  if (rank > currentRank) {
+    existing.status = incoming.status;
+    existing.resetAt = incoming.resetAt;
+    existing.probedAt = incoming.probedAt;
+    existing.fresh = incoming.fresh;
+    existing.evidence = incoming.evidence;
+  } else if (rank === currentRank) {
+    if (incoming.status === "capped") {
+      existing.resetAt = existing.resetAt === null ? incoming.resetAt
+        : incoming.resetAt === null ? existing.resetAt
+        : Math.min(existing.resetAt, incoming.resetAt);
+    }
+    existing.probedAt = existing.probedAt === null ? incoming.probedAt
+      : incoming.probedAt === null ? existing.probedAt
+      : Math.max(existing.probedAt, incoming.probedAt);
+    existing.fresh = existing.fresh === true || incoming.fresh === true;
+    if (existing.evidence === "unknown" && incoming.evidence !== "unknown") {
+      existing.evidence = incoming.evidence;
+    }
   }
   return existing;
 }
@@ -214,6 +279,8 @@ export function buildFleetSnapshot({
   ts,
   staleAfterMs = FLEET_STALE_AFTER_MS,
   minRunnerVersion,
+  headroomLimits,
+  headroomFreshAfterMs,
 } = {}) {
   if (!Array.isArray(nodes)) throw new TypeError("fleet nodes must be an array");
   if (!Array.isArray(jobs)) throw new TypeError("fleet jobs must be an array");
@@ -261,7 +328,7 @@ export function buildFleetSnapshot({
     // heartbeat reported but no job row backs are kept alongside.
     const reported = Array.isArray(node?.runningJobIds) ? node.runningJobIds.filter(isNonEmptyString) : [];
     const ids = [...new Set([...(runningByNode.get(nodeId) ?? []), ...reported])].sort();
-    projectedNodes.push(projectNode(node, at, staleAfterMs, ids, { minRunnerVersion }));
+    projectedNodes.push(projectNode(node, at, staleAfterMs, ids, { minRunnerVersion, headroomLimits, headroomFreshAfterMs }));
   }
   projectedNodes.sort((a, b) => a.nodeId.localeCompare(b.nodeId));
 
@@ -287,6 +354,10 @@ export function buildFleetSnapshot({
       clientId: entry.clientId,
       accountId: entry.accountId,
       status,
+      resetAt: status === "capped" ? (entry.resetAt ?? null) : (entry.resetAt ?? null),
+      probedAt: entry.probedAt ?? null,
+      fresh: entry.fresh === true,
+      evidence: entry.evidence ?? (status === "unknown" ? "unknown" : "reported"),
       runningJobCount,
       queuedJobCount,
     };
@@ -336,7 +407,7 @@ const NODE_KEYS = new Set([
   "nodeId", "health", "state", "draining", "stale", "kind", "labels",
   "capabilities", "os", "freeCpu", "freeRamMb", "freeSlots",
   "load", "cliLogin", "cliAccount", "cliSignedIn", "enrolledAt",
-  "heartbeatAt", "runningJobIds", "runtimeCapabilities",
+  "heartbeatAt", "runningJobIds", "runtimeCapabilities", "headroom",
   "host", "online", "runnerVersion", "compatible", "compatibility",
   "clients", "modelConstraints",
 ]);
@@ -344,8 +415,21 @@ const JOB_KEYS = new Set([
   "jobId", "status", "nodeId", "clientId", "accountId", "reason",
 ]);
 const ACCOUNT_KEYS = new Set([
-  "clientId", "accountId", "status",
-  "runningJobCount", "queuedJobCount",
+  "clientId", "accountId", "status", "resetAt", "probedAt", "fresh",
+  "evidence", "runningJobCount", "queuedJobCount",
+]);
+const HEADROOM_KEYS = new Set([
+  "contract", "status", "fresh", "stale", "observedAt", "ageMs",
+  "load1", "cpuCount", "loadPerCore", "availableMemoryMiB", "swapUsedMiB",
+  "runningJobIds", "runningJobCount", "units", "limits", "refusalReason",
+  "accounts",
+]);
+const HEADROOM_UNITS_KEYS = new Set([
+  "load1", "cpuCount", "loadPerCore", "availableMemoryMiB", "swapUsedMiB",
+  "runningJobCount",
+]);
+const HEADROOM_LIMIT_KEYS = new Set([
+  "minAvailableMemoryMiB", "maxLoadPerCore", "maxSwapUsedMiB",
 ]);
 const SUMMARY_KEYS = new Set([
   "nodes", "healthy", "drained", "offline", "removed", "runningJobs",
@@ -417,6 +501,37 @@ function validateFleetNode(node, i, errors) {
         || !isNonEmptyString(entry.constraint) || !isNonEmptyString(entry.model)
         || typeof entry.met !== "boolean" || !isNonEmptyString(entry.reason));
     if (badConstraints) errors.push(`${path}.modelConstraints must be an array of {constraint, model, met, reason}`);
+  }
+  if ("headroom" in node && node.headroom !== null) {
+    const view = node.headroom;
+    const badHeadroom = !isObject(view)
+      || Object.keys(view).some((key) => !HEADROOM_KEYS.has(key))
+      || view.contract !== HEADROOM_CONTRACT
+      || !["fresh", "stale", "unknown"].includes(view.status)
+      || typeof view.fresh !== "boolean" || typeof view.stale !== "boolean"
+      || !(view.observedAt === null || isFiniteNumber(view.observedAt))
+      || !(view.ageMs === null || (isFiniteNumber(view.ageMs) && view.ageMs >= 0))
+      || !(view.load1 === null || isFiniteNumber(view.load1))
+      || !(view.cpuCount === null || (Number.isInteger(view.cpuCount) && view.cpuCount > 0))
+      || !(view.loadPerCore === null || isFiniteNumber(view.loadPerCore))
+      || !(view.availableMemoryMiB === null || isFiniteNumber(view.availableMemoryMiB))
+      || !(view.swapUsedMiB === null || isFiniteNumber(view.swapUsedMiB))
+      || !Array.isArray(view.runningJobIds)
+      || view.runningJobIds.some((id) => !isNonEmptyString(id))
+      || !isNonNegativeInteger(view.runningJobCount)
+      || !isObject(view.units)
+      || Object.keys(view.units).some((key) => !HEADROOM_UNITS_KEYS.has(key) || !isNonEmptyString(view.units[key]))
+      || !isObject(view.limits)
+      || Object.keys(view.limits).some((key) => !HEADROOM_LIMIT_KEYS.has(key))
+      || Object.values(view.limits).some((v) => !(v === null || isFiniteNumber(v)))
+      || !(view.refusalReason === null || isNonEmptyString(view.refusalReason))
+      || !Array.isArray(view.accounts)
+      || view.accounts.some((a) => !isObject(a)
+        || Object.keys(a).some((key) => !["clientId", "accountId", "status", "resetAt"].includes(key))
+        || !((a.clientId === null || isNonEmptyString(a.clientId)) && (a.accountId === null || isNonEmptyString(a.accountId)))
+        || !["active", "capped", "unknown"].includes(a.status)
+        || !(a.resetAt === null || isFiniteNumber(a.resetAt)));
+    if (badHeadroom) errors.push(`${path}.headroom must be a runner.fleet.headroom.v1 projection with units, freshness and refusal reason`);
   }
   if ("runtimeCapabilities" in node && node.runtimeCapabilities !== null) {
     const view = node.runtimeCapabilities;
@@ -502,6 +617,17 @@ export function validateFleetSnapshot(snapshot) {
         if (field in account && !isNonNegativeInteger(account[field])) {
           errors.push(`${path}.${field} must be a non-negative integer`);
         }
+      }
+      for (const field of ["resetAt", "probedAt"]) {
+        if (field in account && !(account[field] === null || isFiniteNumber(account[field]))) {
+          errors.push(`${path}.${field} must be a finite number or null`);
+        }
+      }
+      if ("fresh" in account && typeof account.fresh !== "boolean") {
+        errors.push(`${path}.fresh must be a boolean`);
+      }
+      if ("evidence" in account && !(account.evidence === null || isNonEmptyString(account.evidence))) {
+        errors.push(`${path}.evidence must be a non-empty string or null`);
       }
     });
   }

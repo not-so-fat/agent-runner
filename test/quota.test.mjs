@@ -134,7 +134,11 @@ test("probes dedupe per account and two machines share one allowance; a cap on e
   const stillCapped = registry.observation(CLIENT, ACCOUNT);
   assert.equal(stillCapped.status, "capped");
   assert.equal(registry.canGrant(CLIENT, ACCOUNT), false);
-  assert.deepEqual(registry.accountProvider(CLIENT, ACCOUNT), { status: "capped" });
+  // The provider shape now carries the reset/freshness evidence the
+  // fleet snapshot publishes (NOT-1728), not just the status word.
+  assert.deepEqual(registry.accountProvider(CLIENT, ACCOUNT), {
+    status: "capped", resetAt: NOW + 120_000, probedAt: NOW + 3_000, fresh: true,
+  });
 
   // A fresh active reading after reset allows work regardless of counters.
   t = NOW + 120_000;
@@ -143,7 +147,7 @@ test("probes dedupe per account and two machines share one allowance; a cap on e
     capWeight: 10, usedWeight: 9,
   });
   assert.equal(registry.canGrant(CLIENT, ACCOUNT), true);
-  assert.deepEqual(registry.accountProvider(CLIENT, ACCOUNT), { status: "active" });
+  assert.equal(registry.accountProvider(CLIENT, ACCOUNT).status, "active");
 });
 
 function makeJob(id, { prompt = "quota fixture prompt" } = {}) {
@@ -248,6 +252,7 @@ test("dispatcher: fleet account status follows the quota registry; a cap does no
     // Fleet quota counts the shared account once, capped as reported.
     assert.deepEqual(snapshot.accounts, [{
       clientId: CLIENT, accountId: ACCOUNT, status: "capped",
+      resetAt: NOW + 30_000, probedAt: NOW + 1_000, fresh: true, evidence: "quota",
       runningJobCount: 3, queuedJobCount: 0,
     }]);
     assertNoSecrets(snapshot.accounts, "fleet accounts");
@@ -307,7 +312,9 @@ test("boundaries: reset instant, 60s freshness to unknown, failed probe unknown,
   assert.equal(stale.status, "unknown");
   assert.equal(stale.fresh, false);
   assert.equal(registry.canGrant(CLIENT, ACCOUNT), true);
-  assert.deepEqual(registry.accountProvider(CLIENT, ACCOUNT), { status: "unknown" });
+  assert.deepEqual(registry.accountProvider(CLIENT, ACCOUNT), {
+    status: "unknown", resetAt: NOW + 30_000, probedAt: NOW, fresh: false,
+  });
 
   // A failed probe propagates unknown without throwing, and the failure
   // itself is cached for the freshness window (no probe hammering).
@@ -348,11 +355,11 @@ test("boundaries: reset instant, 60s freshness to unknown, failed probe unknown,
   });
   assert.equal(registry.observation(CLIENT, ACCOUNT).status, "capped");
   assert.equal(registry.canGrant(CLIENT, ACCOUNT), false);
-  assert.deepEqual(registry.accountProvider(CLIENT, ACCOUNT), { status: "capped" });
+  assert.equal(registry.accountProvider(CLIENT, ACCOUNT).status, "capped");
   t += 29_000;
   const renewed = registry.observation(CLIENT, ACCOUNT);
   assert.equal(renewed.status, "active");
-  assert.deepEqual(registry.accountProvider(CLIENT, ACCOUNT), { status: "active" });
+  assert.equal(registry.accountProvider(CLIENT, ACCOUNT).status, "active");
   assertNoSecrets(registry.diagnostics(), "diagnostics");
 
   // A failed probe before the cap's reset propagates `unknown`,
@@ -379,7 +386,7 @@ test("boundaries: reset instant, 60s freshness to unknown, failed probe unknown,
     assert.equal(failed2.status, "unknown");
     assert.equal(failed2.fresh, true);
     assert.equal(registry2.canGrant(CLIENT, ACCOUNT), true);
-    assert.deepEqual(registry2.accountProvider(CLIENT, ACCOUNT), { status: "unknown" });
+    assert.equal(registry2.accountProvider(CLIENT, ACCOUNT).status, "unknown");
     assert.equal(calls2, 2);
   }
 
@@ -399,9 +406,71 @@ test("boundaries: reset instant, 60s freshness to unknown, failed probe unknown,
     assert.equal(unknownExhausted.status, "unknown");
     assert.equal(unknownExhausted.fresh, true);
     assert.equal(registry3.canGrant(CLIENT, ACCOUNT, 1), true);
-    assert.deepEqual(registry3.accountProvider(CLIENT, ACCOUNT), { status: "unknown" });
+    assert.equal(registry3.accountProvider(CLIENT, ACCOUNT).status, "unknown");
     t3 = NOW + 30_000;
     assert.equal(registry3.observation(CLIENT, ACCOUNT).status, "unknown");
     assertNoSecrets(registry3.diagnostics(), "diagnostics");
+  }
+});
+
+test("fleet accounts: missing evidence is explicitly unknown, capability evidence fills it, quota refresh recovers with reset time", async () => {
+  let t = NOW;
+  let n = 0;
+  // Probe double: capped (with reset) until the test flips it active.
+  let probeReading = { status: "capped", resetAt: NOW + 30_000, token: TOKEN_SENTINEL };
+  const registry = createAccountQuotaRegistry({
+    now: () => t,
+    probe: async () => probeReading,
+  });
+  const d = createJobDispatcher({
+    now: () => t,
+    idGenerator: () => `id-${++n}`,
+    quotaRegistry: registry,
+  });
+  seedDeckKey(d, api.GOLDEN_VECTORS.deckEditJob.deckId);
+  try {
+    await d.submit({ principal: OWNER_A, grant: grantWithAccount(), job: makeJob("job-quota-evidence-1") });
+
+    // No registry entry and no node evidence yet: explicitly unknown.
+    let snapshot = await d.fleetSnapshot({ principal: OWNER_A });
+    assert.deepEqual(snapshot.accounts, [{
+      clientId: CLIENT, accountId: ACCOUNT, status: "unknown",
+      resetAt: null, probedAt: null, fresh: false, evidence: "unknown",
+      runningJobCount: 0, queuedJobCount: 1,
+    }]);
+
+    // A valid login with confirmed availability (node capability
+    // report: claude signed in) no longer reads unknown.
+    await d.enrollNode({
+      nodeId: "node-vps-1",
+      ...NODE_SNAPSHOT,
+      runnerVersion: PROTOCOL_VERSION,
+      runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+    });
+    snapshot = await d.fleetSnapshot({ principal: OWNER_A });
+    assert.equal(snapshot.accounts[0].status, "active", "capability evidence confirms availability");
+    assert.equal(snapshot.accounts[0].evidence, "capability");
+
+    // Quota evidence outranks capability evidence and carries its reset.
+    await registry.refresh(CLIENT, ACCOUNT);
+    snapshot = await d.fleetSnapshot({ principal: OWNER_A });
+    assert.equal(snapshot.accounts[0].status, "capped");
+    assert.equal(snapshot.accounts[0].resetAt, NOW + 30_000);
+    assert.equal(snapshot.accounts[0].evidence, "quota");
+    assert.equal(snapshot.accounts[0].fresh, true);
+    assertNoSecrets(snapshot.accounts, "fleet accounts");
+
+    // Recovery on refresh: past the freshness window, a fresh active
+    // probe replaces the capped reading.
+    probeReading = { status: "active", resetAt: null };
+    t = NOW + QUOTA_FRESH_AFTER_MS + 1_000;
+    await registry.refresh(CLIENT, ACCOUNT);
+    snapshot = await d.fleetSnapshot({ principal: OWNER_A });
+    assert.equal(snapshot.accounts[0].status, "active");
+    assert.equal(snapshot.accounts[0].evidence, "quota");
+    assert.equal(snapshot.accounts[0].resetAt, null);
+    assert.equal(snapshot.accounts[0].fresh, true);
+  } finally {
+    d.close?.();
   }
 });
