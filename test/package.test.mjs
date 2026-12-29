@@ -178,12 +178,30 @@ test("tack-install smoke bounds every network and background wait so a stalled r
   // The CI job itself needs headroom for macOS runner provisioning and
   // setup-node before the script starts; 6 minutes was tight enough that a
   // cold runner cancelled the job.
+  for (const file of ["ci.yml", "tack-install-macos.yml"]) {
+    const ci = readFileSync(join(root, ".github/workflows", file), "utf8");
+    const job = ci.slice(ci.indexOf("tack-install"));
+    const timeout = job.match(/timeout-minutes:\s*(\d+)/);
+    assert.ok(timeout, `${file} tack-install job must set timeout-minutes`);
+    assert.ok(Number(timeout[1]) >= 10, `${file} tack-install timeout-minutes ${timeout[1]} must leave cold-runner headroom (>= 10)`);
+  }
+});
+
+test("macOS tack-install runs in its own workflow so a never-started macOS runner cannot block the release gate", () => {
+  // release.mjs finish/verify gate on the CI workflow (ci.yml) only. Hosted
+  // macOS legs on this public repo sat queued with zero steps and were
+  // cancelled after 15 minutes on every run on 2026-12-29, so the macOS
+  // clean install keeps running and reporting from tack-install-macos.yml
+  // while ci.yml stays Ubuntu-only.
   const ci = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
-  const job = ci.slice(ci.indexOf("tack-install:"));
-  const timeout = job.match(/timeout-minutes:\s*(\d+)/);
-  assert.ok(timeout, "tack-install job must set timeout-minutes");
-  assert.ok(Number(timeout[1]) >= 10, `tack-install timeout-minutes ${timeout[1]} must leave cold-runner headroom (>= 10)`);
-  assert.match(job, /macos-latest/, "tack-install matrix must keep a macOS cell");
+  assert.ok(!/macos-latest|runs-on:[^\n]*macos/.test(ci), "ci.yml must not run a macOS job");
+  assert.match(ci, /tack-install:[\s\S]*ubuntu-24\.04[\s\S]*bash tests\/tack-install\.sh/, "ci.yml keeps the Ubuntu 24.04 tack-install");
+  const mac = readFileSync(join(root, ".github/workflows/tack-install-macos.yml"), "utf8");
+  assert.match(mac, /runs-on: macos-latest/, "the macOS tack-install keeps a macOS cell");
+  assert.match(mac, /bash tests\/tack-install\.sh/);
+  assert.match(mac, /pull_request:/);
+  assert.match(mac, /branches: \[main\]/);
+  assert.ok(!/^name: CI$/m.test(mac), "the macOS workflow must not share the CI workflow name");
 });
 
 test("test processes start without ambient Runner or Box configuration", () => {

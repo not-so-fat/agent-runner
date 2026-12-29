@@ -44,7 +44,9 @@ In the receiving directory run `sha256sum -c *.tgz.sha256` against the
 trusted checksum and `npm install --offline --ignore-scripts ./not-so-fat-agent-runner-X.Y.Z.tgz`
 (or install from the public registry the same way). A stranger's clean
 install — no credentials, empty cache, no owner configuration — is
-gated by `bash tests/tack-install.sh` in CI on Ubuntu 24.04 and macOS.
+gated by `bash tests/tack-install.sh` in CI on Ubuntu 24.04 (ci.yml, the
+release gate) and macOS (tack-install-macos.yml, reported but not gating:
+hosted macOS runners here can stay queued until cancelled).
 
 ## v0.5.14 prepared at the NOT-1363 tip
 

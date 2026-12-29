@@ -42,14 +42,11 @@ jobs:
           AGENT_BOX_TEST_SENTINEL: ambient
 
   tack-install:
-    # 10 minutes of headroom for macOS runner provisioning + setup-node on a
-    # cold runner; the script itself bounds every wait and fails fast.
+    # Ubuntu only: the macOS clean install runs in tack-install-macos.yml so
+    # a hosted macOS runner that never starts cannot block the release gate
+    # (release.mjs waits on this workflow). The script bounds every wait.
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout repository
