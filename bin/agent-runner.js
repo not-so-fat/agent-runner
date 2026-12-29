@@ -29,6 +29,11 @@ import { serveMcpStdio } from "../src/mcp.js";
 import { createJobDispatcher } from "../src/jobs.js";
 import { createPullNode } from "../src/leases.js";
 import { createLocalWorker } from "../src/node.js";
+import {
+  createLocalAdmissionGate,
+  createOsHeadroomSampler,
+  resolveHeadroomConfig,
+} from "../src/headroom.js";
 import { createLaunchAdapter, discoverLocalCapabilities } from "../src/adapters.js";
 import { createLoginFingerprintReader } from "../src/usage-caps.js";
 import { eligibilityAcrossNodes } from "../src/eligibility.js";
@@ -1032,15 +1037,28 @@ async function runNodeCommand(rest, flags) {
       // would double the status probes); the worker's reader below
       // still binds any cap it observes to the current login.
       const probedCapabilities = discoverLocalCapabilities({ env: process.env });
+      // Fleet headroom (NOT-1728): same fresh-sample gate as the node
+      // daemon — heartbeat samples, pre-claim and pre-launch checks.
+      const headroomConfig = resolveHeadroomConfig({ env: process.env });
+      const headroomSampler = createOsHeadroomSampler({ limits: headroomConfig.limits });
+      const admissionGate = createLocalAdmissionGate();
       const pull = createPullNode({
         dispatcher,
         nodeId,
         credential,
-        snapshot: () => ({
-          runningJobIds: budget.runningJobIds(),
-          runnerVersion: VERSION,
-          runtimeCapabilities: probedCapabilities,
-        }),
+        headroomSampler,
+        headroomLimits: headroomConfig.limits,
+        headroomFreshAfterMs: headroomConfig.freshAfterMs,
+        snapshot: () => {
+          const runningJobIds = budget.runningJobIds();
+          const headroom = headroomSampler({ runningJobIds });
+          return {
+            runningJobIds,
+            runnerVersion: VERSION,
+            runtimeCapabilities: probedCapabilities,
+            ...(headroom ? { headroom } : {}),
+          };
+        },
       });
       const adapter = createLaunchAdapter(runtime, { parentEnv: process.env });
       // The node's one Deck endpoint (the Deck key comes only from the
@@ -1054,6 +1072,10 @@ async function runNodeCommand(rest, flags) {
         dispatcher,
         budget,
         launcher,
+        headroomSampler,
+        headroomLimits: headroomConfig.limits,
+        headroomFreshAfterMs: headroomConfig.freshAfterMs,
+        admissionGate,
         workspaces: [workspace],
         loginFingerprintFor,
         log: (line) => process.stderr.write(`${line}\n`),
