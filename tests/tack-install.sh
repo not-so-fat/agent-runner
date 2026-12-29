@@ -222,11 +222,24 @@ case "$RUN_ONE" in *'"status":"completed"'*) ;; *) fail "fixture node run-one di
 pass "local dispatch preserved without private modules (fixture submit + worker run-one)"
 
 # --- 5. No exposed default listener -------------------------------------------
-VERSION_BIN="$BIN"
-if clean_env "$VERSION_BIN" dispatcher >/dev/null 2>&1; then
-  fail "bare 'agent-runner dispatcher' (no --bind) must not start a listener"
-fi
-pass "no default listener: dispatcher without --bind refuses to serve"
+# Bounded like every other background probe below: a bare dispatcher that
+# started serving would otherwise hang this foreground call until the job
+# timeout cancels the run with no failure log to diagnose.
+clean_env "$BIN" dispatcher >"$SCRATCH/no-bind.log" 2>&1 &
+NO_BIND_PID=$!
+_n=0
+while pid_running "$NO_BIND_PID"; do
+  if [ "$_n" -ge 20 ]; then
+    echo "--- no-bind dispatcher log ---" >&2
+    cat "$SCRATCH/no-bind.log" >&2 2>/dev/null || true
+    stop_bounded "$NO_BIND_PID"
+    fail "bare 'agent-runner dispatcher' (no --bind) started a listener (still running after 10s grace)"
+  fi
+  sleep 0.5
+  _n=$((_n + 1))
+done
+wait "$NO_BIND_PID" 2>/dev/null && fail "bare 'agent-runner dispatcher' (no --bind) exited 0" \
+  || pass "no default listener: dispatcher without --bind refuses to serve"
 
 # A wildcard bind must be refused promptly, never serve. Poll (bounded)
 # rather than checking once after a fixed sleep: on a cold/slow runner the
