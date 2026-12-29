@@ -474,3 +474,59 @@ test("fleet accounts: missing evidence is explicitly unknown, capability evidenc
     d.close?.();
   }
 });
+
+test("fleet accounts: capability evidence from offline or stale nodes reads unknown, recovery heartbeat restores active", async () => {
+  let t = NOW;
+  let n = 0;
+  const d = createJobDispatcher({
+    now: () => t,
+    idGenerator: () => `id-${++n}`,
+  });
+  seedDeckKey(d, api.GOLDEN_VECTORS.deckEditJob.deckId);
+  try {
+    await d.submit({ principal: OWNER_A, grant: grantWithAccount(), job: makeJob("job-quota-live-evidence-1") });
+    await d.enrollNode({
+      nodeId: "node-live-1",
+      ...NODE_SNAPSHOT,
+      runnerVersion: PROTOCOL_VERSION,
+      runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+    });
+
+    // A live node's signed-in report confirms availability.
+    let snapshot = await d.fleetSnapshot({ principal: OWNER_A });
+    assert.equal(snapshot.accounts[0].status, "active", "live capability evidence confirms availability");
+    assert.equal(snapshot.accounts[0].evidence, "capability");
+
+    // The node goes offline: its old report must not keep the account
+    // reading active — the evidence is explicitly unknown again.
+    await d.setNodeAvailable("node-live-1", false);
+    snapshot = await d.fleetSnapshot({ principal: OWNER_A });
+    assert.deepEqual(
+      {
+        status: snapshot.accounts[0].status,
+        evidence: snapshot.accounts[0].evidence,
+        fresh: snapshot.accounts[0].fresh,
+      },
+      { status: "unknown", evidence: "unknown", fresh: false },
+      "offline node's capability report implies nothing",
+    );
+
+    // A recovery heartbeat (fresh heartbeat, node back) restores it.
+    await d.heartbeatNode({ nodeId: "node-live-1", runtimeCapabilities: ALL_RUNTIME_CAPABILITIES });
+    snapshot = await d.fleetSnapshot({ principal: OWNER_A });
+    assert.equal(snapshot.accounts[0].status, "active", "recovery heartbeat restores capability evidence");
+    assert.equal(snapshot.accounts[0].evidence, "capability");
+
+    // Silence past the staleness window: stale evidence is unknown,
+    // and only a fresh heartbeat brings the account back.
+    t += 61_000;
+    snapshot = await d.fleetSnapshot({ principal: OWNER_A });
+    assert.equal(snapshot.accounts[0].status, "unknown", "stale node's capability report implies nothing");
+    assert.equal(snapshot.accounts[0].evidence, "unknown");
+    await d.heartbeatNode({ nodeId: "node-live-1", runtimeCapabilities: ALL_RUNTIME_CAPABILITIES });
+    snapshot = await d.fleetSnapshot({ principal: OWNER_A });
+    assert.equal(snapshot.accounts[0].status, "active", "fresh heartbeat after staleness restores evidence");
+  } finally {
+    d.close?.();
+  }
+});

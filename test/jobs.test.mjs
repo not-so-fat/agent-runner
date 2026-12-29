@@ -45,13 +45,14 @@ const ALL_RUNTIME_CAPABILITIES = discoverLocalCapabilities({
 
 const NOW = 1_700_000_000_000;
 
-function harness(path = ":memory:") {
+function harness(path = ":memory:", options = {}) {
   let t = NOW;
   let n = 0;
   const dispatcher = createJobDispatcher({
     path,
     now: () => t,
     idGenerator: () => `id-${++n}`,
+    ...options,
   });
   seedDeckKey(dispatcher, GOLDEN_VECTORS.deckEditJob.deckId);
   return {
@@ -778,6 +779,68 @@ test("headroom: a released pinned job never migrates to a healthier peer", async
     await d.heartbeatNode({ nodeId: "node-b", headroom: headroomSample(now, { load1: 0, cpuCount: 4 }) });
     assert.equal(await d.claimNext({ nodeId: "node-b" }), null, "pinned job never migrates to node-b");
     assert.equal((await d.claimNext({ nodeId: "node-a" }))?.jobId, job.id, "the pinned node reclaims it");
+  } finally { d.close(); }
+});
+
+test("headroom admission: with explicit limits an unmeasured node cannot claim (sampled peer full or absent)", async () => {
+  const { dispatcher: d, tick } = harness(":memory:", {
+    headroomLimits: { minAvailableMemoryMiB: 512, maxLoadPerCore: 4, maxSwapUsedMiB: 8192 },
+  });
+  const owner = { ownerId: "owner-a" };
+  let now = NOW;
+  try {
+    await d.enrollNode({
+      nodeId: "node-unmeasured", capabilities: ["read", "write"], labels: { host: "vps" },
+      runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+    });
+    await enrollHeadroomNode(d, "node-full", "vps", headroomSample(now, {
+      load1: 17.7, cpuCount: 4, availableMemoryMiB: 128, swapUsedMiB: 9000,
+    }));
+    const job = portableJob("headroom-unmeasured-job", { host: "vps" });
+    await d.submit({ principal: owner, job });
+    now = tick();
+    assert.equal(await d.claimNext({ nodeId: "node-full" }), null, "saturated sampled peer is refused");
+    assert.equal(
+      await d.claimNext({ nodeId: "node-unmeasured" }),
+      null,
+      "a node with no sample cannot claim while headroom admission is required",
+    );
+    const status = await d.status({ principal: owner, jobId: job.id });
+    assert.equal(status.status, "queued", "job stays queued while no eligible node has room");
+    assert.match(status.snapshot.reason ?? status.reason ?? "", /headroom unknown/);
+    // Recovery: the unmeasured node reports a fresh healthy sample and
+    // the same job ID launches on it exactly once.
+    await d.heartbeatNode({
+      nodeId: "node-unmeasured",
+      headroom: headroomSample(now, { load1: 0.4, cpuCount: 4, availableMemoryMiB: 4096 }),
+    });
+    assert.equal((await d.claimNext({ nodeId: "node-unmeasured" }))?.jobId, job.id, "same ID launches once the node measures headroom");
+    assert.equal(await d.claimNext({ nodeId: "node-unmeasured" }), null, "and not twice");
+  } finally { d.close(); }
+});
+
+test("headroom admission: in a mixed fleet an unmeasured node cannot take work from a saturated sampled peer", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  let now = NOW;
+  try {
+    await enrollHeadroomNode(d, "node-full", "vps", headroomSample(now, {
+      load1: 17.7, cpuCount: 4, availableMemoryMiB: 128, swapUsedMiB: 9000,
+    }));
+    await d.enrollNode({
+      nodeId: "node-unmeasured", capabilities: ["read", "write"], labels: { host: "vps" },
+      runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+    });
+    const job = portableJob("headroom-mixed-job", { host: "vps" });
+    await d.submit({ principal: owner, job });
+    now = tick();
+    assert.equal(
+      await d.claimNext({ nodeId: "node-unmeasured" }),
+      null,
+      "once any peer reports samples, an unmeasured node implies no spare capacity",
+    );
+    const status = await d.status({ principal: owner, jobId: job.id });
+    assert.equal(status.status, "queued");
   } finally { d.close(); }
 });
 

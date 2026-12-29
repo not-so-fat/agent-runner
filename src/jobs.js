@@ -530,6 +530,15 @@ export class JobDispatcher {
   #quotaRegistry = null;
   #headroomLimits = null;
   #headroomFreshAfterMs = null;
+  // Headroom admission is *required* (a node with no sample waits)
+  // when the caller explicitly configured headroom here, when
+  // `headroomRequired: true` was passed, or — computed per verdict —
+  // when any enrolled peer reports a sample. A bare legacy
+  // dispatcher over a fleet with no samples at all keeps the legacy
+  // unmeasured pass. Production dispatchers (service/bin) always
+  // pass explicit limits, so they always require samples.
+  #headroomExplicit = false;
+  #headroomRequiredOption = undefined;
   #dispatcherHost = DISPATCHER_DEFAULT_HOST;
   #minRunnerVersion = MIN_RUNNER_VERSION;
   #preTerminalHook = null;
@@ -568,6 +577,7 @@ export class JobDispatcher {
     headroomLimits = null,
     headroomProfile = undefined,
     headroomFreshAfterMs = undefined,
+    headroomRequired = undefined,
     tailnet = null,
     outbox = null,
     outboxDestination = "briefs",
@@ -719,6 +729,14 @@ export class JobDispatcher {
     });
     this.#headroomLimits = headroomConfig.limits;
     this.#headroomFreshAfterMs = headroomConfig.freshAfterMs;
+    if (headroomRequired !== undefined && typeof headroomRequired !== "boolean") {
+      throw new TypeError("headroomRequired must be a boolean when present");
+    }
+    this.#headroomRequiredOption = headroomRequired;
+    this.#headroomExplicit = (headroomLimits !== null && headroomLimits !== undefined)
+      || headroomProfile !== undefined
+      || headroomFreshAfterMs !== undefined
+      || headroomRequired === true;
     if (typeof dispatcherHost !== "string" || dispatcherHost.length === 0) {
       throw new TypeError("dispatcherHost must be a non-empty string");
     }
@@ -1795,13 +1813,26 @@ export class JobDispatcher {
 
   // -- eligibility (the one rule for submit, claim and status) ---------
 
-  #eligibilityOptions() {
+  #eligibilityOptions(nodes) {
+    // Required-sample computation (NOT-1728): an explicit
+    // `headroomRequired` option wins; otherwise admission is
+    // required when this dispatcher was explicitly configured with
+    // headroom (production service/bin always are) or when any node
+    // in the evaluated set already reports a sample — so in a mixed
+    // fleet an unmeasured node can never claim while its measured
+    // peers are full or stale. A bare dispatcher over a fleet with
+    // no samples anywhere stays legacy.
+    const evaluated = nodes ?? this.#nodeRecords();
+    const headroomRequired = this.#headroomRequiredOption
+      ?? (this.#headroomExplicit
+        || evaluated.some((record) => record?.headroom !== null && record?.headroom !== undefined));
     return {
       dispatcherHost: this.#dispatcherHost,
       minRunnerVersion: this.#minRunnerVersion,
       now: this.#now,
       headroomLimits: this.#headroomLimits,
       headroomFreshAfterMs: this.#headroomFreshAfterMs,
+      headroomRequired,
     };
   }
 
@@ -1821,10 +1852,11 @@ export class JobDispatcher {
   // row's recorded claiming node carried as resume affinity.
   #verdictsForRow(row, job) {
     const parsed = job ?? JSON.parse(row.job_json);
+    const nodes = this.#nodeRecords();
     return eligibilityAcrossNodes(
       { ...parsed, originalNodeId: row.original_node_id ?? parsed.originalNodeId ?? undefined },
-      this.#nodeRecords(),
-      this.#eligibilityOptions(),
+      nodes,
+      this.#eligibilityOptions(nodes),
     );
   }
 
@@ -2002,7 +2034,7 @@ export class JobDispatcher {
     };
     const nodes = this.#nodeRecords();
     const verdicts = nodes.map((node) => {
-      const verdict = eligibility(job, node, this.#eligibilityOptions());
+      const verdict = eligibility(job, node, this.#eligibilityOptions(nodes));
       return {
         nodeId: node.nodeId,
         eligible: verdict.ok === true,
@@ -2098,6 +2130,15 @@ export class JobDispatcher {
     }
     const capabilityEvidence = new Map();
     for (const node of nodes) {
+      // Only a live node's report is evidence: a removed, offline,
+      // unavailable or heartbeat-stale node's old signed-in/capped
+      // report must not keep an account reading active/fresh after
+      // its real evidence expires — it reads explicitly `unknown`
+      // until the node heartbeats again (NOT-1728).
+      const nodeState = typeof node.state === "string" ? node.state.toLowerCase() : null;
+      if (nodeState === "removed" || nodeState === "offline" || node.available === false) continue;
+      const heartbeatAt = node.heartbeatAt ?? node.lastHeartbeatAt ?? null;
+      if (heartbeatAt === null || at - heartbeatAt >= STALE_AFTER_MS) continue;
       const report = node.runtimeCapabilities;
       if (!report || typeof report !== "object") continue;
       for (const [runtime, client] of Object.entries(report.clients ?? {})) {
@@ -2396,7 +2437,7 @@ export class JobDispatcher {
       // the existing job regardless of later changes). With no enrolled
       // nodes the job queues as waiting for enrolment.
       const nodes = this.#nodeRecords();
-      const aggregate = eligibilityAcrossNodes(job, nodes, this.#eligibilityOptions());
+      const aggregate = eligibilityAcrossNodes(job, nodes, this.#eligibilityOptions(nodes));
       if (nodes.length > 0 && aggregate.state === "blocked") {
         fail(
           "unschedulable",
@@ -2519,7 +2560,8 @@ export class JobDispatcher {
         }
       }
     }
-    const aggregate = eligibilityAcrossNodes(door.job, this.#nodeRecords(), this.#eligibilityOptions());
+    const dryRunNodes = this.#nodeRecords();
+    const aggregate = eligibilityAcrossNodes(door.job, dryRunNodes, this.#eligibilityOptions(dryRunNodes));
     return {
       accept: true,
       jobId: door.job.id,
@@ -3360,7 +3402,7 @@ export class JobDispatcher {
           claimantKeys,
         ) < 0;
       const otherNodes = this.#nodeRecords().filter((record) => record.nodeId !== nodeId);
-      const eligibilityOptions = this.#eligibilityOptions();
+      const eligibilityOptions = this.#eligibilityOptions([nodeRecord, ...otherNodes]);
       for (const candidate of candidates) {
         const job = JSON.parse(candidate.job_json);
         // Shared worker-deck policy recheck at claim (NOT-1485): a job

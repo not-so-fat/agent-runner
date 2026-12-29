@@ -449,10 +449,15 @@ export function parseMacosHeadroomSample({
  * reads the platform figures on each call (cached for `cacheMs` so
  * claim polls do not re-exec readers) and stamps `observedAt` from
  * the injected clock; callers pass the current running job ids and
- * account attribution. Returns null when the platform figures cannot
- * be read — admission then has no local sample and refuses rather
- * than inventing capacity (when a gate consumes the sampler).
- * Readers are injectable for tests.
+ * account attribution. A cached reading is served unchanged — its
+ * `observedAt` is the moment it was actually measured, never
+ * restamped — so freshness checks age it honestly. Admission gates
+ * that must see current pressure (pre-claim, pre-launch) pass
+ * `{ fresh: true }` to bypass the cache and re-read the OS figures.
+ * Returns null when the platform figures cannot be read — admission
+ * then has no local sample and refuses rather than inventing
+ * capacity (when a gate consumes the sampler). Readers are injectable
+ * for tests.
  */
 export function createOsHeadroomSampler({
   platform = process.platform,
@@ -466,11 +471,11 @@ export function createOsHeadroomSampler({
 } = {}) {
   let cached = null;
   let cachedAt = null;
-  const sample = ({ runningJobIds = [], accounts = [] } = {}) => {
+  const sample = ({ runningJobIds = [], accounts = [], fresh = false } = {}) => {
     const at = now();
-    if (cached !== null && cachedAt !== null && at - cachedAt < cacheMs
+    if (!fresh && cached !== null && cachedAt !== null && at - cachedAt < cacheMs
       && JSON.stringify(cached.runningJobIds) === JSON.stringify([...runningJobIds])) {
-      return { ...cached, observedAt: at };
+      return { ...cached };
     }
     let parsed = null;
     try {

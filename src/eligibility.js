@@ -151,6 +151,7 @@ export function eligibility(job, node, {
   now = Date.now,
   headroomLimits,
   headroomFreshAfterMs,
+  headroomRequired,
 } = {}) {
   const report = isObject(node?.runtimeCapabilities) ? node.runtimeCapabilities : null;
   const runtime = runtimeOfJob(job);
@@ -293,13 +294,22 @@ export function eligibility(job, node, {
     return notNow(`node ${nodeId} offline`);
   }
 
-  // 8. Fleet headroom: only a node that reports a v1 sample is gated
-  // here — strictly. A fresh sample within its (per-node or
-  // dispatcher-default) limits admits; a stale sample or a value
+  // 8. Fleet headroom admission (NOT-1728). When admission is
+  // required — explicitly via `headroomRequired`, by default whenever
+  // the caller supplies headroom limits, and as the dispatcher
+  // computes it (explicit headroom configuration, or any enrolled
+  // peer reporting samples) — only a node with a fresh v1 sample
+  // within its limits may claim: a stale/invalid sample or a value
   // beyond a maximum waits (`not_now`, the job stays queued and no
-  // attempt is burned). A legacy node with no sample passes this
-  // check and ranks behind sampled peers at claim time, so missing
-  // evidence never implies spare capacity over a measured node.
+  // attempt is burned), and a node with NO sample at all waits too.
+  // Missing evidence never implies spare capacity, so an unmeasured
+  // node cannot take work while sampled peers are full (or while no
+  // peer has measured anything under a headroom-configured
+  // dispatcher). Only a purely legacy caller/fleet — no limits
+  // supplied and admission not required — passes this check
+  // unmeasured, and such a node still ranks behind sampled peers at
+  // claim time.
+  const headroomGateRequired = headroomRequired ?? (headroomLimits !== undefined);
   if (node?.headroom !== null && node?.headroom !== undefined) {
     const verdict = evaluateHeadroom(node.headroom, {
       now,
@@ -307,6 +317,8 @@ export function eligibility(job, node, {
       ...(headroomFreshAfterMs !== undefined ? { freshAfterMs: headroomFreshAfterMs } : {}),
     });
     if (!verdict.ok) return notNow(`node ${nodeId} ${verdict.refusalReason}`);
+  } else if (headroomGateRequired) {
+    return notNow(`node ${nodeId} headroom unknown: no runner.fleet.headroom.v1 sample reported`);
   }
 
   return { ok: true };

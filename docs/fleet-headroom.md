@@ -33,14 +33,24 @@ fresh sample is:
 
 Boundary equality admits (refusal is strictly below/above). A stale
 sample (older than the freshness window, 30s by default — two
-heartbeats) or a missing/invalid sample never proves capacity: the
-node waits with an explicit `headroom …` refusal reason until a fresh
-sample lands. Legacy nodes that report no sample at all remain
-claimable but rank behind every sampled node.
+heartbeats) or a missing/invalid sample never proves capacity. A
+node with no sample at all waits with an explicit
+`headroom unknown: …` refusal whenever admission is required: on a
+headroom-configured dispatcher (the production service/bin always
+configure limits, and `headroomRequired: true` forces it
+programmatically) or once any enrolled peer reports samples, so an
+unmeasured node cannot take work while sampled peers are full.
+Only a purely legacy fleet — a bare dispatcher with no sample
+reported by any node — leaves unmeasured nodes claimable, and even
+then they rank behind every sampled node.
 
 Locally, the node re-checks a fresh sample before claiming and again
 before launch (including inside the contained launcher, immediately
-before the unit starts). A last-second refusal releases the claim
+before the unit starts). Both gates bypass the sampler cache and
+re-read the OS figures, so pressure that landed after an earlier
+reading refuses instead of riding a cached healthy sample; cached
+readings keep their original `observedAt` and age honestly in the
+fleet snapshot. A last-second refusal releases the claim
 back to `queued` with an `awaiting headroom: …` reason. Check +
 reserve admissions are serialized through one gate per node so
 concurrent workers cannot overcommit the same sample.

@@ -135,18 +135,20 @@ export class PullNode {
 
   // Fresh local sample from the configured sampler, or null. The
   // sampler receives the ids this node currently reports running so
-  // its running count matches the heartbeat's.
-  #sampleHeadroom(runningJobIds) {
+  // its running count matches the heartbeat's. `fresh` bypasses any
+  // sampler cache (admission gates only): a cached reading can never
+  // hide pressure that landed after it was measured.
+  #sampleHeadroom(runningJobIds, { fresh = false } = {}) {
     if (this.#headroomSampler === null) return null;
     try {
-      return projectHeadroomSample(this.#headroomSampler({ runningJobIds }));
+      return projectHeadroomSample(this.#headroomSampler({ runningJobIds, fresh }));
     } catch {
       return null;
     }
   }
 
   #headroomEvaluation(runningJobIds) {
-    const sample = this.#sampleHeadroom(runningJobIds);
+    const sample = this.#sampleHeadroom(runningJobIds, { fresh: true });
     return evaluateHeadroom(sample, {
       limits: this.#headroomLimits,
       ...(this.#headroomFreshAfterMs !== undefined ? { freshAfterMs: this.#headroomFreshAfterMs } : {}),

@@ -2223,6 +2223,108 @@ test("headroom local gate: saturated sample blocks the claim, last-second pressu
   }
 });
 
+test("headroom OS sampler: cached reading keeps its observedAt and a fresh gate re-read catches last-second pressure", async () => {
+  const { createOsHeadroomSampler, evaluateHeadroom } = await import("../src/headroom.js");
+  const meminfo = (availableKb) => [
+    "MemTotal:       16384000 kB",
+    `MemAvailable:    ${availableKb} kB`,
+    "SwapTotal:       2097152 kB",
+    "SwapFree:        2097152 kB",
+    "",
+  ].join("\n");
+  let t = NOW;
+  let text = meminfo(4194304); // 4096 MiB available
+  const sampler = createOsHeadroomSampler({
+    platform: "linux",
+    now: () => t,
+    readFile: () => text,
+    load1Of: () => 0.4,
+    cpuCountOf: () => 4,
+  });
+  const first = sampler({ runningJobIds: [] });
+  assert.equal(first.availableMemoryMiB, 4096);
+  assert.equal(first.observedAt, NOW);
+
+  // Pressure lands inside the cache window. A plain call serves the
+  // cache unchanged — crucially WITHOUT restamping observedAt, so the
+  // reading ages honestly instead of looking freshly measured.
+  t += 4_000;
+  text = meminfo(131072); // 128 MiB available: below the 512 MiB floor
+  const cached = sampler({ runningJobIds: [] });
+  assert.equal(cached.observedAt, NOW, "cached reading keeps its original observedAt (never restamped)");
+  assert.equal(cached.availableMemoryMiB, 4096, "within the cache window the cached figure is served unchanged");
+
+  // The admission gates (pre-claim / pre-launch) demand a fresh
+  // re-read: the crossed boundary shows up immediately.
+  const fresh = sampler({ runningJobIds: [], fresh: true });
+  assert.equal(fresh.availableMemoryMiB, 128, "fresh gate re-reads the OS figures past the cache");
+  assert.equal(fresh.observedAt, NOW + 4_000);
+  const verdict = evaluateHeadroom(fresh, { now: () => t });
+  assert.equal(verdict.ok, false, "last-second pressure refuses");
+  assert.match(verdict.refusalReason, /below minimum/);
+});
+
+test("headroom local gate: real OS sampler cache cannot hide last-second pressure from the PullNode claim gate", async () => {
+  const { createOsHeadroomSampler } = await import("../src/headroom.js");
+  const root = tempRoot("headroom-cache");
+  const workspace = join(root, "ws");
+  mkdirSync(workspace, { recursive: true });
+  const { dispatcher: d, tick } = harness();
+  const intervals = intervalCapture();
+  const meminfo = (availableKb) => [
+    "MemTotal:       16384000 kB",
+    `MemAvailable:    ${availableKb} kB`,
+    "SwapTotal:       2097152 kB",
+    "SwapFree:        2097152 kB",
+    "",
+  ].join("\n");
+  let text = meminfo(4194304);
+  const headroomSampler = createOsHeadroomSampler({
+    platform: "linux",
+    readFile: () => text,
+    load1Of: () => 0.4,
+    cpuCountOf: () => 4,
+  });
+
+  try {
+    // Warm the sampler cache with the healthy reading (as an earlier
+    // heartbeat/poll would), then enrol the pull node over it.
+    assert.equal(headroomSampler({ runningJobIds: [] }).availableMemoryMiB, 4096);
+    const token = await d.createEnrolmentToken({ nodeId: "node-vps-1" });
+    const pull = createPullNode({
+      dispatcher: d,
+      nodeId: "node-vps-1",
+      enrolmentToken: token.enrolmentToken,
+      enrol: {
+        capabilities: ["read", "write"],
+        labels: { host: "vps" },
+        os: "linux/x64",
+        runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+      },
+      snapshot: () => ({ runtimeCapabilities: ALL_RUNTIME_CAPABILITIES }),
+      headroomSampler,
+      setIntervalFn: intervals.setIntervalFn,
+      clearIntervalFn: intervals.clearIntervalFn,
+    });
+    await pull.enrol();
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-headroom-cache-1", "idem-headroom-cache-1", workspace) });
+    tick();
+
+    // Memory collapses inside the sampler's cache window: the cached
+    // healthy figure must not admit the claim.
+    text = meminfo(131072);
+    assert.equal(await pull.claimNext(), null, "fresh pre-claim gate re-reads past the cache and refuses");
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-headroom-cache-1" })).status, "queued");
+
+    // Recovery: the same job ID claims once the pressure clears.
+    text = meminfo(4194304);
+    assert.equal((await pull.claimNext())?.jobId, "job-headroom-cache-1", "same ID claims once on recovery");
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("local admission gate serializes exclusive admission sections", async () => {
   const { createLocalAdmissionGate } = await import("../src/headroom.js");
   const gate = createLocalAdmissionGate();

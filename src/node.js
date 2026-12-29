@@ -671,15 +671,18 @@ export class LocalWorker {
   }
 
   // Fresh local headroom verdict (NOT-1728): sample now and evaluate
-  // against this worker's limits. No sampler configured means no
-  // local gate (legacy doubles keep working); a configured sampler
-  // that cannot produce a valid fresh sample refuses — unknown
-  // resources never imply spare capacity.
+  // against this worker's limits. The sample is forced fresh
+  // (`fresh: true` bypasses any sampler cache): pressure that landed
+  // since an earlier read must refuse here, at claim and again at
+  // launch, instead of riding a cached healthy reading. No sampler
+  // configured means no local gate (legacy doubles keep working); a
+  // configured sampler that cannot produce a valid fresh sample
+  // refuses — unknown resources never imply spare capacity.
   #headroomVerdict() {
     if (this.#headroomSampler === null) return { ok: true, refusalReason: null };
     let sample = null;
     try {
-      sample = projectHeadroomSample(this.#headroomSampler({ runningJobIds: this.runningJobIds }));
+      sample = projectHeadroomSample(this.#headroomSampler({ runningJobIds: this.runningJobIds, fresh: true }));
     } catch {
       sample = null;
     }
