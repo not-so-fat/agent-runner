@@ -786,14 +786,18 @@ test("headroom: a refused unpinned job runs on a healthy peer exactly once (firs
   } finally { d.close(); }
 });
 
-test("headroom: a genuinely pinned (resume session) job never migrates after a pressure refusal", async () => {
+test("headroom: a refused job carrying a resumeSessionId (the ordinary deck-job shape) still runs on a healthy peer", async () => {
   const { dispatcher: d, tick } = harness();
   const owner = { ownerId: "owner-a" };
   let now = NOW;
   try {
     await enrollHeadroomNode(d, "node-a", "vps", headroomSample(now, { load1: 0.4, cpuCount: 4 }));
     await enrollHeadroomNode(d, "node-b", "vps", headroomSample(now, { load1: 3.6, cpuCount: 4 }));
-    const job = { ...portableJob("headroom-resume-pinned", { host: "vps" }), resumeSessionId: "session-on-node-a" };
+    // Most submitted deck jobs carry a resumeSessionId. Eligibility
+    // never reads it as a node pin and this job has never run
+    // anywhere, so a pre-launch pressure refusal must not pin it to
+    // the refusing node either.
+    const job = { ...portableJob("headroom-resumeid-refused", { host: "vps" }), resumeSessionId: "session-deck-1" };
     await d.submit({ principal: owner, job });
     now = tick();
     const claimed = await d.claimNext({ nodeId: "node-a" });
@@ -803,9 +807,52 @@ test("headroom: a genuinely pinned (resume session) job never migrates after a p
       fencingToken: claimed.fencingToken, reason: "awaiting headroom: available memory 128 MiB below minimum 512 MiB",
     });
     now = tick();
+    await d.heartbeatNode({ nodeId: "node-a", headroom: headroomSample(now, { load1: 16, cpuCount: 4, availableMemoryMiB: 128 }) });
     await d.heartbeatNode({ nodeId: "node-b", headroom: headroomSample(now, { load1: 0, cpuCount: 4 }) });
-    assert.equal(await d.claimNext({ nodeId: "node-b" }), null, "resume-pinned job never migrates to node-b");
-    assert.equal((await d.claimNext({ nodeId: "node-a" }))?.jobId, job.id, "the pinned node reclaims it");
+    const peerClaim = await d.claimNext({ nodeId: "node-b" });
+    assert.equal(peerClaim?.jobId, job.id, "refused resumeSessionId job runs on the healthy peer");
+    assert.equal(peerClaim.originalNodeId, "node-b", "the peer claim re-stamps the running node");
+    assert.equal(await d.claimNext({ nodeId: "node-b" }), null, "and runs exactly once");
+  } finally { d.close(); }
+});
+
+test("headroom: a genuinely pinned job (an earlier attempt already ran on its node) never migrates after a pressure refusal", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  let now = NOW;
+  try {
+    await enrollHeadroomNode(d, "node-a", "vps", headroomSample(now, { load1: 0.4, cpuCount: 4 }));
+    await enrollHeadroomNode(d, "node-b", "vps", headroomSample(now, { load1: 3.6, cpuCount: 4 }));
+    const job = portableJob("headroom-pinned-prior-run", { host: "vps" });
+    await d.submit({ principal: owner, job });
+    now = tick();
+    // Attempt 1 runs on node-a and is released back to queued: the
+    // stamp now predates later claims and a session may live on
+    // node-a, so it is genuine resume affinity from here on.
+    const first = await d.claimNext({ nodeId: "node-a" });
+    assert.equal(first?.jobId, job.id, "least-loaded node-a claims first");
+    await d.releaseClaim({
+      jobId: first.jobId, nodeId: "node-a", attemptId: first.attemptId,
+      fencingToken: first.fencingToken, reason: "awaiting headroom: available memory 128 MiB below minimum 512 MiB",
+    });
+    now = tick();
+    assert.equal(await d.claimNext({ nodeId: "node-b" }), null, "node-b still yields on ranking while node-a is least loaded");
+    const second = await d.claimNext({ nodeId: "node-a" });
+    assert.equal(second?.jobId, job.id, "node-a reclaims the job for attempt 2");
+    // Last-second pressure refuses attempt 2 before spawn. The stamp
+    // predates this attempt (attempt 1 ran on node-a), so the pin
+    // survives: even a now-idle node-b must never take it.
+    await d.releaseClaim({
+      jobId: second.jobId, nodeId: "node-a", attemptId: second.attemptId,
+      fencingToken: second.fencingToken, reason: "awaiting headroom: available memory 128 MiB below minimum 512 MiB",
+    });
+    now = tick();
+    await d.heartbeatNode({ nodeId: "node-a", headroom: headroomSample(now, { load1: 16, cpuCount: 4, availableMemoryMiB: 128 }) });
+    await d.heartbeatNode({ nodeId: "node-b", headroom: headroomSample(now, { load1: 0, cpuCount: 4 }) });
+    assert.equal(await d.claimNext({ nodeId: "node-b" }), null, "genuinely pinned job never migrates to node-b");
+    await d.heartbeatNode({ nodeId: "node-a", headroom: headroomSample(now, { load1: 0.4, cpuCount: 4, availableMemoryMiB: 4096 }) });
+    assert.equal((await d.claimNext({ nodeId: "node-a" }))?.jobId, job.id, "the pinned node reclaims it on recovery");
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "and it runs exactly once");
   } finally { d.close(); }
 });
 

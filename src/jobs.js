@@ -1481,6 +1481,34 @@ export class JobDispatcher {
     return this.#isInfrastructureFailure(predecessor.row, terminalEvent) ? nodeId : null;
   }
 
+  // Whether the row's `original_node_id` stamp predates the current
+  // attempt: some earlier attempt already ran (`running` status
+  // event under a different attempt id) on the stamped node, so a
+  // session may live there and the stamp is genuine resume affinity.
+  // The current attempt's own claim event never counts — that claim
+  // is exactly the provisional stamp a pre-launch refusal must clear.
+  #stampPredatesAttempt(row) {
+    if (typeof row.original_node_id !== "string" || row.original_node_id.length === 0) return false;
+    let rows;
+    try {
+      rows = this.#db.prepare(
+        "SELECT event_json FROM events WHERE job_id = ? AND kind = 'status' ORDER BY seq ASC",
+      ).all(row.job_id);
+    } catch {
+      return false;
+    }
+    for (const eventRow of rows) {
+      let event;
+      try { event = JSON.parse(eventRow.event_json); } catch { continue; }
+      const eventStatus = event?.payload?.status ?? event?.status;
+      if (eventStatus === "running" && event.attemptId !== row.attempt_id
+        && event.nodeId === row.original_node_id) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   #record(row, extra = {}) {
     const lastSeq = row.next_seq - 1;
     const failure = this.#failureOf(row);
@@ -3462,7 +3490,11 @@ export class JobDispatcher {
         // affinity, online/draining, headroom) and no better-ranked
         // eligible rival beats it to — at any queue age. The linked-
         // retry yield keeps its own window (see above).
-        const claimJob = { ...job, originalNodeId: candidate.original_node_id ?? undefined };
+        const claimJob = {
+          ...job,
+          originalNodeId: candidate.original_node_id
+            ?? job.originalNodeId ?? job.affinityNodeId ?? job.resumeNodeId ?? undefined,
+        };
         const verdict = eligibility(claimJob, nodeRecord, eligibilityOptions);
         if (!verdict.ok) continue;
         const yieldNodeId = this.#now() - candidate.created_at < CLAIM_YIELD_WINDOW_MS
@@ -4098,22 +4130,38 @@ export class JobDispatcher {
       row.fencing_token += 1;
         row.status = "queued";
       row.status_reason = waitReason;
-      // A pressure refusal (awaiting memory/headroom) happens before
-      // spawn, so no session was started on this node. The first claim
-      // stamped this node as `original_node_id`, which eligibility
-      // check 6 otherwise reads as resume affinity — permanently
-      // excluding every peer. Clear that stamp unless the job is
-      // genuinely pinned: an explicit resume session/affinity in the
-      // submitted job, or a linked predecessor attempt (the NOT-1318
-      // affinity the yield logic keys on). An unpinned job then runs
-      // on any peer with headroom; a pinned job keeps its node.
-      if (waitReason.startsWith("awaiting memory") || waitReason.startsWith("awaiting headroom")) {
+      // A pre-launch refusal (awaiting memory/headroom/usage limit)
+      // happens before spawn, so no session was started by THIS claim
+      // on this node. The claim stamped this node as
+      // `original_node_id`, which eligibility check 6 otherwise reads
+      // as resume affinity — permanently excluding every peer. Clear
+      // that stamp unless the job is genuinely pinned to a node:
+      //   - an explicit node affinity in the submitted job
+      //     (originalNodeId/affinityNodeId/resumeNodeId — the fields
+      //     check 6 reads), in which case the stamp is set to that
+      //     node; or
+      //   - the stamp predates this claim: an earlier attempt already
+      //     ran on the stamped node (a prior `running` event under a
+      //     different attempt), so a session may live there.
+      // A submitted `resumeSessionId` alone is NOT a pin (eligibility
+      // never reads it; ordinary deck jobs carry one and claim on any
+      // capable node). The NOT-1318 linked-retry affinity IS one: a
+      // retry whose audit-linked predecessor failed infrastructurally
+      // on a recorded node keeps that recorded node (preserved
+      // retry safety), which is also what the claim-time yield
+      // preference keys on. An unpinned job then runs on any peer
+      // with headroom; a genuinely pinned job keeps its node.
+      if (waitReason.startsWith("awaiting memory") || waitReason.startsWith("awaiting headroom") || waitReason.startsWith("awaiting usage limit")) {
         let submitted = null;
         try { submitted = JSON.parse(row.job_json); } catch { submitted = null; }
-        const genuinelyPinned = ["resumeSessionId", "originalNodeId", "affinityNodeId", "resumeNodeId"]
-          .some((field) => typeof submitted?.[field] === "string" && submitted[field].length > 0)
-          || this.#linkedYieldNodeId(row, submitted) !== null;
-        if (!genuinelyPinned) row.original_node_id = null;
+        const explicitPinField = ["originalNodeId", "affinityNodeId", "resumeNodeId"]
+          .find((field) => typeof submitted?.[field] === "string" && submitted[field].length > 0);
+        if (explicitPinField !== undefined) {
+          row.original_node_id = submitted[explicitPinField];
+        } else if (!this.#stampPredatesAttempt(row)) {
+          const linkedNodeId = submitted !== null ? this.#linkedYieldNodeId(row, submitted) : null;
+          row.original_node_id = linkedNodeId;
+        }
       }
       // Back to queued, not necessarily blocked: clear the stamp so
       // the first sweep observing blocked stamps the transition time.
