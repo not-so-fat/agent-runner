@@ -2,9 +2,11 @@ name: tack-install (macOS)
 
 # The macOS clean install of the packed public artifact (tests/tack-install.sh).
 # Kept out of ci.yml on purpose: release.mjs finish/verify gate on the CI
-# workflow, and hosted macOS legs on this repo sometimes sit queued with zero
-# steps until they are cancelled (every run on 2026-12-29). This workflow still
-# runs on every PR and main push and reports its own check.
+# workflow, and a macOS machine that never starts must not block it. Hosted
+# macOS legs on this repo sat queued with zero steps until cancelled (every run
+# on 2026-12-29), so this runs on the maintainers' own Macs (self-hosted
+# runner, unprivileged job account). It runs on every main push and every
+# pull request from a branch of this repository, and reports its own check.
 
 on:
   push:
@@ -23,10 +25,14 @@ permissions:
 
 jobs:
   tack-install:
-    # 10 minutes of headroom for macOS runner provisioning + setup-node on a
-    # cold runner; the script itself bounds every wait and fails fast.
+    # This repository is public: code from a fork never runs on our Macs.
+    # This condition keeps fork pull requests off the runner; the repository
+    # setting "Require approval for all external contributors" is what stops
+    # a fork that edits this file.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # The script itself bounds every wait and fails fast.
     timeout-minutes: 10
-    runs-on: macos-latest
+    runs-on: [self-hosted, macOS, ARM64]
 
     steps:
       - name: Checkout repository

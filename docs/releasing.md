@@ -50,7 +50,8 @@ trusted checksum and `npm install --offline --ignore-scripts ./not-so-fat-agent-
 install — no credentials, empty cache, no owner configuration — is
 gated by `bash tests/tack-install.sh` in CI on Ubuntu 24.04 (ci.yml, the
 release gate) and macOS (tack-install-macos.yml, reported but not gating:
-hosted macOS runners here can stay queued until cancelled).
+it runs on the maintainers' own Macs through a self-hosted runner, for main
+and same-repository branches only, never for a fork).
 
 ## v0.5.14 prepared at the NOT-1363 tip
 

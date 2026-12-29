@@ -202,7 +202,10 @@ test("macOS tack-install runs in its own workflow so a never-started macOS runne
   assert.ok(!/macos-latest|runs-on:[^\n]*macos/.test(ci), "ci.yml must not run a macOS job");
   assert.match(ci, /tack-install:[\s\S]*ubuntu-24\.04[\s\S]*bash tests\/tack-install\.sh/, "ci.yml keeps the Ubuntu 24.04 tack-install");
   const mac = readFileSync(join(root, ".github/workflows/tack-install-macos.yml"), "utf8");
-  assert.match(mac, /runs-on: macos-latest/, "the macOS tack-install keeps a macOS cell");
+  // It runs on the maintainers' own Macs. This repository is public, so a
+  // pull request from a fork must never reach that runner.
+  assert.match(mac, /runs-on: \[self-hosted, macOS, ARM64\]/, "the macOS tack-install runs on a self-hosted Mac");
+  assert.match(mac, /if: github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.head\.repo\.full_name == github\.repository/, "fork pull requests must not run on the self-hosted Mac");
   assert.match(mac, /bash tests\/tack-install\.sh/);
   assert.match(mac, /pull_request:/);
   assert.match(mac, /branches: \[main\]/);
