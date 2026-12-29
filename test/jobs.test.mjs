@@ -816,43 +816,121 @@ test("headroom: a refused job carrying a resumeSessionId (the ordinary deck-job 
   } finally { d.close(); }
 });
 
-test("headroom: a genuinely pinned job (an earlier attempt already ran on its node) never migrates after a pressure refusal", async () => {
+test("headroom: repeated pressure refusals on one node never pin the job there (no session ever ran)", async () => {
   const { dispatcher: d, tick } = harness();
   const owner = { ownerId: "owner-a" };
   let now = NOW;
   try {
     await enrollHeadroomNode(d, "node-a", "vps", headroomSample(now, { load1: 0.4, cpuCount: 4 }));
     await enrollHeadroomNode(d, "node-b", "vps", headroomSample(now, { load1: 3.6, cpuCount: 4 }));
-    const job = portableJob("headroom-pinned-prior-run", { host: "vps" });
+    const job = portableJob("headroom-repeat-refused", { host: "vps" });
     await d.submit({ principal: owner, job });
+    // node-a claims and refuses before spawn twice in a row.
+    for (let i = 0; i < 2; i += 1) {
+      now = tick();
+      const claimed = await d.claimNext({ nodeId: "node-a" });
+      assert.equal(claimed?.jobId, job.id, `node-a claims attempt ${i + 1}`);
+      await d.releaseClaim({
+        ...fenceOf(claimed, "node-a"), reason: "awaiting headroom: available memory 128 MiB below minimum 512 MiB",
+      });
+    }
     now = tick();
-    // Attempt 1 runs on node-a and is released back to queued: the
-    // stamp now predates later claims and a session may live on
-    // node-a, so it is genuine resume affinity from here on.
-    const first = await d.claimNext({ nodeId: "node-a" });
-    assert.equal(first?.jobId, job.id, "least-loaded node-a claims first");
-    await d.releaseClaim({
-      jobId: first.jobId, nodeId: "node-a", attemptId: first.attemptId,
-      fencingToken: first.fencingToken, reason: "awaiting headroom: available memory 128 MiB below minimum 512 MiB",
-    });
+    await d.heartbeatNode({ nodeId: "node-a", headroom: headroomSample(now, { load1: 16, cpuCount: 4, availableMemoryMiB: 128 }) });
+    await d.heartbeatNode({ nodeId: "node-b", headroom: headroomSample(now, { load1: 0, cpuCount: 4 }) });
+    const peerClaim = await d.claimNext({ nodeId: "node-b" });
+    assert.equal(peerClaim?.jobId, job.id, "the twice-refused job runs on the healthy peer");
+    assert.equal(await d.claimNext({ nodeId: "node-b" }), null, "and runs exactly once");
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "the saturated node cannot also take it");
+  } finally { d.close(); }
+});
+
+test("headroom: a linked retry after an infra failure is not pinned to either node after a pressure refusal", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  let now = NOW;
+  try {
+    await enrollHeadroomNode(d, "node-a", "vps", headroomSample(now, { load1: 0.8, cpuCount: 4 }));
+    await enrollHeadroomNode(d, "node-b", "vps", headroomSample(now, { load1: 0.4, cpuCount: 4 }));
+    await enrollHeadroomNode(d, "node-c", "vps", headroomSample(now, { load1: 2.0, cpuCount: 4 }));
+    // First linked attempt runs on node-b and ends in an infra failure.
+    const first = linkedAttemptJob("headroom-linked-first", "attempt-1");
+    await d.submit({ principal: owner, job: first });
     now = tick();
-    assert.equal(await d.claimNext({ nodeId: "node-b" }), null, "node-b still yields on ranking while node-a is least loaded");
-    const second = await d.claimNext({ nodeId: "node-a" });
-    assert.equal(second?.jobId, job.id, "node-a reclaims the job for attempt 2");
-    // Last-second pressure refuses attempt 2 before spawn. The stamp
-    // predates this attempt (attempt 1 ran on node-a), so the pin
-    // survives: even a now-idle node-b must never take it.
+    const claimed1 = await d.claimNext({ nodeId: "node-b" });
+    assert.equal(claimed1?.jobId, first.id);
+    now = tick();
+    await completeOn(d, claimed1, "node-b", deckBindFailure);
+    // The fresh linked retry yields node-b, so node-a claims it, then
+    // refuses at launch for pressure and releases it.
+    const retry = linkedAttemptJob("headroom-linked-retry", "attempt-2");
+    await d.submit({ principal: owner, job: retry });
+    now = tick();
+    const claimed2 = await d.claimNext({ nodeId: "node-a" });
+    assert.equal(claimed2?.jobId, retry.id, "node-a claims the linked retry");
     await d.releaseClaim({
-      jobId: second.jobId, nodeId: "node-a", attemptId: second.attemptId,
-      fencingToken: second.fencingToken, reason: "awaiting headroom: available memory 128 MiB below minimum 512 MiB",
+      ...fenceOf(claimed2, "node-a"), reason: "awaiting headroom: available memory 128 MiB below minimum 512 MiB",
     });
     now = tick();
     await d.heartbeatNode({ nodeId: "node-a", headroom: headroomSample(now, { load1: 16, cpuCount: 4, availableMemoryMiB: 128 }) });
     await d.heartbeatNode({ nodeId: "node-b", headroom: headroomSample(now, { load1: 0, cpuCount: 4 }) });
-    assert.equal(await d.claimNext({ nodeId: "node-b" }), null, "genuinely pinned job never migrates to node-b");
-    await d.heartbeatNode({ nodeId: "node-a", headroom: headroomSample(now, { load1: 0.4, cpuCount: 4, availableMemoryMiB: 4096 }) });
-    assert.equal((await d.claimNext({ nodeId: "node-a" }))?.jobId, job.id, "the pinned node reclaims it on recovery");
+    await d.heartbeatNode({ nodeId: "node-c", headroom: headroomSample(now, { load1: 0.4, cpuCount: 4 }) });
+    // Within the yield window node-b (the failed node) still yields to
+    // the healthy node-c; the refusing node-a holds no pin.
+    assert.equal(await d.claimNext({ nodeId: "node-b" }), null, "the failed node still yields to a healthy peer");
+    const peerClaim = await d.claimNext({ nodeId: "node-c" });
+    assert.equal(peerClaim?.jobId, retry.id, "the refused linked retry runs on the healthy non-failed peer");
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "and only once");
+  } finally { d.close(); }
+});
+
+test("headroom: a resumed session stays pinned to its node after a pressure refusal", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  let now = NOW;
+  try {
+    await enrollHeadroomNode(d, "node-a", "vps", headroomSample(now, { load1: 0.4, cpuCount: 4 }));
+    await enrollHeadroomNode(d, "node-b", "vps", headroomSample(now, { load1: 3.6, cpuCount: 4 }));
+    const job = portableJob("headroom-resumed-pinned", { host: "vps" });
+    await d.submit({ principal: owner, job });
+    now = tick();
+    const claimed = await d.claimNext({ nodeId: "node-a" });
+    assert.equal(claimed?.jobId, job.id);
+    now = tick();
+    const resumed = await d.resume({ principal: owner, jobId: job.id });
+    assert.equal(resumed.nodeId, "node-a");
+    await d.releaseClaim({
+      ...fenceOf(resumed, "node-a"), reason: "awaiting headroom: available memory 128 MiB below minimum 512 MiB",
+    });
+    now = tick();
+    await d.heartbeatNode({ nodeId: "node-a", headroom: headroomSample(now, { load1: 16, cpuCount: 4, availableMemoryMiB: 128 }) });
+    await d.heartbeatNode({ nodeId: "node-b", headroom: headroomSample(now, { load1: 0, cpuCount: 4 }) });
+    assert.equal(await d.claimNext({ nodeId: "node-b" }), null, "a resumed session never migrates");
+    await d.heartbeatNode({ nodeId: "node-a", headroom: headroomSample(now, { load1: 0.4, cpuCount: 4 }) });
+    assert.equal((await d.claimNext({ nodeId: "node-a" }))?.jobId, job.id, "its node reclaims it on recovery");
     assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "and it runs exactly once");
+  } finally { d.close(); }
+});
+
+test("headroom: a job that streamed session output stays pinned to its node after a pressure refusal", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  let now = NOW;
+  try {
+    await enrollHeadroomNode(d, "node-a", "vps", headroomSample(now, { load1: 0.4, cpuCount: 4 }));
+    await enrollHeadroomNode(d, "node-b", "vps", headroomSample(now, { load1: 3.6, cpuCount: 4 }));
+    const job = portableJob("headroom-logged-pinned", { host: "vps" });
+    await d.submit({ principal: owner, job });
+    now = tick();
+    const claimed = await d.claimNext({ nodeId: "node-a" });
+    assert.equal(claimed?.jobId, job.id);
+    await d.appendLog({ ...fenceOf(claimed, "node-a"), stream: "stdout", text: "session started" });
+    await d.releaseClaim({
+      ...fenceOf(claimed, "node-a"), reason: "awaiting memory: test release after output",
+    });
+    now = tick();
+    await d.heartbeatNode({ nodeId: "node-b", headroom: headroomSample(now, { load1: 0, cpuCount: 4 }) });
+    assert.equal(await d.claimNext({ nodeId: "node-b" }), null, "a job with session output never migrates");
+    assert.equal((await d.claimNext({ nodeId: "node-a" }))?.jobId, job.id, "its node reclaims it");
   } finally { d.close(); }
 });
 
@@ -1381,6 +1459,35 @@ test("a newer task failure clears the yield preference (never searches past it)"
   } finally { d.close(); }
 });
 
+test("fallback by affinity: a pre-spawn release with no session clears the first-claim stamp, so the failed node still yields (NOT-1728)", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    await enrollVpsPair(d);
+    const first = linkedAttemptJob("aff-free-first", "attempt-1");
+    await d.submit({ principal: owner, job: first });
+    tick();
+    const claimed1 = await d.claimNext({ nodeId: "node-a" });
+    tick();
+    await completeOn(d, claimed1, "node-a", deckBindFailure);
+    const retry = linkedAttemptJob("aff-free-second", "attempt-2");
+    await d.submit({ principal: owner, job: retry });
+    tick();
+    await d.setNodeAvailable("node-b", false);
+    const claimed2 = await d.claimNext({ nodeId: "node-a" });
+    assert.equal(claimed2.jobId, retry.id);
+    tick();
+    await d.releaseClaim({
+      ...fenceOf(claimed2, "node-a"),
+      reason: "awaiting memory: slice headroom below the floor",
+    });
+    await d.setNodeAvailable("node-b", true);
+    tick();
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "the failed node yields to node-b again");
+    assert.equal((await d.claimNext({ nodeId: "node-b" }))?.jobId, retry.id, "node-b takes the unpinned retry");
+  } finally { d.close(); }
+});
+
 test("fallback by affinity: a released job pinned to node-a never moves to node-b", async () => {
   const { dispatcher: d, tick } = harness();
   const owner = { ownerId: "owner-a" };
@@ -1395,11 +1502,13 @@ test("fallback by affinity: a released job pinned to node-a never moves to node-
     const retry = linkedAttemptJob("aff-second", "attempt-2");
     await d.submit({ principal: owner, job: retry });
     tick();
-    // Claim on node-a while node-b is down, then release back to queued:
-    // the row's recorded node pins it (resume affinity).
+    // Claim on node-a while node-b is down; the session streams output
+    // there, then the claim is released back to queued: the row's
+    // recorded node pins it (resume affinity — a session ran there).
     await d.setNodeAvailable("node-b", false);
     const claimed2 = await d.claimNext({ nodeId: "node-a" });
     assert.equal(claimed2.jobId, retry.id);
+    await d.appendLog({ ...fenceOf(claimed2, "node-a"), stream: "stdout", text: "session started" });
     tick();
     await d.releaseClaim({
       ...fenceOf(claimed2, "node-a"),

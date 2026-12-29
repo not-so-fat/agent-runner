@@ -1481,30 +1481,34 @@ export class JobDispatcher {
     return this.#isInfrastructureFailure(predecessor.row, terminalEvent) ? nodeId : null;
   }
 
-  // Whether the row's `original_node_id` stamp predates the current
-  // attempt: some earlier attempt already ran (`running` status
-  // event under a different attempt id) on the stamped node, so a
-  // session may live there and the stamp is genuine resume affinity.
-  // The current attempt's own claim event never counts — that claim
-  // is exactly the provisional stamp a pre-launch refusal must clear.
-  #stampPredatesAttempt(row) {
-    if (typeof row.original_node_id !== "string" || row.original_node_id.length === 0) return false;
+  // True when a session for this job really ran on its recorded node:
+  // any streamed log/artifact event, or a resume (a `running` status
+  // that follows another `running` with no release in between). A
+  // claim that was released before spawn (awaiting memory/headroom/
+  // usage limit) is never evidence, however many times it repeats, so
+  // repeated pressure refusals on one node never pin a job there.
+  // Only such evidence keeps `original_node_id` as resume affinity
+  // across a pre-spawn release (NOT-1728).
+  #jobHasSessionEvidence(jobId) {
     let rows;
     try {
       rows = this.#db.prepare(
-        "SELECT event_json FROM events WHERE job_id = ? AND kind = 'status' ORDER BY seq ASC",
-      ).all(row.job_id);
+        "SELECT kind, event_json FROM events WHERE job_id = ? ORDER BY seq ASC",
+      ).all(jobId);
     } catch {
-      return false;
+      return true;
     }
+    let lastStatus = null;
     for (const eventRow of rows) {
-      let event;
-      try { event = JSON.parse(eventRow.event_json); } catch { continue; }
-      const eventStatus = event?.payload?.status ?? event?.status;
-      if (eventStatus === "running" && event.attemptId !== row.attempt_id
-        && event.nodeId === row.original_node_id) {
-        return true;
-      }
+      if (eventRow.kind === "log" || eventRow.kind === "artifact") return true;
+      if (eventRow.kind !== "status") continue;
+      let status = null;
+      try {
+        const event = JSON.parse(eventRow.event_json);
+        status = event?.payload?.status ?? event?.status ?? null;
+      } catch { status = null; }
+      if (status === "running" && lastStatus === "running") return true;
+      if (status !== null) lastStatus = status;
     }
     return false;
   }
@@ -4140,17 +4144,18 @@ export class JobDispatcher {
       //     (originalNodeId/affinityNodeId/resumeNodeId — the fields
       //     check 6 reads), in which case the stamp is set to that
       //     node; or
-      //   - the stamp predates this claim: an earlier attempt already
-      //     ran on the stamped node (a prior `running` event under a
-      //     different attempt), so a session may live there.
+      //   - a session really ran on the stamped node (a resume of it,
+      //     or any streamed log/artifact — see #jobHasSessionEvidence).
+      //     Earlier claims that were also released before spawn are
+      //     not evidence: repeated refusals never pin a job.
       // A submitted `resumeSessionId` alone is NOT a pin (eligibility
       // never reads it; ordinary deck jobs carry one and claim on any
-      // capable node). The NOT-1318 linked-retry affinity IS one: a
-      // retry whose audit-linked predecessor failed infrastructurally
-      // on a recorded node keeps that recorded node (preserved
-      // retry safety), which is also what the claim-time yield
-      // preference keys on. An unpinned job then runs on any peer
-      // with headroom; a genuinely pinned job keeps its node.
+      // capable node). A NOT-1318 linked retry is NOT a pin either:
+      // that yield steers the retry AWAY from the node whose previous
+      // attempt failed, so it must never stamp that node (or the node
+      // that just refused it) as affinity. An unpinned job then runs
+      // on any peer with headroom; a genuinely pinned job keeps its
+      // node.
       if (waitReason.startsWith("awaiting memory") || waitReason.startsWith("awaiting headroom") || waitReason.startsWith("awaiting usage limit")) {
         let submitted = null;
         try { submitted = JSON.parse(row.job_json); } catch { submitted = null; }
@@ -4158,9 +4163,8 @@ export class JobDispatcher {
           .find((field) => typeof submitted?.[field] === "string" && submitted[field].length > 0);
         if (explicitPinField !== undefined) {
           row.original_node_id = submitted[explicitPinField];
-        } else if (!this.#stampPredatesAttempt(row)) {
-          const linkedNodeId = submitted !== null ? this.#linkedYieldNodeId(row, submitted) : null;
-          row.original_node_id = linkedNodeId;
+        } else if (!this.#jobHasSessionEvidence(row.job_id)) {
+          row.original_node_id = null;
         }
       }
       // Back to queued, not necessarily blocked: clear the stamp so
