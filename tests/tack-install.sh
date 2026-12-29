@@ -129,7 +129,7 @@ for (const hook of ["preinstall", "install", "postinstall", "prepublish", "prepr
   if (manifest.scripts?.[hook]) throw new Error(`packed manifest has an install-time script: ${hook}`);
 }
 if (manifest.bin?.["agent-runner"] !== "./bin/agent-runner.js") throw new Error("packed manifest lost the agent-runner bin");
-for (const subpath of ["./outbox", "./tailnet", "./mcp-endpoint", "./deck-keys"]) {
+for (const subpath of ["./outbox", "./tailnet", "./mcp-endpoint"]) {
   if (manifest.exports?.[subpath] !== undefined) throw new Error(`packed manifest still exports private module ${subpath}`);
 }
 for (const target of Object.values(manifest.exports ?? {})) {
@@ -199,8 +199,10 @@ GOT_PROTOCOL=$(clean_env "$BIN" protocol) || fail "agent-runner protocol exited 
 pass "agent-runner --version and protocol work from node_modules/.bin with no credentials"
 
 # The private owner modules must be unreachable from the installed public
-# package: no subpath export resolves, while the public core loads.
-for PRIV_SUB in outbox tailnet mcp-endpoint deck-keys; do
+# package: no subpath export resolves, while the public core loads. (The
+# Deck binding modules are public core since NOT-1671 — ./deck-mcp and
+# ./deck-keys resolve — but their old private names do not.)
+for PRIV_SUB in outbox tailnet mcp-endpoint; do
   if (cd "$SCRATCH/consumer" && clean_env node --input-type=module -e "import('@not-so-fat/agent-runner/$PRIV_SUB')" >/dev/null 2>&1); then
     fail "installed public package still resolves private subpath @$PRIV_SUB"
   fi

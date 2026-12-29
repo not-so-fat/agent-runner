@@ -254,3 +254,34 @@ a packaging boundary:
 Release decision unchanged: GO for the public tarball as now packed,
 subject to the operator steps above. No new sensitive values are
 recorded here.
+
+## Addendum — Deck binding modules promoted to public core (NOT-1671)
+
+NOT-1671 requires proving that one public worker reads a skill through
+a local Deck from a clean public install only. The documented public
+path (`AGENT_RUNNER_DECK_MCP_URL` node wiring, the `deck-key` operator
+CLI, claim-carried Deck keys) could not bind from the tarball: the Deck
+MCP endpoint client and the standing key store were private modules, so
+a public install refused with `private_module_unavailable` as soon as a
+Deck endpoint was configured, and `deck-key` never ran.
+
+Those two modules contained no owner data — the endpoint client is a
+generic streamable-HTTP MCP client with loopback/tailnet clear-text
+guards and sanitized errors, and the key store is the dispatcher's own
+SQLite table tightened to mode 0600 — so they are promoted verbatim to
+public core (`src/deck-mcp.js`, `src/deck-keys.js`, exported as
+`./deck-mcp` / `./deck-keys`). The `private/` paths remain as
+compatibility re-exports for owner-checkout imports. The remaining
+private modules (fenced outbox, signed tailnet transport) are
+unchanged and still excluded from the tarball and export map.
+
+Re-verification: the promoted files were scanned for owner data and
+credential-shaped literals (none; only the generic `*.ts.net` suffix
+rule and an `adg_...` comment placeholder); `test/package.test.mjs` and
+`tests/tack-install.sh` now assert the old private names stay
+unexported while the Deck binding modules ship; and
+`test/public-deck-binding.test.js` proves the full path from a clean
+offline tarball install — `deck-key set` via the installed CLI, a bound
+leader grant + worker-deck policy, one completed job returning the
+seeded skill sentinel, redacted Deck read evidence with no raw key
+anywhere, and no skill content after either grant is removed.

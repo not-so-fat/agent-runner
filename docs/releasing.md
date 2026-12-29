@@ -23,12 +23,16 @@ tags. Use the approved exact version and a public one-line summary.
    through the existing release process and attach fresh-install and
    upgrade evidence for both platforms. **Owner-box pin warning:** the
    public npm tarball deliberately excludes the private owner modules
-   (`private/` in the repository: fenced outbox, signed tailnet
-   transport, Deck MCP endpoint, standing Deck key store). The owner
+   (`private/` in the repository: fenced outbox and signed tailnet
+   transport). The owner
    box must therefore keep installing agent-runner from a private
    checkout — where `private/` is present and loads automatically —
    not from the public registry tarball, or those configured features
    will refuse to start (`private_module_unavailable`) on upgrade.
+   The Deck MCP endpoint client and standing Deck key store are public
+   core (`src/deck-mcp.js`, `src/deck-keys.js`) since NOT-1671 and ship
+   in the tarball, so the documented Deck binding works from a clean
+   public install.
 
 **Never publish or mirror the git history with the npm release.** The
 tarball is built from tracked files only (`scripts/pack.sh` archives
