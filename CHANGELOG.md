@@ -1,3 +1,12 @@
+## v0.13.0
+
+Public npm package for Tack, offline-node retirement and placement-aware capacity routing
+
+- Run the macOS tack-install outside the CI release gate (#126)
+- NOT-1644: Publish a security-reviewed Agent Runner npm package for Tack (#123)
+- NOT-1639: agent-runner: Retire offline nodes from the dispatcher and clear stale fleet incidents (#122)
+- NOT-1636: agent-runner: Preserve job placement in status and list and route authenticated capacity (#121)
+
 ## v0.12.3
 
 Allow read-only Codex jobs to read Agent Deck bootstrap context without an approval prompt.
