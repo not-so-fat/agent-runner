@@ -1204,6 +1204,18 @@ export async function runNodeService({
     : spawnFn
       ? null
       : createOsHeadroomSampler({ limits: resolvedHeadroom.limits });
+  // Heartbeat reporting is separate from the local launch gate: with
+  // an injected `spawnFn` double the host figures must not govern
+  // launches (gate stays null above), but the node must still REPORT
+  // a fresh sample. A production dispatcher is headroom-configured,
+  // so its required-sample admission refuses an unmeasured node
+  // outright — reporting nothing would strand every job queued
+  // forever behind a healthy double. An explicit
+  // `headroomSampler: null` still disables reporting entirely.
+  const heartbeatHeadroomSampler = resolvedHeadroomSampler
+    ?? (headroomSampler === undefined
+      ? createOsHeadroomSampler({ limits: resolvedHeadroom.limits })
+      : null);
   const admissionGate = createLocalAdmissionGate();
   const snapshot = () => ({ runningJobIds: budget.runningJobIds() });
   // Live capability discovery: each CLI is asked whether it is signed
@@ -1325,9 +1337,9 @@ export async function runNodeService({
     }
   };
   const sampleHeadroom = (runningJobIds) => {
-    if (resolvedHeadroomSampler === null || resolvedHeadroomSampler === undefined) return null;
+    if (heartbeatHeadroomSampler === null || heartbeatHeadroomSampler === undefined) return null;
     try {
-      return resolvedHeadroomSampler({ runningJobIds, accounts: headroomAccounts() }) ?? null;
+      return heartbeatHeadroomSampler({ runningJobIds, accounts: headroomAccounts() }) ?? null;
     } catch {
       return null;
     }
