@@ -1,0 +1,41 @@
+name: tack-install (macOS)
+
+# The macOS clean install of the packed public artifact (tests/tack-install.sh).
+# Kept out of ci.yml on purpose: release.mjs finish/verify gate on the CI
+# workflow, and hosted macOS legs on this repo sometimes sit queued with zero
+# steps until they are cancelled (every run on 2026-12-29). This workflow still
+# runs on every PR and main push and reports its own check.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: tack-install-macos-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  tack-install:
+    # 10 minutes of headroom for macOS runner provisioning + setup-node on a
+    # cold runner; the script itself bounds every wait and fails fast.
+    timeout-minutes: 10
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Clean-install the packed public artifact (no owner configuration)
+        run: bash tests/tack-install.sh
