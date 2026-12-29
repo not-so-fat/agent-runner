@@ -48,6 +48,21 @@ const ALL_RUNTIME_CAPABILITIES = discoverLocalCapabilities({
   fileExists: () => false,
 });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// Healthy fresh headroom sampler double (NOT-1728): production
+// dispatchers require-sample admission, and these fixtures drive launches
+// through spawnFn doubles that host figures must not govern — so node
+// services here report (and gate on) a healthy sample instead of the
+// host OS sampler, whenever the host happens to be loaded/refusing.
+const healthyHeadroomSampler = ({ runningJobIds = [] } = {}) => ({
+  contract: "runner.fleet.headroom.v1",
+  observedAt: Date.now(),
+  load1: 0.8,
+  cpuCount: 4,
+  availableMemoryMiB: 4096,
+  swapUsedMiB: 0,
+  runningJobIds: [...runningJobIds],
+  accounts: [{ clientId: "claude", accountId: null, status: "active", resetAt: null }],
+});
 const RUNTIMES = ["claude", "codex", "cursor", "muse"];
 
 function writeTokenFile(dir, token, mode = 0o600) {
@@ -567,6 +582,7 @@ test("production node service with a claim Deck key: launch carries the bearer t
         AGENT_RUNNER_DECK_MCP_URL: fixture.url,
       },
       budget: createLinuxBudget(),
+      headroomSampler: healthyHeadroomSampler,
       spawnFn: httpRuntimeDouble({ playbookByDeck: { [DECK_ID]: "pb-prod" }, onPlan: (plan) => plans.push(plan) }),
       capabilityDiscovery: () => structuredClone(ALL_RUNTIME_CAPABILITIES),
       signal: controller.signal,
@@ -822,6 +838,7 @@ test("local mode preflights the Deck bind before launch and fails closed with De
         AGENT_RUNNER_DECK_MCP_URL: fakeDeck.url,
       },
       budget: createLinuxBudget(),
+      headroomSampler: healthyHeadroomSampler,
       spawnFn: async (plan) => {
         plans.push(plan);
         return { exitCode: 0, lines: [`{"type":"system","subtype":"init","session_id":"session-local-1"}\n{"type":"result","subtype":"success","result":"Done.","session_id":"session-local-1"}\n`] };
@@ -935,6 +952,7 @@ async function runJobThroughNodeService({ root, service, job, grant, deckEnv, sp
     pollMs: 25,
     env: { HOME: root, PATH: "/usr/bin:/bin", ...deckEnv },
     budget: createLinuxBudget(),
+    headroomSampler: healthyHeadroomSampler,
     spawnFn,
     capabilityDiscovery: () => structuredClone(ALL_RUNTIME_CAPABILITIES),
     signal: controller.signal,
@@ -1125,6 +1143,7 @@ test("claim key rotation: deck-key set replacing a key applies to the next job w
       pollMs: 25,
       env: { HOME: root, PATH: "/usr/bin:/bin", AGENT_RUNNER_DECK_MCP_URL: fixture.url },
       budget: createLinuxBudget(),
+      headroomSampler: healthyHeadroomSampler,
       spawnFn: httpRuntimeDouble({ playbookByDeck: { [DECK_ID]: "pb-rot" }, onPlan: (plan) => plans.push(plan) }),
       capabilityDiscovery: () => structuredClone(ALL_RUNTIME_CAPABILITIES),
       signal: controller.signal,

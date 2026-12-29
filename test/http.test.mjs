@@ -46,6 +46,23 @@ const CLAUDE_ANTHROPIC_CAPABILITIES = {
 };
 
 const LEADER_DECK = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+
+// Healthy fresh headroom sample (NOT-1728): a production dispatcher is
+// headroom-configured, so manually enrolled fixture nodes must report
+// a runner.fleet.headroom.v1 sample or required-sample admission
+// refuses their claims — exactly as a real updated node does.
+function healthyHeadroomSample(observedAt = Date.now()) {
+  return {
+    contract: "runner.fleet.headroom.v1",
+    observedAt,
+    load1: 0.8,
+    cpuCount: 4,
+    availableMemoryMiB: 4096,
+    swapUsedMiB: 0,
+    runningJobIds: [],
+    accounts: [{ clientId: "claude", accountId: null, status: "active", resetAt: null }],
+  };
+}
 const PLANNER_DECK = "11111111-2222-4333-8444-555555555555";
 
 function makeJob(id, { deckId = LEADER_DECK, workspace = "/nonexistent" } = {}) {
@@ -161,6 +178,7 @@ test("dispatcher --bind service enforces host placement labels for HTTP-enrolled
         runtimeCapabilities: CLAUDE_ANTHROPIC_CAPABILITIES,
         labels,
         os,
+        headroom: healthyHeadroomSample(),
       });
       assert.equal(enrolled.kind, "local-vps", `${nodeId} enrols as local-vps`);
       assert.deepEqual(enrolled.labels, labels);
@@ -634,6 +652,7 @@ test("admin routes drain and undrain an enrolled HTTP node with the admin token 
       runtimeCapabilities: CLAUDE_ANTHROPIC_CAPABILITIES,
       labels: { host: "vps" },
       os: "linux/x64",
+      headroom: healthyHeadroomSample(nowMs),
     });
     const credential = enrolled.credential;
     const before = await service.dispatcher.getNode({ nodeId });
@@ -716,6 +735,7 @@ test("CLI admin drain/undrain read the admin token from env and from the state d
       runtimeCapabilities: CLAUDE_ANTHROPIC_CAPABILITIES,
       labels: { host: "vps" },
       os: "linux/x64",
+      headroom: healthyHeadroomSample(),
     });
     const credential = enrolled.credential;
     const cli = async (args, env) => {
@@ -892,6 +912,7 @@ test("CLI admin retire removes an offline node with the admin token only, idempo
         enrolmentToken: token.enrolmentToken, nodeId,
         capabilities: ["read", "write"], runtimeCapabilities: CLAUDE_ANTHROPIC_CAPABILITIES,
         labels: { host: "vps" }, os: "linux/x64",
+        headroom: healthyHeadroomSample(nowMs),
       });
     };
     const offlineCred = (await enrol(offlineId)).credential;
@@ -923,8 +944,8 @@ test("CLI admin retire removes an offline node with the admin token only, idempo
     delete baseEnv.AGENT_RUNNER_TRANSPORT;
 
     // Busy node fixture (the worker stays the live replacement).
-    await proxy.heartbeatNode({ nodeId: busyId, credential: busyCred });
-    await proxy.heartbeatNode({ nodeId: workerId, credential: workerCred });
+    await proxy.heartbeatNode({ nodeId: busyId, credential: busyCred, headroom: healthyHeadroomSample(nowMs) });
+    await proxy.heartbeatNode({ nodeId: workerId, credential: workerCred, headroom: healthyHeadroomSample(nowMs) });
     await service.dispatcher.submit({ principal: { ownerId: "leader:personal" }, job: makeJob("rrun-retire-busy-1") });
     assert.equal((await proxy.claimNext({ nodeId: busyId, credential: busyCred })).jobId, "rrun-retire-busy-1");
 
