@@ -24,7 +24,7 @@ import { startDispatcherService } from "../src/service.js";
 import { seedDeckKey } from "./seed-deck-key.mjs";
 
 const BIN = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "agent-runner.js");
-const DECK = "7eb62206-f3a3-44d1-99e5-8f40b39be084";
+const DECK = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 // The test dispatcher's host is this platform's node host label (the
 // node daemon labels itself mac on Darwin, vps elsewhere), so jobs are
 // local to the test node on either platform.

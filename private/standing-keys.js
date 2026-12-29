@@ -4,8 +4,9 @@
 // SQLite file, holding that deck's one standing Deck key (`adg_...`, an
 // Agent Deck agent grant) plus the time it was set. The raw key is stored
 // as-is — the dispatcher must be able to read it back and send it to a
-// node with the job later — so this table's file keeps the dispatcher
-// database's existing mode; nothing here tightens or loosens it.
+// node with the job later — so opening this store tightens the database
+// file (and its WAL sidecars, when present) to mode 0600 as defense in
+// depth on top of the state directory's 0700 mode.
 //
 // Setting a key for a deck that already has one replaces it. Deck UUIDs
 // are normalized to lowercase before every database operation, so the
@@ -15,9 +16,10 @@
 // A Runner grant (`rgr_...`, src/grants.js) is a different credential and
 // never belongs in this table.
 
+import { chmodSync } from "node:fs";
 import { createRequire } from "node:module";
 
-import { DECK_UUID_PATTERN } from "./grants.js";
+import { DECK_UUID_PATTERN } from "../src/grants.js";
 
 export { DECK_UUID_PATTERN };
 
@@ -87,6 +89,13 @@ export class DeckKeyStore {
     this.#now = now;
     this.#db.exec(SCHEMA);
     normalizeExistingRows(this.#db);
+    // The file (and WAL sidecars) hold raw Deck keys: owner-only mode,
+    // best-effort for sidecars that SQLite may not have created yet.
+    if (path && path !== ":memory:") {
+      for (const file of [path, `${path}-wal`, `${path}-shm`]) {
+        try { chmodSync(file, 0o600); } catch { /* absent sidecar is fine */ }
+      }
+    }
   }
 
   /**

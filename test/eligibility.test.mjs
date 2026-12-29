@@ -327,7 +327,7 @@ function submitJob(overrides = {}) {
     clientId: "claude",
     prompt: "do the thing",
     mode: "readonly",
-    deckId: "7eb62206-f3a3-44d1-99e5-8f40b39be084",
+    deckId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
     workspace: { path: "/tmp" },
     wakeTarget: "wake-1",
     ...overrides,
@@ -343,7 +343,7 @@ function submitJob(overrides = {}) {
 
 test("submit rejected unschedulable when every node answers never; nothing stored; awaiting-capacity never returned", async () => {
   const d = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
-  seedDeckKey(d, "7eb62206-f3a3-44d1-99e5-8f40b39be084");
+  seedDeckKey(d, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
   try {
     await enroll(d, { runtimeCapabilities: runtimeReport({ claude: "no" }) });
     await assert.rejects(
@@ -362,7 +362,7 @@ test("submit rejected unschedulable when every node answers never; nothing store
 
 test("a node with no capability report is incompatible for every job: submit rejected, nothing stored, nothing claimed", async () => {
   const d = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
-  seedDeckKey(d, "7eb62206-f3a3-44d1-99e5-8f40b39be084");
+  seedDeckKey(d, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
   try {
     await d.enrollNode({ nodeId: "node-legacy", capabilities: ["read", "write"], labels: { host: "vps" } });
     // Compatibility is the first, unconditional gate, for every job.
@@ -385,7 +385,7 @@ test("a node with no capability report is incompatible for every job: submit rej
 test("a job no node can run yet is queued waiting: <reason>; claim skips never jobs for the oldest ok job", async () => {
   let now = 1_700_000_000_000;
   const d = createJobDispatcher({ path: ":memory:", now: () => now });
-  seedDeckKey(d, "7eb62206-f3a3-44d1-99e5-8f40b39be084");
+  seedDeckKey(d, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
   try {
     await enroll(d, { state: undefined });
     // Node goes offline: submit is accepted as waiting (not_now).
@@ -417,7 +417,7 @@ test("a job no node can run yet is queued waiting: <reason>; claim skips never j
 test("blocked for 10 minutes (fake clock) ends failed: unschedulable with reasons and the terminal event/outbox row", async () => {
   let now = 1_700_000_000_000;
   const d = createJobDispatcher({ path: ":memory:", now: () => now });
-  seedDeckKey(d, "7eb62206-f3a3-44d1-99e5-8f40b39be084");
+  seedDeckKey(d, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
   try {
     await enroll(d);
     await d.setNodeAvailable("node-1", false);
@@ -451,7 +451,7 @@ test("blocked for 10 minutes (fake clock) ends failed: unschedulable with reason
 test("blocked expiry is measured from the transition to blocked, not from submission (fake clock)", async () => {
   let now = 1_700_000_000_000;
   const d = createJobDispatcher({ path: ":memory:", now: () => now });
-  seedDeckKey(d, "7eb62206-f3a3-44d1-99e5-8f40b39be084");
+  seedDeckKey(d, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
   try {
     await enroll(d);
     await d.setNodeAvailable("node-1", false);
@@ -492,7 +492,7 @@ test("blocked expiry is measured from the transition to blocked, not from submis
 
 test("heartbeat carries runnerVersion and capability report; no-report/old node is incompatible in fleet and claims nothing", async () => {
   const d = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
-  seedDeckKey(d, "7eb62206-f3a3-44d1-99e5-8f40b39be084");
+  seedDeckKey(d, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
   try {
     await d.enrollNode({ nodeId: "node-legacy", capabilities: ["read", "write"], labels: { host: "vps" } });
     await enroll(d, { nodeId: "node-old", runnerVersion: "0.1.0" });
@@ -543,7 +543,7 @@ test("a real launch failing on sign-in ends failed: runtime_auth_failed, notifie
   chmodSync(stubBin, 0o755);
 
   const d = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
-  seedDeckKey(d, "7eb62206-f3a3-44d1-99e5-8f40b39be084");
+  seedDeckKey(d, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
   try {
     const allCapabilities = discoverLocalCapabilities({
       env: {
@@ -676,7 +676,7 @@ test("node service: launch auth failure stays no through a timed-out probe refre
     sweepIntervalMs: 300_000,
   });
   const d = service.dispatcher;
-  seedDeckKey(d, "7eb62206-f3a3-44d1-99e5-8f40b39be084");
+  seedDeckKey(d, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
   const controller = new AbortController();
   let nodePromise = null;
   try {
@@ -767,7 +767,7 @@ test("node service: launch auth failure stays no through a timed-out probe refre
 
 test("fleet output carries no sentinel secret smuggled into a capability report or reason", async () => {
   const d = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
-  seedDeckKey(d, "7eb62206-f3a3-44d1-99e5-8f40b39be084");
+  seedDeckKey(d, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
   try {
     await enroll(d, {
       runtimeCapabilities: {
@@ -788,7 +788,7 @@ test("submit --dry-run prints the eligibility verdict with per-node reasons (CLI
   const dir = mkdtempSync(join(tmpdir(), "agent-runner-dryrun-"));
   const dbPath = join(dir, "dispatcher.db");
   const d = createJobDispatcher({ path: dbPath, now: () => 1_700_000_000_000 });
-  seedDeckKey(d, "7eb62206-f3a3-44d1-99e5-8f40b39be084");
+  seedDeckKey(d, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
   await enroll(d, { runtimeCapabilities: runtimeReport({ claude: "no" }) });
   const jobPath = join(dir, "job.json");
   writeFileSync(jobPath, JSON.stringify(submitJob({ id: "job-1410-dry", idempotencyKey: "idem-dry" })));
@@ -796,7 +796,7 @@ test("submit --dry-run prints the eligibility verdict with per-node reasons (CLI
 
   // Dispatcher-level verdict.
   const d2 = createJobDispatcher({ path: dbPath, now: () => 1_700_000_000_000 });
-  seedDeckKey(d2, "7eb62206-f3a3-44d1-99e5-8f40b39be084");
+  seedDeckKey(d2, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
   const verdict = await d2.dryRunSubmit({ principal: { ownerId: "owner-1" }, job: JSON.parse(readFileSync(jobPath, "utf8")) });
   d2.close();
   assert.equal(verdict.accept, true);
@@ -818,7 +818,7 @@ test("agent-runner fleet --json (CLI, local db) shows host, version, client stat
   const dir = mkdtempSync(join(tmpdir(), "agent-runner-fleet-"));
   const dbPath = join(dir, "dispatcher.db");
   const d = createJobDispatcher({ path: dbPath, now: () => 1_700_000_000_000 });
-  seedDeckKey(d, "7eb62206-f3a3-44d1-99e5-8f40b39be084");
+  seedDeckKey(d, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
   await enroll(d, { runtimeCapabilities: runtimeReport({ cursor: "no", meta: true }) });
   d.close();
   const { stdout } = await execFileAsync(process.execPath, [
@@ -916,7 +916,7 @@ test("a job with inputFiles is never on a node without inputFiles:true and eligi
 test("submit with inputFiles and no capable node is refused unschedulable with the reason text", async () => {
   const { createHash } = await import("node:crypto");
   const d = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
-  seedDeckKey(d, "7eb62206-f3a3-44d1-99e5-8f40b39be084");
+  seedDeckKey(d, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
   try {
     await enroll(d);
     const principal = { ownerId: "owner-1" };

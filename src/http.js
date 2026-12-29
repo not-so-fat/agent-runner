@@ -14,7 +14,7 @@
 //               claim, fenced log/artifact writes, complete, drain). The
 //               dispatcher checks the node credential on every call.
 //               Tailnet (remote Mac) kinds are refused here: they belong
-//               on the signed tailnet transport (src/tailnet.js).
+//               on the signed tailnet transport (private/tailnet.js).
 //   /v1/admin   operator calls authenticated by the local admin token
 //               (issue an enrolment token, read a job status for cancel
 //               propagation, drain/undrain/retire a named node without
@@ -74,6 +74,22 @@ export function parseBind(bind) {
   const port = Number(match[3]);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new TypeError(`bind port out of range: ${bind}`);
   return { host, port };
+}
+
+/**
+ * Loopback hosts for the HTTP dispatcher listener: `localhost`, `::1`, or
+ * an `127.0.0.0/8` address. The production HTTP transport is a local
+ * dispatch surface (dispatcher and its same-host clients/nodes); remote
+ * nodes belong on the signed tailnet transport (private/tailnet.js), which
+ * owns its own explicit non-wildcard bind rules. Refusing every other
+ * host here means `dispatcher --bind` can never expose the owner, node
+ * and admin surfaces to a network by accident.
+ */
+export function isLoopbackBindHost(host) {
+  const bare = String(host ?? "").trim().toLowerCase();
+  if (bare === "localhost" || bare === "::1") return true;
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(bare);
+  return ipv4 !== null && Number(ipv4[1]) === 127 && ipv4.slice(1).every((part) => Number(part) <= 255);
 }
 
 function endpointUrl(endpoint, path) {
@@ -487,6 +503,11 @@ export function createRunnerHttpServer({ dispatcher, grants, adminToken, log = (
     server,
     listen(bind) {
       const { host, port } = parseBind(bind);
+      if (!isLoopbackBindHost(host)) {
+        return Promise.reject(new TypeError(
+          `dispatcher bind host ${JSON.stringify(host)} is not loopback; the HTTP dispatcher listens on loopback only (127.0.0.0/8, ::1, localhost) — remote nodes use the signed tailnet transport`,
+        ));
+      }
       return new Promise((resolve, reject) => {
         server.once("error", reject);
         server.listen(port, host, () => {

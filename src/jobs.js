@@ -67,7 +67,7 @@
 // validates a supplied principal when one is given).
 //
 // Remote tailnet Mac pull nodes (`kind: "tailnet-mac"`, see
-// src/tailnet.js) are opt-in: they enrol and claim only when the
+// private/tailnet.js) are opt-in: they enrol and claim only when the
 // dispatcher was constructed with an explicit `tailnet` bind config
 // (`{ bind, serverId, allowRemote: true }` — partial config fails
 // construction closed, before any socket). Enrolment tokens may bind
@@ -86,7 +86,7 @@
 // `removeNode` revokes credential and peer binding together. Local
 // VPS nodes keep the legacy credential-only behaviour unchanged.
 //
-// Fenced-outbox publication (src/outbox.js) is opt-in — pass
+// Fenced-outbox publication (private/outbox.js) is opt-in — pass
 // `preTerminalHook`, e.g. `createOutboxPreTerminalHook(outbox)`. The
 // portable-node staging receiver is likewise opt-in: pass `outbox`
 // (a FencedOutbox on this host) and nodes on hosts without this
@@ -171,7 +171,7 @@ import {
   INPUT_FILE_TTL_MS,
 } from "./protocol.js";
 import { computeCallbackBackoffMs, invokeCallbackHook } from "./callback.js";
-import { resolveTailnetConfig } from "./tailnet.js";
+import { resolveTailnetConfig } from "./private-features.js";
 import {
   buildFleetSnapshot as projectFleetSnapshot,
   createFleetCursor,
@@ -198,13 +198,14 @@ export { eligibility, eligibilityAcrossNodes, nodeCompatibility, runtimeOfJob };
 import {
   RESULT_KIND,
   TRANSCRIPT_KIND,
+  DeckKeyStore,
   assertOutboxLeaderSegment,
   createOutboxPreTerminalHook,
   createOutboxPublicationRecoverer,
   sha256Hex,
-} from "./outbox.js";
+} from "./private-features.js";
 import { prepareJobSubmission } from "./contract.js";
-import { DECK_UUID_PATTERN, DeckKeyStore } from "./standing-keys.js";
+import { DECK_UUID_PATTERN } from "./grants.js";
 import {
   WORKER_DECK_SCHEMA,
   WorkerDeckStore,
@@ -601,7 +602,7 @@ export class JobDispatcher {
     this.#callbackTimeoutMs = callbackTimeoutMs;
     this.#preTerminalHook = preTerminalHook;
     this.#recoverDeferredPublication = recoverDeferredPublication;
-    // Portable outbox return (src/outbox.js): passing `outbox` (a
+    // Portable outbox return (private/outbox.js): passing `outbox` (a
     // FencedOutbox rooted on this VPS) enables the node staging RPC
     // (`stageOutboxArtifact`): a remote node uploads artifact bytes
     // over the authenticated node transport under its claim fence,
@@ -664,7 +665,7 @@ export class JobDispatcher {
     this.#ensureCallbackArtifacts();
     this.#ensureJobBindingColumns();
     this.#ensureNodeColumns();
-    // One standing Deck key per deck UUID (src/standing-keys.js), read at
+    // One standing Deck key per deck UUID (private/standing-keys.js), read at
     // submit after the grant/deck authorization passes: a submit whose
     // deck has no stored key is refused `deck_key_missing` and stores
     // nothing. By default the store is the `deck_keys` table in this

@@ -13,7 +13,7 @@ import { SUBMIT_TYPES } from "../src/client.js";
 import { startDispatcherService } from "../src/service.js";
 import { seedDeckKey } from "./seed-deck-key.mjs";
 
-const LEADER_DECK = "7eb62206-f3a3-44d1-99e5-8f40b39be084";
+const LEADER_DECK = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const OUTSIDE_DECK = "11111111-2222-4333-8444-555555555555";
 
 const CLAUDE_ANTHROPIC_CAPABILITIES = {

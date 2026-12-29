@@ -49,7 +49,7 @@ import { createLinuxBudget, unitNameForJobId } from "../src/linux-budget.js";
 import {
   OutboxError, RESULT_KIND, TRANSCRIPT_KIND,
   createFencedOutbox, createOutboxPreTerminalHook, createOutboxPublicationRecoverer,
-} from "../src/outbox.js";
+} from "../private/outbox.js";
 
 const NOW = 1_700_000_000_000;
 const LEADER = "owner-deck-1";

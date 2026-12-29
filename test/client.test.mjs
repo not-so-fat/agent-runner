@@ -796,7 +796,7 @@ test("leader grant: configured leader submits as itself to its bound deck; unkno
 test("leader grant deckIds: personal grant admits leader and listed planner worker, denies unlisted; CLI pipes and legacy", async () => {
   // One valid personal grant bound to its own deck first and an
   // owner-approved worker deck second, from trusted configuration.
-  const LEADER_DECK = "7eb62206-f3a3-44d1-99e5-8f40b39be084";
+  const LEADER_DECK = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   const PLANNER_DECK = "11111111-2222-4333-8444-555555555555";
   const OTHER_DECK = "22222222-3333-4444-8555-666666666666";
   const UNLISTED_DECK = "33333333-4444-4555-8666-777777777777";

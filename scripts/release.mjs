@@ -95,7 +95,7 @@ if (mode === "prepare") {
   const notes = read("CHANGELOG.md").split("\n## ")[0].trim();
   assert.ok(notes.startsWith("## " + tag + "\n"));
   const digest = read(".temporal/release/not-so-fat-agent-runner-" + version + ".tgz.sha256");
-  writeFileSync(".temporal/notes.md", notes + "\n\nPrivate tarball (no registry publish). SHA-256\n\n    " + digest);
+  writeFileSync(".temporal/notes.md", notes + "\n\nNot yet published to npm: after this GitHub release, the operator publishes the reviewed tarball to npm as @not-so-fat/agent-runner (see docs/releasing.md). SHA-256\n\n    " + digest);
 } else {
   throw Error("Expected prepare, finish or verify");
 }

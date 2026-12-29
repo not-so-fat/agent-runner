@@ -23,10 +23,10 @@ import {
 } from "./protocol.js";
 import { unitNameForJobId } from "./linux-budget.js";
 import { sanitizeRuntimeCapabilities } from "./adapters.js";
-import { RESULT_KIND, TRANSCRIPT_KIND } from "./outbox.js";
+import { RESULT_KIND, TRANSCRIPT_KIND } from "./private-features.js";
 import { USAGE_LIMIT_DEFAULT_BACKOFF_MS, USAGE_LIMIT_FAILURE_CODE, buildFailure, lastFailureLine, lastStructuredErrorText, parseUsageLimitReset, runtimeAuthFailureLine, usageLimitFromStructuredText, usageLimitFromText } from "./failure.js";
 import { WorkspaceError } from "./workspace.js";
-import { claimDeckKey } from "./mcp-endpoint.js";
+import { claimDeckKey } from "./private-features.js";
 import { shortLoginFingerprint } from "./usage-caps.js";
 
 /** Default heartbeat cadence for worker nodes (15s). */
@@ -187,7 +187,7 @@ export function createNode(options) {
 // preserved as resume data on the outcome. `drain()` rejects new claims
 // locally and at the dispatcher while the current run finishes normally.
 //
-// With an opt-in fenced outbox (`outbox`, src/outbox.js) the submitted
+// With an opt-in fenced outbox (`outbox`, private/outbox.js) the submitted
 // result path — `join(workspaceRoot, resultFileName)`, exactly as
 // resolved without an outbox and byte-for-byte, brief wording untouched —
 // plus a separate sequenced transcript of the streamed adapter events

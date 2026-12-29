@@ -46,6 +46,114 @@ function tempDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 
+test("public manifest is publishable anonymously: MIT, public access, no deps, no install hooks", () => {
+  const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  assert.notEqual(manifest.private, true, "manifest must not be private (npm publish must be possible)");
+  assert.equal(manifest.license, "MIT");
+  assert.equal(manifest.publishConfig?.access, "public");
+  for (const field of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
+    const deps = manifest[field];
+    assert.ok(!deps || Object.keys(deps).length === 0, `manifest must carry no ${field} (a stranger installs with no private fetches)`);
+  }
+  for (const hook of ["preinstall", "install", "postinstall", "prepublish", "preprepare", "prepare", "prepack", "postpack"]) {
+    assert.equal(manifest.scripts?.[hook], undefined, `manifest must have no install-time script ${hook} (--ignore-scripts compatible)`);
+  }
+});
+
+test("private owner modules are excluded from the public tarball, exports and dependency graph", () => {
+  const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  // The concerning owner features must not be reachable from the public
+  // package at all: no subpath exports for them, no export target naming
+  // their files, and no `files` entry that ships the private directory.
+  for (const subpath of ["./outbox", "./tailnet", "./mcp-endpoint", "./deck-keys"]) {
+    assert.equal(manifest.exports?.[subpath], undefined, `public manifest must not export ${subpath}`);
+  }
+  const privateBasenames = new Set(["outbox.js", "tailnet.js", "mcp-endpoint.js", "standing-keys.js"]);
+  for (const [subpath, target] of Object.entries(manifest.exports ?? {})) {
+    const base = String(target).split("/").at(-1);
+    assert.ok(!privateBasenames.has(base), `export ${subpath} must not target private module ${target}`);
+  }
+  for (const entry of manifest.files ?? []) {
+    assert.ok(!String(entry).startsWith("private"), `files must not ship the private directory (${entry})`);
+    assert.ok(!privateBasenames.has(String(entry).split("/").at(-1)), `files must not ship a private module (${entry})`);
+  }
+  for (const field of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
+    const deps = manifest[field];
+    assert.ok(!deps || Object.keys(deps).length === 0, `manifest must carry no ${field} (private modules are not a dependency)`);
+  }
+  // The packed payload itself must not contain the private modules or
+  // anything from the private/ directory: configuration gating inside a
+  // shipped module does not count as exclusion.
+  const cacheDir = tempDir("agent-runner-cache-");
+  try {
+    const out = execFileSync("npm", ["pack", "--dry-run", "--json"], {
+      cwd: root,
+      encoding: "utf8",
+      env: npmEnv(cacheDir),
+      timeout: 30_000,
+    });
+    const [pack] = JSON.parse(out);
+    const files = pack.files.map((file) => file.path.replace(/^package\//, ""));
+    for (const file of files) {
+      assert.ok(!file.startsWith("private/"), `pack must not ship private path ${file}`);
+      assert.ok(!privateBasenames.has(file.split("/").at(-1)), `pack must not ship private module ${file}`);
+    }
+    for (const required of [...ENTRY_POINT_FILES, BINARY_FILE]) {
+      assert.ok(files.includes(required), `pack missing public core entry ${required}`);
+    }
+  } finally {
+    rmSync(cacheDir, { recursive: true, force: true });
+  }
+});
+
+test("release notes do not claim npm publication before the operator publish step", () => {
+  const release = readFileSync(join(root, "scripts/release.mjs"), "utf8");
+  // verify runs at tag time, before the documented operator `npm
+  // publish` step, so its generated notes must not yet claim the package
+  // was published to npm.
+  assert.ok(!/Published to npm as/.test(release), "release.mjs notes must not claim npm publication before it happens");
+  assert.match(release, /operator publishes/, "release.mjs notes must attribute publication to the later operator step");
+});
+
+test("packed payload carries no owner data: synthetic fixture deck id, no device/home markers", () => {
+  const leaderEdit = JSON.parse(readFileSync(join(root, "contract/vectors/leader-edit.json"), "utf8"));
+  assert.equal(leaderEdit.job.deckId, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "golden deck id must be the synthetic fixture UUID");
+  const readme = readFileSync(join(root, "README.md"), "utf8");
+  assert.ok(!/macbook-pro/i.test(readme), "README must not ship a device-name example");
+});
+
+test("HTTP dispatcher listen is loopback-only and rejects exposed binds", async () => {
+  const { createRunnerHttpServer } = await import("../src/http.js");
+  for (const bind of ["0.0.0.0:0", "[::]:0", "100.64.0.1:0", "192.0.2.1:2210"]) {
+    const probe = createRunnerHttpServer({ dispatcher: {}, grants: {}, adminToken: "probe" });
+    try {
+      await assert.rejects(probe.listen(bind), /loopback/i, `bind ${bind} must be refused as non-loopback`);
+    } finally {
+      await probe.close();
+    }
+  }
+  const ok = createRunnerHttpServer({ dispatcher: {}, grants: {}, adminToken: "probe" });
+  const address = await ok.listen("127.0.0.1:0");
+  assert.equal(address.host, "127.0.0.1");
+  assert.ok(address.port > 0);
+  await ok.close();
+});
+
+test("standing Deck key database file is private (0600) on open", async () => {
+  const { createDeckKeyStore } = await import("../private/standing-keys.js");
+  const { statSync } = await import("node:fs");
+  const dir = tempDir("agent-runner-deckkey-mode-");
+  try {
+    const dbPath = join(dir, "dispatcher.db");
+    const store = createDeckKeyStore({ path: dbPath });
+    store.set({ deckId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", key: "adg_probe-key" });
+    store.close();
+    assert.equal(statSync(dbPath).mode & 0o777, 0o600, "the database holding raw Deck keys must be mode 0600");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("CI runs on draft pull requests so [ci] criteria are judged on every head", () => {
   const ci = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
   // Draft PR heads are the reviewable heads in the repair loop; a job-level
@@ -53,6 +161,29 @@ test("CI runs on draft pull requests so [ci] criteria are judged on every head",
   // acceptance criterion can be established from PR check status.
   assert.ok(!/pull_request\.draft/.test(ci), "ci.yml must not gate the test job on draft status");
   assert.match(ci, /pull_request:/, "ci.yml must trigger on pull requests without a draft gate");
+});
+
+test("tack-install smoke bounds every network and background wait so a stalled runner fails instead of timing out", () => {
+  const script = readFileSync(join(root, "tests/tack-install.sh"), "utf8");
+  // The health probe must never wait forever on a peer that accepted the
+  // connection (or a runner proxy intercepting loopback): an unbounded curl
+  // burns the whole job timeout and CI reports the job as cancelled with
+  // no failure log.
+  assert.match(script, /curl[^\n]*--max-time/, "health probe curl must carry --max-time");
+  assert.match(script, /curl[^\n]*--noproxy/, "health probe curl must bypass any ambient proxy for loopback");
+  // Daemon shutdown must be bounded (SIGTERM, poll, SIGKILL), never a bare
+  // unbounded wait on a background dispatcher.
+  assert.match(script, /kill -9/, "tack-install must SIGKILL a daemon that ignores SIGTERM instead of waiting forever");
+  assert.ok(!/wait "\$DISPATCHER_PID"/.test(script), "tack-install must not wait unboundedly on the loopback dispatcher");
+  // The CI job itself needs headroom for macOS runner provisioning and
+  // setup-node before the script starts; 6 minutes was tight enough that a
+  // cold runner cancelled the job.
+  const ci = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
+  const job = ci.slice(ci.indexOf("tack-install:"));
+  const timeout = job.match(/timeout-minutes:\s*(\d+)/);
+  assert.ok(timeout, "tack-install job must set timeout-minutes");
+  assert.ok(Number(timeout[1]) >= 10, `tack-install timeout-minutes ${timeout[1]} must leave cold-runner headroom (>= 10)`);
+  assert.match(job, /macos-latest/, "tack-install matrix must keep a macOS cell");
 });
 
 test("test processes start without ambient Runner or Box configuration", () => {

@@ -482,7 +482,7 @@ test("validateJob rejects effort when clientId names no launch runtime (aliased 
 
 test("leader grant deckIds: one grant covers the leader deck and listed workers only; legacy deckId normalizes", () => {
   const v = GOLDEN_VECTORS;
-  const LEADER_DECK = "7eb62206-f3a3-44d1-99e5-8f40b39be084";
+  const LEADER_DECK = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   const PLANNER_DECK = "11111111-2222-4333-8444-555555555555";
   const leaderJobOn = (deckId, suffix) => ({
     ...roundTrip(v.deckEditJob),

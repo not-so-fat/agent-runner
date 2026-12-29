@@ -45,7 +45,7 @@ const CLAUDE_ANTHROPIC_CAPABILITIES = {
   ember: false,
 };
 
-const LEADER_DECK = "7eb62206-f3a3-44d1-99e5-8f40b39be084";
+const LEADER_DECK = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const PLANNER_DECK = "11111111-2222-4333-8444-555555555555";
 
 function makeJob(id, { deckId = LEADER_DECK, workspace = "/nonexistent" } = {}) {
@@ -371,9 +371,9 @@ test("deck-key set/list/remove round-trips one key per deck UUID without printin
     assert.equal(typeof entries[0].setAt, "number");
 
     // Loaded lazily (after the CLI assertions above) so that on a base
-    // revision without src/standing-keys.js this test fails on the missing
+    // revision without private/standing-keys.js this test fails on the missing
     // deck-key CLI behaviour, not on a module-load import error.
-    const { createDeckKeyStore } = await import("../src/standing-keys.js");
+    const { createDeckKeyStore } = await import("../private/standing-keys.js");
 
     // The raw key is readable back from the dispatcher database store.
     let store = createDeckKeyStore({ path: dbPath });

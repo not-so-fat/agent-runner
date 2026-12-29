@@ -19,9 +19,9 @@ import { createPullNode } from "../src/leases.js";
 import { createLocalWorker } from "../src/node.js";
 import { buildLaunchPlan, createLaunchAdapter, discoverLocalCapabilities } from "../src/adapters.js";
 import { createLinuxBudget } from "../src/linux-budget.js";
-import { createDeckMcpClient, normalizeDeckMcpUrl, resolveNodeDeckEndpoint } from "../src/mcp-endpoint.js";
+import { createDeckMcpClient, normalizeDeckMcpUrl, resolveNodeDeckEndpoint } from "../private/mcp-endpoint.js";
 import { nodeDeckOptions, nodeSkillServers, runNodeService, startDispatcherService } from "../src/service.js";
-import { createDeckKeyStore } from "../src/standing-keys.js";
+import { createDeckKeyStore } from "../private/standing-keys.js";
 
 const DECK_ID = GOLDEN_VECTORS.deckReadonlyJob.deckId.replace(/^deck-/, "");
 const DECK_B_CLAIM = "22222222-3333-4444-8555-666666666666";

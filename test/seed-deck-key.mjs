@@ -7,7 +7,7 @@
 // `deckIdOrIds` is one deck UUID or a list of them. There is no
 // production default key: every suite that submits seeds explicitly here.
 
-import { createDeckKeyStore } from "../src/standing-keys.js";
+import { createDeckKeyStore } from "../private/standing-keys.js";
 
 export const SEEDED_DECK_KEY = "adg_test-seeded-key";
 

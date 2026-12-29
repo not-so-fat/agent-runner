@@ -40,3 +40,25 @@ jobs:
           AGENT_RUNNER_OWNER_ID: ambient-owner
           AGENT_RUNNER_LEADERS: invalid-ambient-config
           AGENT_BOX_TEST_SENTINEL: ambient
+
+  tack-install:
+    # 10 minutes of headroom for macOS runner provisioning + setup-node on a
+    # cold runner; the script itself bounds every wait and fails fast.
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Clean-install the packed public artifact (no owner configuration)
+        run: bash tests/tack-install.sh
