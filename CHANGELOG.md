@@ -1,3 +1,10 @@
+## v0.13.1
+
+Admit Runner jobs by live node headroom and publish fleet resources and quota (NOT-1728)
+
+- NOT-1728: agent-runner: Admit jobs by live node headroom and publish fleet resources and quota (#129)
+- NOT-1671: agent-runner: Prove one public worker reads a skill through local Deck (#124)
+
 ## v0.13.0
 
 Public npm package for Tack, offline-node retirement and placement-aware capacity routing
