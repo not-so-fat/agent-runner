@@ -3929,7 +3929,7 @@ export class JobDispatcher {
         // Nothing held: either the final piece already landed and
         // was staged (a retry whose response was lost), or the
         // sender is out of step.
-        const done = this.#outbox.inspect({ jobId })?.artifacts?.find((a) => a.kind === kind);
+        const done = this.#outbox.inspect?.({ jobId })?.artifacts?.find((a) => a.kind === kind);
         if (done && done.sha256 === sha256 && done.sizeBytes === sizeBytes && offset + bytes.length === sizeBytes) {
           const { stagedPath: _stagedPath, stagedExists: _stagedExists, ...entry } = done;
           return { ...entry, deduplicated: true };
