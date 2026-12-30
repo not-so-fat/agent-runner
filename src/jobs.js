@@ -1976,13 +1976,18 @@ export class JobDispatcher {
   }
 
   // A launch that failed on sign-in marks that runtime `no` on the
-  // holding node. The mark (reason `no: auth failed at launch`, with
+  // holding node, effective immediately (until the node's next
+  // heartbeat). The mark (reason `no: auth failed at launch`, with
   // the login fingerprint the client carried when it was marked) is
-  // stronger than a later status probe: `#preserveAuthFailedReport`
-  // keeps it across heartbeats that report `yes` for the same login,
-  // and it lifts only when the login fingerprint changes (or a login
-  // appears where none was readable). Runs inside a transaction
-  // (the terminal commit, or a sign-in release back to queued).
+  // stronger than a later status probe: the still-running node
+  // re-reports the mark on every heartbeat for the same login (the
+  // node service's applyAuthFailures), so eligibility keeps seeing
+  // `no`; it lifts when the login fingerprint changes (or a login
+  // appears where none was readable) or when the node process
+  // restarts and its fresh probe reports `yes` — the heartbeat path
+  // deliberately does not resurrect this stored mark. Runs inside a
+  // transaction (the terminal commit, or a sign-in release back to
+  // queued).
   #markRuntimeAuthFailedTx(row) {
     let job;
     try { job = JSON.parse(row.job_json); } catch { return; }
@@ -2005,45 +2010,6 @@ export class JobDispatcher {
     report.ember = report.clients.claude.binary === true && report.meta?.available === true;
     this.#db.prepare("UPDATE nodes SET runtime_capabilities_json = ? WHERE node_id = ?")
       .run(JSON.stringify(sanitizeRuntimeCapabilities(report)), nodeRow.node_id);
-  }
-
-  // Keep a stored launch-auth mark across an incoming heartbeat
-  // report: a probe saying `yes` for the same login fingerprint the
-  // mark was recorded on (or no readable fingerprint on either side)
-  // does not lift `no: auth failed at launch` — the real launch
-  // outranks the probe. The mark lifts when the incoming fingerprint
-  // differs from the marked one, or appears where the mark had none.
-  // Only a `yes` incoming client is overridden; `no`/`unknown`
-  // reports stand as sent.
-  #preserveAuthFailedReport(nodeRow, incoming) {
-    if (!incoming || typeof incoming !== "object" || !incoming.clients) return incoming;
-    const stored = this.#runtimeCapabilitiesOf(nodeRow);
-    if (!stored?.clients) return incoming;
-    let clients = null;
-    for (const [runtime, storedClient] of Object.entries(stored.clients)) {
-      if (storedClient?.state !== "no" || storedClient?.reason !== "no: auth failed at launch") continue;
-      const incomingClient = incoming.clients[runtime];
-      if (!incomingClient || incomingClient.state !== "yes") continue;
-      const markedLogin = typeof storedClient.loginFingerprint === "string" && storedClient.loginFingerprint ? storedClient.loginFingerprint : null;
-      const currentLogin = typeof incomingClient.loginFingerprint === "string" && incomingClient.loginFingerprint ? incomingClient.loginFingerprint : null;
-      const loginChanged = (markedLogin !== null && currentLogin !== null && markedLogin !== currentLogin)
-        || (markedLogin === null && currentLogin !== null);
-      if (loginChanged) continue;
-      clients = clients ?? { ...incoming.clients };
-      clients[runtime] = {
-        ...incomingClient,
-        auth: false,
-        available: false,
-        providers: runtime === "claude" ? (incomingClient.providers ?? []).filter((name) => name === "meta") : [],
-        provider: runtime === "claude" && (incomingClient.providers ?? []).includes("meta") ? "meta" : null,
-        state: "no",
-        reason: "no: auth failed at launch",
-        ...(markedLogin !== null ? { loginFingerprint: markedLogin } : {}),
-      };
-    }
-    if (clients === null) return incoming;
-    const preserved = sanitizeRuntimeCapabilities({ ...incoming, clients });
-    return preserved ?? incoming;
   }
 
   // A launch that ended on the provider's usage limit marks that
@@ -3339,12 +3305,15 @@ export class JobDispatcher {
       if (runtimeCapabilities !== undefined) {
         // Refresh the reported capability view (sanitized: booleans and
         // provider names only); an explicit null clears it. A stored
-        // launch-auth mark outranks a same-login `yes` probe (see
-        // #preserveAuthFailedReport).
+        // launch-auth mark is NOT resurrected here: the still-running
+        // node re-reports its own mark on every heartbeat (the node
+        // service's applyAuthFailures), while a restarted node — its
+        // in-memory mark gone, saved credential reused — reports its
+        // fresh probe, and that `yes` must clear the stored mark.
         sets.push("runtime_capabilities_json = ?");
         const safe = runtimeCapabilities === null
           ? null
-          : this.#preserveAuthFailedReport(row, sanitizeRuntimeCapabilities(runtimeCapabilities));
+          : sanitizeRuntimeCapabilities(runtimeCapabilities);
         params.push(safe ? JSON.stringify(safe) : null);
       }
       params.push(nodeId);

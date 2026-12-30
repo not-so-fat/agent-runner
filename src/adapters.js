@@ -470,20 +470,26 @@ export const RUNTIME_PROBES = Object.freeze({
  * output: `"yes"` only when the status positively reports a login
  * (an access token, or a logged-in account identity/message), `"no"`
  * when it reports no login (no access token, or "Not logged in"), and
- * `"unknown"` for anything that cannot be read either way. A plain-text
- * "Not logged in" / logged-in line (older CLIs without `--format`)
- * reads the same way. The output text itself never leaves this probe.
+ * `"unknown"` for anything that cannot be read either way — including
+ * malformed/truncated JSON, whose raw text is never scraped for a
+ * login. A plain-text "Not logged in" / logged-in line (older CLIs
+ * without `--format`) reads the same way. The output text itself
+ * never leaves this probe.
  */
 function cursorSignInVerdict(text) {
   const raw = typeof text === "string" ? text : "";
-  if (!raw.trim()) return "unknown";
+  const trimmed = raw.trim();
+  if (!trimmed) return "unknown";
   let parsed = null;
+  let parsedOk = false;
   try {
     parsed = JSON.parse(raw);
+    parsedOk = true;
   } catch {
-    parsed = null;
+    parsedOk = false;
   }
-  if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+  if (parsedOk) {
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return "unknown";
     const message = typeof parsed.message === "string" ? parsed.message : "";
     if (/not logged in/i.test(message)) return "no";
     if (parsed.hasAccessToken === false) return "no";
@@ -498,8 +504,17 @@ function cursorSignInVerdict(text) {
     if (/\b(?:logged|signed) in\b/i.test(message)) return "yes";
     return "unknown";
   }
+  // The probe asked for JSON: output that looks like JSON but does
+  // not parse (truncated, malformed) is unreadable — `unknown`,
+  // never a `yes` scraped from arbitrary raw text.
+  if (/^[{\[]/.test(trimmed)) return "unknown";
+  // Plain-text fallback for older CLIs that ignore `--format json`
+  // and print a human line: "Not logged in" anywhere is a `no`, and
+  // a line that itself reports a login (line-anchored) is a `yes`.
+  // Merely containing the words somewhere in arbitrary output is
+  // neither.
   if (/not logged in/i.test(raw)) return "no";
-  if (/\b(?:logged|signed) in\b/i.test(raw)) return "yes";
+  if (/^[ \t]*(?:logged|signed) in\b/im.test(raw)) return "yes";
   return "unknown";
 }
 
