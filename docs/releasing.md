@@ -13,13 +13,28 @@ tags. Use the approved exact version and a public one-line summary.
 2. Run `npm run release:finish` on that branch. It waits for PR CI,
    squash-merges, checks the landed tree, waits for main CI, rebuilds
    and pushes the annotated tag. Watch release.yml through completion.
-3. Compare the GitHub Release checksum with the local
-   .temporal/release checksum. Publish the reviewed tarball to npm
-   (operator step, needs npm credentials — never in CI):
-   `npm publish --access public .temporal/release/not-so-fat-agent-runner-X.Y.Z.tgz`.
-   Record the version, commit and registry integrity
-   (`npm view @not-so-fat/agent-runner@X.Y.Z dist.integrity`) in the
-   release PR, then update the owner box `core/versions.env` pins
+3. release.yml publishes to npm with no npm credential anywhere: its
+   `release` job rebuilds the tarball, checks it against the release
+   notes, and attaches `not-so-fat-agent-runner-X.Y.Z.tgz` and its
+   `.sha256` to the GitHub Release; its `publish` job (environment
+   `npm`, `id-token: write`) downloads that asset, verifies the
+   checksum against the notes and runs
+   `npm publish --access public --provenance` through npm trusted
+   publishing (GitHub OIDC). Compare the GitHub Release checksum with
+   the local .temporal/release checksum, then confirm
+   `npm view @not-so-fat/agent-runner@X.Y.Z dist.integrity`.
+   To publish an existing release's asset again (for example after the
+   one-time npm setup below), dispatch the workflow without rebuilding:
+   `gh workflow run release.yml -f tag=vX.Y.Z`. It is a no-op when the
+   version is already on npm. Tarballs before 0.13.3 carry no
+   `repository` field, so they publish without provenance (npm rejects
+   an attestation whose `repository.url` does not match).
+   One-time owner setup on npmjs.com: package `@not-so-fat/agent-runner`
+   → Settings → Trusted Publisher → GitHub Actions, organization or user
+   `not-so-fat`, repository `agent-runner`, workflow filename
+   `release.yml`, environment name `npm`.
+   Record the version, commit and registry integrity in the release
+   PR, then update the owner box `core/versions.env` pins
    through the existing release process and attach fresh-install and
    upgrade evidence for both platforms. **Owner-box pin warning:** the
    public npm tarball deliberately excludes the private owner modules
