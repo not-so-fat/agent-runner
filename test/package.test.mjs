@@ -447,6 +447,7 @@ test("release.yml publishes the release tarball asset to npm through trusted pub
   assert.match(publish, /gh release download/, "publish ships the release asset, it never rebuilds");
   assert.match(publish, /sha256sum -c/);
   assert.match(publish, /npm publish --access public/);
+  assert.match(publish, /FILE=\.\/dist\//, "a bare dist/<file> is read as a GitHub owner/repo spec");
   assert.match(release, /provenance=--provenance\n/);
   assert.match(release, /workflow_dispatch:\n\s+inputs:\n\s+tag:/);
   assert.ok(!/NODE_AUTH_TOKEN|NPM_TOKEN|secrets\.NPM/.test(release), "no npm token anywhere");
