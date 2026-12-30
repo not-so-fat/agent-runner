@@ -156,15 +156,22 @@ A v2 job carries only what the caller decides:
   `wakeTarget`, `result` (`{path}` — the worker result file whose fenced
   `agent-result` outcome decides completion; see contract/agent-result.md),
   `placement`
-  (`{host, remote}`; must carry `host`, `remote: true`, or both — an empty
+  (`{host, remote, node}`; must carry `host`, `remote: true`, `node`, or a
+  combination — an empty
   `placement` object is rejected `invalid_job` naming `placement`. A
   `host` pins the job to that host. `remote: true` with **no** host makes
   a self-contained job eligible on any capable node, including nodes not
   on the dispatcher's host — Runner then picks the least busy one (see
-  "Eligibility and runtime capabilities"). Absent placement means
+  "Eligibility and runtime capabilities"). `node` pins the job to the one
+  named node (a node id): the job runs on that node or not at all, and
+  the pin is itself the remote opt-in for that node only, so
+  `placement: {node}` alone is valid. A submit naming a node that is not
+  enrolled is refused `unschedulable`, naming the node and listing the
+  enrolled node ids, and stores nothing. Absent placement means
   Runner's default host only; a local-folder
   `{path}` job that may run off the dispatcher's host — a non-default
-  `placement.host`, or `placement: {remote: true}` with no host —
+  `placement.host`, `placement: {remote: true}` with no host, or a
+  `placement.node` whose `placement.host` is not the dispatcher's host —
   requires `outboxReturn`, while a
   `{repository, ref, sha}` checkout returns its work through the fenced
   publish of `workspace.ref` and needs none), `outboxReturn` (unchanged from v1),
@@ -749,15 +756,19 @@ and checks, in order, each with its own reason text:
    `runnerVersion` is not below the dispatcher's minimum
    (`incompatible: capability report missing`,
    `incompatible: runnerVersion X below minimum Y`; `never`).
-2. **Host** — `job.placement.host` when present; **none** when the job
-   declares `placement: {remote: true}` with no host (a self-contained
-   job may run on any capable node, on the dispatcher's host or not);
+2. **Node pin + host** — `job.placement.node` when present names the one
+   node that may run the job (every other node answers `never`); then
+   `job.placement.host` when present; **none** when the job declares
+   `placement: {remote: true}` or a `node` with no host (a self-contained
+   job may run on any capable node, respectively on its named node, on
+   the dispatcher's host or not);
    else the job's host label, else the
    dispatcher's default host (`vps`, the only default host;
    `host mismatch: ...`). A node with no host label (legacy enrolment)
    passes, and other explicit labels must match.
 3. **Remote opt-in** — a node that is not on the dispatcher's host (or a
-   tailnet node) needs `placement.remote`.
+   tailnet node) needs `placement.remote` (or a `placement.node` naming
+   that very node).
 4. **Runtime sign-in state** — `yes` passes, `unknown` is schedulable,
    only `no` blocks (`<runtime>: no: ...`). Every non-Ember Claude
    launch needs Anthropic auth (probe or env key); the Meta key alone
@@ -780,6 +791,13 @@ Runner enrols it with a fresh report. The three uses:
 - **Submit** runs the rule against every enrolled node. When every node
   answers `never`, submit rejects `unschedulable` with the per-node
   reasons and stores nothing. With no enrolled nodes the job queues.
+  For a `placement.node` job every reason (submit refusal, queued
+  status, capacity, terminal failure) names the pinned node and its
+  reason only; a pin naming no enrolled node is refused `unschedulable`
+  listing the enrolled ids. A pinned node that is offline or draining
+  queues the job (`waiting: <node> offline|draining`) and fails it
+  `unschedulable` after 10 continuous minutes offline/draining — the
+  job never runs on another node.
 - **Claim** takes the oldest queued job for which the claiming node
   answers ok — subject to least-busy assignment: the claiming node
   skips a job when another node that also answers ok for it has fewer

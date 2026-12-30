@@ -1,5 +1,6 @@
 ## v0.13.2
 
+- NOT-1806: Pin a job to one named node with `placement.node` — the job runs on that node or not at all, an unknown node name is refused `unschedulable` listing the enrolled nodes, and a pinned node offline or draining for 10 continuous minutes fails the job `unschedulable` naming that node.
 - NOT-1795: Offer a client only when it can sign in, and move the job after a sign-in failure — the Cursor probe reads the reported login instead of trusting its exit 0, a launch-time sign-in failure keeps the client `no` until the login changes, and a job that failed on sign-in before its session started returns to the queue for another capable node.
 
 Full job file transfer both ways over the Mac node transport, and valid blocked/failed portable results before wake.
