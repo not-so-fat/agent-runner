@@ -1241,6 +1241,12 @@ test("valid blocked/failed declared results publish before wake; missing, invali
     + "```\n";
   const BLOCKED_BYTES = fenced("blocked", "needs the missing credential");
   const FAILED_BYTES = fenced("failed", "tests failed in parser");
+  // NOT-1753 repair round 3: the node uses the result summary verbatim
+  // as the failure reason, so a summary that itself starts with the
+  // failure-code prefix must compare verbatim — stripping the prefix
+  // would mismatch the staged bytes and skip publication.
+  const BLOCKED_PREFIXED_BYTES = fenced("blocked", "worker_blocked: waiting for access");
+  const FAILED_PREFIXED_BYTES = fenced("failed", "worker_failed: parser exploded");
   try {
     mkdirSync(join(root, "ledger"), { recursive: true });
     const intervals = intervalCapture();
@@ -1329,6 +1335,35 @@ test("valid blocked/failed declared results publish before wake; missing, invali
       assert.equal(readFileSync(join(destDir("job-failed-failed"), "result.json"), "utf8"), FAILED_BYTES);
       const manifest = JSON.parse(readFileSync(join(destDir("job-failed-failed"), "manifest.json"), "utf8"));
       assert.equal(manifest.artifacts[RESULT_KIND].sha256, sha256(Buffer.from(FAILED_BYTES, "utf8")));
+    }
+
+    // Verbatim prefixed summaries: the node sets the reason to the
+    // summary verbatim, so a summary starting with "worker_blocked: "
+    // (or "worker_failed: ") publishes like any other valid result,
+    // with the prefixed summary preserved as the failure reason.
+    {
+      const { claim } = await stageJob("job-failed-blockedprefix", { resultBytes: BLOCKED_PREFIXED_BYTES });
+      const completed = await completeFailed("job-failed-blockedprefix", claim, {
+        code: "worker_blocked", reason: "worker_blocked: waiting for access",
+      });
+      assert.equal(completed.status, "failed");
+      const snapshot = await d.status({ principal: OWNER, jobId: "job-failed-blockedprefix" });
+      assert.equal(snapshot.failure?.code, "worker_blocked");
+      assert.equal(snapshot.failure?.reason, "worker_blocked: waiting for access");
+      assert.equal(readFileSync(join(destDir("job-failed-blockedprefix"), "result.json"), "utf8"), BLOCKED_PREFIXED_BYTES);
+      const manifest = JSON.parse(readFileSync(join(destDir("job-failed-blockedprefix"), "manifest.json"), "utf8"));
+      assert.equal(manifest.artifacts[RESULT_KIND].sha256, sha256(Buffer.from(BLOCKED_PREFIXED_BYTES, "utf8")));
+    }
+    {
+      const { claim } = await stageJob("job-failed-failedprefix", { resultBytes: FAILED_PREFIXED_BYTES });
+      const completed = await completeFailed("job-failed-failedprefix", claim, {
+        code: "worker_failed", reason: "worker_failed: parser exploded",
+      });
+      assert.equal(completed.status, "failed");
+      const snapshot = await d.status({ principal: OWNER, jobId: "job-failed-failedprefix" });
+      assert.equal(snapshot.failure?.code, "worker_failed");
+      assert.equal(snapshot.failure?.reason, "worker_failed: parser exploded");
+      assert.equal(readFileSync(join(destDir("job-failed-failedprefix"), "result.json"), "utf8"), FAILED_PREFIXED_BYTES);
     }
 
     // Missing staged result: skipped — failed terminal commits, no dest.

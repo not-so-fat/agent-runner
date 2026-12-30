@@ -60,7 +60,9 @@ published) bytes are that declared `result.path` file itself — e.g.
 `outboxReturn.resultFileName` is `result.json` (or absent) — never
 bytes from the `resultFileName` file. The hook likewise binds
 publication to the deciding evidence: the staged result must carry
-the outcome and the `summary` the failed terminal carries.
+the outcome and the `summary` the failed terminal carries, compared
+verbatim — the summary is the failure reason unchanged, even when
+the summary itself starts with `worker_blocked:` or `worker_failed:`.
 
 Only that evidence publishes. A blocked/failed terminal whose staged
 result is missing, malformed (no readable outcome), or does not match

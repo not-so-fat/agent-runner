@@ -171,16 +171,23 @@ function declaredResultPath(job) {
 
 // The summary a `worker_blocked`/`worker_failed` terminal carries:
 // the node sets the failure reason to the declared result's summary
-// (truncated to 500 chars), or to the bare outcome word when the
-// result has no summary. Returns that meaningful summary, or null
-// when the terminal carries none to bind against.
+// verbatim (truncated to 500 chars), or to the bare outcome word when
+// the result has no summary. Compare that summary verbatim — never
+// strip a `worker_blocked:`/`worker_failed:` prefix, because a
+// worker summary may itself start with that prefix and the node
+// passes it through unchanged. Returns the verbatim summary, or null
+// when the terminal carries none to bind against (the bare outcome
+// word, or the bare failure code, the node/dispatcher fallbacks).
 function completionFailureSummary(ctx, expectedOutcome) {
   const candidates = [ctx?.failure?.reason, ctx?.reason];
   for (const candidate of candidates) {
     if (typeof candidate !== "string" || candidate.length === 0) continue;
-    const stripped = candidate.replace(/^(?:worker_blocked|worker_failed):\s*/, "");
-    if (stripped === expectedOutcome) return null;
-    return stripped;
+    if (candidate === expectedOutcome) return null;
+    if (
+      (expectedOutcome === "blocked" && candidate === "worker_blocked")
+      || (expectedOutcome === "failed" && candidate === "worker_failed")
+    ) return null;
+    return candidate;
   }
   return null;
 }
@@ -1454,9 +1461,11 @@ export function createOutboxPreTerminalHook(outbox, { requiredKinds = [RESULT_KI
       // the node stages resultFileName for ordinary runs, so a staged
       // result from the other file (a decoy result.json beside the
       // deciding verdict.json) can carry the same outcome word. The
-      // node puts the deciding result's summary in the failure
-      // reason, so when the terminal carries a meaningful summary the
-      // staged bytes must carry that same summary (reason truncation
+      // node puts the deciding result's summary verbatim in the
+      // failure reason, so when the terminal carries a meaningful
+      // summary the staged bytes must carry that same summary
+      // verbatim — including any `worker_blocked:`/`worker_failed:`
+      // prefix the summary itself starts with (reason truncation
       // at 500 chars mirrors the node's) — otherwise these are not
       // the deciding bytes and nothing publishes.
       if (stagedOutcome !== undefined && stagedOutcome !== null) {

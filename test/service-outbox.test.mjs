@@ -54,6 +54,8 @@ const FAILED_RESULT_BYTES = fencedAgentResult("failed", "tests failed in parser"
 // default/outbox-named result.json — are the ones that must publish.
 const BLOCKED_ALT_BYTES = fencedAgentResult("blocked", "blocked-alt: missing API key");
 const FAILED_ALT_BYTES = fencedAgentResult("failed", "failed-alt: verdict says nope");
+// NOT-1753 repair round 3: summary itself prefixed with the failure code.
+const BLOCKED_PREFIXED_BYTES = fencedAgentResult("blocked", "worker_blocked: waiting for access");
 const DECOY_RESULT_BYTES = fencedAgentResult("blocked", "decoy from result.json");
 const SECRET = "SECRET-LEDGER-BYTES-DO-NOT-DELIVER";
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -146,6 +148,9 @@ function fakeCli({ nodeRoot }) {
         break;
       case "failedoutcome":
         writeFileSync(join(plan.cwd, "result.json"), FAILED_RESULT_BYTES);
+        break;
+      case "blockedprefix":
+        writeFileSync(join(plan.cwd, "result.json"), BLOCKED_PREFIXED_BYTES);
         break;
       case "blockedalt":
         // Only the declared result.path exists; no result.json at all.
@@ -527,6 +532,7 @@ exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=htt
     for (const [jobId, wsName, bytes, code, summary] of [
       ["job-blocked", "blocked", BLOCKED_RESULT_BYTES, "worker_blocked", "needs the missing credential"],
       ["job-failedoutcome", "failedoutcome", FAILED_RESULT_BYTES, "worker_failed", "tests failed in parser"],
+      ["job-blockedprefix", "blockedprefix", BLOCKED_PREFIXED_BYTES, "worker_blocked", "worker_blocked: waiting for access"],
     ]) {
       await d.submit({
         principal: PRINCIPAL,
