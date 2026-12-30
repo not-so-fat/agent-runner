@@ -41,43 +41,6 @@ const OK = (extra = "") =>
 const FAIL = `echo "probe output ${SENTINEL}"\nexit 1`;
 const SLOW = `echo "probe output ${SENTINEL}"\nsleep 10\nexit 0`;
 
-test("fake cursor-agent status exit 0 reports the login it prints: signed out is no, logged in is yes, unreadable is unknown", () => {
-  // `cursor-agent status` exits 0 even when signed out, so the probe
-  // must read the reported login (NOT-1795), never the exit code.
-  const signedOutBody = `echo '{"hasAccessToken":false,"hasRefreshToken":false,"message":"Not logged in ${SENTINEL}"}'\nexit 0`;
-  const signedOut = discoverLocalCapabilities({ env: fakeBinDir({ "cursor-agent": signedOutBody }).env });
-  assert.equal(signedOut.clients.cursor.state, "no");
-  assert.equal(signedOut.clients.cursor.auth, false);
-  assert.equal(signedOut.clients.cursor.available, false);
-  assert.ok(!JSON.stringify(signedOut).includes(SENTINEL), "probe output is never stored");
-
-  const signedInBody = `echo '{"hasAccessToken":true,"hasRefreshToken":true,"user":{"id":"user-fixture-1"}}'\nexit 0`;
-  const signedIn = discoverLocalCapabilities({ env: fakeBinDir({ "cursor-agent": signedInBody }).env });
-  assert.equal(signedIn.clients.cursor.state, "yes");
-  assert.equal(signedIn.clients.cursor.auth, true);
-  assert.equal(signedIn.clients.cursor.available, true);
-
-  const unreadable = discoverLocalCapabilities({ env: fakeBinDir({ "cursor-agent": OK() }).env });
-  assert.equal(unreadable.clients.cursor.state, "unknown");
-  assert.equal(unreadable.clients.cursor.available, false);
-  assert.ok(!JSON.stringify(unreadable).includes(SENTINEL), "probe output is never stored");
-
-  // Malformed JSON is unreadable, never `yes`: a truncated status
-  // mentioning a login must not lift the client.
-  const truncatedBody = `echo '{"message":"Logged in'\nexit 0`;
-  const truncated = discoverLocalCapabilities({ env: fakeBinDir({ "cursor-agent": truncatedBody }).env });
-  assert.equal(truncated.clients.cursor.state, "unknown");
-  assert.equal(truncated.clients.cursor.available, false);
-
-  // Arbitrary output merely containing the words "logged in" is
-  // likewise unreadable.
-  const arbitraryBody = `echo "probe output Logged in ${SENTINEL}"\nexit 0`;
-  const arbitrary = discoverLocalCapabilities({ env: fakeBinDir({ "cursor-agent": arbitraryBody }).env });
-  assert.equal(arbitrary.clients.cursor.state, "unknown");
-  assert.equal(arbitrary.clients.cursor.available, false);
-  assert.ok(!JSON.stringify(arbitrary).includes(SENTINEL), "probe output is never stored");
-});
-
 for (const [runtime, binary, probeCmd, envKey] of [
   ["claude", "claude", "claude auth status", "ANTHROPIC_API_KEY"],
   ["codex", "codex", "codex login status", "OPENAI_API_KEY"],
@@ -662,9 +625,7 @@ test("a real launch failing on sign-in before a session starts requeues the job,
     // The still-running node re-reports its launch-auth mark on its
     // next heartbeat (the node service's applyAuthFailures), so a
     // same-login passing probe does not lift it: a real launch
-    // outranks the status probe. The dispatcher does not resurrect
-    // the mark itself — a restarted node whose fresh probe reports
-    // `yes` clears it (see the restart case in node.test.mjs).
+    // outranks the status probe.
     heartbeatCapabilities = nodeAfter.runtimeCapabilities;
     await pull.heartbeatNow();
     const stillNo = await d.getNode({ nodeId: "node-1" });
@@ -688,6 +649,24 @@ test("a real launch failing on sign-in before a session starts requeues the job,
     assert.equal(lifted.runtimeCapabilities.clients.claude.state, "yes");
     const ok = await d.submit({ principal: { ownerId: "owner-1" }, job: submitJob() });
     assert.equal(ok.status, "queued");
+    await d.cancel({ principal: { ownerId: "owner-1" }, jobId: ok.jobId ?? ok.id });
+
+    // A further launch on the lifted login fails on sign-in again and
+    // re-marks the runtime; a restarted node process (its in-memory
+    // mark gone) then reports its fresh probe `yes` on heartbeat and
+    // the dispatcher must accept it, not resurrect the stored mark.
+    const job2 = submitJob({ workspace: { path: workspace } });
+    await d.submit({ principal: { ownerId: "owner-1" }, job: job2 });
+    const outcome2 = await worker.runNext();
+    assert.equal(outcome2.status, "queued");
+    const marked2 = await d.getNode({ nodeId: "node-1" });
+    assert.equal(marked2.runtimeCapabilities.clients.claude.state, "no");
+    assert.match(marked2.runtimeCapabilities.clients.claude.reason, /auth failed at launch/);
+    heartbeatCapabilities = allCapabilities;
+    await pull.heartbeatNow();
+    const restarted = await d.getNode({ nodeId: "node-1" });
+    assert.equal(restarted.runtimeCapabilities.clients.claude.state, "yes");
+    assert.equal(restarted.runtimeCapabilities.clients.claude.available, true);
   } finally { d.close(); }
 });
 
@@ -803,19 +782,25 @@ test("node service: launch auth failure stays no through a timed-out probe refre
       workspace: { path: wsDir, ref: "local" },
     });
     await d.submit({ principal: { ownerId: "owner-1" }, job });
-    // The launch fails on sign-in before any session starts, so the
-    // job is released back to queued (not terminal) for another
-    // capable node — here there is none, so it waits on this node.
+    // Wait only for the launch to finish one way or the other
+    // (requeued awaiting sign-in post-fix, terminal pre-fix) so the
+    // probe-refresh stages below run on the base code too: on the
+    // base, the failing assertion is the same-login passing-probe
+    // stage, which is exactly the persistence defect. The requeue
+    // shape is asserted again at the end.
     await until(async () => {
       const status = await d.status({ principal: { ownerId: "owner-1" }, jobId: job.id }).catch(() => null);
-      return status?.status === "queued" && /awaiting sign-in: runtime_auth_failed on node-auth-refresh/.test(status.reason ?? "") ? status : null;
-    }, "launch-auth job to requeue awaiting sign-in");
+      return (status?.status === "queued" && /awaiting sign-in: runtime_auth_failed on node-auth-refresh/.test(status.reason ?? ""))
+        || status?.status === "failed" ? status : null;
+    }, "launch-auth job to finish (requeued or failed)");
     const requeued = await d.status({ principal: { ownerId: "owner-1" }, jobId: job.id });
     const failedReason = requeued.reason;
     // Cancel the requeued job so the node cannot reclaim and
     // re-fail it the moment a later stage lifts the mark — the
     // stages below observe the node's report, not this job.
-    await d.cancel({ principal: { ownerId: "owner-1" }, jobId: job.id });
+    if (requeued.status === "queued") {
+      await d.cancel({ principal: { ownerId: "owner-1" }, jobId: job.id });
+    }
 
     // The probe now times out (`unknown`) on refresh. The launch-auth
     // suppression must survive the refresh: claude stays `no` while
@@ -848,6 +833,12 @@ test("node service: launch auth failure stays no through a timed-out probe refre
       const report = await nodeReport();
       return report?.clients?.claude?.state === "yes" ? report : null;
     }, "claude yes after the login changed", 90_000);
+
+    // The launch itself never spawned a session, so the job was
+    // released back to queued (not terminal) naming the sign-in
+    // failure and this node.
+    assert.equal(requeued.status, "queued");
+    assert.match(requeued.reason, /^awaiting sign-in: runtime_auth_failed on node-auth-refresh:/);
   } finally {
     controller.abort();
     if (nodePromise) await nodePromise.catch(() => {});

@@ -30,6 +30,19 @@ const {
 } = api;
 
 const PARENT_ENV = { PATH: "/usr/bin:/bin", HOME: "/home/fixture" };
+const SENTINEL = "SENTINEL_SECRET_ADAPTERS";
+
+function fakeBinDir(scripts) {
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-fakebin-"));
+  for (const [name, body] of Object.entries(scripts)) {
+    const path = join(dir, name);
+    writeFileSync(path, `#!/bin/sh\n${body}\n`);
+    chmodSync(path, 0o755);
+  }
+  const home = mkdtempSync(join(tmpdir(), "agent-runner-home-"));
+  return { dir, home, env: { PATH: `${dir}:/usr/bin:/bin`, HOME: home } };
+}
+const PROBE_OK = `echo "probe output ${SENTINEL}"\nexit 0`;
 const MUSE_SESSION = "123e4567-e89b-1234-a567-426614174000";
 
 const DECK = {
@@ -81,6 +94,44 @@ const readonlyBuiltins = "Read,Glob,Grep,Skill,Bash";
 const readonlyGit = ["status", "rev-parse", "merge-base", "diff", "show", "log", "cat-file", "ls-files",
   "blame"].map((sub) => `Bash(git ${sub}:*)`).join(",");
 const reviewerTools = ["Read,Glob,Grep,Skill", readonlyGit, ...deckReadTools].join(",");
+
+test("fake cursor-agent status exit 0 reports the login it prints: signed out is no, logged in is yes, unreadable is unknown", () => {
+  // `cursor-agent status` exits 0 even when signed out, so the probe
+  // must read the reported login (NOT-1795), never the exit code.
+  const discover = adaptersModule.discoverLocalCapabilities;
+  const signedOutBody = `echo '{"hasAccessToken":false,"hasRefreshToken":false,"message":"Not logged in ${SENTINEL}"}'\nexit 0`;
+  const signedOut = discover({ env: fakeBinDir({ "cursor-agent": signedOutBody }).env });
+  assert.equal(signedOut.clients.cursor.state, "no");
+  assert.equal(signedOut.clients.cursor.auth, false);
+  assert.equal(signedOut.clients.cursor.available, false);
+  assert.ok(!JSON.stringify(signedOut).includes(SENTINEL), "probe output is never stored");
+
+  const signedInBody = `echo '{"hasAccessToken":true,"hasRefreshToken":true,"user":{"id":"user-fixture-1"}}'\nexit 0`;
+  const signedIn = discover({ env: fakeBinDir({ "cursor-agent": signedInBody }).env });
+  assert.equal(signedIn.clients.cursor.state, "yes");
+  assert.equal(signedIn.clients.cursor.auth, true);
+  assert.equal(signedIn.clients.cursor.available, true);
+
+  const unreadable = discover({ env: fakeBinDir({ "cursor-agent": PROBE_OK }).env });
+  assert.equal(unreadable.clients.cursor.state, "unknown");
+  assert.equal(unreadable.clients.cursor.available, false);
+  assert.ok(!JSON.stringify(unreadable).includes(SENTINEL), "probe output is never stored");
+
+  // Malformed JSON is unreadable, never `yes`: a truncated status
+  // mentioning a login must not lift the client.
+  const truncatedBody = `echo '{"message":"Logged in'\nexit 0`;
+  const truncated = discover({ env: fakeBinDir({ "cursor-agent": truncatedBody }).env });
+  assert.equal(truncated.clients.cursor.state, "unknown");
+  assert.equal(truncated.clients.cursor.available, false);
+
+  // Arbitrary output merely containing the words "logged in" is
+  // likewise unreadable.
+  const arbitraryBody = `echo "probe output Logged in ${SENTINEL}"\nexit 0`;
+  const arbitrary = discover({ env: fakeBinDir({ "cursor-agent": arbitraryBody }).env });
+  assert.equal(arbitrary.clients.cursor.state, "unknown");
+  assert.equal(arbitrary.clients.cursor.available, false);
+  assert.ok(!JSON.stringify(arbitrary).includes(SENTINEL), "probe output is never stored");
+});
 
 test("claude edit pre-approves call_service_tool unless the job denies Deck mutation", () => {
   const allowed = buildLaunchPlan(baseSpec({ runtime: "claude", model: "claude-sonnet-fixture" }),
