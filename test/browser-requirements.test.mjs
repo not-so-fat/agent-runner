@@ -111,7 +111,7 @@ const browserJob = (overrides = {}) => ({
 });
 
 test("a valid allowed browser entry advertises tool:browser without publishing its command", () => {
-  assert.deepEqual([...BROWSER_EDIT_TOOLS], SIX);
+  assert.deepEqual(BROWSER_EDIT_TOOLS ? [...BROWSER_EDIT_TOOLS] : BROWSER_EDIT_TOOLS, SIX);
   const { dir, file } = workerMcpDir(validFile());
   try {
     const view = discover(file);
@@ -246,6 +246,14 @@ const launchSpec = (runtime, mode, extraMcpServers) => ({
 });
 
 test("effective launch config: requesting edit jobs get the browser command and six permissions (Claude allowedTools, Codex approval pins)", async () => {
+  const parentEnv = { PATH: "/usr/bin:/bin", HOME: "/home/fixture" };
+  // Direct control on pre-existing launch surfaces: a hand-built browser
+  // server (no tools declaration) on an edit launch gets the six.
+  const direct = buildLaunchPlan(
+    launchSpec("claude", "edit", [{ name: "browser", command: BROWSER_COMMAND }]), { parentEnv });
+  const directAllowed = direct.argv[direct.argv.indexOf("--allowedTools") + 1].split(",");
+  for (const tool of SIX) assert.ok(directAllowed.includes(`mcp__browser__${tool}`), `direct: mcp__browser__${tool} allowed`);
+
   const { dir, file } = workerMcpDir(validFile());
   try {
     const server = await skillServerFor(file, browserJob());
@@ -254,7 +262,6 @@ test("effective launch config: requesting edit jobs get the browser command and 
       tools: { edit: SIX, readonly: [] },
     });
 
-    const parentEnv = { PATH: "/usr/bin:/bin", HOME: "/home/fixture" };
     const claude = buildLaunchPlan(launchSpec("claude", "edit", [server]), { parentEnv });
     const mcpConfig = JSON.parse(claude.argv.find((a) => a.startsWith("--mcp-config=")).slice("--mcp-config=".length));
     assert.equal(mcpConfig.mcpServers.browser.command, BROWSER_COMMAND);
@@ -292,8 +299,6 @@ test("no requirement or readonly mode leaves the browser and its permissions abs
 });
 
 test("a browser entry whose tools are not exactly the six edit tools with an empty readonly list never advertises tool:browser and attaches nothing", () => {
-  assert.equal(typeof service.nodeWorkerMcpSkillServers, "function",
-    "the node exposes browser attachment via nodeWorkerMcpSkillServers");
   const entry = (tools) => ({ browser: { command: BROWSER_COMMAND, ...(tools === undefined ? {} : { tools }) } });
   const variants = [
     ["missing tools", entry(undefined)],
@@ -314,6 +319,8 @@ test("a browser entry whose tools are not exactly the six edit tools with an emp
       "control: the exact six-edit/empty-readonly entry advertises tool:browser");
   } finally { rmSync(control.dir, { recursive: true, force: true }); }
 
+  assert.equal(typeof service.nodeWorkerMcpSkillServers, "function",
+    "the node exposes browser attachment via nodeWorkerMcpSkillServers");
   for (const [label, contents] of variants) {
     const { dir, file } = workerMcpDir(contents);
     try {
