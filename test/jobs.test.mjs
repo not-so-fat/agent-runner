@@ -1598,31 +1598,7 @@ test("placement.node: a job pinned to busier node-b is never claimed by less bus
   } finally { d.close(); }
 });
 
-test("placement.node: an unknown or removed node name is refused unschedulable by name listing enrolled nodes, and nothing is stored", async () => {
-  const { dispatcher: d } = harness();
-  const owner = { ownerId: "owner-a" };
-  try {
-    await enrollVpsPair(d);
-    await assert.rejects(
-      d.submit({ principal: owner, job: portableJob("pin-unknown-1", { node: "node-ghost", remote: true }) }),
-      (error) => error.code === "unschedulable"
-        && error.message.includes("node-ghost")
-        && error.message.includes("node-a")
-        && error.message.includes("node-b"),
-    );
-    assert.equal((await d.list({ principal: owner })).length, 0, "nothing stored for an unknown node");
-    await d.removeNode({ nodeId: "node-b" });
-    await assert.rejects(
-      d.submit({ principal: owner, job: portableJob("pin-removed-1", { node: "node-b", remote: true }) }),
-      (error) => error.code === "unschedulable"
-        && error.message.includes("node-b")
-        && error.message.includes("node-a"),
-    );
-    assert.equal((await d.list({ principal: owner })).length, 0, "nothing stored for a removed node");
-  } finally { d.close(); }
-});
-
-test("placement.node: a pin to a node where the client is signed out is refused unschedulable with only that node's reason", async () => {
+test("placement.node: signed-out, unknown and removed pins are refused unschedulable by name with only usable reasons, and nothing is stored", async () => {
   const { dispatcher: d } = harness();
   const owner = { ownerId: "owner-a" };
   try {
@@ -1647,7 +1623,23 @@ test("placement.node: a pin to a node where the client is signed out is refused 
         && !error.message.includes("node-a"),
       "the refusal names node-b's sign-in reason only, with no per-node line for node-a",
     );
-    assert.equal((await d.list({ principal: owner })).length, 0, "nothing stored");
+    assert.equal((await d.list({ principal: owner })).length, 0, "nothing stored for a signed-out pin");
+    await assert.rejects(
+      d.submit({ principal: owner, job: portableJob("pin-unknown-1", { node: "node-ghost", remote: true }) }),
+      (error) => error.code === "unschedulable"
+        && error.message.includes("node-ghost")
+        && error.message.includes("node-a")
+        && error.message.includes("node-b"),
+    );
+    assert.equal((await d.list({ principal: owner })).length, 0, "nothing stored for an unknown node");
+    await d.removeNode({ nodeId: "node-b" });
+    await assert.rejects(
+      d.submit({ principal: owner, job: portableJob("pin-removed-1", { node: "node-b", remote: true }) }),
+      (error) => error.code === "unschedulable"
+        && error.message.includes("node-b")
+        && error.message.includes("node-a"),
+    );
+    assert.equal((await d.list({ principal: owner })).length, 0, "nothing stored for a removed node");
   } finally { d.close(); }
 });
 
