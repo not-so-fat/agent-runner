@@ -1301,10 +1301,20 @@ with outcome `blocked`/`failed`, failing `worker_blocked`/
 pre-terminal hook before the wake, with the terminal left failed.
 For those outcomes the staged bytes are the declared `result.path`
 file that decided the outcome, even when
-`outboxReturn.resultFileName` names a different (or default) file;
-missing, malformed, mismatched, unrelated, or canceled failures
-publish nothing. Without an outbox, the worker's legacy artifact
-behaviour is unchanged.
+`outboxReturn.resultFileName` names a different (or default) file.
+Every other failed ending of a job declaring `result.path`
+(`result_invalid`, `adapter_exit`, a timeout, …) returns the worker's
+result file the same way whenever that file exists: the node stages
+the declared `result.path` file and the bundle publishes with the
+terminal left failed. The published `manifest.json` records how the
+run ended (`terminal: { status, failureCode }`) and the declared
+result name (`artifacts.result.resultFileName`), and the failed job's
+`failure.result` (`{ artifactRef, path, sizeBytes, sha256 }`) links
+the published file — `failure.reason` is a short excerpt, the linked
+file is the whole result. A failed run with no result file, a staged
+result recorded under another name, a blocked/failed result that does
+not match its terminal, and a cancellation publish nothing. Without an
+outbox, the worker's legacy artifact behaviour is unchanged.
 
 Focused evidence: `node --test test/outbox.test.mjs` (three
 deterministic cases on doubles and virtual time) — staged result +
@@ -1415,17 +1425,31 @@ Failure behaviour:
   ambiguous outcome — deduplicates to the first sequenced entry;
   different bytes for a staged kind conflict (`outbox_conflict`)
   and never overwrite the accepted copy, and a retry after the
-  terminal commit is refused (`already_terminal`). Effective cap:
-  the remote client defaults to 6 MiB per artifact (the HTTP node
-  transport's 8 MiB body bound), inside the VPS outbox's own cap.
+  terminal commit is refused (`already_terminal`).
+- **Size** — no artifact is bounded by one transport message. An
+  artifact of at most 4 MiB (`OUTBOX_ARTIFACT_CHUNK_BYTES`) goes in
+  one staging call; a longer one goes as consecutive fenced pieces
+  (`offset`, each at most 4 MiB so a base64 piece fits the transport's
+  8 MiB body bound) that the dispatcher assembles and checks against
+  the declared whole-file size and SHA-256 before staging. A repeated
+  piece is a no-op, an out-of-step piece is refused
+  (`outbox_offset_mismatch`), and unfinished pieces are dropped when
+  the job ends. The whole-artifact bound is 100 MiB
+  (`OUTBOX_ARTIFACT_MAX_BYTES`), the same bound as one input file:
+  it protects the dispatcher's disk, and both the node and the VPS
+  outbox enforce it. A node sending pieces to a dispatcher that
+  predates them fails closed (`integrity_mismatch`) — it never
+  delivers a fragment.
 - **Publication failure after the terminal commit** — exactly the
   held-callback behaviour described above: the callback stays held
   (never dispatched as a success) until descriptor recovery
   publishes the already-staged bundle.
 
 This wiring serves the production node daemon transport
-(`dispatcher --bind` / `node --name` in `src/service.js`); the
-tailnet RPC surface in `private/tailnet.js` is unchanged.
+(`dispatcher --bind` / `node --name` in `src/service.js`). The
+tailnet RPC surface in `private/tailnet.js` carries the same two
+file routes for remote nodes: `job.readInputFile` (input files down)
+and `job.stageOutboxArtifact` (result and transcript up).
 
 Focused evidence: `node --test test/service-outbox.test.mjs` — the
 production-service fixture matrix (portable happy path with

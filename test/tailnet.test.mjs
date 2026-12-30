@@ -24,7 +24,7 @@
 
 import { test } from "node:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import assert from "node:assert/strict";
@@ -43,7 +43,9 @@ import {
   startTailnetListener,
 } from "../private/tailnet.js";
 import { discoverLocalCapabilities } from "../src/adapters.js";
-import { RESULT_KIND, createFencedOutbox } from "../private/outbox.js";
+import { RESULT_KIND, TRANSCRIPT_KIND, createFencedOutbox } from "../private/outbox.js";
+import { createRemoteOutboxClient } from "../src/service.js";
+import { OUTBOX_ARTIFACT_CHUNK_BYTES } from "../src/protocol.js";
 
 // Compatible node report (see jobs.test.mjs): fixture nodes enrol
 // with a capability report and the current runnerVersion.
@@ -836,6 +838,200 @@ test("a claimed job's PNG input file reads back exact bytes through the tailnet 
       Buffer.from(second.dataBase64, "base64"),
     ]);
     assert.deepEqual(readBack, png);
+  } finally {
+    d.close();
+  }
+});
+
+// Job file transfer (2026-12-29-runner-file-transfer): one mechanism,
+// both directions. Files longer than one signed message move as
+// fenced pieces over the tailnet transport: staged input files down
+// to the node (`job.readInputFile`), result and transcript up to the
+// dispatcher (`job.stageOutboxArtifact`).
+test("job files longer than one signed message move in full in both directions over the tailnet transport", async () => {
+  const { dispatcher: d } = harness();
+  const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  try {
+    const { client, sends } = tailnetStack(d);
+    const macToken = await d.createEnrolmentToken({ nodeId: "node-mac-1", peerId: PEER_MAC });
+    const macPull = macPullNode(client, macToken.enrolmentToken);
+    await macPull.enrol();
+    const credential = macPull.credential;
+
+    // 9 MiB of non-repeating bytes each way: three pieces.
+    const MIB = 1024 * 1024;
+    const filler = (seed, size) => {
+      const out = Buffer.alloc(size);
+      let x = seed;
+      for (let i = 0; i < size; i += 1) { x = (x * 1103515245 + 12345) & 0x7fffffff; out[i] = x >>> 16; }
+      return out;
+    };
+    const input = filler(7, 9 * MIB);
+    const inputSha = sha(input);
+    for (let offset = 0; offset < input.length; offset += OUTBOX_ARTIFACT_CHUNK_BYTES) {
+      await d.stageInputFile({
+        principal: OWNER, sha256: inputSha, sizeBytes: input.length, offset,
+        dataBase64: input.subarray(offset, offset + OUTBOX_ARTIFACT_CHUNK_BYTES).toString("base64"),
+      });
+    }
+    const summary = `blocked: ${"long owner instructions ".repeat(100)}`;
+    const result = Buffer.concat([
+      Buffer.from("# Result\n\n"), Buffer.from(filler(11, 9 * MIB).toString("base64")),
+      Buffer.from(`\n\n\`\`\`agent-result\n${JSON.stringify({ schema: "agent-result/1", outcome: "blocked", summary })}\n\`\`\`\n`),
+    ]);
+    const transcript = Buffer.from(filler(13, 5 * MIB).toString("hex"));
+
+    await d.submit({
+      principal: OWNER,
+      grant: grantWithAccount(),
+      job: {
+        ...makeJob("job-tailnet-files-1", { placement: { host: "mac", remote: true } }),
+        workspace: { repository: "not-so-fat/agent-runner", ref: "b".repeat(40), sha: "b".repeat(40) },
+        inputFiles: [{ path: "inputs/big.bin", sha256: inputSha, sizeBytes: input.length }],
+        result: { path: "files-result.md" },
+        outboxReturn: { destination: "briefs", resultFileName: "files-result.md" },
+      },
+    });
+    const claimed = await macPull.claimNext();
+    assert.equal(claimed.jobId, "job-tailnet-files-1");
+    const fence = {
+      jobId: claimed.jobId, nodeId: "node-mac-1", credential,
+      attemptId: claimed.attemptId, fencingToken: claimed.fencingToken,
+    };
+
+    // Down: the staged input reads back byte-for-byte, piece by piece.
+    const pieces = [];
+    for (let offset = 0; ;) {
+      const piece = await client.readInputFile({ ...fence, sha256: inputSha, offset, length: OUTBOX_ARTIFACT_CHUNK_BYTES });
+      const bytes = Buffer.from(piece.dataBase64, "base64");
+      pieces.push(bytes);
+      offset += bytes.length;
+      if (piece.eof) break;
+    }
+    assert.equal(pieces.length, 3);
+    assert.equal(sha(Buffer.concat(pieces)), inputSha, "input file arrives in full");
+
+    // Up: result and transcript return through the node's outbox
+    // client over the signed transport, in pieces.
+    const dir = mkdtempSync(join(tmpdir(), "agent-runner-tailnet-files-"));
+    writeFileSync(join(dir, "files-result.md"), result);
+    writeFileSync(join(dir, "transcript.log"), transcript);
+    const outbox = createRemoteOutboxClient({ dispatcher: client, nodeId: "node-mac-1", credential, retryDelayMs: 1 });
+    const before = sends.length;
+    const stagedTranscript = await outbox.stage({
+      jobId: claimed.jobId, fence, kind: TRANSCRIPT_KIND, mediaType: "text/plain",
+      sourcePath: join(dir, "transcript.log"), authorizedRoot: dir,
+    });
+    assert.equal(stagedTranscript.sizeBytes, transcript.length);
+    const stagedResult = await outbox.stage({
+      jobId: claimed.jobId, fence, kind: RESULT_KIND, mediaType: "application/json",
+      sourcePath: join(dir, "files-result.md"), authorizedRoot: dir,
+      destination: "briefs", resultFileName: "files-result.md",
+    });
+    assert.equal(stagedResult.sha256, sha(result));
+    assert.equal(stagedResult.sizeBytes, result.length);
+    const stageCalls = sends.slice(before);
+    assert.ok(stageCalls.every((request) => request.rpc === "job.stageOutboxArtifact"));
+    assert.equal(stageCalls.length, Math.ceil(transcript.length / OUTBOX_ARTIFACT_CHUNK_BYTES) + Math.ceil(result.length / OUTBOX_ARTIFACT_CHUNK_BYTES));
+    assert.ok(
+      stageCalls.every((request) => Buffer.byteLength(request.payload.dataBase64, "base64") <= OUTBOX_ARTIFACT_CHUNK_BYTES),
+      "no single message carries more than one piece",
+    );
+
+    // A repeated last piece (lost response) is a no-op that returns the
+    // staged entry; an out-of-step piece and another node are refused.
+    const last = stageCalls.at(-1).payload;
+    const repeat = await client.stageOutboxArtifact({ ...last, credential });
+    assert.equal(repeat.deduplicated, true);
+    assert.equal(repeat.sha256, sha(result));
+    await assert.rejects(
+      client.stageOutboxArtifact({ ...last, credential, offset: 5 }),
+      (error) => /outbox_offset_mismatch/.test(String(error?.message)),
+    );
+    const { client: otherClient } = tailnetStack(d, { peerId: PEER_OTHER });
+    await assert.rejects(otherClient.stageOutboxArtifact({ ...stageCalls[0].payload, credential }));
+
+    // The blocked terminal publishes the full result and links it.
+    const completed = await client.complete({
+      ...fence, status: "failed", exitCode: 0, reason: summary.slice(0, 500),
+      failure: { code: "worker_blocked", reason: summary.slice(0, 500), exitCode: 0 },
+      artifactRefs: [stagedTranscript.stagedRef, stagedResult.stagedRef],
+    });
+    assert.equal(completed.status, "failed");
+    const snapshot = await d.status({ principal: OWNER, jobId: claimed.jobId });
+    assert.equal(snapshot.failure.code, "worker_blocked");
+    assert.equal(snapshot.failure.reason.length, 500);
+    assert.equal(snapshot.failure.result.sizeBytes, result.length);
+    assert.equal(snapshot.failure.result.sha256, sha(result));
+    assert.equal(sha(readFileSync(snapshot.failure.result.path)), sha(result), "the owner reads the whole result file");
+  } finally {
+    d.close();
+  }
+});
+
+// Rollout: the agent-box 0.13.x shim carries portable uploads inside
+// the one artifact RPC that release signs (`job.appendArtifact` with
+// `portableUpload`) and hands them to `stageOutboxArtifact`. Pieces
+// must pass through that route untouched, so a node on the new build
+// returns long files through a dispatcher still wired that way.
+test("pieces pass through the 0.13.x shim's appendArtifact route", async () => {
+  const { dispatcher: d } = harness();
+  const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  try {
+    const append = d.appendArtifact.bind(d);
+    d.appendArtifact = (args) => (args.portableUpload === true ? d.stageOutboxArtifact(args) : append(args));
+    const { client, sends } = tailnetStack(d);
+    const macToken = await d.createEnrolmentToken({ nodeId: "node-mac-1", peerId: PEER_MAC });
+    const macPull = macPullNode(client, macToken.enrolmentToken);
+    await macPull.enrol();
+    const credential = macPull.credential;
+    await d.submit({
+      principal: OWNER, grant: grantWithAccount(),
+      job: makeJob("job-tailnet-shim-1", { placement: { host: "mac", remote: true } }),
+    });
+    const claimed = await macPull.claimNext();
+    const fence = {
+      jobId: claimed.jobId, nodeId: "node-mac-1", credential,
+      attemptId: claimed.attemptId, fencingToken: claimed.fencingToken,
+    };
+    const bytes = Buffer.alloc(OUTBOX_ARTIFACT_CHUNK_BYTES + 4096, "r");
+    const dir = mkdtempSync(join(tmpdir(), "agent-runner-tailnet-shim-"));
+    writeFileSync(join(dir, "result.json"), bytes);
+    const shimDispatcher = {
+      ...client,
+      stageOutboxArtifact: (args) => client.appendArtifact({ ...args, portableUpload: true }),
+    };
+    const outbox = createRemoteOutboxClient({ dispatcher: shimDispatcher, nodeId: "node-mac-1", credential, retryDelayMs: 1 });
+    const before = sends.length;
+    const staged = await outbox.stage({
+      jobId: claimed.jobId, fence, kind: RESULT_KIND, sourcePath: join(dir, "result.json"), authorizedRoot: dir,
+    });
+    assert.equal(staged.sha256, sha(bytes));
+    assert.deepEqual(sends.slice(before).map((request) => request.rpc), ["job.appendArtifact", "job.appendArtifact"]);
+
+    // A dispatcher that predates pieces treats each one as a whole
+    // artifact: the declared whole-file hash cannot match, so the
+    // upload fails closed instead of delivering a fragment.
+    const legacy = {
+      stageOutboxArtifact: async (args) => {
+        const got = Buffer.from(args.dataBase64, "base64");
+        if (got.length !== args.sizeBytes || sha(got) !== args.sha256) {
+          const error = new Error("declared length/hash does not match the uploaded bytes");
+          error.code = "integrity_mismatch";
+          throw error;
+        }
+        return { kind: args.kind, seq: 1, sha256: args.sha256, sizeBytes: got.length };
+      },
+    };
+    const legacyOutbox = createRemoteOutboxClient({ dispatcher: legacy, nodeId: "node-mac-1", credential, retryDelayMs: 1 });
+    await assert.rejects(
+      legacyOutbox.stage({ jobId: claimed.jobId, fence, kind: RESULT_KIND, sourcePath: join(dir, "result.json"), authorizedRoot: dir }),
+      (error) => error.code === "integrity_mismatch",
+    );
+    // …while a file of at most one piece is the same single call as before.
+    writeFileSync(join(dir, "small.json"), "{}\n");
+    const small = await legacyOutbox.stage({ jobId: claimed.jobId, fence, kind: RESULT_KIND, sourcePath: join(dir, "small.json"), authorizedRoot: dir });
+    assert.equal(small.sizeBytes, 3);
   } finally {
     d.close();
   }

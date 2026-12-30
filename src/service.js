@@ -41,7 +41,7 @@ import { createLocalWorker } from "./node.js";
 import { USAGE_LIMIT_DEFAULT_BACKOFF_MS } from "./failure.js";
 import { USAGE_CAP_RECHECK_INTERVAL_MS, createLiveUsageProbe, createLoginFingerprintReader, createUsageCapTracker } from "./usage-caps.js";
 import { LAUNCH_RUNTIMES, activeCappedUntil, capabilityStringsForView, clientCapApplies, createLaunchAdapter, discoverLocalCapabilities, localDeckMcpServer, missingCapabilities, requiredCapabilitiesForLaunch, sanitizeRuntimeCapabilities } from "./adapters.js";
-import { PROTOCOL_VERSION } from "./protocol.js";
+import { OUTBOX_ARTIFACT_CHUNK_BYTES, OUTBOX_ARTIFACT_MAX_BYTES, PROTOCOL_VERSION } from "./protocol.js";
 import { DECK_TOKEN_TEMPLATE, claimDeckKey, createLocalDeckPreflightClient, ignoredDeckTokenFileNotice, normalizeDeckMcpUrl, resolveNodeDeckEndpoint } from "./private-features.js";
 import { createLocalAdmissionGate, createOsHeadroomSampler, resolveHeadroomConfig } from "./headroom.js";
 import { createFencedOutbox, sha256Hex, stagedArtifactRef } from "./private-features.js";
@@ -275,6 +275,7 @@ export async function startDispatcherService({
       root: outboxRoot ?? process.env.AGENT_RUNNER_OUTBOX_ROOT ?? join(stateDir, "outbox"),
       briefsRoot: resolvedBriefsRoot,
       forbiddenRoots: outboxForbiddenRoots,
+      maxBytes: OUTBOX_ARTIFACT_MAX_BYTES,
       ...(typeof now === "function" ? { now } : {}),
     });
   }
@@ -697,6 +698,7 @@ export class RemoteOutboxClient {
   #maxAttempts;
   #retryDelayMs;
   #maxBytes;
+  #chunkBytes;
   #sleep;
   #beforeFileOpen;
   #beneathMechanism;
@@ -704,7 +706,13 @@ export class RemoteOutboxClient {
 
   constructor({
     dispatcher, nodeId, credential,
-    maxAttempts = 3, retryDelayMs = 50, maxBytes = 6 * 1024 * 1024,
+    maxAttempts = 3, retryDelayMs = 50,
+    // Whole-artifact bound (the dispatcher's outbox enforces the same
+    // one) and the raw bytes one staging call carries. An artifact at
+    // most one piece long goes in a single call, byte-for-byte the
+    // request Runner <= 0.13.1 sent; a longer one goes as consecutive
+    // pieces, so its size is never limited by one transport message.
+    maxBytes = OUTBOX_ARTIFACT_MAX_BYTES, chunkBytes = OUTBOX_ARTIFACT_CHUNK_BYTES,
     sleepFn = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }),
     beforeFileOpen = null,
     // Beneath-the-root open mechanism for local source reads: "auto"
@@ -729,6 +737,9 @@ export class RemoteOutboxClient {
     if (!Number.isFinite(maxBytes) || maxBytes < 1) {
       throw new TypeError("maxBytes must be a positive number");
     }
+    if (!Number.isInteger(chunkBytes) || chunkBytes < 1 || chunkBytes > OUTBOX_ARTIFACT_CHUNK_BYTES) {
+      throw new TypeError(`chunkBytes must be an integer from 1 to ${OUTBOX_ARTIFACT_CHUNK_BYTES}`);
+    }
     if (beforeFileOpen !== null && typeof beforeFileOpen !== "function") {
       throw new TypeError("beforeFileOpen must be a function or null");
     }
@@ -741,6 +752,7 @@ export class RemoteOutboxClient {
     this.#maxAttempts = maxAttempts;
     this.#retryDelayMs = retryDelayMs;
     this.#maxBytes = maxBytes;
+    this.#chunkBytes = chunkBytes;
     this.#sleep = sleepFn;
     this.#beforeFileOpen = beforeFileOpen;
     this.#beneathMechanism = beneathMechanism;
@@ -928,7 +940,7 @@ export class RemoteOutboxClient {
   async stage({ jobId, leaderId, fence, kind, sourcePath, mediaType, destination, resultFileName, authorizedRoot, workspaceRoot } = {}) {
     const bytes = this.#readLocalSource(sourcePath, { authorizedRoot: authorizedRoot ?? workspaceRoot });
     const sha256 = sha256Hex(bytes);
-    const args = {
+    const base = {
       jobId,
       nodeId: this.#nodeId,
       credential: this.#credential,
@@ -936,39 +948,59 @@ export class RemoteOutboxClient {
       fencingToken: fence?.fencingToken ?? undefined,
       kind,
       mediaType: mediaType ?? undefined,
-      dataBase64: bytes.toString("base64"),
       sha256,
       sizeBytes: bytes.length,
       leaderId: leaderId ?? undefined,
       destination: destination ?? undefined,
       resultFileName: resultFileName ?? undefined,
     };
-    let lastError = null;
-    for (let attempt = 1; attempt <= this.#maxAttempts; attempt += 1) {
-      try {
-        const staged = await this.#dispatcher.stageOutboxArtifact(args);
-        const entry = {
-          kind: staged?.kind ?? kind,
-          seq: staged?.seq ?? null,
-          filename: staged?.filename ?? null,
-          mediaType: staged?.mediaType ?? mediaType ?? null,
-          sha256: staged?.sha256 ?? sha256,
-          sizeBytes: staged?.sizeBytes ?? bytes.length,
-          stagedRef: staged?.stagedRef ?? stagedArtifactRef(jobId, kind),
-          deduplicated: Boolean(staged?.deduplicated),
-        };
-        const cached = this.#staged.get(jobId) ?? { leaderId: leaderId ?? null, artifacts: new Map() };
-        cached.artifacts.set(entry.kind, entry);
-        this.#staged.set(jobId, cached);
-        return entry;
-      } catch (error) {
-        lastError = error;
-        if (attempt >= this.#maxAttempts || !this.#retryable(error)) break;
+    // One call with bounded retry on transient transport failures.
+    const send = async (args) => {
+      let lastError = null;
+      for (let attempt = 1; attempt <= this.#maxAttempts; attempt += 1) {
+        try {
+          return await this.#dispatcher.stageOutboxArtifact(args);
+        } catch (error) {
+          lastError = error;
+          if (attempt >= this.#maxAttempts || !this.#retryable(error)) break;
+          // eslint-disable-next-line no-await-in-loop
+          await this.#sleep(this.#retryDelayMs * 2 ** (attempt - 1));
+        }
+      }
+      throw this.#redacted(lastError ?? new Error("remote staging failed"), args.dataBase64);
+    };
+    let staged;
+    if (bytes.length <= this.#chunkBytes) {
+      staged = await send({ ...base, dataBase64: bytes.toString("base64") });
+    } else {
+      // Consecutive pieces; each is fenced and retried on its own, a
+      // repeated piece is a no-op on the dispatcher, and the last one
+      // returns the staged entry after the whole-file hash check.
+      for (let offset = 0; offset < bytes.length; offset += this.#chunkBytes) {
+        const piece = bytes.subarray(offset, Math.min(offset + this.#chunkBytes, bytes.length));
         // eslint-disable-next-line no-await-in-loop
-        await this.#sleep(this.#retryDelayMs * 2 ** (attempt - 1));
+        staged = await send({ ...base, offset, dataBase64: piece.toString("base64") });
+      }
+      if (!staged || staged.staged === false || typeof staged.seq !== "number") {
+        // A dispatcher that does not assemble pieces never returns a
+        // staged entry for them: fail rather than report a delivery.
+        throw this.#codedError("artifact_too_large", `the dispatcher did not stage ${kind} sent in pieces (${bytes.length} bytes); it accepts at most ${this.#chunkBytes} bytes per artifact`);
       }
     }
-    throw this.#redacted(lastError ?? new Error("remote staging failed"), args.dataBase64);
+    const entry = {
+      kind: staged?.kind ?? kind,
+      seq: staged?.seq ?? null,
+      filename: staged?.filename ?? null,
+      mediaType: staged?.mediaType ?? mediaType ?? null,
+      sha256: staged?.sha256 ?? sha256,
+      sizeBytes: staged?.sizeBytes ?? bytes.length,
+      stagedRef: staged?.stagedRef ?? stagedArtifactRef(jobId, kind),
+      deduplicated: Boolean(staged?.deduplicated),
+    };
+    const cached = this.#staged.get(jobId) ?? { leaderId: leaderId ?? null, artifacts: new Map() };
+    cached.artifacts.set(entry.kind, entry);
+    this.#staged.set(jobId, cached);
+    return entry;
   }
 
   /** Last staged view for a job (publication status is VPS-owned). */

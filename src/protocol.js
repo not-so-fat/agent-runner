@@ -438,6 +438,19 @@ export const INPUT_FILE_MAX_BYTES = 104857600;
 export const INPUT_FILES_MAX_TOTAL_BYTES = 262144000;
 /** Largest raw byte count one staging/read call may carry (4 MiB). */
 export const INPUT_FILE_CHUNK_BYTES = 4194304;
+/**
+ * Largest single outbox artifact (result or transcript) a node may
+ * return, in bytes. The same bound as one input file: job files move
+ * under one size rule in both directions.
+ */
+export const OUTBOX_ARTIFACT_MAX_BYTES = INPUT_FILE_MAX_BYTES;
+/**
+ * Largest raw byte count one outbox staging call may carry. A larger
+ * artifact is sent as consecutive pieces (`offset`), exactly like an
+ * input file, so no file is bounded by the size of one transport
+ * message.
+ */
+export const OUTBOX_ARTIFACT_CHUNK_BYTES = INPUT_FILE_CHUNK_BYTES;
 /** How long a staged-but-unbound input file is kept, in milliseconds (24h). */
 export const INPUT_FILE_TTL_MS = 24 * 3600_000;
 

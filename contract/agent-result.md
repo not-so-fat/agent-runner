@@ -20,7 +20,13 @@ exactly two fields from it and nothing else:
 
 - `outcome` — one of `done`, `partial`, `blocked`, `failed`.
 - `summary` — a human-readable string; on a failing outcome it becomes
-  the job's failure reason verbatim.
+  the job's failure reason (its first 500 characters).
+
+Runner decides the job's status from those two fields. The result
+*file* is the worker's full answer and is returned to the job owner
+whole — whatever its outcome and whatever its length — see
+"Returning the result file" below. A worker never needs to shorten a
+result or its summary to get it delivered.
 
 ## Completion rule
 
@@ -40,43 +46,73 @@ alone:
 A job with no `result` keeps the exit-code rule: exit 0 completes,
 nonzero fails `adapter_exit`. (Dealer jobs set no `result`.)
 
-## Publication of blocked/failed results (portable outbox)
+## Returning the result file
 
-When a job also declares a portable outbox return (`outboxReturn`),
-a `blocked` or `failed` outcome is still a declared worker result the
-leader must read. Its bytes are staged under the claim fence like any
-result, and the valid staged bundle — the exact result bytes plus its
-published manifest — is published through the same fenced
-pre-terminal hook and deferred commit as a completed result, before
-the wake callback can dispatch. The terminal itself is unchanged: the
-job remains `failed` with `worker_blocked`/`worker_failed` and the
-block's `summary` as the reason.
+A job that runs on a node without access to the owner's filesystem
+declares a portable outbox return (`outboxReturn`). For such a job
+the result file itself — not an excerpt — is returned to the owner:
 
+| Job ends | Result file at `result.path` | Returned to the owner |
+| --- | --- | --- |
+| `completed` (`done`/`partial`) | present | yes |
+| `failed` `worker_blocked` / `worker_failed` | present | yes |
+| `failed` `result_invalid` (block unreadable) | present | yes |
+| `failed` for any other reason (`adapter_exit`, timeout, …) | present | yes |
+| `failed` `result_missing`, or any failure before a result was written | absent | nothing to return |
+| `canceled` | either | no (the owner ended the run) |
+
+"Returned" means: the node stages the file's exact bytes under the
+claim fence, and the dispatcher publishes them — with a manifest —
+to the owner's destination through the fenced pre-terminal hook,
+before the wake callback can dispatch. The job's status, failure
+code and reason are unchanged by the return.
+
+- **Length.** The file travels as fenced pieces of at most 4 MiB, so
+  it is never limited by the size of one transport message. The
+  only bound is 100 MiB per file, the same bound as one input file,
+  which protects the dispatcher's disk. The transcript travels the
+  same way.
+- **Link.** A failed job's `failure.result` names the returned file:
+  `{ artifactRef, path, sizeBytes, sha256 }`, where `path` is the
+  published file on the dispatcher host. `failure.reason` stays a
+  short excerpt; the linked file is the whole result.
+- **Manifest.** The published `manifest.json` carries
+  `terminal: { status, failureCode }` and, on the result entry,
+  `resultFileName` (the declared `result.path`), so a reader of the
+  bundle alone knows how the run ended and what the owner calls the
+  file — including when the file has no readable `agent-result`
+  block.
+
+Which bytes are returned is bound to the declared file.
 `result.path` and `outboxReturn.resultFileName` are accepted
-independently, and the outcome above is decided from `result.path`.
-For a `blocked`/`failed` outcome the staged (and therefore
-published) bytes are the exact bytes the node read from the declared
-`result.path` file to decide the outcome — e.g. `verdict.json` when
+independently, and the outcome is decided from `result.path`. For
+every failed ending the staged (and therefore published) bytes are
+the declared `result.path` file — e.g. `verdict.json` when
 `result.path` is `verdict.json` and `outboxReturn.resultFileName` is
 `result.json` (or absent) — never bytes from the `resultFileName`
-file, and never a same-outcome/same-summary rewrite of that file made
-while the transcript stage is still in flight: the node snapshots
-the deciding bytes in memory before staging and stages the snapshot.
-The hook likewise binds
-publication to the deciding evidence: the staged result must carry
-the outcome and the `summary` the failed terminal carries, compared
-verbatim — the summary is the failure reason unchanged, even when
-the summary itself starts with `worker_blocked:` or `worker_failed:`.
+file. When the node read that file to decide the outcome
+(`worker_blocked`, `worker_failed`, `result_invalid`), the bytes
+returned are the exact bytes it read, snapshotted in memory before
+staging, never a rewrite made while the transcript stage is in
+flight. For `worker_blocked`/`worker_failed` the hook additionally
+requires the staged result to carry the outcome and the `summary`
+the failed terminal carries, compared verbatim over the reason's
+500 characters — including any `worker_blocked:`/`worker_failed:`
+prefix the summary itself starts with. For the other failed endings
+the staged result must be recorded under exactly `result.path`.
 
-Only that evidence publishes. A blocked/failed terminal whose staged
-result is missing, malformed (no readable outcome), or does not match
-its failure code or summary — and every unrelated failure
-(`adapter_exit`, `result_missing`, `result_invalid`, …) or
-cancellation — publishes
-nothing: the terminal commits as failed/canceled, no bundle appears
-under the briefs destination, and any staged partials stay
-inspectable in the outbox only. A stale fence publishes nothing and
-withholds the terminal exactly as it does for a completed result.
+A failed run that never read its result (nonzero exit, timeout)
+returns the declared file only when that run wrote it: a file last
+modified before the run launched is a leftover of an earlier run in
+the same workspace and is not returned.
+
+A staged result that is missing, fails its length/hash check, is
+recorded under another name, or (for `worker_blocked`/
+`worker_failed`) does not match its terminal publishes nothing: the
+terminal commits as failed, no bundle appears under the destination,
+and any staged partials stay inspectable in the outbox only. A stale
+fence publishes nothing and withholds the terminal exactly as it does
+for a completed result.
 
 ## Failure shape
 
@@ -86,6 +122,9 @@ in its terminal event:
 ```json
 { "status": "failed", "failure": { "code": "worker_blocked", "reason": "needs the missing credential" } }
 ```
+
+A failed job whose result file was returned also carries
+`failure.result` (see "Returning the result file").
 
 `code` is the stable machine code from the table above (or
 `deck_bind_failed`, `adapter_exit`, `runtime_auth_failed`, … for

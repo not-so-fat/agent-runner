@@ -119,11 +119,12 @@ const KIND_NAMES = new Set(Object.keys(OUTBOX_ARTIFACT_KINDS));
 // Worker-declared result outcomes (contract/agent-result.md): a job
 // carrying `result.path` whose fenced ```agent-result block says
 // `blocked`/`failed` fails on the node as `worker_blocked` /
-// `worker_failed` (exit 0, summary as reason). Those two failure codes
-// are the only failed terminals whose staged result may publish: the
-// leader wakes on the failure and needs the original result, while
-// every other failure (adapter exit, result missing/invalid, cancel,
-// …) is an arbitrary process failure that must never publish.
+// `worker_failed` (exit 0, summary as reason). For those two failure
+// codes the staged result must match the terminal (outcome and
+// summary) to publish. Every other failed ending of a job declaring
+// `result.path` returns the worker's result file too, bound by name
+// instead (see createOutboxPreTerminalHook); a cancellation never
+// publishes.
 const WORKER_RESULT_FAILURE_OUTCOMES = Object.freeze({
   worker_blocked: "blocked",
   worker_failed: "failed",
@@ -224,6 +225,22 @@ function fdCanonicalPath(fd) {
   return target.endsWith(FD_DELETED_SUFFIX)
     ? target.slice(0, -FD_DELETED_SUFFIX.length)
     : target;
+}
+
+const isSafeRelativeName = (name) => typeof name === "string"
+  && name.length > 0 && name.length <= 1024
+  && !name.startsWith("/") && !name.includes("\0") && !name.includes("\\")
+  && name.split("/").every((segment) => segment !== "" && segment !== "." && segment !== "..");
+
+const TERMINAL_CODE_RE = /^[a-z][a-z0-9_]{0,63}$/;
+function shapeTerminal(terminal) {
+  if (!terminal || typeof terminal !== "object") return null;
+  if (terminal.status !== "completed" && terminal.status !== "failed") return null;
+  const failureCode = terminal.status === "failed"
+    && typeof terminal.failureCode === "string" && TERMINAL_CODE_RE.test(terminal.failureCode)
+    ? terminal.failureCode
+    : null;
+  return { status: terminal.status, failureCode };
 }
 
 export class OutboxError extends Error {
@@ -752,7 +769,7 @@ export class FencedOutbox {
    * `integrityOk: false` and throws `integrity_mismatch` — publish
    * will refuse it.
    */
-  stage({ jobId, leaderId, fence, kind, sourcePath, mediaType, sizeBytes, sha256 } = {}) {
+  stage({ jobId, leaderId, fence, kind, sourcePath, mediaType, sizeBytes, sha256, resultFileName } = {}) {
     assertSafeSegment(jobId, "jobId");
     leaderId = assertOutboxLeaderSegment(leaderId);
     if (!KIND_NAMES.has(kind)) {
@@ -802,6 +819,11 @@ export class FencedOutbox {
       sizeBytes: actual.sizeBytes,
       integrityOk: !declaredBad,
       stagedAt: this.#now(),
+      // The job's declared name for this result (`result.path` /
+      // `outboxReturn.resultFileName`), so the owner can file the
+      // published bytes under their own name even when the result
+      // carries no readable agent-result block to name it.
+      ...(kind === RESULT_KIND && isSafeRelativeName(resultFileName) ? { resultFileName } : {}),
     };
     manifest.artifacts[kind] = entry;
     manifest.nextSeq += 1;
@@ -1010,7 +1032,7 @@ export class FencedOutbox {
   // Validate a publish request end to end (segments, fence, leader and
   // fence bindings, required/integrity state, destination) without
   // writing anything. Shared by publish() and preparePublish().
-  #publishContext({ jobId, leaderId, fence, requiredKinds = [RESULT_KIND] } = {}) {
+  #publishContext({ jobId, leaderId, fence, requiredKinds = [RESULT_KIND], terminal } = {}) {
     assertSafeSegment(jobId, "jobId");
     leaderId = assertOutboxLeaderSegment(leaderId);
     if (!Array.isArray(requiredKinds) || requiredKinds.some((k) => !KIND_NAMES.has(k))) {
@@ -1044,6 +1066,16 @@ export class FencedOutbox {
     const leaderDir = join(this.#briefsRoot, leaderId);
     const destDir = join(leaderDir, jobId);
     this.#checkDestination(leaderDir, destDir);
+    // Record the terminal this bundle is published for in the staging
+    // manifest (not only the temp bundle) so a crash-recovery
+    // re-prepare writes the same published manifest.
+    const shapedTerminal = shapeTerminal(terminal);
+    if (shapedTerminal && manifest.status !== "published"
+      && JSON.stringify(manifest.terminal ?? null) !== JSON.stringify(shapedTerminal)) {
+      manifest.terminal = shapedTerminal;
+      manifest.updatedAt = this.#now();
+      this.#writeManifest(manifest);
+    }
     return { jobId, leaderId, fence, requiredKinds, manifest, leaderDir, destDir };
   }
 
@@ -1128,7 +1160,11 @@ export class FencedOutbox {
         mediaType: entry.mediaType,
         sha256: entry.sha256,
         sizeBytes: entry.sizeBytes,
+        ...(typeof entry.resultFileName === "string" ? { resultFileName: entry.resultFileName } : {}),
       }])),
+      // How the run ended, so a reader of the bundle alone can tell a
+      // completed result from one returned with a failed terminal.
+      ...(manifest.terminal ? { terminal: { ...manifest.terminal } } : {}),
       publishedAt: at,
       destination: destDir,
     };
@@ -1395,11 +1431,15 @@ export function createFencedOutbox(options) {
  * same-summary rewrite during transcript staging. The leader wakes on the failure and
  * reads that original result (and its manifest) from the briefs
  * bundle while the terminal stays failed with the same code and
- * summary. Every other non-completed
- * completion (missing/invalid/mismatched staged result, an unrelated
- * failure such as `adapter_exit`/`result_missing`, a cancellation)
- * publishes nothing and is skipped — the terminal commits and its
- * staged partials stay inspectable. A publish rejection on the
+ * summary. Any other `failed` completion of a job declaring
+ * `result.path` (`result_invalid`, `adapter_exit`, a timeout, …)
+ * publishes when the staged result is recorded under exactly that
+ * declared name: the worker's file is returned to its owner whatever
+ * the outcome. A missing/mismatched staged result, a job without
+ * `result.path`, and a cancellation publish nothing and are skipped —
+ * the terminal commits and its staged partials stay inspectable. The
+ * published manifest records the terminal (`terminal: { status,
+ * failureCode }`). A publish rejection on the
  * completed path throws out of the hook, which withholds the
  * dispatcher's terminal commit (and its callback outbox row)
  * entirely; on the blocked/failed path a missing/invalid-evidence
@@ -1433,10 +1473,32 @@ export function createOutboxPreTerminalHook(outbox, { requiredKinds = [RESULT_KI
     let failedResultOutcome = null;
     if (ctx.status !== "completed") {
       if (ctx.status !== "failed" || !requiredKinds.includes(RESULT_KIND)) return null;
+      const resultPath = declaredResultPath(ctx.job);
+      if (!resultPath) return null;
       const expectedOutcome = WORKER_RESULT_FAILURE_OUTCOMES[completionFailureCode(ctx)];
-      if (!expectedOutcome || !declaredResultPath(ctx.job)) return null;
+      if (!expectedOutcome) {
+        // Any other failed ending (result_invalid, adapter_exit, a
+        // timeout, …): the worker's result file is still the owner's
+        // to read, so it is returned whenever the node staged the
+        // declared `result.path` file. Bound by name — the staged
+        // result must be recorded under exactly `result.path` — so a
+        // different file staged for inspection never publishes as
+        // the result. Nothing staged, or an outbox that cannot say
+        // what was staged, publishes nothing.
+        let stagedName = null;
+        try {
+          const view = typeof outbox.inspect === "function" ? outbox.inspect({ jobId: ctx.jobId }) : null;
+          const entry = view?.artifacts?.find((a) => a.kind === RESULT_KIND);
+          if (entry && entry.stagedExists !== false && entry.integrityOk !== false) {
+            stagedName = entry.resultFileName ?? null;
+          }
+        } catch { stagedName = null; }
+        if (stagedName !== resultPath) return null;
+      }
       let stagedOutcome;
-      if (typeof outbox.stagedResultOutcome === "function") {
+      if (!expectedOutcome) {
+        stagedOutcome = undefined;
+      } else if (typeof outbox.stagedResultOutcome === "function") {
         stagedOutcome = outbox.stagedResultOutcome({ jobId: ctx.jobId });
       } else if (typeof outbox.inspect === "function") {
         stagedOutcome = null;
@@ -1483,7 +1545,7 @@ export function createOutboxPreTerminalHook(outbox, { requiredKinds = [RESULT_KI
           }
         }
       }
-      failedResultOutcome = expectedOutcome;
+      failedResultOutcome = expectedOutcome ?? "returned";
     }
     const rawLeaderId = ctx.ownerId ?? ctx.leaderId;
     const request = {
@@ -1500,6 +1562,10 @@ export function createOutboxPreTerminalHook(outbox, { requiredKinds = [RESULT_KI
         leaseExpiresAt: ctx.leaseExpiresAt,
       },
       requiredKinds,
+      terminal: {
+        status: ctx.status,
+        failureCode: ctx.status === "failed" ? completionFailureCode(ctx) : null,
+      },
     };
     try {
       if (typeof outbox.preparePublish !== "function") {
