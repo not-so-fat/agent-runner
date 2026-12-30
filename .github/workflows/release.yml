@@ -1,19 +1,39 @@
 name: Release
+
+# Tag-pushed releases with npm trusted publishing (OIDC — no npm token anywhere).
+# Flow: release:finish pushes the vX.Y.Z tag; the `release` job verifies the
+# tag, rebuilds the reviewed tarball, and creates the GitHub Release with the
+# tarball + SHA-256 as assets; the `publish` job then publishes exactly that
+# release asset to npm. A workflow_dispatch run with `tag` (re)publishes an
+# existing release's asset only — it never rebuilds.
+# Setup (owner, one time): on npmjs.com @not-so-fat/agent-runner trusts
+# publisher not-so-fat/agent-runner, workflow release.yml, environment npm;
+# the `npm` environment only scopes trusted publishing — no required reviewer.
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag whose tarball asset to publish to npm (vX.Y.Z)
+        required: true
+        type: string
 
 permissions:
-  contents: write
-  actions: read
+  contents: read
+
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   release:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,10 +47,90 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run release:smoke
-      - name: Publish notes and checksum only
+      - name: Create GitHub Release with tarball and checksum
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           node scripts/release.mjs verify
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file .temporal/notes.md
+          file=".temporal/release/not-so-fat-agent-runner-${GITHUB_REF_NAME#v}.tgz"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes-file .temporal/notes.md "$file" "$file.sha256"
+
+  publish:
+    needs: release
+    # Tag push: after the release job. Dispatch: the release job is skipped.
+    if: >-
+      always() &&
+      (needs.release.result == 'success' ||
+       (github.event_name == 'workflow_dispatch' && needs.release.result == 'skipped'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Ensure trusted-publishing toolchain (Node >= 22.14, npm >= 11.5.1)
+        run: |
+          set -euo pipefail
+          NODE_VERSION="$(node --version | sed 's/^v//')"
+          if [ "$(printf '%s\n%s\n' "$NODE_VERSION" "22.14.0" | sort -V | head -n 1)" != "22.14.0" ]; then
+            echo "Node $NODE_VERSION is too old for npm trusted publishing (need >= 22.14)"
+            exit 1
+          fi
+          NPM_VERSION="$(npm --version)"
+          if [ "$(printf '%s\n%s\n' "$NPM_VERSION" "11.5.1" | sort -V | head -n 1)" != "11.5.1" ]; then
+            npm install -g npm@11
+          fi
+          echo "node $(node --version) / npm $(npm --version)"
+
+      - name: Download the release tarball and check it against the release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "bad tag $TAG"; exit 1; }
+          version="${TAG#v}"
+          file="not-so-fat-agent-runner-$version.tgz"
+          mkdir dist && cd dist
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$file" -p "$file.sha256"
+          sha256sum -c "$file.sha256"
+          digest="$(cut -d' ' -f1 "$file.sha256")"
+          # The release notes carry the checksum the release job computed.
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body --jq .body | grep -qF "$digest  $file"
+          test "$(tar -xzOf "$file" package/package.json | jq -r .name)" = "@not-so-fat/agent-runner"
+          test "$(tar -xzOf "$file" package/package.json | jq -r .version)" = "$version"
+          echo "FILE=dist/$file" >> "$GITHUB_ENV"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "$TAG: $digest"
+
+      - name: Publish to npm (OIDC, no token)
+        env:
+          # npm logs the trusted-publishing token exchange (and the registry's
+          # reason when it fails) only at verbose level.
+          NPM_CONFIG_LOGLEVEL: verbose
+        run: |
+          set -euo pipefail
+          if npm view "@not-so-fat/agent-runner@$VERSION" version 2>/dev/null | grep -qxF "$VERSION"; then
+            echo "::notice::@not-so-fat/agent-runner@$VERSION is already on npm"
+            exit 0
+          fi
+          # npm rejects a provenance attestation whose repository.url does not
+          # match this repository; tarballs before 0.13.3 carry no repository.
+          repo="$(tar -xzOf "$FILE" package/package.json | jq -r '.repository.url // .repository // empty')"
+          if [ "$repo" = "git+https://github.com/$GITHUB_REPOSITORY.git" ]; then
+            provenance=--provenance
+          else
+            provenance=--provenance=false
+            echo "::warning::$FILE has no repository.url for this repository; publishing without provenance"
+          fi
+          npm publish --access public "$provenance" "$FILE"
+          # The registry can lag a few minutes behind a successful publish.
+          npm view "@not-so-fat/agent-runner@$VERSION" version dist.integrity || true

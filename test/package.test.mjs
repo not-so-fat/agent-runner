@@ -111,13 +111,12 @@ test("private owner modules are excluded from the public tarball, exports and de
   }
 });
 
-test("release notes do not claim npm publication before the operator publish step", () => {
+test("release notes do not claim npm publication before the publish job", () => {
   const release = readFileSync(join(root, "scripts/release.mjs"), "utf8");
-  // verify runs at tag time, before the documented operator `npm
-  // publish` step, so its generated notes must not yet claim the package
-  // was published to npm.
+  // verify runs in the release job, before release.yml's publish job, so
+  // its generated notes must not yet claim the package was published to npm.
   assert.ok(!/Published to npm as/.test(release), "release.mjs notes must not claim npm publication before it happens");
-  assert.match(release, /operator publishes/, "release.mjs notes must attribute publication to the later operator step");
+  assert.match(release, /release\.yml publish job publishes/, "release.mjs notes must attribute publication to the later publish job");
 });
 
 test("packed payload carries no owner data: synthetic fixture deck id, no device/home markers", () => {
@@ -435,4 +434,21 @@ test("production import graph has no forbidden imports and protocol starts no se
   assert.equal(node.heartbeat().payload.nodeId, "node-1");
   node.start();
   node.stop();
+});
+
+test("release.yml publishes the release tarball asset to npm through trusted publishing, no token", () => {
+  const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  // npm rejects a provenance attestation whose repository.url does not match.
+  assert.equal(manifest.repository?.url, "git+https://github.com/not-so-fat/agent-runner.git");
+  const release = readFileSync(join(root, ".github/workflows/release.yml"), "utf8");
+  const publish = release.slice(release.indexOf("\n  publish:"));
+  assert.match(publish, /environment: npm/);
+  assert.match(publish, /id-token: write/);
+  assert.match(publish, /gh release download/, "publish ships the release asset, it never rebuilds");
+  assert.match(publish, /sha256sum -c/);
+  assert.match(publish, /npm publish --access public/);
+  assert.match(release, /provenance=--provenance\n/);
+  assert.match(release, /workflow_dispatch:\n\s+inputs:\n\s+tag:/);
+  assert.ok(!/NODE_AUTH_TOKEN|NPM_TOKEN|secrets\.NPM/.test(release), "no npm token anywhere");
+  assert.ok(!/actions\/checkout/.test(publish), "the publish job runs no repository code");
 });
