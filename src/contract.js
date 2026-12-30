@@ -43,6 +43,7 @@ import {
   grantDeckEntries,
   grantDeckIds,
   inputFilesErrors,
+  jobRequiresErrors,
   requiredScopeForMode,
   validateGrant,
   validateJob,
@@ -72,7 +73,7 @@ const REQUIRED_FIELDS = Object.freeze([
 ]);
 const OPTIONAL_FIELDS = Object.freeze([
   "model", "effort", "wakeTarget", "result", "placement", "outboxReturn",
-  "resumeSessionId", "audit", "inputFiles",
+  "resumeSessionId", "audit", "inputFiles", "requires",
 ]);
 /** Every field a v2 job may carry (the closed schema's property list). */
 export const JOB_V2_FIELDS = Object.freeze([...REQUIRED_FIELDS, ...OPTIONAL_FIELDS]);
@@ -296,6 +297,9 @@ export function validateJobV2(job, { host = DEFAULT_HOST } = {}) {
       && Object.keys(job.workspace).length === 1
       && job.workspace.path !== undefined,
   }));
+  // Job requirements (NOT-1820): capability strings a claiming node must
+  // offer (pilot: `tool:browser`). Unknown entries are refused by name.
+  errors.push(...jobRequiresErrors(job.requires));
   return resultOf(errors);
 }
 
@@ -339,6 +343,7 @@ export function expandJobV2(job, { ownerId, grant, grantId, now = Date.now } = {
   if (job.resumeSessionId !== undefined) expanded.resumeSessionId = job.resumeSessionId;
   if (job.wakeTarget !== undefined) expanded.wakeTarget = structuredClone(job.wakeTarget);
   if (job.inputFiles !== undefined) expanded.inputFiles = structuredClone(job.inputFiles);
+  if (job.requires !== undefined) expanded.requires = structuredClone(job.requires);
   return expanded;
 }
 

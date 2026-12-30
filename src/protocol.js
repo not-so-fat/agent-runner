@@ -219,6 +219,7 @@ const JOB_REQUIRED_FIELDS = Object.freeze([
 const JOB_OPTIONAL_FIELDS = Object.freeze([
   "model", "effort", "outboxReturn",
   "result", "placement", "audit", "resumeSessionId", "wakeTarget", "inputFiles",
+  "requires",
 ]);
 const JOB_FIELDS = Object.freeze([
   "contractVersion", ...JOB_REQUIRED_FIELDS, ...JOB_OPTIONAL_FIELDS,
@@ -530,6 +531,48 @@ export function inputFilesErrors(inputFiles, { localWorkspace = false } = {}) {
   return errors;
 }
 
+// -- job requirements (NOT-1820) ----------------------------------------------
+//
+// A v2 job may declare `requires`: capability strings a node must offer
+// before it may claim the job (the same strings node discovery advertises
+// via `capabilityStringsForView`). The pilot vector is `tool:browser` —
+// the node-local browser MCP server from the worker-MCP file (see
+// src/adapters.js). Unknown requirements are refused at the submit door
+// by name, so a typo can never queue silently on a node lacking it.
+
+/** Capability string a job declares to require the node's browser MCP server. */
+export const JOB_REQUIREMENT_BROWSER = "tool:browser";
+/** Every requirement string a job may declare. */
+export const JOB_REQUIREMENTS = Object.freeze([JOB_REQUIREMENT_BROWSER]);
+const KNOWN_JOB_REQUIREMENTS = new Set(JOB_REQUIREMENTS);
+
+/**
+ * Validate a job's `requires` declaration. Returns error strings (empty
+ * when valid), every one naming `requires` (and the offending value).
+ */
+export function jobRequiresErrors(requires) {
+  if (requires === undefined) return [];
+  const errors = [];
+  if (!Array.isArray(requires)) {
+    return [`requires must be an array of requirement strings (known: ${JOB_REQUIREMENTS.join(", ")})`];
+  }
+  if (requires.length === 0) {
+    errors.push(`requires must name at least one requirement when present (known: ${JOB_REQUIREMENTS.join(", ")})`);
+  }
+  const seen = new Set();
+  requires.forEach((entry, index) => {
+    if (!isNonEmptyString(entry)) {
+      errors.push(`requires[${index}] must be a non-empty string (known: ${JOB_REQUIREMENTS.join(", ")})`);
+    } else if (!KNOWN_JOB_REQUIREMENTS.has(entry)) {
+      errors.push(`requires[${index}] ${JSON.stringify(entry)} is not a known requirement (known: ${JOB_REQUIREMENTS.join(", ")})`);
+    } else if (seen.has(entry)) {
+      errors.push(`requires[${index}] duplicates an earlier requirement: ${JSON.stringify(entry)}`);
+    }
+    if (typeof entry === "string") seen.add(entry);
+  });
+  return errors;
+}
+
 export function validateJob(job) {
   if (!isObject(job)) return result(["job must be an object"]);
   const errors = [];
@@ -641,6 +684,7 @@ export function validateJob(job) {
   errors.push(...inputFilesErrors(job.inputFiles, {
     localWorkspace: isObject(job.workspace) && job.workspace.repository === undefined,
   }));
+  errors.push(...jobRequiresErrors(job.requires));
   return result(errors);
 }
 
@@ -1142,6 +1186,10 @@ function checkNodeSnapshotFields(obj, errors) {
       }
       if (view.inputFiles !== undefined && typeof view.inputFiles !== "boolean") {
         errors.push("runtimeCapabilities.inputFiles must be a boolean when present");
+      }
+      if (view.tools !== undefined
+        && (!Array.isArray(view.tools) || view.tools.some((t) => !isNonEmptyString(t)))) {
+        errors.push("runtimeCapabilities.tools must be an array of tool names when present");
       }
     }
   }

@@ -40,7 +40,7 @@ import { HEARTBEAT_INTERVAL_MS, createPullNode } from "./leases.js";
 import { createLocalWorker } from "./node.js";
 import { USAGE_LIMIT_DEFAULT_BACKOFF_MS } from "./failure.js";
 import { USAGE_CAP_RECHECK_INTERVAL_MS, createLiveUsageProbe, createLoginFingerprintReader, createUsageCapTracker } from "./usage-caps.js";
-import { LAUNCH_RUNTIMES, activeCappedUntil, capabilityStringsForView, clientCapApplies, createLaunchAdapter, discoverLocalCapabilities, localDeckMcpServer, missingCapabilities, requiredCapabilitiesForLaunch, sanitizeRuntimeCapabilities } from "./adapters.js";
+import { BROWSER_EDIT_TOOLS, BROWSER_MCP_SERVER_NAME, BROWSER_TOOL_CAPABILITY, LAUNCH_RUNTIMES, activeCappedUntil, capabilityStringsForView, clientCapApplies, createLaunchAdapter, discoverLocalCapabilities, isValidBrowserTools, localDeckMcpServer, missingCapabilities, readWorkerMcpServers, requiredCapabilitiesForLaunch, sanitizeRuntimeCapabilities } from "./adapters.js";
 import { OUTBOX_ARTIFACT_CHUNK_BYTES, OUTBOX_ARTIFACT_MAX_BYTES, PROTOCOL_VERSION } from "./protocol.js";
 import { DECK_TOKEN_TEMPLATE, claimDeckKey, createLocalDeckPreflightClient, ignoredDeckTokenFileNotice, normalizeDeckMcpUrl, resolveNodeDeckEndpoint } from "./private-features.js";
 import { createLocalAdmissionGate, createOsHeadroomSampler, resolveHeadroomConfig } from "./headroom.js";
@@ -109,6 +109,44 @@ export function nodeDeckOptions(runtime, endpoint) {
 }
 
 export { resolveNodeDeckEndpoint, ignoredDeckTokenFileNotice } from "./private-features.js";
+
+/**
+ * Worker MCP skill servers (NOT-1820): the node-local servers from
+ * `RUNNER_WORKER_MCP_SERVERS_FILE` filtered by
+ * `RUNNER_WORKER_MCP_ALLOWED_NAMES`, as LocalWorker skill-server
+ * factories. The pilot `browser` factory attaches the server only to a
+ * job that declares `requires: ["tool:browser"]` in edit mode — a
+ * readonly job or one without the requirement gets nothing, so neither
+ * the command nor any browser permission reaches its launch. A missing
+ * or malformed file yields no factories (the node runs on, unoffered).
+ * Only an entry carrying the exact browser contract (six edit tools,
+ * empty readonly — `isValidBrowserTools`) attaches, with the canonical
+ * six declared, so the launch adapters permission exactly those.
+ */
+export function workerMcpSkillServersForServers(servers = {}) {
+  const factories = [];
+  const browser = servers?.[BROWSER_MCP_SERVER_NAME];
+  if (browser && isValidBrowserTools(browser.tools)) {
+    factories.push(({ job } = {}) => {
+      if (job?.mode !== "edit") return null;
+      if (!Array.isArray(job?.requires) || !job.requires.includes(BROWSER_TOOL_CAPABILITY)) return null;
+      return {
+        name: BROWSER_MCP_SERVER_NAME,
+        command: browser.command,
+        ...(Array.isArray(browser.args) && browser.args.length > 0 ? { args: [...browser.args] } : {}),
+        tools: {
+          edit: [...BROWSER_EDIT_TOOLS],
+          readonly: [],
+        },
+      };
+    });
+  }
+  return factories;
+}
+
+export function nodeWorkerMcpSkillServers(env = process.env, { readFile } = {}) {
+  return workerMcpSkillServersForServers(readWorkerMcpServers({ env, ...(readFile ? { readFile } : {}) }));
+}
 
 /**
  * Per-grant credential map for the node daemon: grantId -> scoped grant
@@ -1186,6 +1224,14 @@ export async function runNodeService({
   // keyed by that grantId. An invalid map fails startup sanitized, with
   // no fallback.
   const nodeGrantReferences = resolveNodeGrantReferences({ env, grantReferences });
+  // Worker MCP servers (NOT-1820): read once at startup from
+  // RUNNER_WORKER_MCP_SERVERS_FILE / RUNNER_WORKER_MCP_ALLOWED_NAMES.
+  // Missing/malformed files simply offer no browser tool; the node
+  // keeps running and eligibility keeps browser jobs off it. The same
+  // startup snapshot drives both the advertised capability (discovery
+  // below) and the attached server, so the two can never drift apart.
+  const startupWorkerMcpServers = readWorkerMcpServers({ env });
+  const workerMcpSkillServers = workerMcpSkillServersForServers(startupWorkerMcpServers);
   // A systemd user unit's PATH omits ~/.local/bin, where the runtime CLIs
   // (claude, codex, cursor-agent, muse) are installed for the service
   // user (and, in default local skill mode, agent-deck); put it first so
@@ -1281,6 +1327,7 @@ export async function runNodeService({
       : () => discoverLocalCapabilities({
         env,
         loginFor: resolvedLoginFor,
+        workerMcpServers: startupWorkerMcpServers,
         ...(capabilityProbeTimeoutMs !== undefined ? { probeTimeoutMs: capabilityProbeTimeoutMs } : {}),
       });
   // Launch-time sign-in failures, bound to the login they were
@@ -1487,8 +1534,16 @@ export async function runNodeService({
     workspacePreparer: nodeWorkspacePreparer(env),
     // The node's one Deck endpoint serves every runtime (the Deck key
     // comes only from the claim), and the Deck bind is preflighted
-    // with this job's scope headers before any CLI starts.
-    ...nodeDeckOptions(runtime, deckEndpoint),
+    // with this job's scope headers before any CLI starts. Worker MCP
+    // servers (browser) attach through the same skillServers path,
+    // only to requesting edit jobs.
+    ...(() => {
+      const deckOptions = nodeDeckOptions(runtime, deckEndpoint);
+      return {
+        ...deckOptions,
+        skillServers: [...(deckOptions.skillServers ?? []), ...workerMcpSkillServers],
+      };
+    })(),
     outbox: remoteOutbox,
     // Shared sampler + admission gate across every per-claim worker:
     // concurrent admissions serialize check+reserve on this node.
