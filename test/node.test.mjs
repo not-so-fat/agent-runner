@@ -577,6 +577,39 @@ test("a pre-session sign-in failure on the only node ends through the blocked pa
   }
 });
 
+test("a restarted node's heartbeat clears the launch-auth mark instead of the dispatcher resurrecting it", async () => {
+  const root = tempRoot("auth-restart");
+  const workspace = join(root, "ws");
+  mkdirSync(workspace, { recursive: true });
+  const scratchRoot = join(root, "scratch");
+  const { dispatcher: d } = harness();
+  const intervals = intervalCapture();
+  try {
+    const pull = await enrollAuthPullNode(d, intervals, "node-auth-restart");
+    const worker = authWorkerFor(d, intervals, pull, AUTH_FAIL_ADAPTER, root, scratchRoot);
+
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-auth-restart", "idem-auth-restart", workspace) });
+    const first = await worker.runNext();
+    assert.equal(first.status, "queued");
+    const marked = await d.getNode({ nodeId: "node-auth-restart" });
+    assert.equal(marked.runtimeCapabilities.clients.claude.state, "no");
+    assert.match(marked.runtimeCapabilities.clients.claude.reason, /^no: auth failed at launch$/);
+
+    // The node process restarts: its in-memory launch-auth mark is
+    // gone, it reuses its saved credential, and its fresh probe
+    // reports `yes` (the snapshot here). The dispatcher must accept
+    // that report — resurrecting the stored mark on the heartbeat
+    // would keep the client `no` forever, restart or not.
+    await pull.heartbeatNow();
+    const restarted = await d.getNode({ nodeId: "node-auth-restart" });
+    assert.equal(restarted.runtimeCapabilities.clients.claude.state, "yes");
+    assert.equal(restarted.runtimeCapabilities.clients.claude.available, true);
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("cancel terminates the launch, releases its unit, and leaves no grant file", async () => {
   const root = tempRoot("cancel");
   const workspace = join(root, "ws");

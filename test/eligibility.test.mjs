@@ -61,6 +61,21 @@ test("fake cursor-agent status exit 0 reports the login it prints: signed out is
   assert.equal(unreadable.clients.cursor.state, "unknown");
   assert.equal(unreadable.clients.cursor.available, false);
   assert.ok(!JSON.stringify(unreadable).includes(SENTINEL), "probe output is never stored");
+
+  // Malformed JSON is unreadable, never `yes`: a truncated status
+  // mentioning a login must not lift the client.
+  const truncatedBody = `echo '{"message":"Logged in'\nexit 0`;
+  const truncated = discoverLocalCapabilities({ env: fakeBinDir({ "cursor-agent": truncatedBody }).env });
+  assert.equal(truncated.clients.cursor.state, "unknown");
+  assert.equal(truncated.clients.cursor.available, false);
+
+  // Arbitrary output merely containing the words "logged in" is
+  // likewise unreadable.
+  const arbitraryBody = `echo "probe output Logged in ${SENTINEL}"\nexit 0`;
+  const arbitrary = discoverLocalCapabilities({ env: fakeBinDir({ "cursor-agent": arbitraryBody }).env });
+  assert.equal(arbitrary.clients.cursor.state, "unknown");
+  assert.equal(arbitrary.clients.cursor.available, false);
+  assert.ok(!JSON.stringify(arbitrary).includes(SENTINEL), "probe output is never stored");
 });
 
 for (const [runtime, binary, probeCmd, envKey] of [
@@ -644,9 +659,13 @@ test("a real launch failing on sign-in before a session starts requeues the job,
       d.submit({ principal: { ownerId: "owner-1" }, job: submitJob() }),
       (e) => e.code === "unschedulable",
     );
-    // A heartbeat whose probe still passes for the SAME login (no
-    // fingerprint change) does not lift the mark: a real launch
-    // outranks the status probe.
+    // The still-running node re-reports its launch-auth mark on its
+    // next heartbeat (the node service's applyAuthFailures), so a
+    // same-login passing probe does not lift it: a real launch
+    // outranks the status probe. The dispatcher does not resurrect
+    // the mark itself — a restarted node whose fresh probe reports
+    // `yes` clears it (see the restart case in node.test.mjs).
+    heartbeatCapabilities = nodeAfter.runtimeCapabilities;
     await pull.heartbeatNow();
     const stillNo = await d.getNode({ nodeId: "node-1" });
     assert.equal(stillNo.runtimeCapabilities.clients.claude.state, "no");
