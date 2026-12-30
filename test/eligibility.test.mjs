@@ -255,6 +255,29 @@ test("placement {remote:true} with no host is eligible on the dispatcher host an
   assert.match(pinned.reason, /host mismatch: job requires host mac/);
 });
 
+test("placement.node: never on every other node, ok on the named node (node alone is its remote opt-in), and aggregate reasons name only the pinned node", async () => {
+  const { eligibility, eligibilityAcrossNodes } = await import("../src/eligibility.js");
+  const a = node({ nodeId: "node-a", labels: { host: "vps" } });
+  const b = node({ nodeId: "node-b", labels: { host: "mac" }, kind: "tailnet-mac" });
+  const pinned = job({ placement: { node: "node-b" } });
+  const onA = eligibility(pinned, a);
+  assert.equal(onA.ok, false);
+  assert.equal(onA.kind, "never");
+  assert.match(onA.reason, /node-b/);
+  assert.deepEqual(eligibility(pinned, b), { ok: true }, "node alone counts as the remote opt-in for the named node (no host required)");
+
+  const offlineB = node({ nodeId: "node-b", labels: { host: "mac" }, kind: "tailnet-mac", state: "offline", available: false });
+  const waiting = eligibilityAcrossNodes(pinned, [a, offlineB]);
+  assert.equal(waiting.state, "waiting");
+  assert.match(waiting.reason, /^waiting:/);
+  assert.ok(waiting.reason.includes("node-b") && waiting.reason.includes("offline"), waiting.reason);
+  assert.ok(!waiting.reason.includes("node-a"), `aggregate reason names only the pinned node: ${waiting.reason}`);
+
+  const aggregate = eligibilityAcrossNodes(job({ placement: { node: "node-b", remote: true } }), [a, b]);
+  assert.equal(aggregate.state, "eligible");
+  assert.ok(aggregate.reason.includes("node-b"), aggregate.reason);
+});
+
 test("an Ember job with placement {remote:true} is never claimed by a node reporting meta: no", async () => {
   const { eligibility } = await import("../src/eligibility.js");
   const verdict = eligibility(

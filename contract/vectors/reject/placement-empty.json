@@ -15,5 +15,5 @@
     "placement": {}
   },
   "code": "invalid_job",
-  "error": "placement must declare host, remote: true, or both"
+  "error": "placement must declare host, remote: true, node, or both"
 }

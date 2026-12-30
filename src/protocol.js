@@ -578,7 +578,7 @@ export function validateJob(job) {
   }
   if (job.placement !== undefined) {
     if (!isObject(job.placement)) {
-      errors.push("placement must be an object ({host, remote}) when present");
+      errors.push("placement must be an object ({host, remote, node}) when present");
     } else {
       if (job.placement.host !== undefined && !["vps", "mac"].includes(job.placement.host)) {
         errors.push("placement.host must be one of vps, mac when present");
@@ -586,8 +586,11 @@ export function validateJob(job) {
       if (job.placement.remote !== undefined && typeof job.placement.remote !== "boolean") {
         errors.push("placement.remote must be a boolean when present");
       }
-      if (job.placement.host === undefined && job.placement.remote !== true) {
-        errors.push("placement must declare host, remote: true, or both");
+      if (job.placement.node !== undefined && !isNonEmptyString(job.placement.node)) {
+        errors.push("placement.node must be a non-empty string when present");
+      }
+      if (job.placement.host === undefined && job.placement.remote !== true && !isNonEmptyString(job.placement.node)) {
+        errors.push("placement must declare host, remote: true, node, or both");
       }
     }
   }

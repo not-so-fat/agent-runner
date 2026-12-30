@@ -1562,6 +1562,191 @@ test("no new contract field is accepted to steer placement (excludeNodes rejecte
   } finally { d.close(); }
 });
 
+// -- placement.node pin (NOT-1806) -------------------------------------------
+
+function pinnedJob(id) {
+  return portableJob(id, { node: "node-b", remote: true });
+}
+
+test("placement.node: a job pinned to busier node-b is never claimed by less busy node-a, B claims it, and status/list/capacity carry the pin", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    await enrollVpsPair(d);
+    // Load node-b with one running (pinned) filler so node-a is less busy.
+    await d.submit({ principal: owner, job: pinnedJob("pin-filler-b") });
+    tick();
+    assert.equal((await d.claimNext({ nodeId: "node-b" }))?.jobId, "pin-filler-b");
+    tick();
+    const target = pinnedJob("pin-target-b");
+    await d.submit({ principal: owner, job: target });
+    tick();
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "node-a never claims a job pinned to node-b");
+    tick(600_000);
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "node-a still never claims it at any queue age");
+    const claimed = await d.claimNext({ nodeId: "node-b" });
+    assert.equal(claimed?.jobId, target.id, "node-b claims its pinned job");
+    const st = await d.status({ principal: owner, jobId: target.id });
+    assert.equal(st.currentNodeId, "node-b", "status shows node B");
+    assert.equal(st.job.placement.node, "node-b", "status preserves placement.node");
+    const listed = (await d.list({ principal: owner })).find((r) => r.jobId === target.id);
+    assert.equal(listed.job.placement.node, "node-b", "list preserves placement.node");
+    const cap = await d.capacity({ job: { clientId: "claude", placement: { node: "node-b", remote: true } } });
+    assert.equal(cap.chosenNodeId, "node-b", "capacity reports the pinned node's verdict");
+    assert.equal(cap.nodes.find((n) => n.nodeId === "node-b").eligible, true);
+    assert.equal(cap.nodes.find((n) => n.nodeId === "node-a").eligible, false);
+  } finally { d.close(); }
+});
+
+test("placement.node: signed-out, unknown and removed pins are refused unschedulable by name with only usable reasons, and nothing is stored", async () => {
+  const { dispatcher: d } = harness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    await d.enrollNode({
+      nodeId: "node-a", capabilities: ["read", "write"], labels: { host: "vps" },
+      runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+    });
+    const signedOut = structuredClone(ALL_RUNTIME_CAPABILITIES);
+    signedOut.clients.claude = {
+      ...signedOut.clients.claude, auth: false, available: false, providers: [], provider: null,
+      state: "no", reason: "no: claude auth status exited 1",
+    };
+    await d.enrollNode({
+      nodeId: "node-b", capabilities: ["read", "write"], labels: { host: "vps" },
+      runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: signedOut,
+    });
+    await assert.rejects(
+      d.submit({ principal: owner, job: pinnedJob("pin-signed-out-1") }),
+      (error) => error.code === "unschedulable"
+        && error.message.includes("node-b")
+        && error.message.includes("claude: no:")
+        && !error.message.includes("node-a"),
+      "the refusal names node-b's sign-in reason only, with no per-node line for node-a",
+    );
+    assert.equal((await d.list({ principal: owner })).length, 0, "nothing stored for a signed-out pin");
+    await assert.rejects(
+      d.submit({ principal: owner, job: portableJob("pin-unknown-1", { node: "node-ghost", remote: true }) }),
+      (error) => error.code === "unschedulable"
+        && error.message.includes("node-ghost")
+        && error.message.includes("node-a")
+        && error.message.includes("node-b"),
+    );
+    assert.equal((await d.list({ principal: owner })).length, 0, "nothing stored for an unknown node");
+    await d.removeNode({ nodeId: "node-b" });
+    await assert.rejects(
+      d.submit({ principal: owner, job: portableJob("pin-removed-1", { node: "node-b", remote: true }) }),
+      (error) => error.code === "unschedulable"
+        && error.message.includes("node-b")
+        && error.message.includes("node-a"),
+    );
+    assert.equal((await d.list({ principal: owner })).length, 0, "nothing stored for a removed node");
+  } finally { d.close(); }
+});
+
+test("placement.node: while the pinned node is offline (then draining) the job waits naming that node, A never claims it, and B claims it on return within 10 minutes", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    await enrollVpsPair(d);
+    await d.setNodeAvailable("node-b", false);
+    const offlineJob = pinnedJob("pin-offline-return-1");
+    const submitted = await d.submit({ principal: owner, job: offlineJob });
+    assert.equal(submitted.status, "queued", "submit is accepted while the pinned node is offline");
+    const waiting = await d.status({ principal: owner, jobId: offlineJob.id });
+    assert.match(waiting.snapshot.reason, /^waiting:/);
+    assert.ok(waiting.snapshot.reason.includes("node-b"), waiting.snapshot.reason);
+    assert.ok(waiting.snapshot.reason.includes("offline"), waiting.snapshot.reason);
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "node-a never claims it while node-b is offline");
+    tick(5 * 60_000);
+    await d.heartbeatNode({ nodeId: "node-b", runtimeCapabilities: ALL_RUNTIME_CAPABILITIES, runnerVersion: PROTOCOL_VERSION });
+    assert.equal((await d.claimNext({ nodeId: "node-b" }))?.jobId, offlineJob.id, "node-b claims it when it heartbeats back");
+
+    const drainingJob = pinnedJob("pin-draining-return-1");
+    await d.submit({ principal: owner, job: drainingJob });
+    tick();
+    await d.drainNode({ nodeId: "node-b" });
+    const draining = await d.status({ principal: owner, jobId: drainingJob.id });
+    assert.match(draining.snapshot.reason, /^waiting:/);
+    assert.ok(draining.snapshot.reason.includes("node-b"), draining.snapshot.reason);
+    assert.ok(draining.snapshot.reason.includes("draining"), draining.snapshot.reason);
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "node-a never claims it while node-b drains");
+    await d.undrainNode({ nodeId: "node-b" });
+    assert.equal((await d.claimNext({ nodeId: "node-b" }))?.jobId, drainingJob.id, "node-b claims it once undrained");
+  } finally { d.close(); }
+});
+
+test("placement.node: 10 continuous minutes offline ends the job failed unschedulable naming the node with exactly one wake, and a return at minute 9 restarts the clock", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    await enrollVpsPair(d);
+    await d.setNodeAvailable("node-b", false);
+    const job = pinnedJob("pin-offline-expiry-1");
+    await d.submit({ principal: owner, job });
+    const first = await d.status({ principal: owner, jobId: job.id });
+    assert.match(first.snapshot.reason, /^waiting:/);
+    tick(9 * 60_000);
+    // Node returns at minute 9, then drops again: the 10 minutes restart.
+    await d.heartbeatNode({ nodeId: "node-b", runtimeCapabilities: ALL_RUNTIME_CAPABILITIES, runnerVersion: PROTOCOL_VERSION });
+    await d.status({ principal: owner, jobId: job.id });
+    await d.setNodeAvailable("node-b", false);
+    const restarted = await d.status({ principal: owner, jobId: job.id });
+    assert.equal(restarted.status, "queued");
+    tick(9 * 60_000);
+    const stillQueued = await d.status({ principal: owner, jobId: job.id });
+    assert.equal(stillQueued.status, "queued", "9 minutes after the restart the job still waits (the clock restarted)");
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "node-a never ran it");
+    tick(2 * 60_000);
+    const ended = await d.status({ principal: owner, jobId: job.id });
+    assert.equal(ended.status, "failed", "10 continuous minutes offline ends the pinned job");
+    assert.ok(ended.reason.includes("unschedulable"), ended.reason);
+    assert.ok(ended.reason.includes("node-b"), ended.reason);
+    assert.ok(ended.reason.includes("offline"), ended.reason);
+    const callbacks = await d.listCallbacks({ principal: owner, jobId: job.id });
+    assert.equal(callbacks.length, 1, "exactly one owner wake is recorded");
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "no attempt ever ran on node-a");
+  } finally { d.close(); }
+});
+
+test("placement.node: releaseClaim returns keep the pin (A never claims, reason names B), and a usage-capped B waits with its reset time past the offline limit", async () => {
+  const { dispatcher: d, tick } = harness();
+  const owner = { ownerId: "owner-a" };
+  try {
+    await enrollVpsPair(d);
+    const job = pinnedJob("pin-release-1");
+    await d.submit({ principal: owner, job });
+    tick();
+    const claim1 = await d.claimNext({ nodeId: "node-b" });
+    assert.equal(claim1?.jobId, job.id);
+    await d.releaseClaim({ ...fenceOf(claim1, "node-b"), reason: "awaiting memory: slice headroom below the floor" });
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "after a memory release node-a still never claims it");
+    const afterMemory = await d.status({ principal: owner, jobId: job.id });
+    assert.ok(afterMemory.snapshot.reason.includes("node-b"), `reason names the pinned node: ${afterMemory.snapshot.reason}`);
+    const claim2 = await d.claimNext({ nodeId: "node-b" });
+    assert.equal(claim2?.jobId, job.id, "node-b reclaims it after the release");
+    await d.releaseClaim({ ...fenceOf(claim2, "node-b"), reason: "awaiting usage limit: provider quota exhausted" });
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "after a usage-limit release node-a still never claims it");
+    const afterUsage = await d.status({ principal: owner, jobId: job.id });
+    assert.ok(afterUsage.snapshot.reason.includes("node-b"), `reason names the pinned node: ${afterUsage.snapshot.reason}`);
+
+    // Usage-capped on the pinned node: waits with the reset time, and the
+    // 10-minute offline limit does not fail it.
+    const cappedUntil = tick(0) + 60 * 60_000;
+    const capped = structuredClone(ALL_RUNTIME_CAPABILITIES);
+    capped.clients.claude = { ...capped.clients.claude, state: "unknown", reason: "unknown: capped", cappedUntil };
+    await d.heartbeatNode({ nodeId: "node-b", runtimeCapabilities: capped, runnerVersion: PROTOCOL_VERSION });
+    const cappedJob = pinnedJob("pin-capped-1");
+    await d.submit({ principal: owner, job: cappedJob });
+    const cappedStatus = await d.status({ principal: owner, jobId: cappedJob.id });
+    assert.ok(cappedStatus.snapshot.reason.includes("node-b"), cappedStatus.snapshot.reason);
+    assert.ok(cappedStatus.snapshot.reason.includes(new Date(cappedUntil).toISOString()), `queued reason carries the reset time: ${cappedStatus.snapshot.reason}`);
+    tick(11 * 60_000);
+    const after11 = await d.status({ principal: owner, jobId: cappedJob.id });
+    assert.equal(after11.status, "queued", "a usage-capped pinned job is not failed by the 10-minute offline limit");
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "node-a never claims the capped pinned job");
+  } finally { d.close(); }
+});
+
 // -- input files (NOT-1456) ---------------------------------------------------
 
 import { createHash } from "node:crypto";
