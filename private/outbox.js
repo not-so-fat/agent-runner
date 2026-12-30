@@ -68,9 +68,11 @@
 // failed); a failed terminal without that matching evidence —
 // missing, malformed, mismatched, an unrelated failure, a
 // cancellation — publishes nothing and commits normally. The node
-// stages the declared `result.path` file itself for those two
-// failures (src/node.js), so the staged bytes are the deciding
-// bytes; the summary check here is the hook-side binding.
+// stages a snapshot of the exact bytes it read from the declared
+// `result.path` to decide those two failures (src/node.js), so the
+// staged bytes are the deciding bytes even if the file is rewritten
+// during transcript staging; the summary check here is the hook-side
+// binding.
 // Direct callers use `publish()` = prepare + commit in one step;
 // `preparePublish()` exposes the deferred handle the hook registers
 // with the dispatcher.
@@ -1386,10 +1388,11 @@ export function createFencedOutbox(options) {
  * the job declares `result.path`, the failure code is
  * `worker_blocked`/`worker_failed`, and the staged result bytes parse
  * to the matching `blocked`/`failed` agent-result outcome carrying
- * the summary the terminal carries — the node stages the declared
- * `result.path` file for those failures, so this binds publication
- * to the deciding bytes, never to a same-outcome decoy staged under
- * `outboxReturn.resultFileName`. The leader wakes on the failure and
+ * the summary the terminal carries — the node stages a snapshot of
+ * the exact `result.path` bytes it read to decide those failures, so
+ * this binds publication to the deciding bytes, never to a
+ * same-outcome decoy staged under `outboxReturn.resultFileName` or a
+ * same-summary rewrite during transcript staging. The leader wakes on the failure and
  * reads that original result (and its manifest) from the briefs
  * bundle while the terminal stays failed with the same code and
  * summary. Every other non-completed

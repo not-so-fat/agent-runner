@@ -55,10 +55,14 @@ block's `summary` as the reason.
 `result.path` and `outboxReturn.resultFileName` are accepted
 independently, and the outcome above is decided from `result.path`.
 For a `blocked`/`failed` outcome the staged (and therefore
-published) bytes are that declared `result.path` file itself — e.g.
-`verdict.json` when `result.path` is `verdict.json` and
-`outboxReturn.resultFileName` is `result.json` (or absent) — never
-bytes from the `resultFileName` file. The hook likewise binds
+published) bytes are the exact bytes the node read from the declared
+`result.path` file to decide the outcome — e.g. `verdict.json` when
+`result.path` is `verdict.json` and `outboxReturn.resultFileName` is
+`result.json` (or absent) — never bytes from the `resultFileName`
+file, and never a same-outcome/same-summary rewrite of that file made
+while the transcript stage is still in flight: the node snapshots
+the deciding bytes in memory before staging and stages the snapshot.
+The hook likewise binds
 publication to the deciding evidence: the staged result must carry
 the outcome and the `summary` the failed terminal carries, compared
 verbatim — the summary is the failure reason unchanged, even when

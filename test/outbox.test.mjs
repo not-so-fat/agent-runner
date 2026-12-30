@@ -1465,3 +1465,91 @@ test("valid blocked/failed declared results publish before wake; missing, invali
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// NOT-1753 repair: the worker_blocked/worker_failed outcome is decided
+// from the bytes readWorkerResult reads at result.path, but the node
+// stages the transcript before re-reading that path for the result
+// artifact. A background writer replacing the file in that interval
+// (same outcome and summary, different other bytes) must not change
+// what publishes: the leader receives the deciding bytes that
+// produced the failed terminal, byte for byte.
+test("blocked result replaced during transcript staging publishes the deciding bytes", async () => {
+  const root = tempRoot("failed-race");
+  const workspace = join(root, "ws");
+  const briefsRoot = join(root, "briefs");
+  mkdirSync(workspace, { recursive: true });
+  let t = NOW;
+  let n = 0;
+  const now = () => t;
+  const outbox = createFencedOutbox({
+    root: join(root, "outbox-node"),
+    briefsRoot,
+    forbiddenRoots: [join(root, "ledger")],
+    allowedSourceRoots: [workspace, join(root, "scratch")],
+    now,
+  });
+  const fenced = (outcome, summary, evidence) =>
+    "# Worker result\n\n```agent-result\n"
+    + `${JSON.stringify({ schema: "agent-result/1", outcome, summary, evidence })}\n`
+    + "```\n";
+  const DECIDING_BYTES = fenced("blocked", "needs the missing credential", "deciding-bytes");
+  const REPLACED_BYTES = fenced("blocked", "needs the missing credential", "replaced-after-decision");
+  // The racing writer: as soon as the transcript is staged (the await
+  // between the outcome decision and the result staging read), the
+  // declared result file is replaced with same-outcome/same-summary
+  // bytes that did not decide anything.
+  const racingOutbox = {
+    stage(args) {
+      const staged = outbox.stage(args);
+      if (args.kind === TRANSCRIPT_KIND) {
+        writeFileSync(join(workspace, "result.json"), REPLACED_BYTES);
+      }
+      return staged;
+    },
+    inspect: (args) => outbox.inspect(args),
+    publish: (args) => outbox.publish(args),
+  };
+  const innerHook = createOutboxPreTerminalHook(outbox);
+  const d = createJobDispatcher({
+    now,
+    idGenerator: () => `id-${++n}`,
+    preTerminalHook: async (ctx) => innerHook(ctx),
+  });
+  seedDeckKey(d, GOLDEN_VECTORS.deckEditJob.deckId);
+  try {
+    mkdirSync(join(root, "ledger"), { recursive: true });
+    const intervals = intervalCapture();
+    const budget = createLinuxBudget();
+    const { worker } = await setupWorker({
+      dispatcher: d, intervals, cli: fakeCli({ resultBytes: DECIDING_BYTES }), budget, outbox: racingOutbox, root,
+    });
+    const job = {
+      ...makeJob("job-failed-race", "idem-failed-race", workspace),
+      result: { path: "result.json" },
+      outboxReturn: { destination: "briefs", resultFileName: "result.json" },
+    };
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job });
+    t += 5_000;
+    const outcome = await worker.runNext();
+
+    assert.equal(outcome.status, "failed");
+    const snapshot = await d.status({ principal: OWNER, jobId: "job-failed-race" });
+    assert.equal(snapshot.status, "failed");
+    assert.equal(snapshot.failure?.code, "worker_blocked");
+    assert.equal(snapshot.failure?.reason, "needs the missing credential");
+    // The file on disk really was replaced mid-staging...
+    assert.equal(readFileSync(join(workspace, "result.json"), "utf8"), REPLACED_BYTES);
+    // ...but the leader reads the original deciding result.
+    const destDir = join(briefsRoot, LEADER, "job-failed-race");
+    assert.equal(
+      readFileSync(join(destDir, "result.json"), "utf8"), DECIDING_BYTES,
+      "published bytes are the ones that decided worker_blocked, not the mid-staging replacement",
+    );
+    const manifest = JSON.parse(readFileSync(join(destDir, "manifest.json"), "utf8"));
+    assert.equal(manifest.status, "published");
+    assert.equal(manifest.artifacts[RESULT_KIND].sha256, sha256(Buffer.from(DECIDING_BYTES, "utf8")));
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
