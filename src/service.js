@@ -40,7 +40,7 @@ import { HEARTBEAT_INTERVAL_MS, createPullNode } from "./leases.js";
 import { createLocalWorker } from "./node.js";
 import { USAGE_LIMIT_DEFAULT_BACKOFF_MS } from "./failure.js";
 import { USAGE_CAP_RECHECK_INTERVAL_MS, createLiveUsageProbe, createLoginFingerprintReader, createUsageCapTracker } from "./usage-caps.js";
-import { BROWSER_MCP_SERVER_NAME, BROWSER_TOOL_CAPABILITY, LAUNCH_RUNTIMES, activeCappedUntil, capabilityStringsForView, clientCapApplies, createLaunchAdapter, discoverLocalCapabilities, localDeckMcpServer, missingCapabilities, readWorkerMcpServers, requiredCapabilitiesForLaunch, sanitizeRuntimeCapabilities } from "./adapters.js";
+import { BROWSER_EDIT_TOOLS, BROWSER_MCP_SERVER_NAME, BROWSER_TOOL_CAPABILITY, LAUNCH_RUNTIMES, activeCappedUntil, capabilityStringsForView, clientCapApplies, createLaunchAdapter, discoverLocalCapabilities, isValidBrowserTools, localDeckMcpServer, missingCapabilities, readWorkerMcpServers, requiredCapabilitiesForLaunch, sanitizeRuntimeCapabilities } from "./adapters.js";
 import { OUTBOX_ARTIFACT_CHUNK_BYTES, OUTBOX_ARTIFACT_MAX_BYTES, PROTOCOL_VERSION } from "./protocol.js";
 import { DECK_TOKEN_TEMPLATE, claimDeckKey, createLocalDeckPreflightClient, ignoredDeckTokenFileNotice, normalizeDeckMcpUrl, resolveNodeDeckEndpoint } from "./private-features.js";
 import { createLocalAdmissionGate, createOsHeadroomSampler, resolveHeadroomConfig } from "./headroom.js";
@@ -119,13 +119,14 @@ export { resolveNodeDeckEndpoint, ignoredDeckTokenFileNotice } from "./private-f
  * readonly job or one without the requirement gets nothing, so neither
  * the command nor any browser permission reaches its launch. A missing
  * or malformed file yields no factories (the node runs on, unoffered).
- * The entry's `tools` declaration rides along so the launch adapters
- * can permission exactly the declared edit tools.
+ * Only an entry carrying the exact browser contract (six edit tools,
+ * empty readonly — `isValidBrowserTools`) attaches, with the canonical
+ * six declared, so the launch adapters permission exactly those.
  */
 export function workerMcpSkillServersForServers(servers = {}) {
   const factories = [];
   const browser = servers?.[BROWSER_MCP_SERVER_NAME];
-  if (browser) {
+  if (browser && isValidBrowserTools(browser.tools)) {
     factories.push(({ job } = {}) => {
       if (job?.mode !== "edit") return null;
       if (!Array.isArray(job?.requires) || !job.requires.includes(BROWSER_TOOL_CAPABILITY)) return null;
@@ -134,8 +135,8 @@ export function workerMcpSkillServersForServers(servers = {}) {
         command: browser.command,
         ...(Array.isArray(browser.args) && browser.args.length > 0 ? { args: [...browser.args] } : {}),
         tools: {
-          edit: [...(browser.tools?.edit ?? [])],
-          readonly: [...(browser.tools?.readonly ?? [])],
+          edit: [...BROWSER_EDIT_TOOLS],
+          readonly: [],
         },
       };
     });

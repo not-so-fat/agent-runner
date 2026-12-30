@@ -137,6 +137,7 @@ export {
   BROWSER_MCP_SERVER_NAME,
   BROWSER_TOOL_CAPABILITY,
   BROWSER_EDIT_TOOLS,
+  isValidBrowserTools,
   KNOWN_TOOL_NAMES,
   parseWorkerMcpAllowedNames,
   parseWorkerMcpServers,

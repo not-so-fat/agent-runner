@@ -636,7 +636,29 @@ export function parseWorkerMcpAllowedNames(value) {
   return names;
 }
 
-function workerMcpToolsOf(entry) {
+/**
+ * The exact pilot browser tool contract: `tools.edit` naming exactly the
+ * six pilot tools (no subset, superset, substitution or duplicate) and
+ * `tools.readonly` present and empty. Anything else — a missing `tools`
+ * object or a missing list included — is not a browser entry a node may
+ * advertise (`tool:browser`) or attach, because the declared edit list is
+ * what becomes Claude permissions and Codex approval pins at launch.
+ */
+export function isValidBrowserTools(tools) {
+  if (!isObject(tools)) return false;
+  const { edit, readonly } = tools;
+  if (!Array.isArray(readonly) || readonly.length !== 0) return false;
+  return Array.isArray(edit)
+    && edit.length === BROWSER_EDIT_TOOLS.length
+    && new Set(edit).size === BROWSER_EDIT_TOOLS.length
+    && edit.every((tool) => BROWSER_EDIT_TOOLS.includes(tool));
+}
+
+function workerMcpToolsOf(name, entry) {
+  if (name === BROWSER_MCP_SERVER_NAME) {
+    if (!isValidBrowserTools(entry.tools)) return null;
+    return { edit: [...BROWSER_EDIT_TOOLS], readonly: [] };
+  }
   if (entry.tools === undefined) return { edit: [], readonly: [] };
   if (!isObject(entry.tools)) return null;
   const out = {};
@@ -653,7 +675,7 @@ function workerMcpEntryOf(name, entry) {
   if (!isObject(entry)) return null;
   if (!isNonEmptyString(entry.command) || /\s/.test(entry.command)) return null;
   if (entry.args !== undefined && (!Array.isArray(entry.args) || entry.args.some((a) => typeof a !== "string"))) return null;
-  const tools = workerMcpToolsOf(entry);
+  const tools = workerMcpToolsOf(name, entry);
   if (tools === null) return null;
   return {
     name,
@@ -1594,16 +1616,19 @@ export function localClaudeDeckServer(url, deckId, workspaceRoot) {
 
 /**
  * Tool names to pre-approve for the browser MCP server on an edit launch:
- * the server's declared `tools.edit` when present, else the pilot six.
- * Readonly launches (and launches with no browser server) get none.
+ * exactly the pilot six, and only when the server carries the exact
+ * browser contract (six edit tools, empty readonly — see
+ * `isValidBrowserTools`); a hand-built server with no `tools` declaration
+ * at all keeps the pilot-six default. A declared list naming any other
+ * (or fewer) tools grants nothing — the declaration never widens the
+ * grant. Readonly launches (and launches with no browser server) get none.
  */
 export function browserEditToolsOf(servers, mode) {
   if (mode !== "edit" || !Array.isArray(servers)) return [];
   const browser = servers.find((server) => server?.name === BROWSER_MCP_SERVER_NAME);
   if (!browser) return [];
-  const declared = Array.isArray(browser.tools?.edit) ? browser.tools.edit : null;
-  const tools = declared && declared.length > 0 ? declared : [...BROWSER_EDIT_TOOLS];
-  return [...new Set(tools.filter((tool) => typeof tool === "string" && tool.length > 0))];
+  if (browser.tools === undefined) return [...BROWSER_EDIT_TOOLS];
+  return isValidBrowserTools(browser.tools) ? [...BROWSER_EDIT_TOOLS] : [];
 }
 
 function codexMcpArgs(n) {
