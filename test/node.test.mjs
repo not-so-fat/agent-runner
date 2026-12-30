@@ -26,7 +26,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { GOLDEN_VECTORS, validateEvent, validateEventSequence, validateJobStatus } from "../src/protocol.js";
+import { GOLDEN_VECTORS, PROTOCOL_VERSION, validateEvent, validateEventSequence, validateJobStatus } from "../src/protocol.js";
 import { createJobDispatcher, JobError } from "../src/jobs.js";
 import { seedDeckKey } from "./seed-deck-key.mjs";
 import { createPullNode } from "../src/leases.js";
@@ -429,6 +429,148 @@ test("fake CLI receives Deck skill binding, writes local result; status replays 
     assert.equal(existsSync(stuckOutcome.grantFile), false);
     assert.equal((await d.status({ principal: OWNER, jobId: "job-node-stuck-1" })).status, "running", "no terminal record over a live unit");
     assert.equal(stuckWorker.cancel("job-node-stuck-1"), true, "active run retained for reconciliation");
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// -- pre-session sign-in failure: requeue to another node (NOT-1795) -------
+
+async function enrollAuthPullNode(d, intervals, nodeId) {
+  const token = await d.createEnrolmentToken({ nodeId });
+  const pull = createPullNode({
+    dispatcher: d,
+    nodeId,
+    enrolmentToken: token.enrolmentToken,
+    enrol: {
+      capabilities: ["read", "write"],
+      labels: { host: "vps" },
+      os: "linux/x64",
+      runnerVersion: PROTOCOL_VERSION,
+      runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+    },
+    snapshot: () => ({ runtimeCapabilities: ALL_RUNTIME_CAPABILITIES, runnerVersion: PROTOCOL_VERSION }),
+    setIntervalFn: intervals.setIntervalFn,
+    clearIntervalFn: intervals.clearIntervalFn,
+  });
+  await pull.enrol();
+  return pull;
+}
+
+function authWorkerFor(d, intervals, pull, adapter, root, scratchRoot) {
+  return createLocalWorker({
+    pullNode: pull,
+    adapter,
+    dispatcher: d,
+    workspaces: [root],
+    scratchRoot,
+    grantReferences: { "grant-deck-edit-1": "grant-ref-deck-edit-1" },
+    setIntervalFn: intervals.setIntervalFn,
+    clearIntervalFn: intervals.clearIntervalFn,
+    cancelPollMs: 1_000,
+  });
+}
+
+// Adapter doubles: one whose CLI exits 1 on sign-in before any session
+// starts (no session id, no events), one that completes with a session.
+const AUTH_FAIL_ADAPTER = {
+  runtime: "claude",
+  async run() {
+    return {
+      exitCode: 1,
+      stdoutTail: "",
+      stderrTail: "Error: Authentication required. Please run 'agent login' first.\n",
+    };
+  },
+};
+const AUTH_OK_ADAPTER = {
+  runtime: "claude",
+  async run() {
+    return {
+      exitCode: 0,
+      sessionId: "session-auth-ok",
+      events: [
+        { runtime: "claude", kind: "session", sessionId: "session-auth-ok" },
+        { runtime: "claude", kind: "message", text: "Done.", sessionId: "session-auth-ok" },
+        { runtime: "claude", kind: "result", text: "Done.", sessionId: "session-auth-ok" },
+      ],
+    };
+  },
+};
+
+test("a launch failing on sign-in before a session starts requeues and completes on a second node", async () => {
+  const root = tempRoot("auth-move");
+  const workspace = join(root, "ws");
+  mkdirSync(workspace, { recursive: true });
+  const scratchRoot = join(root, "scratch");
+  const { dispatcher: d } = harness();
+  const intervals = intervalCapture();
+  try {
+    const pull1 = await enrollAuthPullNode(d, intervals, "node-auth-1");
+    const pull2 = await enrollAuthPullNode(d, intervals, "node-auth-2");
+    const worker1 = authWorkerFor(d, intervals, pull1, AUTH_FAIL_ADAPTER, root, scratchRoot);
+    const worker2 = authWorkerFor(d, intervals, pull2, AUTH_OK_ADAPTER, root, scratchRoot);
+
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-auth-move", "idem-auth-move", workspace) });
+
+    const first = await worker1.runNext();
+    assert.equal(first.status, "queued", "pre-session sign-in failure is not terminal");
+    assert.equal(first.intendedStatus, "queued");
+    assert.match(first.authWait, /awaiting sign-in: runtime_auth_failed on node-auth-1/);
+    const node1 = await d.getNode({ nodeId: "node-auth-1" });
+    assert.equal(node1.runtimeCapabilities.clients.claude.state, "no");
+    assert.match(node1.runtimeCapabilities.clients.claude.reason, /^no: auth failed at launch$/);
+
+    const second = await worker2.runNext();
+    assert.equal(second.status, "completed");
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-auth-move" })).status, "completed");
+
+    const events = (await d.readEvents({ principal: OWNER, jobId: "job-auth-move" })).events;
+    const requeued = events.find((e) => e.kind === "status" && e.payload?.status === "queued" && /awaiting sign-in/.test(e.payload?.reason ?? ""));
+    assert.ok(requeued, "a queued event records the sign-in release");
+    assert.equal(requeued.nodeId, "node-auth-1", "the event names the first node");
+    assert.match(requeued.payload.reason, /runtime_auth_failed/);
+    const terminal = events.find((e) => e.kind === "terminal");
+    assert.equal(terminal?.nodeId, "node-auth-2");
+    assert.equal(terminal?.payload?.status, "completed");
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a pre-session sign-in failure on the only node ends through the blocked path naming the failure and node", async () => {
+  const root = tempRoot("auth-blocked");
+  const workspace = join(root, "ws");
+  mkdirSync(workspace, { recursive: true });
+  const scratchRoot = join(root, "scratch");
+  const { dispatcher: d, tick } = harness();
+  const intervals = intervalCapture();
+  try {
+    const pull = await enrollAuthPullNode(d, intervals, "node-auth-only");
+    const worker = authWorkerFor(d, intervals, pull, AUTH_FAIL_ADAPTER, root, scratchRoot);
+
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-auth-blocked", "idem-auth-blocked", workspace) });
+    const first = await worker.runNext();
+    assert.equal(first.status, "queued");
+    assert.match(first.authWait, /runtime_auth_failed on node-auth-only/);
+
+    // The mark holds: the same node is not claimed again for this
+    // client (its heartbeat snapshot still probes `yes`).
+    assert.equal(await worker.runNext(), null, "the marked node does not reclaim the job");
+
+    // Blocked expiry: the first status read stamps the blocked
+    // transition; after BLOCKED_EXPIRY_MS the job ends failed with
+    // a reason naming the sign-in failure and the node.
+    const queued = await d.status({ principal: OWNER, jobId: "job-auth-blocked" });
+    assert.equal(queued.status, "queued");
+    tick(600_000);
+    const ended = await d.status({ principal: OWNER, jobId: "job-auth-blocked" });
+    assert.equal(ended.status, "failed");
+    assert.match(ended.reason, /runtime_auth_failed/);
+    assert.match(ended.reason, /node-auth-only/);
+    assert.match(ended.reason, /unschedulable/);
   } finally {
     d.close();
     rmSync(root, { recursive: true, force: true });

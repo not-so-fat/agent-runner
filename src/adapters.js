@@ -447,28 +447,75 @@ export function binaryOnPath(binary, env = process.env) {
 
 /**
  * The one sign-in probe table: one row per runtime, naming the binary
- * and the CLI's own status command. Exit 0 means signed in; the probe's
- * output is discarded (stdio ignored) and never stored or reported —
- * only the resulting state (`yes` | `no` | `unknown`) and a short
- * templated reason cross the wire. Muse has no status command (ticket
- * non-goal): its sign-in stays the auth-file check below.
+ * and the CLI's own status command. For claude/codex the status command
+ * exits non-zero when signed out, so its exit code decides (their
+ * output is discarded). Cursor is different: `cursor-agent status`
+ * exits 0 even when signed out, so its JSON output is read instead
+ * (`--format json`, the same read `cursorLoginFingerprint` makes) and
+ * only a status that positively reports a login counts as `yes`;
+ * unreadable output is `unknown`, never `yes`. Only the resulting
+ * state (`yes` | `no` | `unknown`) and a short templated reason cross
+ * the wire — no probe output is ever stored or reported. Muse has no
+ * status command (ticket non-goal): its sign-in stays the auth-file
+ * check below.
  */
 export const RUNTIME_PROBES = Object.freeze({
   claude: Object.freeze({ binary: "claude", args: Object.freeze(["auth", "status"]), envKeys: Object.freeze(["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"]) }),
   codex: Object.freeze({ binary: "codex", args: Object.freeze(["login", "status"]), envKeys: Object.freeze(["OPENAI_API_KEY"]) }),
-  cursor: Object.freeze({ binary: "cursor-agent", args: Object.freeze(["status"]), envKeys: Object.freeze(["CURSOR_API_KEY"]) }),
+  cursor: Object.freeze({ binary: "cursor-agent", args: Object.freeze(["status", "--format", "json"]), envKeys: Object.freeze(["CURSOR_API_KEY"]) }),
 });
+
+/**
+ * Cursor sign-in verdict from `cursor-agent status --format json`
+ * output: `"yes"` only when the status positively reports a login
+ * (an access token, or a logged-in account identity/message), `"no"`
+ * when it reports no login (no access token, or "Not logged in"), and
+ * `"unknown"` for anything that cannot be read either way. A plain-text
+ * "Not logged in" / logged-in line (older CLIs without `--format`)
+ * reads the same way. The output text itself never leaves this probe.
+ */
+function cursorSignInVerdict(text) {
+  const raw = typeof text === "string" ? text : "";
+  if (!raw.trim()) return "unknown";
+  let parsed = null;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    parsed = null;
+  }
+  if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+    const message = typeof parsed.message === "string" ? parsed.message : "";
+    if (/not logged in/i.test(message)) return "no";
+    if (parsed.hasAccessToken === false) return "no";
+    if (parsed.hasAccessToken === true || parsed.hasRefreshToken === true) return "yes";
+    const identity = [
+      parsed.user_id, parsed.userId, parsed.account_id, parsed.accountId,
+      parsed.id, parsed.email,
+      parsed.user?.id, parsed.user?.user_id, parsed.user?.userId, parsed.user?.email,
+      parsed.account?.id, parsed.account?.account_id, parsed.account?.accountId, parsed.account?.email,
+    ];
+    if (identity.some((v) => typeof v === "string" && v.trim())) return "yes";
+    if (/\b(?:logged|signed) in\b/i.test(message)) return "yes";
+    return "unknown";
+  }
+  if (/not logged in/i.test(raw)) return "no";
+  if (/\b(?:logged|signed) in\b/i.test(raw)) return "yes";
+  return "unknown";
+}
 
 /** Default timeout for one CLI sign-in probe, in milliseconds. */
 export const PROBE_TIMEOUT_MS = 5_000;
 
 /**
  * Probe one runtime's sign-in state: an env key counts as `yes` without
- * probing; otherwise the CLI's own status command decides (exit 0 =
- * signed in). Returns `{ state, reason }` with reason one of the short
+ * probing; otherwise the CLI's own status command decides. For
+ * claude/codex that is the exit code (0 = signed in, output discarded);
+ * for cursor the exit code proves nothing (it is 0 when signed out),
+ * so the JSON status output decides and unreadable output is
+ * `unknown`. Returns `{ state, reason }` with reason one of the short
  * templated forms (`yes: signed in via claude auth status`,
  * `no: claude auth status exited 1`, `no: binary not found`,
- * `unknown: probe timed out`). Probe output is discarded, never returned.
+ * `unknown: probe timed out`). Probe output is never returned.
  */
 export function probeRuntimeSignIn(runtime, {
   env = process.env,
@@ -486,7 +533,7 @@ export function probeRuntimeSignIn(runtime, {
   if (binaryAvailable(spec.binary) !== true) {
     return { state: "no", reason: "no: binary not found" };
   }
-  const command = `${spec.binary} ${spec.args.join(" ")}`;
+  const command = runtime === "cursor" ? `${spec.binary} status` : `${spec.binary} ${spec.args.join(" ")}`;
   let probeEnv = env;
   if (runtime === "claude") {
     let claudeConfigDir = null;
@@ -498,6 +545,20 @@ export function probeRuntimeSignIn(runtime, {
     if (claudeConfigDir) probeEnv = { ...env, CLAUDE_CONFIG_DIR: claudeConfigDir };
   }
   try {
+    if (runtime === "cursor") {
+      // Exit 0 proves nothing for cursor-agent (it exits 0 signed
+      // out): capture the JSON status and let what it reports about
+      // the login decide. The output itself is discarded after the
+      // verdict — only the templated state/reason below crosses out.
+      const out = execFileSyncFn(spec.binary, spec.args, {
+        env: probeEnv, timeout: probeTimeoutMs, encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"], windowHide: true,
+      });
+      const verdict = cursorSignInVerdict(Buffer.isBuffer(out) ? out.toString("utf8") : String(out ?? ""));
+      if (verdict === "yes") return { state: "yes", reason: `yes: signed in via ${command}` };
+      if (verdict === "no") return { state: "no", reason: "no: not signed in" };
+      return { state: "unknown", reason: "unknown: state unknown" };
+    }
     execFileSyncFn(spec.binary, spec.args, {
       env: probeEnv, timeout: probeTimeoutMs, stdio: "ignore", windowHide: true,
     });
@@ -539,8 +600,9 @@ function museAuthProviderList(env, readFile) {
  * source (`META_API_KEY`, else the Muse login).
  *
  * Sign-in is the CLI's own word: claude/codex/cursor are probed with
- * their status commands (see `RUNTIME_PROBES`; exit 0 = signed in, and
- * an env key counts as `yes` without a probe). Muse keeps today's
+ * their status commands (see `RUNTIME_PROBES`; claude/codex by exit
+ * code, cursor by its reported login, and an env key counts as `yes`
+ * without a probe). Muse keeps today's
  * auth-file check. Probe output is discarded and never enters the
  * result — only per-client `state` (`yes`|`no`|`unknown`) and a short
  * templated `reason` are published. Injectable seams

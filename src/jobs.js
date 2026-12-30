@@ -1912,7 +1912,7 @@ export class JobDispatcher {
   // A memory-released claim keeps its awaiting-memory reason (the node
   // budget, not the dispatcher snapshot, owns that wait).
   #effectiveQueuedReason(row) {
-    if (typeof row.status_reason === "string" && (row.status_reason.startsWith("awaiting memory") || row.status_reason.startsWith("awaiting headroom") || row.status_reason.startsWith("awaiting usage limit") || row.status_reason.startsWith("blocked: worker_deck_"))) {
+    if (typeof row.status_reason === "string" && (row.status_reason.startsWith("awaiting memory") || row.status_reason.startsWith("awaiting headroom") || row.status_reason.startsWith("awaiting usage limit") || row.status_reason.startsWith("awaiting sign-in") || row.status_reason.startsWith("blocked: worker_deck_"))) {
       return row.status_reason;
     }
     try {
@@ -1976,8 +1976,13 @@ export class JobDispatcher {
   }
 
   // A launch that failed on sign-in marks that runtime `no` on the
-  // holding node until its next passing probe (heartbeat) overwrites
-  // the report. Runs inside the terminal transaction.
+  // holding node. The mark (reason `no: auth failed at launch`, with
+  // the login fingerprint the client carried when it was marked) is
+  // stronger than a later status probe: `#preserveAuthFailedReport`
+  // keeps it across heartbeats that report `yes` for the same login,
+  // and it lifts only when the login fingerprint changes (or a login
+  // appears where none was readable). Runs inside a transaction
+  // (the terminal commit, or a sign-in release back to queued).
   #markRuntimeAuthFailedTx(row) {
     let job;
     try { job = JSON.parse(row.job_json); } catch { return; }
@@ -2000,6 +2005,45 @@ export class JobDispatcher {
     report.ember = report.clients.claude.binary === true && report.meta?.available === true;
     this.#db.prepare("UPDATE nodes SET runtime_capabilities_json = ? WHERE node_id = ?")
       .run(JSON.stringify(sanitizeRuntimeCapabilities(report)), nodeRow.node_id);
+  }
+
+  // Keep a stored launch-auth mark across an incoming heartbeat
+  // report: a probe saying `yes` for the same login fingerprint the
+  // mark was recorded on (or no readable fingerprint on either side)
+  // does not lift `no: auth failed at launch` — the real launch
+  // outranks the probe. The mark lifts when the incoming fingerprint
+  // differs from the marked one, or appears where the mark had none.
+  // Only a `yes` incoming client is overridden; `no`/`unknown`
+  // reports stand as sent.
+  #preserveAuthFailedReport(nodeRow, incoming) {
+    if (!incoming || typeof incoming !== "object" || !incoming.clients) return incoming;
+    const stored = this.#runtimeCapabilitiesOf(nodeRow);
+    if (!stored?.clients) return incoming;
+    let clients = null;
+    for (const [runtime, storedClient] of Object.entries(stored.clients)) {
+      if (storedClient?.state !== "no" || storedClient?.reason !== "no: auth failed at launch") continue;
+      const incomingClient = incoming.clients[runtime];
+      if (!incomingClient || incomingClient.state !== "yes") continue;
+      const markedLogin = typeof storedClient.loginFingerprint === "string" && storedClient.loginFingerprint ? storedClient.loginFingerprint : null;
+      const currentLogin = typeof incomingClient.loginFingerprint === "string" && incomingClient.loginFingerprint ? incomingClient.loginFingerprint : null;
+      const loginChanged = (markedLogin !== null && currentLogin !== null && markedLogin !== currentLogin)
+        || (markedLogin === null && currentLogin !== null);
+      if (loginChanged) continue;
+      clients = clients ?? { ...incoming.clients };
+      clients[runtime] = {
+        ...incomingClient,
+        auth: false,
+        available: false,
+        providers: runtime === "claude" ? (incomingClient.providers ?? []).filter((name) => name === "meta") : [],
+        provider: runtime === "claude" && (incomingClient.providers ?? []).includes("meta") ? "meta" : null,
+        state: "no",
+        reason: "no: auth failed at launch",
+        ...(markedLogin !== null ? { loginFingerprint: markedLogin } : {}),
+      };
+    }
+    if (clients === null) return incoming;
+    const preserved = sanitizeRuntimeCapabilities({ ...incoming, clients });
+    return preserved ?? incoming;
   }
 
   // A launch that ended on the provider's usage limit marks that
@@ -3294,9 +3338,13 @@ export class JobDispatcher {
       }
       if (runtimeCapabilities !== undefined) {
         // Refresh the reported capability view (sanitized: booleans and
-        // provider names only); an explicit null clears it.
+        // provider names only); an explicit null clears it. A stored
+        // launch-auth mark outranks a same-login `yes` probe (see
+        // #preserveAuthFailedReport).
         sets.push("runtime_capabilities_json = ?");
-        const safe = sanitizeRuntimeCapabilities(runtimeCapabilities);
+        const safe = runtimeCapabilities === null
+          ? null
+          : this.#preserveAuthFailedReport(row, sanitizeRuntimeCapabilities(runtimeCapabilities));
         params.push(safe ? JSON.stringify(safe) : null);
       }
       params.push(nodeId);
@@ -4284,6 +4332,13 @@ export class JobDispatcher {
       if (row.status !== "running") {
         fail("validation", `job ${row.job_id} is ${row.status}; only a running claim can be released back to queued`);
       }
+      // A sign-in release (`awaiting sign-in: runtime_auth_failed …`)
+      // also marks the holding node's runtime `no: auth failed at
+      // launch` (bound to its reported login), so this node is not
+      // picked again for that client while the mark holds.
+      if (waitReason.includes("runtime_auth_failed")) {
+        this.#markRuntimeAuthFailedTx(row);
+      }
       releasingNodeId = row.current_node_id;
       row.fencing_token += 1;
         row.status = "queued";
@@ -4310,7 +4365,7 @@ export class JobDispatcher {
       // that just refused it) as affinity. An unpinned job then runs
       // on any peer with headroom; a genuinely pinned job keeps its
       // node.
-      if (waitReason.startsWith("awaiting memory") || waitReason.startsWith("awaiting headroom") || waitReason.startsWith("awaiting usage limit")) {
+      if (waitReason.startsWith("awaiting memory") || waitReason.startsWith("awaiting headroom") || waitReason.startsWith("awaiting usage limit") || waitReason.startsWith("awaiting sign-in")) {
         let submitted = null;
         try { submitted = JSON.parse(row.job_json); } catch { submitted = null; }
         const explicitPinField = ["originalNodeId", "affinityNodeId", "resumeNodeId"]

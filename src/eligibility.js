@@ -241,7 +241,11 @@ export function eligibility(job, node, {
     }
     if (state === "no" && !(ember && report.meta?.available === true)) {
       const reason = isNonEmptyString(client.reason) ? client.reason : "no: not signed in";
-      return never(`${runtime}: ${reason}`);
+      // A launch-time sign-in failure names its evidence code too, so
+      // blocked/unschedulable reasons distinguish it from a probe
+      // that merely reports no login.
+      const shown = reason === "no: auth failed at launch" ? `${reason} (runtime_auth_failed)` : reason;
+      return never(`${runtime}: ${shown}`);
     }
     if (state !== "unknown") {
       const offered = new Set([
