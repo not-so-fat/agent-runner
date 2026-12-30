@@ -421,7 +421,8 @@ exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=htt
     const cli = async (plan) => {
       launches.push(plan.cwd);
       const config = plan.argv.find(a => a.startsWith("--mcp-config="));
-      assert.equal(JSON.parse(config.split("=")[1]).mcpServers["agent-deck"].url, deckUrl);
+      const configValue = config.split("=").slice(1).join("=");
+      assert.equal(JSON.parse(configValue.startsWith("{") ? configValue : readFileSync(configValue, "utf8")).mcpServers["agent-deck"].url, deckUrl);
       if (basename(plan.cwd) === "checkout") {
         assert.equal(git(plan.cwd, "rev-parse", "HEAD"), base);
         assert.ok(!JSON.stringify(plan.env).includes(fixtureToken));

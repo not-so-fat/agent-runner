@@ -886,8 +886,9 @@ test("drain rejects new work while the current run finishes in isolated scratch;
         const workDir = props.WorkingDirectory ?? join(root, "no-working-directory");
         mkdirSync(workDir, { recursive: true });
         const mcpArg = prodCommandTail.find((arg) => arg.startsWith("--mcp-config="));
-        const skillGrantRef = mcpArg
-          ? JSON.parse(mcpArg.slice("--mcp-config=".length)).mcpServers?.["agent-deck"]?.env?.AGENT_RUN_GRANT_REF ?? null
+        const mcpValue = mcpArg ? mcpArg.slice("--mcp-config=".length) : null;
+        const skillGrantRef = mcpValue
+          ? JSON.parse(mcpValue.startsWith("{") ? mcpValue : readFileSync(mcpValue, "utf8")).mcpServers?.["agent-deck"]?.env?.AGENT_RUN_GRANT_REF ?? null
           : null;
         writeFileSync(join(workDir, "result.json"), `${JSON.stringify({
           ok: true,
@@ -1020,7 +1021,7 @@ test("drain rejects new work while the current run finishes in isolated scratch;
     const fakeSystemdPath = join(root, "fake-systemd");
     const fakeSystemdLog = join(root, "systemd-calls.jsonl");
     writeFileSync(fakeSystemdPath, `#!/usr/bin/env node
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 const NL = String.fromCharCode(10);
 const args = process.argv.slice(2);
@@ -1037,7 +1038,7 @@ if (args.some((arg) => arg.startsWith("--unit="))) {
   let skillGrantRef = null;
   let skillUrl = null;
   let skillDeckHeader = null;
-  if (mcpArg) { try { const cfg = JSON.parse(mcpArg.slice("--mcp-config=".length)).mcpServers?.["agent-deck"]; skillGrantRef = cfg?.env?.AGENT_RUN_GRANT_REF ?? null; skillUrl = cfg?.url ?? null; skillDeckHeader = cfg?.headers?.["x-agent-deck-deck-id"] ?? null; } catch {} }
+  if (mcpArg) { try { const v = mcpArg.slice("--mcp-config=".length); const cfg = JSON.parse(v.startsWith("{") ? v : readFileSync(v, "utf8")).mcpServers?.["agent-deck"]; skillGrantRef = cfg?.env?.AGENT_RUN_GRANT_REF ?? null; skillUrl = cfg?.url ?? null; skillDeckHeader = cfg?.headers?.["x-agent-deck-deck-id"] ?? null; } catch {} }
   writeFileSync(join(workDir, "result.json"), JSON.stringify({ ok: true, actor: setenv.LEXICON_ACTOR ?? null, grantRef: setenv.AGENT_RUN_GRANT_REF ?? null, skillGrantRef, skillUrl, skillDeckHeader, workingDirectory: props.WorkingDirectory ?? null }) + NL);
   const sessionId = "session-prod-bin-1";
   process.stdout.write('{"type":"system","subtype":"init","session_id":"' + sessionId + '"}' + NL);

@@ -112,6 +112,7 @@ test("node Deck entry: bearer-free loopback by default, claim key as an env-temp
       prompt: "Read the deck.",
       mode: "readonly",
       workspaceRoot: "/workspaces/fixture",
+      scratchDir: "/tmp/scratch-fixture",
       deckId: "planner",
       deck: { ...opts.deck, deckId: "planner", runToken: TOKEN_A },
       extraMcpServers: [opts.skillServers[0]({ deckId: "planner", workspaceRoot: "/workspaces/fixture", claim: { deckKey: TOKEN_A } })],
@@ -119,6 +120,10 @@ test("node Deck entry: bearer-free loopback by default, claim key as an env-temp
     assert.equal(plan.env.AGENT_DECK_RUN_TOKEN, TOKEN_A, runtime);
     const surface = JSON.stringify({ argv: plan.argv, mcpConfig: plan.mcpConfig, mcpCommands: plan.mcpCommands ?? null });
     assert.ok(!surface.includes(TOKEN_A), `${runtime} argv/config carry no grant`);
+    if (runtime === "claude") {
+      assert.ok(plan.argv.includes("--mcp-config=/tmp/scratch-fixture/claude-mcp-config.json"), "claude config travels by scratch file path");
+      assert.ok(!plan.argv.join(" ").includes("Authorization"), "claude argv carries no Authorization header");
+    }
     if (runtime === "codex") {
       assert.ok(plan.argv.includes('mcp_servers.agent-deck.bearer_token_env_var="AGENT_DECK_RUN_TOKEN"'));
     } else {

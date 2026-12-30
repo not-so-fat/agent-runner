@@ -15,7 +15,7 @@ import { sendInput } from "./worker-input.js";
 import { spawn, execFile, execFileSync } from "node:child_process";
 import { accessSync, constants as fsConstants } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, unlinkSync, writeFileSync, chmodSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { JOB_MODES, RUNTIME_EFFORTS } from "./protocol.js";
 import { FAILURE_TAIL_MAX_BYTES, buildFailure, capFailureTail, sanitizeFailureTail, scrubFailureSecrets } from "./failure.js";
@@ -1517,6 +1517,15 @@ function normalizeSpec(spec, parentEnv) {
   if (spec.grantRef) bindingEnv.AGENT_RUN_GRANT_REF = spec.grantRef;
 
   const extraMcpServers = normalizeMcpServers(spec, runtime, parentEnv, bindingEnv, deniedValues);
+  // Claude's MCP config is passed by file path, never serialized into
+  // argv: the inline JSON would put the config's headers (the Deck
+  // `Authorization` bearer template or a literal bearer) and any stdio
+  // server env (run token included) into the process arguments, visible
+  // to every local process listing. The file lives in the private
+  // per-job scratch dir, so a Claude launch with MCP servers needs one.
+  if (runtime === "claude" && extraMcpServers.length > 0 && !isNonEmptyString(spec.scratchDir)) {
+    fail(["claude launches with MCP servers need a scratchDir for the private file-backed --mcp-config"]);
+  }
 
   return {
     runtime,
@@ -1699,15 +1708,11 @@ function codexMcpArgs(n) {
   return args;
 }
 
-function claudeMcpConfig(servers) {
-  const native = {};
-  for (const server of servers) {
-    native[server.name] =
-      server.command !== undefined
-        ? canonicalMcpServer(server)
-        : { type: "http", ...canonicalMcpServer(server) };
-  }
-  return { mcpServers: native };
+/** File name of Claude's materialized MCP config inside the job scratch dir. */
+const CLAUDE_MCP_CONFIG_FILE = "claude-mcp-config.json";
+
+function claudeMcpConfigFilePath(scratchDir) {
+  return join(scratchDir, CLAUDE_MCP_CONFIG_FILE);
 }
 
 const CLAUDE_EDIT_TOOLS = "Read,Write,Edit,Glob,Grep,Bash,Skill";
@@ -1760,7 +1765,12 @@ function argsForClaude(n) {
   }
   if (n.scratchDir) args.push(`--add-dir=${n.scratchDir}`);
   if (n.extraMcpServers.length) {
-    args.push(`--mcp-config=${JSON.stringify(claudeMcpConfig(n.extraMcpServers))}`, "--strict-mcp-config");
+    // By file path only: the config carries the Deck Authorization
+    // header (template or literal) and stdio env credentials, none of
+    // which may be serialized into argv. The adapter run materializes
+    // the file mode-0600 in the private scratch dir and removes it on
+    // teardown (see materializeMcp / snapshotLaunchMcp).
+    args.push(`--mcp-config=${claudeMcpConfigFilePath(n.scratchDir)}`, "--strict-mcp-config");
   }
   return args;
 }
@@ -1834,8 +1844,14 @@ const ARGS_FOR = { claude: argsForClaude, codex: argsForCodex, cursor: argsForCu
  * unsupported runtime, spec field, pin, sandbox/mode combination, MCP
  * server or secret-shaped environment request.
  *
+ * Claude never serializes its MCP config into argv: `argv` carries
+ * `--mcp-config=<scratchDir>/claude-mcp-config.json` instead, and the
+ * adapter run materializes that exact config there mode-0600 before
+ * spawning and removes it on teardown (`claudeMcpConfigPath`).
+ *
  * `mcpConfig` is the canonical `{ mcpServers }` shape for every runtime.
- * Claude/Codex encode it in argv; Cursor materializes it to `.cursor/mcp.json`
+ * Codex encodes it in argv; Claude materializes it to the scratch file
+ * above; Cursor materializes it to `.cursor/mcp.json`
  * under `workspaceRoot` (`mcpConfigPath` — never the spawn `cwd` override,
  * which Cursor does not launch) and Muse applies it with
  * `muse mcp add-json --project` from `workspaceRoot` (`mcpCommands`).
@@ -1880,6 +1896,9 @@ export function buildLaunchPlan(spec, { parentEnv = process.env, cursorSandboxAv
     // Cursor launches --workspace workspaceRoot, so its MCP config must live
     // there too; the spawn cwd override must not relocate it.
     plan.mcpConfigPath = join(n.workspaceRoot, ".cursor", "mcp.json");
+  }
+  if (n.extraMcpServers.length && n.runtime === "claude") {
+    plan.claudeMcpConfigPath = claudeMcpConfigFilePath(n.scratchDir);
   }
   if (n.extraMcpServers.length && n.runtime === "muse") {
     plan.mcpCommands = n.extraMcpServers.map((s) => [
@@ -2468,6 +2487,18 @@ function restoreTree(snap) {
  */
 function snapshotLaunchMcp(plan) {
   const restores = [];
+  if (plan.claudeMcpConfigPath) {
+    // Teardown removal only: the file is born with this run in the
+    // private per-job scratch dir and must not outlive it. Verified:
+    // a path still present after removal fails the restore loudly
+    // (MCP_RESTORE_FAILED) instead of resolving with config left behind.
+    restores.push(() => {
+      removePath(plan.claudeMcpConfigPath);
+      if (lstatOrNull(plan.claudeMcpConfigPath) !== null) {
+        throw new Error(`restored path still exists: ${plan.claudeMcpConfigPath}`);
+      }
+    });
+  }
   if (plan.mcpConfigPath) {
     const dir = dirname(plan.mcpConfigPath);
     const dirExisted = existsSync(dir);
@@ -2522,6 +2553,21 @@ function snapshotLaunchMcp(plan) {
 }
 
 async function materializeMcp(plan) {
+  if (plan.claudeMcpConfigPath && plan.mcpConfig) {
+    // Claude reads --mcp-config from this file instead of argv, so the
+    // Deck Authorization header and stdio env credentials never enter
+    // the process arguments. Same config previously serialized inline
+    // (url servers gain `type: "http"`), written mode-0600 into the
+    // private job scratch; teardown removes it (snapshotLaunchMcp).
+    const servers = {};
+    for (const [name, server] of Object.entries(plan.mcpConfig.mcpServers)) {
+      servers[name] = server.url ? { type: "http", ...server } : server;
+    }
+    mkdirSync(dirname(plan.claudeMcpConfigPath), { recursive: true });
+    writeFileSync(plan.claudeMcpConfigPath, `${JSON.stringify({ mcpServers: servers }, null, 2)}\n`, { mode: 0o600 });
+    // `mode` is ignored for a pre-existing file; enforce 0600 regardless.
+    chmodSync(plan.claudeMcpConfigPath, 0o600);
+  }
   if (plan.mcpConfigPath && plan.mcpConfig) {
     // Cursor reads MCP servers from .cursor/mcp.json in the launched workspace.
     let existing = {};

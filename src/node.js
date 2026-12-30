@@ -1338,7 +1338,9 @@ export class LocalWorker {
         // bearer-free. The value reaches the child env only
         // (AGENT_DECK_RUN_TOKEN via the launch spec's run token)
         // and joins failureSecrets below for tail scrubbing; it is
-        // never written to disk, argv, MCP config or the grant file.
+        // never serialized into argv or the grant file. (Claude's MCP
+        // config is file-backed in this run's private scratch dir —
+        // mode-0600 and removed on teardown — instead of inline argv.)
         const configuredRunToken = typeof this.#deckRunToken === "function"
           ? this.#deckRunToken(job, skillCtx)
           : this.#deckRunToken;
