@@ -40,6 +40,27 @@ alone:
 A job with no `result` keeps the exit-code rule: exit 0 completes,
 nonzero fails `adapter_exit`. (Dealer jobs set no `result`.)
 
+## Publication of blocked/failed results (portable outbox)
+
+When a job also declares a portable outbox return (`outboxReturn`),
+a `blocked` or `failed` outcome is still a declared worker result the
+leader must read. Its bytes are staged under the claim fence like any
+result, and the valid staged bundle — the exact result bytes plus its
+published manifest — is published through the same fenced
+pre-terminal hook and deferred commit as a completed result, before
+the wake callback can dispatch. The terminal itself is unchanged: the
+job remains `failed` with `worker_blocked`/`worker_failed` and the
+block's `summary` as the reason.
+
+Only that evidence publishes. A blocked/failed terminal whose staged
+result is missing, malformed (no readable outcome), or does not match
+its failure code — and every unrelated failure (`adapter_exit`,
+`result_missing`, `result_invalid`, …) or cancellation — publishes
+nothing: the terminal commits as failed/canceled, no bundle appears
+under the briefs destination, and any staged partials stay
+inspectable in the outbox only. A stale fence publishes nothing and
+withholds the terminal exactly as it does for a completed result.
+
 ## Failure shape
 
 Every failed terminal job carries one shape in its status snapshot and

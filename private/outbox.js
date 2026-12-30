@@ -54,11 +54,20 @@
 // verifies without rewriting, a never-renamed one is published from
 // the staged copies. A hook rejection at prepare time (missing
 // required result, integrity failure, wrong fence/leader) still
-// withholds the terminal record entirely — the job stays running (and
-// is eventually `lost` on lease expiry) while the staged partial
-// artifacts remain inspectable in the outbox. Direct callers use
-// `publish()` = prepare + commit in one step; `preparePublish()`
-// exposes the deferred handle the hook registers with the dispatcher.
+// withholds the terminal record entirely on the completed path —
+// the job stays running (and is eventually `lost` on lease expiry)
+// while the staged partial artifacts remain inspectable in the
+// outbox. The one exception is a valid declared blocked/failed
+// worker result (NOT-1753): a `worker_blocked`/`worker_failed`
+// terminal whose job declares `result.path` and whose staged result
+// parses to the matching outcome publishes through the same
+// deferred path (wake held until the rename lands, terminal stays
+// failed); a failed terminal without that matching evidence —
+// missing, malformed, mismatched, an unrelated failure, a
+// cancellation — publishes nothing and commits normally.
+// Direct callers use `publish()` = prepare + commit in one step;
+// `preparePublish()` exposes the deferred handle the hook registers
+// with the dispatcher.
 //
 // A duplicate upload of the same bytes for a kind is a no-op returning
 // the first sequenced entry; publishing an already-published identical
@@ -76,6 +85,7 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  readFileSync,
   readSync,
   readlinkSync,
   realpathSync,
@@ -97,6 +107,62 @@ export const OUTBOX_ARTIFACT_KINDS = Object.freeze({
 });
 
 const KIND_NAMES = new Set(Object.keys(OUTBOX_ARTIFACT_KINDS));
+
+// Worker-declared result outcomes (contract/agent-result.md): a job
+// carrying `result.path` whose fenced ```agent-result block says
+// `blocked`/`failed` fails on the node as `worker_blocked` /
+// `worker_failed` (exit 0, summary as reason). Those two failure codes
+// are the only failed terminals whose staged result may publish: the
+// leader wakes on the failure and needs the original result, while
+// every other failure (adapter exit, result missing/invalid, cancel,
+// …) is an arbitrary process failure that must never publish.
+const WORKER_RESULT_FAILURE_OUTCOMES = Object.freeze({
+  worker_blocked: "blocked",
+  worker_failed: "failed",
+});
+const AGENT_RESULT_OUTCOMES = new Set(["done", "partial", "blocked", "failed"]);
+
+/**
+ * Parse `{ outcome, summary }` from a staged result's bytes, mirroring
+ * the node's agent-result reader (src/node.js `parseAgentResult`):
+ * a fenced ```agent-result block carrying a readable outcome, else
+ * null. Duplicated here because this module must not import the node
+ * (node.js reaches this module through src/private-features.js).
+ */
+function parseAgentResultBlock(text) {
+  if (typeof text !== "string") return null;
+  const match = /```agent-result[^\S\r\n]*\r?\n([\s\S]*?)```/.exec(text);
+  if (!match) return null;
+  let parsed;
+  try { parsed = JSON.parse(match[1].trim()); } catch { return null; }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  if (!AGENT_RESULT_OUTCOMES.has(parsed.outcome)) return null;
+  return {
+    outcome: parsed.outcome,
+    summary: typeof parsed.summary === "string" && parsed.summary.length > 0 ? parsed.summary : null,
+  };
+}
+
+// The failure code a completion carries: the structured failure's
+// code when present, else the `code:` prefix the node/dispatcher
+// derive from a bare reason (see jobs.js #commitTerminal).
+function completionFailureCode(ctx) {
+  const candidates = [ctx?.failure?.code, ctx?.failure?.reason, ctx?.reason];
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string" || candidate.length === 0) continue;
+    if (Object.hasOwn(WORKER_RESULT_FAILURE_OUTCOMES, candidate)) return candidate;
+    const prefix = /^([a-z][a-z0-9_]*):\s*/.exec(candidate)?.[1];
+    if (prefix && Object.hasOwn(WORKER_RESULT_FAILURE_OUTCOMES, prefix)) return prefix;
+    if (typeof ctx?.failure?.code === "string" && ctx.failure.code.length > 0) return ctx.failure.code;
+  }
+  return null;
+}
+
+function declaredResultPath(job) {
+  const path = job?.result?.path;
+  return typeof path === "string" && path.length > 0 ? path : null;
+}
+
 const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const MAX_SYMLINK_HOPS = 40;
 let tmpCounter = 0;
@@ -470,6 +536,52 @@ export class FencedOutbox {
       stagedExists: existsSync(entry.stagedPath),
     }));
     return view;
+  }
+
+  /**
+   * The parsed agent-result outcome of the staged result for a job,
+   * or null when there is none to publish: nothing staged, no result
+   * artifact, a failed integrity record, or staged bytes that are
+   * missing, swapped, or carry no readable outcome. The staged file
+   * is re-read through the same no-follow, hash-bound descriptor
+   * checks publication uses, so an unverifiable copy reads as invalid
+   * evidence rather than as a result. Used by the pre-terminal hook
+   * to decide whether a `worker_blocked`/`worker_failed` terminal may
+   * publish its declared result (NOT-1753); publication itself still
+   * re-validates everything before anything is renamed into place.
+   */
+  stagedResultOutcome({ jobId } = {}) {
+    try {
+      assertSafeSegment(jobId, "jobId");
+      const manifest = this.#loadManifest(jobId);
+      if (!manifest) return null;
+      const entry = manifest.artifacts?.[RESULT_KIND];
+      if (!entry || !entry.integrityOk) return null;
+      const stagedDir = this.#stagingDir(jobId);
+      const stagedPath = join(stagedDir, entry.filename);
+      let stat;
+      try { stat = lstatSync(stagedPath); } catch { return null; }
+      if (stat.isSymbolicLink() || !stat.isFile()) return null;
+      const expectedCanonical = canonicalPath(stagedPath);
+      const stagingCanonical = canonicalPath(stagedDir);
+      if (
+        expectedCanonical === null || stagingCanonical === null
+        || !isUnder(stagingCanonical, expectedCanonical)
+      ) {
+        return null;
+      }
+      let bytes;
+      try {
+        bytes = this.#readNoFollow(stagedPath, {
+          cap: entry.sizeBytes, capCode: "integrity_mismatch",
+          expectedCanonical, expectedStat: stat, purpose: "staged",
+        });
+      } catch { return null; }
+      if (bytes.length !== entry.sizeBytes || sha256Hex(bytes) !== entry.sha256) return null;
+      return parseAgentResultBlock(bytes.toString("utf8"));
+    } catch {
+      return null;
+    }
   }
 
   // Open `path` once with no-follow semantics and read every byte from
@@ -1239,10 +1351,24 @@ export function createFencedOutbox(options) {
  * Adapt an outbox to the dispatcher's `preTerminalHook`: on a worker
  * completion in a terminal status, publish the staged bundle (required
  * result by default) under the completion's fence and the job owner's
- * leader id. Non-completed completions publish nothing — their staged
- * partials stay inspectable. A publish rejection throws out of the
- * hook, which withholds the dispatcher's terminal commit (and its
- * callback outbox row) entirely.
+ * leader id. A `completed` completion publishes exactly as before (a
+ * publish rejection withholds its terminal record). A `failed`
+ * completion publishes only when it is a valid declared worker result:
+ * the job declares `result.path`, the failure code is
+ * `worker_blocked`/`worker_failed`, and the staged result bytes parse
+ * to the matching `blocked`/`failed` agent-result outcome — the
+ * leader wakes on the failure and reads that original result (and its
+ * manifest) from the briefs bundle while the terminal stays failed
+ * with the same code and summary. Every other non-completed
+ * completion (missing/invalid/mismatched staged result, an unrelated
+ * failure such as `adapter_exit`/`result_missing`, a cancellation)
+ * publishes nothing and is skipped — the terminal commits and its
+ * staged partials stay inspectable. A publish rejection on the
+ * completed path throws out of the hook, which withholds the
+ * dispatcher's terminal commit (and its callback outbox row)
+ * entirely; on the blocked/failed path a missing/invalid-evidence
+ * rejection likewise skips publication instead of withholding the
+ * failed terminal.
  *
  * The bundle is only *prepared* here (temp dir beside the destination)
  * and its rename into place is deferred: the prepared handle is
@@ -1263,7 +1389,41 @@ export function createOutboxPreTerminalHook(outbox, { requiredKinds = [RESULT_KI
     throw new TypeError("createOutboxPreTerminalHook requires an outbox with publish()");
   }
   return async (ctx) => {
-    if (!ctx || ctx.status !== "completed") return null;
+    if (!ctx) return null;
+    // NOT-1753: completed completions publish as before. A failed
+    // completion publishes only its valid declared blocked/failed
+    // result (see above); everything else is skipped here so its
+    // terminal commits unpublished.
+    let failedResultOutcome = null;
+    if (ctx.status !== "completed") {
+      if (ctx.status !== "failed" || !requiredKinds.includes(RESULT_KIND)) return null;
+      const expectedOutcome = WORKER_RESULT_FAILURE_OUTCOMES[completionFailureCode(ctx)];
+      if (!expectedOutcome || !declaredResultPath(ctx.job)) return null;
+      let stagedOutcome;
+      if (typeof outbox.stagedResultOutcome === "function") {
+        stagedOutcome = outbox.stagedResultOutcome({ jobId: ctx.jobId });
+      } else if (typeof outbox.inspect === "function") {
+        stagedOutcome = null;
+        try {
+          const view = outbox.inspect({ jobId: ctx.jobId });
+          const entry = view?.artifacts?.find((a) => a.kind === RESULT_KIND);
+          if (
+            entry && entry.stagedExists !== false && entry.integrityOk !== false
+            && typeof entry.stagedPath === "string"
+          ) {
+            stagedOutcome = parseAgentResultBlock(readFileSync(entry.stagedPath, "utf8"));
+          }
+        } catch { stagedOutcome = null; }
+      }
+      // `undefined` means the outbox double exposes no way to inspect
+      // staged evidence: the node's own outcome read already produced
+      // this failure code, so fall through and let publication's
+      // integrity checks decide.
+      if (stagedOutcome !== undefined && (stagedOutcome === null || stagedOutcome.outcome !== expectedOutcome)) {
+        return null;
+      }
+      failedResultOutcome = expectedOutcome;
+    }
     const rawLeaderId = ctx.ownerId ?? ctx.leaderId;
     const request = {
       jobId: ctx.jobId,
@@ -1280,19 +1440,34 @@ export function createOutboxPreTerminalHook(outbox, { requiredKinds = [RESULT_KI
       },
       requiredKinds,
     };
-    if (typeof outbox.preparePublish !== "function") {
-      return outbox.publish(request);
+    try {
+      if (typeof outbox.preparePublish !== "function") {
+        return outbox.publish(request);
+      }
+      const prepared = outbox.preparePublish(request);
+      if (typeof ctx.deferPublication === "function") {
+        ctx.deferPublication({
+          commit: () => prepared.commit(),
+          abort: () => prepared.abort(),
+          handle: prepared,
+          descriptor: prepared.descriptor ?? null,
+        });
+      }
+      return prepared;
+    } catch (error) {
+      // Blocked/failed path only: missing or unverifiable staged
+      // evidence skips publication (the failed terminal still
+      // commits); fence/leader/destination rejections still throw.
+      // The completed path keeps withholding its terminal on any
+      // rejection, exactly as before.
+      if (
+        failedResultOutcome !== null
+        && ["result_missing", "artifact_missing", "integrity_mismatch"].includes(error?.code)
+      ) {
+        return null;
+      }
+      throw error;
     }
-    const prepared = outbox.preparePublish(request);
-    if (typeof ctx.deferPublication === "function") {
-      ctx.deferPublication({
-        commit: () => prepared.commit(),
-        abort: () => prepared.abort(),
-        handle: prepared,
-        descriptor: prepared.descriptor ?? null,
-      });
-    }
-    return prepared;
   };
 }
 

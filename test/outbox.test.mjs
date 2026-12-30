@@ -1204,3 +1204,215 @@ test("leader:<name> owner stages under the mapped <name> folder; unsafe mapped o
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// NOT-1753: a valid declared result whose outcome is blocked/failed maps
+// to a failed terminal (worker_blocked/worker_failed, exit 0) on the
+// node, but the leader still needs the original result. The fenced
+// pre-terminal hook must therefore publish the staged bundle for those
+// two failure codes (deferred-commit, callback held until renamed),
+// while skipping — terminal still commits, nothing published — for a
+// missing/invalid/mismatched staged result, an unrelated failure or
+// cancellation, and publishing nothing under a stale fence.
+test("valid blocked/failed declared results publish before wake; missing, invalid, unrelated and stale cases publish nothing", async () => {
+  const root = tempRoot("failed-publish");
+  const workspace = join(root, "ws");
+  const briefsRoot = join(root, "briefs");
+  mkdirSync(workspace, { recursive: true });
+  let t = NOW;
+  let n = 0;
+  const now = () => t;
+  const outbox = createFencedOutbox({
+    root: join(root, "outbox-node"),
+    briefsRoot,
+    forbiddenRoots: [join(root, "ledger")],
+    allowedSourceRoots: [workspace, join(root, "scratch")],
+    now,
+  });
+  const innerHook = createOutboxPreTerminalHook(outbox);
+  const d = createJobDispatcher({
+    now,
+    idGenerator: () => `id-${++n}`,
+    preTerminalHook: async (ctx) => innerHook(ctx),
+  });
+  seedDeckKey(d, GOLDEN_VECTORS.deckEditJob.deckId);
+  const fenced = (outcome, summary) =>
+    "# Worker result\n\n```agent-result\n"
+    + `${JSON.stringify({ schema: "agent-result/1", outcome, summary })}\n`
+    + "```\n";
+  const BLOCKED_BYTES = fenced("blocked", "needs the missing credential");
+  const FAILED_BYTES = fenced("failed", "tests failed in parser");
+  try {
+    mkdirSync(join(root, "ledger"), { recursive: true });
+    const intervals = intervalCapture();
+    const budget = createLinuxBudget();
+    const { pull } = await setupWorker({
+      dispatcher: d, intervals, cli: fakeCli({}), budget, outbox, root,
+    });
+    const destDir = (jobId) => join(briefsRoot, LEADER, jobId);
+    const stageJob = async (jobId, { resultBytes = null } = {}) => {
+      const job = {
+        ...makeJob(jobId, `idem-${jobId}`, workspace),
+        result: { path: "result.json" },
+        outboxReturn: { destination: "briefs", resultFileName: "result.json" },
+      };
+      await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job });
+      const claim = await pull.claimNext();
+      assert.equal(claim.jobId, jobId);
+      const fence = {
+        jobId, nodeId: "node-vps-1", attemptId: claim.attemptId,
+        fencingToken: claim.fencingToken, leaseExpiresAt: claim.leaseExpiresAt,
+      };
+      const transcriptSrc = join(workspace, `${jobId}-transcript.log`);
+      writeFileSync(transcriptSrc, `{"type":"result","session_id":"session-outbox-1"}\n`);
+      outbox.stage({
+        jobId, leaderId: LEADER, fence, kind: TRANSCRIPT_KIND, sourcePath: transcriptSrc,
+      });
+      if (resultBytes !== null) {
+        const resultSrc = join(workspace, `${jobId}-result.json`);
+        writeFileSync(resultSrc, resultBytes);
+        outbox.stage({
+          jobId, leaderId: LEADER, fence, kind: RESULT_KIND, sourcePath: resultSrc,
+        });
+      }
+      t += 1_000;
+      return { claim, fence };
+    };
+    const completeFailed = (jobId, claim, { code, reason, status = "failed", fencingToken } = {}) =>
+      pull.complete({
+        jobId, attemptId: claim.attemptId,
+        fencingToken: fencingToken ?? claim.fencingToken,
+        status, exitCode: 0, reason,
+        failure: code ? { code, reason, exitCode: 0 } : undefined,
+        artifactRefs: [],
+      });
+
+    // Valid blocked: publishes result + transcript + manifest, terminal
+    // stays failed/worker_blocked with the summary as reason, and the
+    // bundle is durable before the (failed) callback can dispatch.
+    {
+      const { claim, fence } = await stageJob("job-failed-blocked", { resultBytes: BLOCKED_BYTES });
+      const completed = await completeFailed("job-failed-blocked", claim, {
+        code: "worker_blocked", reason: "needs the missing credential",
+      });
+      assert.equal(completed.status, "failed");
+      const snapshot = await d.status({ principal: OWNER, jobId: "job-failed-blocked" });
+      assert.equal(snapshot.status, "failed");
+      assert.equal(snapshot.failure?.code, "worker_blocked");
+      assert.equal(snapshot.failure?.reason, "needs the missing credential");
+      assert.equal(readFileSync(join(destDir("job-failed-blocked"), "result.json"), "utf8"), BLOCKED_BYTES);
+      const manifest = JSON.parse(readFileSync(join(destDir("job-failed-blocked"), "manifest.json"), "utf8"));
+      assert.equal(manifest.status, "published");
+      assert.equal(manifest.artifacts[RESULT_KIND].sha256, sha256(Buffer.from(BLOCKED_BYTES, "utf8")));
+      assert.equal(manifest.artifacts[TRANSCRIPT_KIND].filename, "transcript.log");
+      const callbacks = await d.listCallbacks({ principal: OWNER, jobId: "job-failed-blocked" });
+      assert.equal(callbacks.length, 1);
+      assert.equal(callbacks[0].terminalStatus, "failed");
+      assert.equal(callbacks[0].status, "pending", "callback activated only after the deferred rename");
+      // Identical replay remains idempotent: one bundle, no rewrite.
+      const before = readdirSync(destDir("job-failed-blocked")).sort();
+      const replayed = outbox.publish({ jobId: "job-failed-blocked", leaderId: LEADER, fence });
+      assert.equal(replayed.deduplicated, true);
+      assert.deepEqual(readdirSync(destDir("job-failed-blocked")).sort(), before);
+      assert.equal(readFileSync(join(destDir("job-failed-blocked"), "result.json"), "utf8"), BLOCKED_BYTES);
+    }
+
+    // Valid failed outcome: same publication, worker_failed preserved.
+    {
+      const { claim } = await stageJob("job-failed-failed", { resultBytes: FAILED_BYTES });
+      const completed = await completeFailed("job-failed-failed", claim, {
+        code: "worker_failed", reason: "tests failed in parser",
+      });
+      assert.equal(completed.status, "failed");
+      const snapshot = await d.status({ principal: OWNER, jobId: "job-failed-failed" });
+      assert.equal(snapshot.failure?.code, "worker_failed");
+      assert.equal(snapshot.failure?.reason, "tests failed in parser");
+      assert.equal(readFileSync(join(destDir("job-failed-failed"), "result.json"), "utf8"), FAILED_BYTES);
+      const manifest = JSON.parse(readFileSync(join(destDir("job-failed-failed"), "manifest.json"), "utf8"));
+      assert.equal(manifest.artifacts[RESULT_KIND].sha256, sha256(Buffer.from(FAILED_BYTES, "utf8")));
+    }
+
+    // Missing staged result: skipped — failed terminal commits, no dest.
+    {
+      const { claim } = await stageJob("job-failed-missing", {});
+      const completed = await completeFailed("job-failed-missing", claim, {
+        code: "worker_blocked", reason: "needs the missing credential",
+      });
+      assert.equal(completed.status, "failed", "missing evidence does not withhold the failed terminal");
+      assert.equal(existsSync(destDir("job-failed-missing")), false);
+      assert.equal(outbox.inspect({ jobId: "job-failed-missing" }).status, "staged");
+    }
+
+    // Invalid staged result (no agent-result block): skipped, no dest.
+    {
+      const { claim } = await stageJob("job-failed-invalid", { resultBytes: '{"ok":true}\n' });
+      const completed = await completeFailed("job-failed-invalid", claim, {
+        code: "worker_blocked", reason: "needs the missing credential",
+      });
+      assert.equal(completed.status, "failed");
+      assert.equal(existsSync(destDir("job-failed-invalid")), false, "malformed evidence stays out of briefs");
+    }
+
+    // Mismatched outcome (staged failed, code worker_blocked): skipped.
+    {
+      const { claim } = await stageJob("job-failed-mismatch", { resultBytes: FAILED_BYTES });
+      const completed = await completeFailed("job-failed-mismatch", claim, {
+        code: "worker_blocked", reason: "needs the missing credential",
+      });
+      assert.equal(completed.status, "failed");
+      assert.equal(existsSync(destDir("job-failed-mismatch")), false);
+    }
+
+    // Unrelated failure (adapter_exit) with a valid blocked result
+    // staged: skipped — arbitrary process failures never publish.
+    {
+      const { claim } = await stageJob("job-failed-unrelated", { resultBytes: BLOCKED_BYTES });
+      const completed = await completeFailed("job-failed-unrelated", claim, {
+        code: "adapter_exit", reason: "adapter exited 1: boom",
+      });
+      assert.equal(completed.status, "failed");
+      assert.equal(existsSync(destDir("job-failed-unrelated")), false);
+      assert.equal(outbox.inspect({ jobId: "job-failed-unrelated" }).status, "staged");
+    }
+
+    // Cancellation with a valid blocked result staged: skipped.
+    {
+      const { claim } = await stageJob("job-failed-canceled", { resultBytes: BLOCKED_BYTES });
+      const completed = await completeFailed("job-failed-canceled", claim, {
+        status: "canceled", reason: "canceled by owner",
+      });
+      assert.equal(completed.status, "canceled");
+      assert.equal(existsSync(destDir("job-failed-canceled")), false);
+    }
+
+    // Stale fence: a completion under a wrong token publishes nothing
+    // and withholds the terminal exactly as a stale completed would.
+    {
+      const { claim } = await stageJob("job-failed-stale", { resultBytes: BLOCKED_BYTES });
+      await assert.rejects(
+        completeFailed("job-failed-stale", claim, {
+          code: "worker_blocked", reason: "needs the missing credential",
+          fencingToken: claim.fencingToken + 99,
+        }),
+        (error) => error?.code === "stale_fence",
+      );
+      assert.equal((await d.status({ principal: OWNER, jobId: "job-failed-stale" })).status, "running");
+      assert.equal(existsSync(destDir("job-failed-stale")), false);
+      // The hook itself also refuses a stale fence directly.
+      await assert.rejects(
+        innerHook({
+          jobId: "job-failed-stale", nodeId: "node-vps-1", attemptId: claim.attemptId,
+          fencingToken: claim.fencingToken + 99, status: "failed",
+          reason: "needs the missing credential",
+          failure: { code: "worker_blocked", reason: "needs the missing credential" },
+          ownerId: LEADER, leaseExpiresAt: claim.leaseExpiresAt,
+          job: { result: { path: "result.json" }, outboxReturn: { destination: "briefs", resultFileName: "result.json" } },
+        }),
+        isOutboxCode("stale_fence"),
+      );
+      assert.equal(existsSync(destDir("job-failed-stale")), false);
+    }
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
