@@ -216,7 +216,9 @@ test("capability discovery agrees with launch setup: missing binary/auth removes
     // not hand-written file checks — while old-style login/key files
     // alone no longer count as auth.
     const SENTINEL_PROBE = "sentinel-probe-output-do-not-publish";
-    const passingProbe = () => ({});
+    // Cursor's probe reads its JSON login report (exit 0 alone proves
+    // nothing since NOT-1795); the other probes decide by exit code.
+    const passingProbe = (binary) => (binary === "cursor-agent" ? '{"hasAccessToken":true}' : ({}) );
     const viaProbe = discoverLocalCapabilities({ env: noAuthEnv, binaryAvailable, execFileSyncFn: passingProbe });
     for (const runtime of ["claude", "codex", "cursor"]) {
       assert.equal(viaProbe.clients[runtime].state, "yes", `${runtime} probe exit 0 must sign in`);

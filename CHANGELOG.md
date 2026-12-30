@@ -1,5 +1,7 @@
 ## v0.13.2
 
+- NOT-1795: Offer a client only when it can sign in, and move the job after a sign-in failure — the Cursor probe reads the reported login instead of trusting its exit 0, a launch-time sign-in failure keeps the client `no` until the login changes, and a job that failed on sign-in before its session started returns to the queue for another capable node.
+
 Full job file transfer both ways over the Mac node transport, and valid blocked/failed portable results before wake.
 
 - Return job files in full in both directions over the node transport (#133)

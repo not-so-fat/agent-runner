@@ -1027,16 +1027,20 @@ export class LocalWorker {
       heartbeatError: null,
       deckPreflight: null,
       memoryWait: null,
+      authWait: null,
       headroomWait: null,
       usageWait: null,
       usageLimited: null,
     };
 
     // A launch that fails on sign-in (the CLI itself reports no login,
-    // even though the node's last probe said `yes`/`unknown`) ends the
-    // job `failed: runtime_auth_failed`; notify the owner so the node
-    // reports that runtime `no` until the next probe passes. The
-    // dispatcher's completion path also marks the stored node report.
+    // even though the node's last probe said `yes`/`unknown`) is a
+    // `runtime_auth_failed`; notify the owner so the node reports that
+    // runtime `no` until its login changes. Before any session
+    // started the job is released back to queued (see `authWait`
+    // below); after a session started it ends
+    // `failed: runtime_auth_failed`. The dispatcher's completion /
+    // release path also marks the stored node report.
     const noteRuntimeAuthFailed = (runtime, failureReason) => {
       if (typeof runtime !== "string" || runtime.length === 0) return;
       try { this.#onRuntimeAuthFailed?.(runtime, failureReason); } catch { /* observer errors never fail the run */ }
@@ -1110,6 +1114,18 @@ export class LocalWorker {
     // memory wait, nothing launches and the claim is released back to
     // the queue (eligible elsewhere, or here after the reset).
     let usageWait = null;
+    // Set only when a launch fails on sign-in before any worker
+    // session started on this node (no session id was ever seen):
+    // like a memory wait, nothing ran, so the claim is released back
+    // to queued (eligible on another capable node) instead of
+    // ending `failed`, and the runtime is marked `no` here. A
+    // sign-in failure after a session started stays a terminal
+    // `runtime_auth_failed` failure.
+    let authWait = null;
+    const awaitingSignInReason = (detail) => {
+      const text = String(detail ?? "").replace(/^runtime_auth_failed:\s*/, "").trim() || "sign-in failed";
+      return `awaiting sign-in: runtime_auth_failed on ${this.nodeId ?? "this node"}: ${text}`.slice(0, 500);
+    };
     // Set only when a fresh local headroom sample (NOT-1728) refuses
     // admission before launch: same release-back-to-queued wait as a
     // memory refusal, with the headroom reason. Mirrored into
@@ -1439,6 +1455,9 @@ export class LocalWorker {
         } else if (error?.code === "runtime_auth_failed") {
           reason = `runtime_auth_failed: ${error?.message ?? String(error)}`;
           noteRuntimeAuthFailed(spec?.runtime, reason);
+          // Setup never spawned anything, so no session started:
+          // release back to queued (below) rather than failing.
+          authWait = awaitingSignInReason(error?.message ?? String(error));
         } else {
           reason = `run setup failed: ${error?.message ?? String(error)}`;
         }
@@ -1453,7 +1472,7 @@ export class LocalWorker {
     }
     outcome.reservation = reservation;
 
-    if (reason === null && memoryWait === null && usageWait === null) {
+    if (reason === null && memoryWait === null && usageWait === null && authWait === null) {
       let eventChain = Promise.resolve();
       let seen = 0;
       // Sequenced transcript lines, in append order, for the outbox
@@ -1739,6 +1758,11 @@ export class LocalWorker {
           if (authLine !== null || String(reason).includes("runtime_auth_failed")) {
             reason = `runtime_auth_failed: ${String(authLine ?? reason).replace(/^runtime_auth_failed:\s*/, "")}`.slice(0, 500);
             noteRuntimeAuthFailed(spec?.runtime, reason);
+            // No session ever started (no session id from events or
+            // the result): this launch proved only that this node
+            // cannot sign in, so the job goes back to the queue for
+            // another capable node instead of ending `failed`.
+            if (!sessionId) authWait = awaitingSignInReason(reason);
           }
         }
         if (!failureCode) {
@@ -1789,6 +1813,7 @@ export class LocalWorker {
           reason = `runtime_auth_failed: ${authLine}`.slice(0, 500);
           failureCode = "runtime_auth_failed";
           noteRuntimeAuthFailed(spec?.runtime, reason);
+          if (!sessionId) authWait = awaitingSignInReason(reason);
         } else {
           failureCode = "adapter_exit";
           // Prefer the last structured error event (parsed event
@@ -1864,7 +1889,7 @@ export class LocalWorker {
       activeOutbox = this.#outbox && typeof this.#outbox.appliesToJob === "function"
         ? (this.#outbox.appliesToJob(job) ? this.#outbox : null)
         : this.#outbox;
-      if (activeOutbox && memoryWait === null && usageWait === null) {
+      if (activeOutbox && memoryWait === null && usageWait === null && authWait === null) {
         // Fenced outbox return path: stage the transcript (always, so a
         // failed/lost run's partials stay inspectable) and the result
         // (the exact submitted path, bytes verbatim) under the claim
@@ -2105,6 +2130,7 @@ export class LocalWorker {
         (job.mode ?? "readonly") === "edit" &&
         memoryWait === null &&
         usageWait === null &&
+        authWait === null &&
         (status === "completed" || status === "failed" || status === "canceled")
       ) {
         if (status === "completed") {
@@ -2187,16 +2213,17 @@ export class LocalWorker {
 
     outcome.sessionId = sessionId;
     outcome.resumeId = sessionId;
-    if (memoryWait !== null || usageWait !== null) {
+    if (memoryWait !== null || usageWait !== null || authWait !== null) {
       // Nothing launched: the intended outcome is the queue, not a
       // terminal record. Cleanup below still runs first (grant file,
       // scratch, any prepared checkout), then the claim is released.
       status = "queued";
-      reason = memoryWait ?? usageWait;
+      reason = memoryWait ?? usageWait ?? authWait;
       exitCode = null;
       adapterFailure = null;
     }
     outcome.memoryWait = memoryWait;
+    outcome.authWait = authWait;
     outcome.headroomWait = headroomWait;
     outcome.usageWait = usageWait;
     outcome.intendedStatus = status;
@@ -2204,7 +2231,7 @@ export class LocalWorker {
     // `failure: { code, reason, … }` (adapter tails/exit kept alongside)
     // in the outcome, the dispatcher's status snapshot and the terminal
     // event. Completed/canceled jobs carry no failure.
-    if (status === "failed" && memoryWait === null && usageWait === null) {
+    if (status === "failed" && memoryWait === null && usageWait === null && authWait === null) {
       if (typeof reason !== "string" || reason.length === 0) {
         reason = failureCode ?? "worker_failed";
       }
@@ -2330,8 +2357,8 @@ export class LocalWorker {
     // instead of claiming into the same refusal (a usage-limit cap
     // gates claimNext via #cappedRuntimes until its reset), and
     // report the queued outcome.
-    if (memoryWait !== null || usageWait !== null) {
-      const waitReason = memoryWait ?? usageWait;
+    if (memoryWait !== null || usageWait !== null || authWait !== null) {
+      const waitReason = memoryWait ?? usageWait ?? authWait;
       outcome.completedAfterCleanup = true;
       try {
         if (typeof this.#pull.releaseClaim !== "function") {

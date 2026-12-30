@@ -1257,7 +1257,7 @@ export async function runNodeService({
   // `capabilityProbeIntervalMs` (5 minutes by default); heartbeats
   // carry the cached report plus `runnerVersion`. A launch that fails
   // on sign-in marks that runtime `no` here (see the capability check
-  // below) until the next probe passes. With an injected `spawnFn` the
+  // below) until the login changes. With an injected `spawnFn` the
   // host binaries/auth do not govern launches (doubles/contained
   // practice), so no view is reported unless a `capabilityDiscovery`
   // override is supplied.
@@ -1283,7 +1283,35 @@ export async function runNodeService({
         loginFor: resolvedLoginFor,
         ...(capabilityProbeTimeoutMs !== undefined ? { probeTimeoutMs: capabilityProbeTimeoutMs } : {}),
       });
-  const authFailedRuntimes = new Set();
+  // Launch-time sign-in failures, bound to the login they were
+  // observed on: runtime -> login fingerprint (or null when no
+  // fingerprint was readable). A real launch failure outranks the
+  // status probe — the mark holds (the client stays
+  // `no: auth failed at launch`) across later heartbeats while the
+  // probe still says `yes` for the SAME login, and clears only when
+  // the login changes (a different fingerprint, or one appearing
+  // where there was none) or when this node process restarts (the
+  // map is in-memory).
+  const authFailedRuntimes = new Map();
+  const loginFingerprintOf = (runtime, client = null) => {
+    if (typeof client?.loginFingerprint === "string" && client.loginFingerprint.length > 0) {
+      return client.loginFingerprint;
+    }
+    if (typeof resolvedLoginFor === "function") {
+      try {
+        const value = resolvedLoginFor(runtime);
+        if (typeof value === "string" && value.length > 0) return value;
+      } catch { /* an unreadable login keeps the mark login-agnostic */ }
+    }
+    return null;
+  };
+  const markRuntimeAuthFailed = (runtime, client = null) => {
+    if (typeof runtime !== "string" || runtime.length === 0) return;
+    const hinted = typeof client?.loginFingerprint === "string" && client.loginFingerprint.length > 0
+      ? client.loginFingerprint
+      : null;
+    authFailedRuntimes.set(runtime, hinted ?? loginFingerprintOf(runtime, client));
+  };
   // Usage-limit caps learned from launches that ended `usage_limited`.
   // Like the auth suppression above, every heartbeat report carries the
   // cap (state `unknown` + `cappedUntil`) so eligibility/claim skip the
@@ -1312,7 +1340,18 @@ export async function runNodeService({
     const clients = {};
     for (const [runtime, client] of Object.entries(report.clients ?? {})) {
       if (!authFailedRuntimes.has(runtime)) { clients[runtime] = client; continue; }
-      if (client?.state === "yes") { authFailedRuntimes.delete(runtime); clients[runtime] = client; continue; }
+      const markedLogin = authFailedRuntimes.get(runtime) ?? null;
+      const currentLogin = loginFingerprintOf(runtime, client);
+      const loginChanged = (markedLogin !== null && currentLogin !== null && markedLogin !== currentLogin)
+        || (markedLogin === null && currentLogin !== null);
+      if (loginChanged) {
+        // A different login (or a login appearing where none was
+        // readable) is a fresh sign-in: the launch failure belongs
+        // to the old login, so the probe's word stands again.
+        authFailedRuntimes.delete(runtime);
+        clients[runtime] = client;
+        continue;
+      }
       clients[runtime] = {
         ...client,
         auth: false,
@@ -1339,10 +1378,10 @@ export async function runNodeService({
         cachedReport = rawDiscover();
         cachedReportAt = t;
         // Do NOT clear launch-auth suppression here: a refreshed
-        // report only lifts it for a runtime whose new probe state is
-        // `yes` (applyAuthFailures below). A timed-out (`unknown`)
-        // or failing refresh keeps the runtime `no` until a probe
-        // passes.
+        // report lifts it only when the login changed since the
+        // failure (applyAuthFailures below). A timed-out (`unknown`),
+        // failing, or same-login passing refresh keeps the runtime
+        // `no` — a real launch outweighs the status probe.
       }
       base = cachedReport;
     }
@@ -1485,19 +1524,21 @@ export async function runNodeService({
             missing = missing.filter((cap) => cap !== `runtime:${spec.runtime}` && !cap.startsWith("provider:"));
           }
           // A missing auth provider at launch is a sign-in failure:
-          // mark this runtime `no` on the node until a probe passes.
+          // mark this runtime `no` on the node, bound to the login
+          // it was observed on (see applyAuthFailures).
           const ownProvider = { claude: "anthropic", codex: "openai", cursor: "cursor", muse: "meta" }[spec.runtime];
           if (!capped && !emberLaunch && ownProvider && missing.includes(`provider:${ownProvider}`)) {
-            authFailedRuntimes.add(spec.runtime);
+            markRuntimeAuthFailed(spec.runtime, client);
           }
           return { ok: missing.length === 0, missing, capabilities: view };
         },
       }
       : {}),
     // A launch that fails on sign-in at the CLI marks that runtime
-    // `no` on this node until a refreshed probe passes (`yes`).
+    // `no` on this node until the login changes (see
+    // applyAuthFailures).
     onRuntimeAuthFailed: (runtime) => {
-      if (typeof runtime === "string" && runtime.length > 0) authFailedRuntimes.add(runtime);
+      markRuntimeAuthFailed(runtime);
     },
     // A launch that ends on the provider's usage limit caps that
     // runtime on this node's report until the reset (see

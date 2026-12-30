@@ -1912,7 +1912,7 @@ export class JobDispatcher {
   // A memory-released claim keeps its awaiting-memory reason (the node
   // budget, not the dispatcher snapshot, owns that wait).
   #effectiveQueuedReason(row) {
-    if (typeof row.status_reason === "string" && (row.status_reason.startsWith("awaiting memory") || row.status_reason.startsWith("awaiting headroom") || row.status_reason.startsWith("awaiting usage limit") || row.status_reason.startsWith("blocked: worker_deck_"))) {
+    if (typeof row.status_reason === "string" && (row.status_reason.startsWith("awaiting memory") || row.status_reason.startsWith("awaiting headroom") || row.status_reason.startsWith("awaiting usage limit") || row.status_reason.startsWith("awaiting sign-in") || row.status_reason.startsWith("blocked: worker_deck_"))) {
       return row.status_reason;
     }
     try {
@@ -1976,8 +1976,18 @@ export class JobDispatcher {
   }
 
   // A launch that failed on sign-in marks that runtime `no` on the
-  // holding node until its next passing probe (heartbeat) overwrites
-  // the report. Runs inside the terminal transaction.
+  // holding node, effective immediately (until the node's next
+  // heartbeat). The mark (reason `no: auth failed at launch`, with
+  // the login fingerprint the client carried when it was marked) is
+  // stronger than a later status probe: the still-running node
+  // re-reports the mark on every heartbeat for the same login (the
+  // node service's applyAuthFailures), so eligibility keeps seeing
+  // `no`; it lifts when the login fingerprint changes (or a login
+  // appears where none was readable) or when the node process
+  // restarts and its fresh probe reports `yes` — the heartbeat path
+  // deliberately does not resurrect this stored mark. Runs inside a
+  // transaction (the terminal commit, or a sign-in release back to
+  // queued).
   #markRuntimeAuthFailedTx(row) {
     let job;
     try { job = JSON.parse(row.job_json); } catch { return; }
@@ -3294,9 +3304,16 @@ export class JobDispatcher {
       }
       if (runtimeCapabilities !== undefined) {
         // Refresh the reported capability view (sanitized: booleans and
-        // provider names only); an explicit null clears it.
+        // provider names only); an explicit null clears it. A stored
+        // launch-auth mark is NOT resurrected here: the still-running
+        // node re-reports its own mark on every heartbeat (the node
+        // service's applyAuthFailures), while a restarted node — its
+        // in-memory mark gone, saved credential reused — reports its
+        // fresh probe, and that `yes` must clear the stored mark.
         sets.push("runtime_capabilities_json = ?");
-        const safe = sanitizeRuntimeCapabilities(runtimeCapabilities);
+        const safe = runtimeCapabilities === null
+          ? null
+          : sanitizeRuntimeCapabilities(runtimeCapabilities);
         params.push(safe ? JSON.stringify(safe) : null);
       }
       params.push(nodeId);
@@ -4284,6 +4301,13 @@ export class JobDispatcher {
       if (row.status !== "running") {
         fail("validation", `job ${row.job_id} is ${row.status}; only a running claim can be released back to queued`);
       }
+      // A sign-in release (`awaiting sign-in: runtime_auth_failed …`)
+      // also marks the holding node's runtime `no: auth failed at
+      // launch` (bound to its reported login), so this node is not
+      // picked again for that client while the mark holds.
+      if (waitReason.includes("runtime_auth_failed")) {
+        this.#markRuntimeAuthFailedTx(row);
+      }
       releasingNodeId = row.current_node_id;
       row.fencing_token += 1;
         row.status = "queued";
@@ -4310,14 +4334,21 @@ export class JobDispatcher {
       // that just refused it) as affinity. An unpinned job then runs
       // on any peer with headroom; a genuinely pinned job keeps its
       // node.
-      if (waitReason.startsWith("awaiting memory") || waitReason.startsWith("awaiting headroom") || waitReason.startsWith("awaiting usage limit")) {
+      if (waitReason.startsWith("awaiting memory") || waitReason.startsWith("awaiting headroom") || waitReason.startsWith("awaiting usage limit") || waitReason.startsWith("awaiting sign-in")) {
         let submitted = null;
         try { submitted = JSON.parse(row.job_json); } catch { submitted = null; }
         const explicitPinField = ["originalNodeId", "affinityNodeId", "resumeNodeId"]
           .find((field) => typeof submitted?.[field] === "string" && submitted[field].length > 0);
         if (explicitPinField !== undefined) {
           row.original_node_id = submitted[explicitPinField];
-        } else if (!this.#jobHasSessionEvidence(row.job_id)) {
+        } else if (waitReason.startsWith("awaiting sign-in") || !this.#jobHasSessionEvidence(row.job_id)) {
+          // An awaiting-sign-in release is pre-session by construction
+          // (the worker only releases it when no session id arrived),
+          // but the failed launch's stderr lines were already streamed
+          // as log events before classification — and any log counts
+          // as session evidence above. Those pre-session logs must not
+          // pin the job to the node that could not sign in, or
+          // eligibility would exclude every peer for this client.
           row.original_node_id = null;
         }
       }
