@@ -107,7 +107,8 @@ jobs:
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body --jq .body | grep -qF "$digest  $file"
           test "$(tar -xzOf "$file" package/package.json | jq -r .name)" = "@not-so-fat/agent-runner"
           test "$(tar -xzOf "$file" package/package.json | jq -r .version)" = "$version"
-          echo "FILE=dist/$file" >> "$GITHUB_ENV"
+          # "./" keeps npm from reading dist/<file> as a GitHub owner/repo spec.
+          echo "FILE=./dist/$file" >> "$GITHUB_ENV"
           echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "$TAG: $digest"
 
