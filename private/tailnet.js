@@ -45,7 +45,8 @@
 //     `serverId` string alone is never trusted.
 // Node RPCs are fenced from submit/admin traffic by an allowlist: the
 // handler serves only node enrol/heartbeat/claim, fenced worker writes
-// and node drain/undrain. Job submit, enrolment issuance, node removal
+// (including fenced input-file reads), and node drain/undrain. Job
+// submit, enrolment issuance, node removal
 // and fleet reads over this transport are refused before dispatch.
 // Revocation is dispatcher-side (`removeNode` revokes the credential
 // and unbinds the peer); a revoked node's later RPCs fail there.
@@ -85,6 +86,7 @@ export const NODE_RPC_ALLOWLIST = Object.freeze([
   "node.claim",
   "job.appendLog",
   "job.appendArtifact",
+  "job.readInputFile",
   "job.complete",
   "job.releaseClaim",
   "node.drain",
@@ -285,7 +287,7 @@ function normalizeExpectedServerPublicKey(key) {
 
 const DISPATCHER_METHODS = [
   "enrolNodeWithToken", "heartbeatNode", "claimNext",
-  "appendLog", "appendArtifact", "complete", "releaseClaim", "drainNode", "undrainNode",
+  "appendLog", "appendArtifact", "readInputFile", "complete", "releaseClaim", "drainNode", "undrainNode",
 ];
 
 /**
@@ -372,6 +374,9 @@ export function createTailnetDispatcher({ dispatcher, tailnet, bind, serverId, a
       case "job.appendArtifact":
         result = await dispatcher.appendArtifact({ ...payload, nodeId, credential, peerId: verifiedPeerId });
         break;
+      case "job.readInputFile":
+        result = await dispatcher.readInputFile({ ...payload, nodeId, credential, peerId: verifiedPeerId });
+        break;
       case "job.complete":
         result = await dispatcher.complete({ ...payload, nodeId, credential, peerId: verifiedPeerId });
         break;
@@ -436,9 +441,10 @@ export function startTailnetListener(options = {}) {
 /**
  * Create the outbound-only tailnet node client: the dispatcher-shaped
  * surface `PullNode` uses (`enrolNodeWithToken`, `heartbeatNode`,
- * `claimNext`, `appendLog`, `appendArtifact`, `complete`, `drainNode`,
- * `undrainNode`) over an injected `send(request)` duplex. The client
- * holds no listener and opens no inbound socket; it only sends.
+ * `claimNext`, `appendLog`, `appendArtifact`, `readInputFile`,
+ * `complete`, `drainNode`, `undrainNode`) over an injected
+ * `send(request)` duplex. The client holds no listener and opens no
+ * inbound socket; it only sends.
  *
  * Fail-closed configuration: every RPC requires a peer identity, an
  * `expectedServerId` and an `expectedServerPublicKey` (the dispatcher
@@ -539,6 +545,7 @@ export function createTailnetNodeClient({
     claimNext: (args) => call("node.claim", args, { requireRemote: true }),
     appendLog: (args) => call("job.appendLog", args),
     appendArtifact: (args) => call("job.appendArtifact", args),
+    readInputFile: (args) => call("job.readInputFile", args),
     complete: (args) => call("job.complete", args),
     releaseClaim: (args) => call("job.releaseClaim", args),
     drainNode: (args) => call("node.drain", args),

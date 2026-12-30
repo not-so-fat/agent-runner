@@ -1,6 +1,7 @@
-// Focused checks for authenticated remote (tailnet Mac) pulls (NOT-1288).
+// Focused checks for authenticated remote (tailnet Mac) pulls (NOT-1288,
+// NOT-1761).
 //
-// Three deterministic cases, doubles and virtual time only, no live
+// Four deterministic cases, doubles and virtual time only, no live
 // service calls and no real sockets:
 //   (1) replay with another identity (peer identity comes only from
 //       listener-attested connection metadata, never the wire), a
@@ -17,8 +18,12 @@
 //       claim of the running job; a JSON-round-tripped transport
 //       (what a real socket does) keeps genuine server proofs
 //       verifying, including a completion without an exitCode.
+//   (4) a claimed job's staged PNG input file reads back exact bytes
+//       through the tailnet node client -> handler -> dispatcher
+//       `readInputFile` route (NOT-1761).
 
 import { test } from "node:test";
+import { createHash } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -765,6 +770,72 @@ test("lease renewal survives reconnect without a second claim", async () => {
     assert.equal(completed.status, "completed");
     assert.equal(completed.event.payload.exitCode, undefined);
     assert.equal((await d.status({ principal: OWNER, jobId: "job-mac-live-2" })).status, "completed");
+  } finally {
+    d.close();
+  }
+});
+
+test("a claimed job's PNG input file reads back exact bytes through the tailnet handler", async () => {
+  const { dispatcher: d } = harness();
+  try {
+    const { client } = tailnetStack(d);
+    const macToken = await d.createEnrolmentToken({ nodeId: "node-mac-1", peerId: PEER_MAC });
+    const macPull = macPullNode(client, macToken.enrolmentToken);
+    await macPull.enrol();
+    const credential = macPull.credential;
+    assert.equal(typeof credential, "string");
+
+    // A real 1x1 PNG; the staged bytes must survive the round trip
+    // byte-for-byte, including across chunk boundaries.
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+      "base64",
+    );
+    const sha256 = createHash("sha256").update(png).digest("hex");
+    const staged = await d.stageInputFile({
+      principal: OWNER, sha256, sizeBytes: png.length, offset: 0,
+      dataBase64: png.toString("base64"),
+    });
+    assert.equal(staged.complete, true);
+
+    await d.submit({
+      principal: OWNER,
+      grant: grantWithAccount(),
+      job: {
+        ...makeJob("job-tailnet-png-1", { placement: { host: "mac", remote: true } }),
+        workspace: {
+          repository: "not-so-fat/agent-runner",
+          ref: "b".repeat(40),
+          sha: "b".repeat(40),
+        },
+        inputFiles: [{ path: "screenshot.png", sha256, sizeBytes: png.length }],
+      },
+    });
+
+    const claimed = await macPull.claimNext();
+    assert.equal(claimed.jobId, "job-tailnet-png-1");
+    assert.equal(typeof client.readInputFile, "function");
+
+    // Read in two chunks through the tailnet node client (which routes
+    // over the tailnet handler to the dispatcher under the claim fence,
+    // with the verified peer and node identity preserved).
+    const fence = {
+      jobId: claimed.jobId, nodeId: "node-mac-1", credential,
+      attemptId: claimed.attemptId, fencingToken: claimed.fencingToken,
+    };
+    const first = await client.readInputFile({ ...fence, sha256, offset: 0, length: 16 });
+    assert.equal(first.sha256, sha256);
+    assert.equal(first.sizeBytes, png.length);
+    assert.equal(first.eof, false);
+    const second = await client.readInputFile({
+      ...fence, sha256, offset: 16, length: png.length - 16,
+    });
+    assert.equal(second.eof, true);
+    const readBack = Buffer.concat([
+      Buffer.from(first.dataBase64, "base64"),
+      Buffer.from(second.dataBase64, "base64"),
+    ]);
+    assert.deepEqual(readBack, png);
   } finally {
     d.close();
   }
