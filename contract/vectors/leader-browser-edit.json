@@ -1,0 +1,15 @@
+{
+  "job": {
+    "contractVersion": "2.0.0",
+    "id": "leader-browser-edit-1",
+    "clientId": "claude",
+    "mode": "edit",
+    "deckId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    "workspace": {
+      "path": "/workspaces/leader-browser"
+    },
+    "prompt": "Verify the change in a real browser.",
+    "model": "claude-opus-5-5",
+    "requires": ["tool:browser"]
+  }
+}

@@ -590,6 +590,138 @@ export function probeRuntimeSignIn(runtime, {
   }
 }
 
+// -- worker MCP servers (NOT-1820) ----------------------------------------------
+//
+// A node may carry node-local MCP servers a job can require by name
+// (`requires: ["tool:browser"]`). At startup the node reads the file named
+// by RUNNER_WORKER_MCP_SERVERS_FILE (an absolute path, conventionally
+// ~/.config/agent-cloud/worker-mcp-servers.json) and serves only the names
+// in RUNNER_WORKER_MCP_ALLOWED_NAMES (pilot: "browser"). The file maps a
+// name to `{ command, args?, tools: { edit: [...], readonly: [...] } }`
+// (a top-level `mcpServers` map or a list of `{name, ...}` entries reads
+// the same way). A missing or malformed file — or a malformed entry —
+// simply leaves that server unoffered: the node keeps running, it just
+// never advertises the capability and never attaches the server. The
+// command is node-local provisioning and NEVER enters the published
+// capability report (only the tool name does), so it cannot leak to the
+// dispatcher or the fleet read.
+
+/** Env var naming the node-local worker MCP servers file (absolute path). */
+export const WORKER_MCP_SERVERS_FILE_ENV = "RUNNER_WORKER_MCP_SERVERS_FILE";
+/** Env var naming the comma-separated worker MCP server names allowed. */
+export const WORKER_MCP_ALLOWED_NAMES_ENV = "RUNNER_WORKER_MCP_ALLOWED_NAMES";
+/** The pilot worker MCP server name. */
+export const BROWSER_MCP_SERVER_NAME = "browser";
+/** Capability string a browser-capable node advertises. */
+export const BROWSER_TOOL_CAPABILITY = "tool:browser";
+/** Browser tools an edit job may call (readonly gets none). */
+export const BROWSER_EDIT_TOOLS = Object.freeze([
+  "browser_navigate", "browser_resize", "browser_wait_for",
+  "browser_take_screenshot", "browser_snapshot", "browser_close",
+]);
+/** Tool names a published capability report may carry. */
+export const KNOWN_TOOL_NAMES = Object.freeze([BROWSER_MCP_SERVER_NAME]);
+const KNOWN_TOOL_NAME_SET = new Set(KNOWN_TOOL_NAMES);
+const WORKER_MCP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+const WORKER_MCP_TOOL_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
+/** Parse a RUNNER_WORKER_MCP_ALLOWED_NAMES value into a name list. */
+export function parseWorkerMcpAllowedNames(value) {
+  if (typeof value !== "string") return [];
+  const names = [];
+  for (const part of value.split(",")) {
+    const name = part.trim();
+    if (WORKER_MCP_NAME_RE.test(name) && !names.includes(name)) names.push(name);
+  }
+  return names;
+}
+
+function workerMcpToolsOf(entry) {
+  if (entry.tools === undefined) return { edit: [], readonly: [] };
+  if (!isObject(entry.tools)) return null;
+  const out = {};
+  for (const mode of ["edit", "readonly"]) {
+    const list = entry.tools[mode];
+    if (list === undefined) { out[mode] = []; continue; }
+    if (!Array.isArray(list) || list.some((t) => typeof t !== "string" || !WORKER_MCP_TOOL_RE.test(t))) return null;
+    out[mode] = [...new Set(list)];
+  }
+  return out;
+}
+
+function workerMcpEntryOf(name, entry) {
+  if (!isObject(entry)) return null;
+  if (!isNonEmptyString(entry.command) || /\s/.test(entry.command)) return null;
+  if (entry.args !== undefined && (!Array.isArray(entry.args) || entry.args.some((a) => typeof a !== "string"))) return null;
+  const tools = workerMcpToolsOf(entry);
+  if (tools === null) return null;
+  return {
+    name,
+    command: entry.command,
+    ...(Array.isArray(entry.args) && entry.args.length > 0 ? { args: [...entry.args] } : {}),
+    tools,
+  };
+}
+
+/**
+ * Parse worker-MCP-servers file text into `{ <name>: entry }` for the
+ * allowed names only. Any malformation (bad JSON, a non-object document,
+ * a bad command/args/tools on an entry) drops just that entry — never
+ * throws — so a bad file can never stop the node starting.
+ */
+export function parseWorkerMcpServers(text, { allowedNames = [] } = {}) {
+  let parsed;
+  try {
+    parsed = JSON.parse(Buffer.isBuffer(text) ? text.toString("utf8") : String(text ?? ""));
+  } catch {
+    return {};
+  }
+  const allowed = new Set(allowedNames);
+  const entries = [];
+  if (Array.isArray(parsed)) {
+    for (const entry of parsed) {
+      if (isObject(entry) && typeof entry.name === "string") entries.push([entry.name, entry]);
+    }
+  } else if (isObject(parsed)) {
+    const map = isObject(parsed.mcpServers) ? parsed.mcpServers : parsed;
+    for (const [name, entry] of Object.entries(map)) entries.push([name, entry]);
+  } else {
+    return {};
+  }
+  const out = {};
+  for (const [name, entry] of entries) {
+    if (!allowed.has(name) || out[name] !== undefined) continue;
+    const normalized = workerMcpEntryOf(name, entry);
+    if (normalized) out[name] = normalized;
+  }
+  return out;
+}
+
+/**
+ * Read the node's worker MCP servers from `RUNNER_WORKER_MCP_SERVERS_FILE`
+ * (absolute path only) filtered by `RUNNER_WORKER_MCP_ALLOWED_NAMES`
+ * (defaulting to the pilot `browser` when the variable is unset).
+ * Missing, relative-path, unreadable or malformed input yields `{}` —
+ * the node runs without those capabilities instead of failing startup.
+ */
+export function readWorkerMcpServers({ env = process.env, readFile = readFileSync } = {}) {
+  const file = env?.[WORKER_MCP_SERVERS_FILE_ENV] ?? env?.AGENT_RUNNER_WORKER_MCP_SERVERS_FILE;
+  if (!isNonEmptyString(file) || !isAbsolute(file)) return {};
+  const allowedRaw = env?.[WORKER_MCP_ALLOWED_NAMES_ENV] ?? env?.AGENT_RUNNER_WORKER_MCP_ALLOWED_NAMES;
+  const allowedNames = allowedRaw === undefined
+    ? [BROWSER_MCP_SERVER_NAME]
+    : parseWorkerMcpAllowedNames(allowedRaw);
+  if (allowedNames.length === 0) return {};
+  try {
+    return parseWorkerMcpServers(readFile(file, "utf8"), { allowedNames });
+  } catch {
+    return {};
+  }
+}
+
+/** Alias for readWorkerMcpServers (env-reading wording). */
+export const workerMcpServersFromEnv = readWorkerMcpServers;
+
 function museAuthProviderList(env, readFile) {
   try {
     const parsed = JSON.parse(readFile(metaAuthFilePath(env), "utf8"));
@@ -636,6 +768,7 @@ export function discoverLocalCapabilities({
   fileExists: _fileExists,
   loginFor = null,
   loginFingerprints = null,
+  workerMcpServers = null,
 } = {}) {
   const meta = readMetaCredential(env, { readFile });
   const metaAvailable = meta.key !== null;
@@ -708,6 +841,20 @@ export function discoverLocalCapabilities({
       ...(loginFingerprint !== null ? { loginFingerprint } : {}),
     };
   }
+  // Worker MCP servers (NOT-1820): read once per discovery from the
+  // node's env (the startup file + allowed names); an explicit
+  // `workerMcpServers` map/list overrides for doubles. Only the tool
+  // NAMES are published — never a command.
+  let toolNames = [];
+  try {
+    const supplied = workerMcpServers !== null && workerMcpServers !== undefined
+      ? workerMcpServers
+      : readWorkerMcpServers({ env, readFile });
+    const names = Array.isArray(supplied)
+      ? supplied.map((entry) => (typeof entry === "string" ? entry : entry?.name))
+      : (isObject(supplied) ? Object.keys(supplied) : []);
+    toolNames = names.filter((name) => KNOWN_TOOL_NAME_SET.has(name));
+  } catch { toolNames = []; }
   return sanitizeRuntimeCapabilities({
     clients,
     meta: { available: metaAvailable, source: metaAvailable ? meta.source : null },
@@ -715,6 +862,7 @@ export function discoverLocalCapabilities({
     // before launch (see LocalWorker in src/node.js), so the capability
     // report always carries `inputFiles: true`.
     inputFiles: true,
+    ...(toolNames.length > 0 ? { tools: toolNames } : {}),
   });
 }
 
@@ -819,6 +967,12 @@ export function sanitizeRuntimeCapabilities(view) {
     // sanitization; absent/false reports stay absent so legacy views
     // keep their exact shape.
     ...(view.inputFiles === true ? { inputFiles: true } : {}),
+    // Worker MCP tool names (NOT-1820): only known names survive, so a
+    // report can advertise `tool:browser` but can never smuggle a
+    // command or any other string into the published view.
+    ...(Array.isArray(view.tools) && view.tools.some((name) => KNOWN_TOOL_NAME_SET.has(name))
+      ? { tools: [...new Set(view.tools.filter((name) => KNOWN_TOOL_NAME_SET.has(name)))] }
+      : {}),
   };
 }
 
@@ -864,7 +1018,15 @@ export function requiredCapabilitiesForJob(job) {
     : null;
   const model = typeof job.model === "string" && job.model.length > 0 ? job.model : null;
   if (!runtime && model !== null && META_CLAUDE_MODEL_RE.test(model)) runtime = "claude";
-  return runtime ? requiredCapabilitiesForLaunch(runtime, model) : [];
+  const required = runtime ? requiredCapabilitiesForLaunch(runtime, model) : [];
+  // Job requirements (NOT-1820): `requires: ["tool:browser"]` rides the
+  // same capability strings, so a node offering no such tool is skipped.
+  if (Array.isArray(job.requires)) {
+    for (const entry of job.requires) {
+      if (typeof entry === "string" && entry.length > 0 && !required.includes(entry)) required.push(entry);
+    }
+  }
+  return required;
 }
 
 function clientViewAvailable(client) {
@@ -926,6 +1088,14 @@ export function capabilityStringsForView(view, { now = Date.now } = {}) {
     }
   }
   if (metaAvailable) offered.add("provider:meta");
+  // Worker MCP tools (NOT-1820): `tools: ["browser"]` advertises
+  // `tool:browser`; a hand-built view carrying the capability string
+  // itself (`"tool:browser"`) reads the same way.
+  for (const tool of Array.isArray(view.tools) ? view.tools : []) {
+    if (!isNonEmptyString(tool)) continue;
+    if (tool.startsWith("tool:")) offered.add(tool);
+    else if (KNOWN_TOOL_NAME_SET.has(tool)) offered.add(`tool:${tool}`);
+  }
   const claude = view.clients?.claude;
   if (view.ember === true || (claude?.binary === true && metaAvailable)) {
     offered.add("runtime:claude");
@@ -1046,7 +1216,7 @@ const SPEC_KEYS = new Set([
   "workspaceRoot", "cwd", "binary", "env", "commitEdits", "denyDeckMutation",
 ]);
 const PIN_KEYS = new Set(["effort", "profile"]);
-const MCP_SERVER_KEYS = new Set(["name", "command", "args", "url", "headers", "env"]);
+const MCP_SERVER_KEYS = new Set(["name", "command", "args", "url", "headers", "env", "tools"]);
 const MCP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const TOML_BARE_KEY_RE = /^[A-Za-z0-9_-]+$/;
@@ -1198,6 +1368,23 @@ function normalizeMcpServers(spec, runtime, parentEnv, bindingEnv, deniedValues)
         }
       }
       normalized.env = env;
+    }
+    // Per-server tool declaration (worker MCP servers, NOT-1820): kept on
+    // the normalized entry so the runtime argv builders can turn an edit
+    // job's declared tools into permissions, but stripped from every
+    // client MCP config by canonicalMcpServer (not a client config key).
+    if (server.tools !== undefined) {
+      if (!isObject(server.tools)) fail([`${label}.tools must be an object ({edit, readonly})`]);
+      const tools = {};
+      for (const mode of ["edit", "readonly"]) {
+        const list = server.tools[mode];
+        if (list === undefined) { tools[mode] = []; continue; }
+        if (!Array.isArray(list) || list.some((t) => typeof t !== "string" || !MCP_NAME_RE.test(t))) {
+          fail([`${label}.tools.${mode} must be an array of tool names`]);
+        }
+        tools[mode] = [...new Set(list)];
+      }
+      normalized.tools = tools;
     }
     return normalized;
   });
@@ -1405,6 +1592,20 @@ export function localClaudeDeckServer(url, deckId, workspaceRoot) {
   return localDeckMcpServer(url, deckId, workspaceRoot);
 }
 
+/**
+ * Tool names to pre-approve for the browser MCP server on an edit launch:
+ * the server's declared `tools.edit` when present, else the pilot six.
+ * Readonly launches (and launches with no browser server) get none.
+ */
+export function browserEditToolsOf(servers, mode) {
+  if (mode !== "edit" || !Array.isArray(servers)) return [];
+  const browser = servers.find((server) => server?.name === BROWSER_MCP_SERVER_NAME);
+  if (!browser) return [];
+  const declared = Array.isArray(browser.tools?.edit) ? browser.tools.edit : null;
+  const tools = declared && declared.length > 0 ? declared : [...BROWSER_EDIT_TOOLS];
+  return [...new Set(tools.filter((tool) => typeof tool === "string" && tool.length > 0))];
+}
+
 function codexMcpArgs(n) {
   const { extraMcpServers: servers, deck, bindingEnv } = n;
   const args = [];
@@ -1450,6 +1651,11 @@ function codexMcpArgs(n) {
     for (const tool of ["get_bound_deck", "get_session_context", "get_playbook"]) {
       args.push("-c", `mcp_servers.${deckServer.name}.tools.${tool}.approval_mode="approve"`);
     }
+  }
+  // Browser tools (NOT-1820): an edit launch carrying the browser server
+  // pre-approves exactly its edit tools; readonly gets no pins at all.
+  for (const tool of browserEditToolsOf(servers, n.mode)) {
+    args.push("-c", `mcp_servers.${BROWSER_MCP_SERVER_NAME}.tools.${tool}.approval_mode="approve"`);
   }
   // Inherited-config case: no Deck server entry in the launch config (or
   // one without scope headers) but Codex still resolves `agent-deck` from
@@ -1519,7 +1725,12 @@ function argsForClaude(n) {
     // (the Deck grant still scopes which deck and services it reaches)
     // unless the job denies Deck mutation.
     const deckTools = n.denyDeckMutation ? CLAUDE_DECK_READ : CLAUDE_DECK_READ + "," + CLAUDE_DECK_CALL;
-    args.push("--tools", CLAUDE_EDIT_TOOLS, "--allowedTools", CLAUDE_EDIT_TOOLS + "," + deckTools);
+    // Browser tools (NOT-1820): an edit launch carrying the browser
+    // server pre-approves its six `mcp__browser__*` tools alongside the
+    // Deck tools; readonly never reaches this branch.
+    const browserTools = browserEditToolsOf(n.extraMcpServers, n.mode)
+      .map((tool) => `mcp__${BROWSER_MCP_SERVER_NAME}__${tool}`).join(",");
+    args.push("--tools", CLAUDE_EDIT_TOOLS, "--allowedTools", CLAUDE_EDIT_TOOLS + "," + deckTools + (browserTools ? "," + browserTools : ""));
     if (n.denyDeckMutation) args.push("--disallowedTools", CLAUDE_DECK_CALL);
   }
   if (n.scratchDir) args.push(`--add-dir=${n.scratchDir}`);

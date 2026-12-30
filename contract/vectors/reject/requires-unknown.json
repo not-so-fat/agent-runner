@@ -1,0 +1,16 @@
+{
+  "input": {
+    "contractVersion": "2.0.0",
+    "id": "leader-browser-unknown-1",
+    "clientId": "claude",
+    "mode": "edit",
+    "deckId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    "workspace": {
+      "path": "/workspaces/leader-browser"
+    },
+    "prompt": "Verify the change in a real browser.",
+    "requires": ["tool:unknown"]
+  },
+  "code": "invalid_job",
+  "error": "requires"
+}

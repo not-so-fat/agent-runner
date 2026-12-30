@@ -46,6 +46,13 @@
       ]
     },
     "prompt": { "type": "string", "minLength": 1 },
+    "requires": {
+      "type": "array",
+      "description": "Capability strings a node must offer before it may claim this job (advertised by node discovery, enforced by eligibility). The pilot vector is tool:browser, the node's browser MCP server; unknown requirements are rejected at submit. Only requesting edit jobs receive the browser and its tool permissions.",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "enum": ["tool:browser"] }
+    },
     "model": { "type": "string", "minLength": 1 },
     "effort": { "type": "string", "minLength": 1 },
     "wakeTarget": {

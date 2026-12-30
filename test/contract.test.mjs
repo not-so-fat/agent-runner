@@ -163,6 +163,7 @@ test("every golden vector job validates against the schema and the v2 validator"
     "dealer-developer-inputs.json",
     "dealer-developer.json",
     "dealer-reviewer.json",
+    "leader-browser-edit.json",
     "leader-edit.json",
     "leader-node-pin.json",
     "leader-portable-mac.json",
@@ -300,6 +301,7 @@ test("every reject vector fails with its named code, by field name where require
   assert.ok(rejectFiles.includes("model-empty.json"), "reject vectors include model: empty string");
   assert.ok(rejectFiles.includes("placement-empty.json"), "reject vectors include an empty placement object");
   assert.ok(rejectFiles.includes("placement-node-empty.json"), "reject vectors include an empty placement.node");
+  assert.ok(rejectFiles.includes("requires-unknown.json"), "reject vectors include an unknown job requirement");
   for (const name of ["input-files-dotdot.json", "input-files-git.json", "input-files-duplicate.json", "input-files-path-workspace.json"]) {
     assert.ok(rejectFiles.includes(name), `reject vectors include ${name}`);
   }

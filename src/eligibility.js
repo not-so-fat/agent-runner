@@ -184,6 +184,21 @@ export function eligibility(job, node, {
     && report.inputFiles !== true && node?.inputFiles !== true) {
     return never("incompatible: node cannot deliver input files");
   }
+  // 1c. Job requirements (NOT-1820): every `requires` capability string
+  // (pilot: `tool:browser`) must be offered by this node — via its
+  // enrolment capabilities or its sanitized report's advertised tools —
+  // whatever its runtime sign-in state. An incapable node answers
+  // `never`, so claim skips the job and submit names the missing tool.
+  if (Array.isArray(job?.requires) && job.requires.length > 0) {
+    const offered = new Set([
+      ...(Array.isArray(node?.capabilities) ? node.capabilities : []),
+      ...capabilityStringsForView(report),
+    ]);
+    const missing = job.requires.filter((entry) => typeof entry !== "string" || !offered.has(entry));
+    if (missing.length > 0) {
+      return never(`incompatible: node missing ${missing.join(", ")} (job requires ${missing.join(", ")})`);
+    }
+  }
 
   const nodeId = node?.nodeId ?? node?.id ?? "unknown";
   const nodeHost = hostOf(node);
