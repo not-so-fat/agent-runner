@@ -256,7 +256,7 @@ test("placement host is optional with remote:true; empty placement and a remote 
 test("placement.node pins one named node: golden/reject vectors, schema, protocol validator, node-alone repo job, and the local-folder outboxReturn rule", async () => {
   const { validateJob } = await import("../src/protocol.js");
   const { job: golden } = readVector("leader-node-pin.json");
-  assert.deepEqual(golden.placement, { node: "macbook-pro-2021-worker", remote: true });
+  assert.deepEqual(golden.placement, { node: "node-b", remote: true });
   assert.ok(golden.outboxReturn && golden.result, "the golden pin job carries outboxReturn and result");
   assert.deepEqual(schemaErrors(golden, schema), [], "leader-node-pin validates against the schema");
   assert.deepEqual(validateJobV2(golden), { ok: true, errors: [], code: null }, "leader-node-pin validates (v2)");
