@@ -179,6 +179,7 @@ function sanitizeCapacityJob(job) {
     out.placement = {};
     if (typeof job.placement.host === "string" && job.placement.host.length > 0) out.placement.host = job.placement.host;
     if (typeof job.placement.remote === "boolean") out.placement.remote = job.placement.remote;
+    if (typeof job.placement.node === "string" && job.placement.node.length > 0) out.placement.node = job.placement.node;
   }
   if (isObject(job.labels)) out.labels = { ...job.labels };
   if (Array.isArray(job.inputFiles)) out.inputFiles = job.inputFiles.map(() => ({}));

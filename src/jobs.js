@@ -201,10 +201,11 @@ import {
   eligibility,
   eligibilityAcrossNodes,
   nodeCompatibility,
+  pinnedNodeIdOf,
   runtimeOfJob,
 } from "./eligibility.js";
 
-export { eligibility, eligibilityAcrossNodes, nodeCompatibility, runtimeOfJob };
+export { eligibility, eligibilityAcrossNodes, nodeCompatibility, pinnedNodeIdOf, runtimeOfJob };
 import {
   RESULT_KIND,
   TRANSCRIPT_KIND,
@@ -382,6 +383,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   wake_target_json TEXT,
   failure_json TEXT,
   blocked_since INTEGER,
+  pinned_wait_since INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   UNIQUE (owner_id, idempotency_key)
@@ -999,6 +1001,9 @@ export class JobDispatcher {
     }
     if (!columns.has("blocked_since")) {
       this.#db.exec("ALTER TABLE jobs ADD COLUMN blocked_since INTEGER");
+    }
+    if (!columns.has("pinned_wait_since")) {
+      this.#db.exec("ALTER TABLE jobs ADD COLUMN pinned_wait_since INTEGER");
     }
   }
 
@@ -1705,13 +1710,13 @@ export class JobDispatcher {
       `UPDATE jobs SET owner_id = ?, grant_id = ?, account_id = ?, caller_deck_id = ?, job_json = ?, status = ?, status_reason = ?, original_node_id = ?,
          current_node_id = ?, attempt_id = ?, lease_id = ?,
          lease_acquired_at = ?, lease_expires_at = ?,
-         fencing_token = ?, next_seq = ?, wake_target_json = ?, failure_json = ?, updated_at = ?, blocked_since = ? WHERE job_id = ?`,
+         fencing_token = ?, next_seq = ?, wake_target_json = ?, failure_json = ?, updated_at = ?, blocked_since = ?, pinned_wait_since = ? WHERE job_id = ?`,
     ).run(
       row.owner_id, row.grant_id ?? null, row.account_id ?? null, row.caller_deck_id ?? null, row.job_json,
       row.status, row.status_reason ?? null, row.original_node_id ?? null,
       row.current_node_id ?? null, row.attempt_id ?? null, row.lease_id ?? null,
       row.lease_acquired_at ?? null, row.lease_expires_at ?? null,
-      row.fencing_token, row.next_seq, row.wake_target_json ?? null, row.failure_json ?? null, row.updated_at, row.blocked_since ?? null, row.job_id,
+      row.fencing_token, row.next_seq, row.wake_target_json ?? null, row.failure_json ?? null, row.updated_at, row.blocked_since ?? null, row.pinned_wait_since ?? null, row.job_id,
     );
   }
 
@@ -1913,6 +1918,13 @@ export class JobDispatcher {
   // budget, not the dispatcher snapshot, owns that wait).
   #effectiveQueuedReason(row) {
     if (typeof row.status_reason === "string" && (row.status_reason.startsWith("awaiting memory") || row.status_reason.startsWith("awaiting headroom") || row.status_reason.startsWith("awaiting usage limit") || row.status_reason.startsWith("awaiting sign-in") || row.status_reason.startsWith("blocked: worker_deck_"))) {
+      // A pinned job's wait reason names its one node (NOT-1806), even
+      // for a release-to-queued reason stored on the row.
+      let pinnedId = null;
+      try { pinnedId = pinnedNodeIdOf(JSON.parse(row.job_json)); } catch { pinnedId = null; }
+      if (pinnedId !== null && !row.status_reason.includes(pinnedId)) {
+        return `${row.status_reason} (pinned node ${pinnedId})`;
+      }
       return row.status_reason;
     }
     try {
@@ -1932,6 +1944,18 @@ export class JobDispatcher {
   // unblocked. Expiry is therefore measured from the transition to
   // blocked, never from submission. Returns expired job ids; callers
   // notify waiters. Runs inside its own transaction.
+  //
+  // Pinned jobs (NOT-1806) carry a second, parallel timer in
+  // `pinned_wait_since`: a job pinned to one node whose node stays
+  // offline or draining — continuously, for the same
+  // BLOCKED_EXPIRY_MS — ends `failed: unschedulable: node <id>
+  // offline|draining` through the same terminal path (one outbox
+  // wake), because a job tied to one node has no other node to rescue
+  // it. Any other pinned wait (usage cap with its reset time,
+  // headroom, an eligible node) is not offline/draining, so it never
+  // starts — and clears — this timer. A pinned node removed while
+  // queued is simply `blocked` in the aggregate verdict and follows
+  // the blocked path above, with the pinned node's reason only.
   #sweepBlockedJobs() {
     const expired = [];
     this.#tx(() => {
@@ -1942,7 +1966,36 @@ export class JobDispatcher {
       for (const candidate of queued) {
         let verdicts;
         try { verdicts = this.#verdictsForRow(candidate); } catch { continue; }
-        const blocked = verdicts.verdicts.length > 0 && verdicts.state === "blocked";
+        let pinnedId = null;
+        try { pinnedId = pinnedNodeIdOf(JSON.parse(candidate.job_json)); } catch { pinnedId = null; }
+        const pinnedVerdict = pinnedId !== null
+          ? verdicts.verdicts.find((v) => v.nodeId === pinnedId) ?? null
+          : null;
+        const pinnedWaitingOffline = pinnedVerdict !== null
+          && pinnedVerdict.ok === false
+          && pinnedVerdict.kind === "not_now"
+          && /\b(offline|draining)\b/.test(pinnedVerdict.reason ?? "");
+        if (pinnedWaitingOffline) {
+          if (candidate.blocked_since != null) {
+            this.#db.prepare("UPDATE jobs SET blocked_since = NULL WHERE job_id = ?").run(candidate.job_id);
+          }
+          if (candidate.pinned_wait_since == null) {
+            this.#db.prepare("UPDATE jobs SET pinned_wait_since = ? WHERE job_id = ?").run(at, candidate.job_id);
+            continue;
+          }
+          if (at - candidate.pinned_wait_since >= BLOCKED_EXPIRY_MS) {
+            const row = { ...candidate };
+            row.fencing_token += 1;
+            const reason = `unschedulable: ${pinnedVerdict.reason}`;
+            this.#commitTerminal(row, { status: "failed", reason });
+            expired.push(row.job_id);
+          }
+          continue;
+        }
+        if (candidate.pinned_wait_since != null) {
+          this.#db.prepare("UPDATE jobs SET pinned_wait_since = NULL WHERE job_id = ?").run(candidate.job_id);
+        }
+        const blocked = verdicts.state === "blocked";
         if (!blocked) {
           if (candidate.blocked_since != null) {
             this.#db.prepare("UPDATE jobs SET blocked_since = NULL WHERE job_id = ?").run(candidate.job_id);
@@ -1956,7 +2009,11 @@ export class JobDispatcher {
         if (at - candidate.blocked_since >= BLOCKED_EXPIRY_MS) {
           const row = { ...candidate };
           row.fencing_token += 1;
-          const reason = `unschedulable: ${verdicts.verdicts.map((v) => `${v.nodeId}: ${v.reason}`).join("; ")}`;
+          const reason = pinnedId !== null
+            ? (pinnedVerdict
+              ? `unschedulable: ${pinnedVerdict.nodeId}: ${pinnedVerdict.reason}`
+              : `unschedulable: node ${pinnedId} removed`)
+            : `unschedulable: ${verdicts.verdicts.map((v) => `${v.nodeId}: ${v.reason}`).join("; ")}`;
           this.#commitTerminal(row, { status: "failed", reason });
           expired.push(row.job_id);
         }
@@ -2523,14 +2580,44 @@ export class JobDispatcher {
       // the existing job regardless of later changes). With no enrolled
       // nodes the job queues as waiting for enrolment.
       const nodes = this.#nodeRecords();
+      const pinnedId = pinnedNodeIdOf(job);
+      if (pinnedId !== null) {
+        // Runner is the only authority on node names (NOT-1806): a pin
+        // naming no enrolled node (never enrolled, or removed) is
+        // refused by name, listing the enrolled ids, and stores nothing.
+        const enrolledIds = nodes.map((n) => n.nodeId);
+        if (!enrolledIds.includes(pinnedId)) {
+          fail(
+            "unschedulable",
+            `unschedulable: node ${pinnedId} is not an enrolled node (enrolled nodes: ${enrolledIds.join(", ") || "none"})`,
+          );
+        }
+      }
       const aggregate = eligibilityAcrossNodes(job, nodes, this.#eligibilityOptions(nodes));
       if (nodes.length > 0 && aggregate.state === "blocked") {
+        const pinnedVerdict = pinnedId !== null
+          ? aggregate.verdicts.find((v) => v.nodeId === pinnedId) ?? null
+          : null;
         fail(
           "unschedulable",
-          `unschedulable: ${aggregate.verdicts.map((v) => `${v.nodeId}: ${v.reason}`).join("; ")}`,
+          pinnedId !== null && pinnedVerdict
+            ? `unschedulable: ${pinnedVerdict.nodeId}: ${pinnedVerdict.reason}`
+            : `unschedulable: ${aggregate.verdicts.map((v) => `${v.nodeId}: ${v.reason}`).join("; ")}`,
         );
       }
       const queuedReason = aggregate.reason;
+      // A pin whose node is already offline/draining at submit starts
+      // its 10-minute clock at submission (the sweep restarts it from
+      // any later continuous drop it first observes).
+      const pinnedVerdictAtSubmit = pinnedId !== null
+        ? aggregate.verdicts.find((v) => v.nodeId === pinnedId) ?? null
+        : null;
+      const pinnedWaitSinceAtSubmit = pinnedVerdictAtSubmit !== null
+        && pinnedVerdictAtSubmit.ok === false
+        && pinnedVerdictAtSubmit.kind === "not_now"
+        && /\b(offline|draining)\b/.test(pinnedVerdictAtSubmit.reason ?? "")
+        ? this.#now()
+        : null;
 
       const jobId = typeof job.id === "string" && job.id.length > 0 ? job.id : this.#generateId("job");
       if (this.#jobRow(jobId)) {
@@ -2553,6 +2640,7 @@ export class JobDispatcher {
         // 10-minute expiry is measured from the transition to blocked,
         // not from submission.
         blocked_since: null,
+        pinned_wait_since: pinnedWaitSinceAtSubmit,
         original_node_id: null,
         current_node_id: null,
         attempt_id: this.#generateId("attempt"),
@@ -2568,11 +2656,11 @@ export class JobDispatcher {
       this.#db.prepare(
         `INSERT INTO jobs (job_id, owner_id, idempotency_key, grant_id, account_id, caller_deck_id, job_json, status, status_reason,
            original_node_id, current_node_id, attempt_id, lease_id, lease_acquired_at, lease_expires_at,
-           fencing_token, next_seq, wake_target_json, created_at, updated_at, blocked_since)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           fencing_token, next_seq, wake_target_json, created_at, updated_at, blocked_since, pinned_wait_since)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(row.job_id, row.owner_id, row.idempotency_key, row.grant_id, row.account_id, row.caller_deck_id, row.job_json, row.status, row.status_reason,
         null, null, row.attempt_id, null, null, null, row.fencing_token, 1, row.wake_target_json,
-        row.created_at, row.updated_at, row.blocked_since);
+        row.created_at, row.updated_at, row.blocked_since, row.pinned_wait_since);
       createdEvent = this.#insertEvent(row, {
         kind: "status",
         status: "queued",
@@ -2647,6 +2735,17 @@ export class JobDispatcher {
       }
     }
     const dryRunNodes = this.#nodeRecords();
+    const dryRunPinnedId = pinnedNodeIdOf(door.job);
+    if (dryRunPinnedId !== null) {
+      const enrolledIds = dryRunNodes.map((n) => n.nodeId);
+      if (!enrolledIds.includes(dryRunPinnedId)) {
+        return {
+          accept: false,
+          code: "unschedulable",
+          message: `unschedulable: node ${dryRunPinnedId} is not an enrolled node (enrolled nodes: ${enrolledIds.join(", ") || "none"})`,
+        };
+      }
+    }
     const aggregate = eligibilityAcrossNodes(door.job, dryRunNodes, this.#eligibilityOptions(dryRunNodes));
     return {
       accept: true,
@@ -3062,6 +3161,9 @@ export class JobDispatcher {
       this.#db.prepare("UPDATE nodes SET available = 0 WHERE node_id = ?").run(nodeId);
     }
     const current = this.#requireNodeRow(nodeId);
+    // Availability/drain transitions are observations for the pinned
+    // offline timer (NOT-1806): stamp or clear it at the transition.
+    this.#expireBlockedJobs();
     this.#publishFleetHealth();
     return { nodeId, available: Boolean(available), state: current.state ?? "active", draining: this.#isDraining(current) };
   }
@@ -3101,6 +3203,7 @@ export class JobDispatcher {
       this.#db.prepare("UPDATE nodes SET state = 'draining', available = 0, draining = 1 WHERE node_id = ?").run(nodeId);
       return this.#nodeRecord(this.#requireNodeRow(nodeId));
     });
+    this.#expireBlockedJobs();
     this.#publishFleetHealth();
     return out;
   }
@@ -3131,6 +3234,7 @@ export class JobDispatcher {
       }
       return this.#nodeRecord(this.#requireNodeRow(nodeId));
     });
+    this.#expireBlockedJobs();
     this.#publishFleetHealth();
     return out;
   }
@@ -3227,6 +3331,7 @@ export class JobDispatcher {
       return this.#nodeRecord(this.#requireNodeRow(nodeId));
     });
     this.#flushInputCleanup();
+    this.#expireBlockedJobs();
     this.#publishFleetHealth();
     for (const jobId of lostJobIds) this.#notify(jobId);
     if (audit) {
@@ -3554,6 +3659,7 @@ export class JobDispatcher {
         row.lease_expires_at = at + this.#leaseMs;
         row.current_node_id = nodeId;
         row.original_node_id = row.original_node_id ?? nodeId;
+        row.pinned_wait_since = null;
         row.status = "running";
         row.status_reason = null;
         appended = this.#insertEvent(row, {
@@ -4355,6 +4461,7 @@ export class JobDispatcher {
       // Back to queued, not necessarily blocked: clear the stamp so
       // the first sweep observing blocked stamps the transition time.
       row.blocked_since = null;
+      row.pinned_wait_since = null;
       row.current_node_id = null;
       row.lease_id = null;
       row.lease_acquired_at = null;

@@ -201,6 +201,13 @@ test("valid grant: job.capacity reaches dispatcher.capacity with eligible/inelig
   assert.equal(viaClientVps.nodes.find((n) => n.nodeId === "vps-node").eligible, true);
   assert.equal(viaClientVps.nodes.find((n) => n.nodeId === "mac-node").eligible, false);
 
+  // A placement.node query reports the pinned node's verdict over HTTP.
+  const pinnedQuery = { clientId: "claude", mode: "edit", deckId: LEADER_DECK, placement: { node: "mac-node", remote: true } };
+  const viaClientPinned = await s.client.capacity({ job: pinnedQuery });
+  assert.equal(viaClientPinned.chosenNodeId, "mac-node", "capacity for a pinned job chooses the pinned node");
+  assert.equal(viaClientPinned.nodes.find((n) => n.nodeId === "mac-node").eligible, true);
+  assert.equal(viaClientPinned.nodes.find((n) => n.nodeId === "vps-node").eligible, false);
+
   // No-job capacity (existing operator call) still works under a valid grant.
   const bare = await s.client.capacity();
   assert.ok(bare.nodes.length >= 2);
