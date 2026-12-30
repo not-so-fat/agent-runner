@@ -41,6 +41,22 @@ const OWNER = "leader-personal";
 const PRINCIPAL = { ownerId: OWNER };
 const RESULT_BYTES = '{  "portable" : true,\n  "note" : "verbatim bytes"\n}\n';
 const RESULT_BYTES_A = `${JSON.stringify({ phase: "A", ok: true })}\n`;
+// NOT-1753: exit-0 worker results whose outcome is blocked/failed.
+const fencedAgentResult = (outcome, summary) =>
+  "# Worker result\n\n```agent-result\n"
+  + `${JSON.stringify({ schema: "agent-result/1", outcome, summary })}\n`
+  + "```\n";
+const BLOCKED_RESULT_BYTES = fencedAgentResult("blocked", "needs the missing credential");
+const FAILED_RESULT_BYTES = fencedAgentResult("failed", "tests failed in parser");
+// NOT-1753 repair: `result.path` and `outboxReturn.resultFileName` are
+// accepted independently. The outcome (and summary) is decided from
+// `result.path` (verdict.json here), so that file's bytes — not the
+// default/outbox-named result.json — are the ones that must publish.
+const BLOCKED_ALT_BYTES = fencedAgentResult("blocked", "blocked-alt: missing API key");
+const FAILED_ALT_BYTES = fencedAgentResult("failed", "failed-alt: verdict says nope");
+// NOT-1753 repair round 3: summary itself prefixed with the failure code.
+const BLOCKED_PREFIXED_BYTES = fencedAgentResult("blocked", "worker_blocked: waiting for access");
+const DECOY_RESULT_BYTES = fencedAgentResult("blocked", "decoy from result.json");
 const SECRET = "SECRET-LEDGER-BYTES-DO-NOT-DELIVER";
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
@@ -126,6 +142,25 @@ function fakeCli({ nodeRoot }) {
       case "ok":
       case "mismatch":
         writeFileSync(join(plan.cwd, "result.json"), RESULT_BYTES);
+        break;
+      case "blocked":
+        writeFileSync(join(plan.cwd, "result.json"), BLOCKED_RESULT_BYTES);
+        break;
+      case "failedoutcome":
+        writeFileSync(join(plan.cwd, "result.json"), FAILED_RESULT_BYTES);
+        break;
+      case "blockedprefix":
+        writeFileSync(join(plan.cwd, "result.json"), BLOCKED_PREFIXED_BYTES);
+        break;
+      case "blockedalt":
+        // Only the declared result.path exists; no result.json at all.
+        writeFileSync(join(plan.cwd, "verdict.json"), BLOCKED_ALT_BYTES);
+        break;
+      case "failedaltboth":
+        // Both files exist: verdict.json decides (failed), result.json
+        // is a decoy (blocked, different summary/bytes).
+        writeFileSync(join(plan.cwd, "verdict.json"), FAILED_ALT_BYTES);
+        writeFileSync(join(plan.cwd, "result.json"), DECOY_RESULT_BYTES);
         break;
       case "ordinary":
         writeFileSync(join(plan.cwd, "ran.txt"), "ran\n");
@@ -489,6 +524,79 @@ exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=htt
     const manifestOk = JSON.parse(readFileSync(join(destDir("job-ok"), "manifest.json"), "utf8"));
     assert.equal(manifestOk.artifacts.result.sha256, sha256(RESULT_BYTES));
     assert.equal(manifestOk.artifacts.result.sizeBytes, Buffer.byteLength(RESULT_BYTES));
+
+    // NOT-1753: exit-0 blocked/failed outcomes with declared
+    // result.path + outboxReturn publish their original result and
+    // manifest before the wake callback, while the terminal stays
+    // failed with the matching code and summary.
+    for (const [jobId, wsName, bytes, code, summary] of [
+      ["job-blocked", "blocked", BLOCKED_RESULT_BYTES, "worker_blocked", "needs the missing credential"],
+      ["job-failedoutcome", "failedoutcome", FAILED_RESULT_BYTES, "worker_failed", "tests failed in parser"],
+      ["job-blockedprefix", "blockedprefix", BLOCKED_PREFIXED_BYTES, "worker_blocked", "worker_blocked: waiting for access"],
+    ]) {
+      await d.submit({
+        principal: PRINCIPAL,
+        job: {
+          ...makeJob(jobId, ws(wsName)),
+          result: { path: "result.json" },
+          outboxReturn: { destination: "briefs", resultFileName: "result.json" },
+        },
+      });
+      assert.equal(await waitTerminal(jobId), "failed", `${jobId} keeps its failed terminal`);
+      const failedStatus = await d.status({ principal: PRINCIPAL, jobId });
+      assert.equal(failedStatus.status, "failed");
+      assert.equal(failedStatus.failure?.code, code);
+      assert.equal(failedStatus.failure?.reason, summary);
+      // The wake callback row exists (pending, activated after the
+      // deferred rename) and the bundle is already durable at wake.
+      const callbacks = await d.listCallbacks({ principal: PRINCIPAL, jobId });
+      assert.equal(callbacks.length, 1);
+      assert.equal(callbacks[0].terminalStatus, "failed");
+      assert.equal(callbacks[0].status, "pending");
+      assert.equal(readFileSync(join(destDir(jobId), "result.json"), "utf8"), bytes, `${jobId} published its original result bytes`);
+      const manifest = JSON.parse(readFileSync(join(destDir(jobId), "manifest.json"), "utf8"));
+      assert.equal(manifest.status, "published");
+      assert.equal(manifest.artifacts.result.sha256, sha256(bytes));
+      assert.equal(manifest.artifacts.result.sizeBytes, Buffer.byteLength(bytes));
+      assert.equal(service.outbox.inspect({ jobId }).status, "published");
+    }
+
+    // NOT-1753 repair: differing paths — `result.path` is verdict.json
+    // while `outboxReturn.resultFileName` is result.json. The node
+    // decides worker_blocked/worker_failed from verdict.json, so
+    // verdict.json's bytes are the result that must publish: alone
+    // (no result.json exists) and alongside a decoy result.json.
+    for (const [jobId, wsName, bytes, code, summary] of [
+      ["job-blockedalt", "blockedalt", BLOCKED_ALT_BYTES, "worker_blocked", "blocked-alt: missing API key"],
+      ["job-failedaltboth", "failedaltboth", FAILED_ALT_BYTES, "worker_failed", "failed-alt: verdict says nope"],
+    ]) {
+      await d.submit({
+        principal: PRINCIPAL,
+        job: {
+          ...makeJob(jobId, ws(wsName)),
+          result: { path: "verdict.json" },
+          outboxReturn: { destination: "briefs", resultFileName: "result.json" },
+        },
+      });
+      assert.equal(await waitTerminal(jobId), "failed", `${jobId} keeps its failed terminal`);
+      const failedStatus = await d.status({ principal: PRINCIPAL, jobId });
+      assert.equal(failedStatus.status, "failed");
+      assert.equal(failedStatus.failure?.code, code);
+      assert.equal(failedStatus.failure?.reason, summary);
+      const callbacks = await d.listCallbacks({ principal: PRINCIPAL, jobId });
+      assert.equal(callbacks.length, 1);
+      assert.equal(callbacks[0].terminalStatus, "failed");
+      assert.equal(callbacks[0].status, "pending");
+      assert.equal(
+        readFileSync(join(destDir(jobId), "result.json"), "utf8"), bytes,
+        `${jobId} published the declared result.path bytes, not resultFileName bytes`,
+      );
+      const manifest = JSON.parse(readFileSync(join(destDir(jobId), "manifest.json"), "utf8"));
+      assert.equal(manifest.status, "published");
+      assert.equal(manifest.artifacts.result.sha256, sha256(bytes));
+      assert.equal(manifest.artifacts.result.sizeBytes, Buffer.byteLength(bytes));
+      assert.equal(service.outbox.inspect({ jobId }).status, "published");
+    }
 
     // Ordinary job without outbox metadata: legacy completion path.
     await d.submit({ principal: PRINCIPAL, job: makeJob("job-ordinary", ws("ordinary")) });

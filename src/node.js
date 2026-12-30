@@ -258,7 +258,12 @@ export function parseAgentResult(text) {
  * Read the worker result at `join(workspaceRoot, resultPath)`:
  * `{ state: "missing" }` when no file is there, `{ state: "invalid" }`
  * when it exists but carries no readable outcome (or escapes the
- * workspace), else `{ state: "ok", outcome, summary }`.
+ * workspace), else `{ state: "ok", outcome, summary, bytes, isSymlink }`.
+ * `bytes` are the exact deciding bytes read here and `isSymlink`
+ * records whether the final component was a symlink (which staging
+ * refuses to follow); the blocked/failed publication path stages a
+ * snapshot of `bytes` so a later rewrite of the file cannot change
+ * what publishes (NOT-1753 repair).
  */
 export function readWorkerResult(workspaceRoot, resultPath) {
   const candidate = join(workspaceRoot, resultPath);
@@ -268,20 +273,22 @@ export function readWorkerResult(workspaceRoot, resultPath) {
     canonicalWorkspace === null || canonicalResult === null
     || !(canonicalResult === canonicalWorkspace || canonicalResult.startsWith(canonicalWorkspace + sep))
   ) {
-    return { state: "invalid", outcome: null, summary: null };
+    return { state: "invalid", outcome: null, summary: null, bytes: null, isSymlink: false };
   }
-  let text;
+  let bytes;
   try {
-    text = readFileSync(candidate, "utf8");
+    bytes = readFileSync(candidate);
   } catch (error) {
     return error?.code === "ENOENT"
-      ? { state: "missing", outcome: null, summary: null }
-      : { state: "invalid", outcome: null, summary: null };
+      ? { state: "missing", outcome: null, summary: null, bytes: null, isSymlink: false }
+      : { state: "invalid", outcome: null, summary: null, bytes: null, isSymlink: false };
   }
-  const parsed = parseAgentResult(text);
+  let isSymlink = false;
+  try { isSymlink = lstatSync(candidate).isSymbolicLink(); } catch { isSymlink = true; }
+  const parsed = parseAgentResult(bytes.toString("utf8"));
   return parsed
-    ? { state: "ok", outcome: parsed.outcome, summary: parsed.summary }
-    : { state: "invalid", outcome: null, summary: null };
+    ? { state: "ok", outcome: parsed.outcome, summary: parsed.summary, bytes, isSymlink }
+    : { state: "invalid", outcome: null, summary: null, bytes: null, isSymlink: false };
 }
 
 const isNonEmptyStringValue = (v) => typeof v === "string" && v.length > 0;
@@ -1801,6 +1808,14 @@ export class LocalWorker {
       // adapter_exit above and never reads the result. Jobs with no
       // `result` keep the exit-code rule unchanged.
       const declaredResultPath = isNonEmptyStringValue(job?.result?.path) ? job.result.path : null;
+      // The exact bytes that decide a worker_blocked/worker_failed
+      // outcome, preserved so the result staged for publication (after
+      // the transcript staging await below) is those bytes — never a
+      // same-outcome/same-summary replacement written by a background
+      // writer in between (NOT-1753 repair). Null for every other
+      // outcome, and for a symlinked source (staging refuses to
+      // follow it either way).
+      let decidingResultBytes = null;
       if (status === "completed" && declaredResultPath !== null) {
         const workerResult = readWorkerResult(workspaceRoot, declaredResultPath);
         if (workerResult.state === "missing") {
@@ -1814,12 +1829,14 @@ export class LocalWorker {
         } else if (workerResult.outcome === "blocked") {
           status = "failed";
           failureCode = "worker_blocked";
+          if (workerResult.isSymlink !== true) decidingResultBytes = workerResult.bytes ?? null;
           reason = (typeof workerResult.summary === "string" && workerResult.summary.length > 0
             ? workerResult.summary
             : "blocked").slice(0, 500);
         } else if (workerResult.outcome === "failed") {
           status = "failed";
           failureCode = "worker_failed";
+          if (workerResult.isSymlink !== true) decidingResultBytes = workerResult.bytes ?? null;
           reason = (typeof workerResult.summary === "string" && workerResult.summary.length > 0
             ? workerResult.summary
             : "failed").slice(0, 500);
@@ -1870,13 +1887,27 @@ export class LocalWorker {
         // remote client binds its opened descriptor to this same
         // authorized root (stageOne) so a swap after this check
         // cannot redirect the read.
+        //
+        // NOT-1753 repair: `result.path` and
+        // `outboxReturn.resultFileName` are accepted independently,
+        // and the worker_blocked/worker_failed outcome above was
+        // decided from `result.path`. For those two failures the
+        // staged result must therefore be that declared file — not
+        // `resultFileName` (default result.json): otherwise a
+        // verdict.json-only result never stages (and never publishes
+        // before the wake), and a decoy result.json stages instead.
         const declaredResultName = job?.outboxReturn?.resultFileName;
         const resultFileName = declaredResultName ?? this.#resultFileName;
-        const resultNameUnsafe = typeof resultFileName !== "string"
-          || resultFileName.length === 0
-          || resultFileName.startsWith("/")
-          || resultFileName.includes("\0")
-          || resultFileName.split("/").some((segment) => segment === "" || segment === "." || segment === "..");
+        const workerResultFailure = status === "failed"
+          && (failureCode === "worker_blocked" || failureCode === "worker_failed");
+        const stagedResultName = workerResultFailure && declaredResultPath !== null
+          ? declaredResultPath
+          : resultFileName;
+        const resultNameUnsafe = typeof stagedResultName !== "string"
+          || stagedResultName.length === 0
+          || stagedResultName.startsWith("/")
+          || stagedResultName.includes("\0")
+          || stagedResultName.split("/").some((segment) => segment === "" || segment === "." || segment === "..");
         const stageOne = async (kind, sourcePath, mediaType, extra = {}) => {
           // Bind the read to the root authorized for this artifact:
           // the canonical workspace root for the result, the per-run
@@ -1909,16 +1940,16 @@ export class LocalWorker {
         };
         const resolveResultPath = () => {
           if (resultNameUnsafe) {
-            throw new WorkerError("unsafe_path", `declared resultFileName ${JSON.stringify(resultFileName)} is not a safe relative path`);
+            throw new WorkerError("unsafe_path", `declared resultFileName ${JSON.stringify(stagedResultName)} is not a safe relative path`);
           }
-          const candidate = join(workspaceRoot, resultFileName);
+          const candidate = join(workspaceRoot, stagedResultName);
           const canonicalWorkspace = canonicalPath(workspaceRoot);
           const canonicalResult = canonicalPath(candidate);
           if (
             canonicalWorkspace === null || canonicalResult === null
             || !(canonicalResult === canonicalWorkspace || canonicalResult.startsWith(canonicalWorkspace + sep))
           ) {
-            throw new WorkerError("unsafe_path", `declared result path escapes the workspace root: ${resultFileName}`);
+            throw new WorkerError("unsafe_path", `declared result path escapes the workspace root: ${stagedResultName}`);
           }
           return candidate;
         };
@@ -1934,11 +1965,45 @@ export class LocalWorker {
           stagingError = error;
           outcome.appendErrors.push({ code: error?.code ?? "error", message: error?.message ?? String(error) });
         }
+        // NOT-1753 repair: for a worker_blocked/worker_failed result,
+        // stage a snapshot of the exact bytes that decided the outcome
+        // (captured in memory above), never a re-read of the declared
+        // path. The transcript staging awaited above is exactly the
+        // interval in which a background writer can replace that file
+        // with same-outcome/same-summary bytes that decided nothing;
+        // the hook's summary comparison cannot tell those apart. The
+        // snapshot lives in the per-run scratch dir, so its stage
+        // authorizes against the run dir (the `authorizedRoot` extra
+        // overrides stageOne's workspace root for the result kind);
+        // the staged name stays the declared `result.path`.
+        let decidingSnapshotPath = null;
+        let decidingSnapshotRoot = null;
+        if (workerResultFailure && decidingResultBytes !== null && !resultNameUnsafe) {
+          try {
+            decidingSnapshotRoot = canonicalPath(runDir);
+            if (decidingSnapshotRoot !== null) {
+              decidingSnapshotPath = join(runDir, "deciding-result.json");
+              writeFileSync(decidingSnapshotPath, decidingResultBytes, { flag: "wx" });
+            }
+          } catch (error) {
+            stagingError = error;
+            decidingSnapshotPath = null;
+            decidingSnapshotRoot = null;
+          }
+        }
         let resultPath = null;
-        try { resultPath = resolveResultPath(); } catch (error) { stagingError = error; }
+        try { resultPath = decidingSnapshotPath ?? resolveResultPath(); } catch (error) { stagingError = error; }
         const resultExtra = {
           destination: job?.outboxReturn?.destination ?? undefined,
-          resultFileName,
+          // The name actually staged: for a worker_blocked/
+          // worker_failed result this is the declared `result.path`
+          // that decided the outcome (see stagedResultName above),
+          // which the dispatcher's staging check accepts alongside
+          // `outboxReturn.resultFileName`.
+          resultFileName: stagedResultName,
+          // Snapshot staging (above) reads from the per-run scratch
+          // dir, not the workspace: authorize against that root.
+          ...(decidingSnapshotPath !== null ? { authorizedRoot: decidingSnapshotRoot } : {}),
         };
         let stagedResult = false;
         if (intendedCompleted) {

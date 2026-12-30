@@ -1295,8 +1295,16 @@ of identical bytes deduplicates to the one sequenced entry and the
 byte-identical published bundle; different bytes conflict. A completed
 worker run whose required result cannot be staged surfaces as a failed
 completion (`required result unavailable …`) rather than a silent
-success. Without an outbox, the worker's legacy artifact behaviour is
-unchanged.
+success. A valid declared blocked/failed worker result (`result.path`
+with outcome `blocked`/`failed`, failing `worker_blocked`/
+`worker_failed`) publishes its staged bundle through the same
+pre-terminal hook before the wake, with the terminal left failed.
+For those outcomes the staged bytes are the declared `result.path`
+file that decided the outcome, even when
+`outboxReturn.resultFileName` names a different (or default) file;
+missing, malformed, mismatched, unrelated, or canceled failures
+publish nothing. Without an outbox, the worker's legacy artifact
+behaviour is unchanged.
 
 Focused evidence: `node --test test/outbox.test.mjs` (three
 deterministic cases on doubles and virtual time) — staged result +
