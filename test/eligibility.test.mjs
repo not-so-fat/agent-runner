@@ -756,6 +756,7 @@ test("node service: launch auth failure stays no through a timed-out probe refre
       stateDir,
       workspaces: [root],
       pollMs: 25,
+      heartbeatIntervalMs: 250,
       budget,
       launcher,
       capabilityProbeIntervalMs: 100,
@@ -792,10 +793,14 @@ test("node service: launch auth failure stays no through a timed-out probe refre
     }, "launch-auth job to requeue awaiting sign-in");
     const requeued = await d.status({ principal: { ownerId: "owner-1" }, jobId: job.id });
     const failedReason = requeued.reason;
+    // Cancel the requeued job so the node cannot reclaim and
+    // re-fail it the moment a later stage lifts the mark — the
+    // stages below observe the node's report, not this job.
+    await d.cancel({ principal: { ownerId: "owner-1" }, jobId: job.id });
 
     // The probe now times out (`unknown`) on refresh. The launch-auth
-    // suppression must survive the refresh: claude stays `no` until a
-    // probe actually passes. (Refreshes ride the pull node's 15s
+    // suppression must survive the refresh: claude stays `no` while
+    // the login is unchanged. (Refreshes ride the pull node's
     // heartbeat, so this stage waits for the next one.)
     writeFileSync(probeState, "slow");
     const probesBefore = probeCountNow();
