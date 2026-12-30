@@ -86,7 +86,10 @@ function schemaErrors(value, node, path = "job") {
     if (!node.anyOf.some((branch) => schemaErrors(value, branch, path).length === 0)) {
       errors.push(`${path}: matches no allowed form`);
     }
-    return errors;
+    // No early return: sibling keywords (type/properties at this level)
+    // still apply alongside anyOf in JSON Schema — e.g. placement.node's
+    // minLength must fail an empty node even though an anyOf branch
+    // requiring `node` is satisfied by its presence.
   }
   if (node.type === undefined && Array.isArray(node.required) && value !== null && typeof value === "object" && !Array.isArray(value)) {
     for (const field of node.required) {
@@ -161,6 +164,7 @@ test("every golden vector job validates against the schema and the v2 validator"
     "dealer-developer.json",
     "dealer-reviewer.json",
     "leader-edit.json",
+    "leader-node-pin.json",
     "leader-portable-mac.json",
     "leader-readonly.json",
     "leader-resume.json",
@@ -249,12 +253,53 @@ test("placement host is optional with remote:true; empty placement and a remote 
   assert.equal(validateJobV2({ ...localRemote, outboxReturn: { destination: "briefs" } }).ok, true, "the same job with outboxReturn validates");
 });
 
+test("placement.node pins one named node: golden/reject vectors, schema, protocol validator, node-alone repo job, and the local-folder outboxReturn rule", async () => {
+  const { validateJob } = await import("../src/protocol.js");
+  const { job: golden } = readVector("leader-node-pin.json");
+  assert.deepEqual(golden.placement, { node: "macbook-pro-2021-worker", remote: true });
+  assert.ok(golden.outboxReturn && golden.result, "the golden pin job carries outboxReturn and result");
+  assert.deepEqual(schemaErrors(golden, schema), [], "leader-node-pin validates against the schema");
+  assert.deepEqual(validateJobV2(golden), { ok: true, errors: [], code: null }, "leader-node-pin validates (v2)");
+  assert.deepEqual(validateJob({ ...structuredClone(golden), contractVersion: "1.0.0", workspace: { path: golden.workspace.path, ref: "local" } }), { ok: true, errors: [] }, "the protocol validator accepts placement.node on the stored job");
+
+  const repoPinned = {
+    contractVersion: JOB_CONTRACT_VERSION,
+    id: "node-pin-repo-1",
+    clientId: "claude",
+    mode: "edit",
+    deckId: DECK,
+    workspace: { repository: "not-so-fat/agent-runner", ref: "b".repeat(40), sha: "b".repeat(40) },
+    prompt: "Run only on node-b.",
+    placement: { node: "node-b" },
+  };
+  assert.deepEqual(schemaErrors(repoPinned, schema), [], "node-alone placement validates against the schema");
+  assert.deepEqual(validateJobV2(repoPinned), { ok: true, errors: [], code: null }, "placement {node} alone is accepted for a repository job");
+
+  for (const badNode of ["", 42, null]) {
+    const bad = { ...structuredClone(repoPinned), id: `node-pin-bad-${String(badNode)}`, placement: { node: badNode } };
+    const verdict = validateJobV2(bad);
+    assert.equal(verdict.ok, false, `placement.node ${JSON.stringify(badNode)} is rejected`);
+    assert.equal(verdict.code, "invalid_job");
+    assert.ok(verdict.errors.some((e) => e.includes("placement.node")), verdict.errors.join("; "));
+  }
+
+  const localPinned = { ...structuredClone(repoPinned), id: "node-pin-local-1", workspace: { path: "/workspaces/pinned" }, placement: { node: "node-b", remote: true } };
+  const localVerdict = validateJobV2(localPinned);
+  assert.equal(localVerdict.ok, false, "a {path} job with placement.node and no outboxReturn is rejected");
+  assert.ok(localVerdict.errors.some((e) => e.includes("outboxReturn")), localVerdict.errors.join("; "));
+  assert.equal(validateJobV2({ ...localPinned, outboxReturn: { destination: "briefs" } }).ok, true, "the same job with outboxReturn validates");
+  // A pin whose host is the dispatcher's own host needs no outboxReturn.
+  const localOnDispatcherHost = { ...structuredClone(localPinned), id: "node-pin-local-vps", placement: { node: "node-b", host: "vps" } };
+  assert.equal(validateJobV2(localOnDispatcherHost).ok, true, "placement.node with the dispatcher's host needs no outboxReturn");
+});
+
 test("every reject vector fails with its named code, by field name where required", () => {
   assert.ok(rejectFiles.includes("labels.json"), "reject vectors include top-level labels");
   assert.ok(rejectFiles.includes("deck-name.json"), "reject vectors include a deck name deckId");
   assert.ok(rejectFiles.includes("model-null.json"), "reject vectors include model: null");
   assert.ok(rejectFiles.includes("model-empty.json"), "reject vectors include model: empty string");
   assert.ok(rejectFiles.includes("placement-empty.json"), "reject vectors include an empty placement object");
+  assert.ok(rejectFiles.includes("placement-node-empty.json"), "reject vectors include an empty placement.node");
   for (const name of ["input-files-dotdot.json", "input-files-git.json", "input-files-duplicate.json", "input-files-path-workspace.json"]) {
     assert.ok(rejectFiles.includes(name), `reject vectors include ${name}`);
   }

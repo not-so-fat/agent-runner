@@ -227,20 +227,25 @@ export function validateJobV2(job, { host = DEFAULT_HOST } = {}) {
   }
   if (job.placement !== undefined) {
     if (!isObject(job.placement)) {
-      errors.push("placement must be an object ({host, remote}) when present");
+      errors.push("placement must be an object ({host, remote, node}) when present");
     } else {
-      checkUnknownFields(job.placement, new Set(["host", "remote"]), "placement", errors);
+      checkUnknownFields(job.placement, new Set(["host", "remote", "node"]), "placement", errors);
       if (job.placement.host !== undefined && !["vps", "mac"].includes(job.placement.host)) {
         errors.push("placement.host must be one of vps, mac");
       }
       if (job.placement.remote !== undefined && typeof job.placement.remote !== "boolean") {
         errors.push("placement.remote must be a boolean when present");
       }
+      if (job.placement.node !== undefined && !isNonEmptyString(job.placement.node)) {
+        errors.push("placement.node must be a non-empty string when present");
+      }
       // `host` is optional, but a placement must declare something: a host,
-      // `remote: true` (run on any capable node), or both. An empty
-      // placement (or `remote: false` with no host) declares nothing.
-      if (job.placement.host === undefined && job.placement.remote !== true) {
-        errors.push("placement must declare host, remote: true, or both");
+      // `remote: true` (run on any capable node), `node` (run only on the
+      // one named node — itself the remote opt-in for that node), or a
+      // combination. An empty placement (or `remote: false` with no host
+      // and no node) declares nothing.
+      if (job.placement.host === undefined && job.placement.remote !== true && !isNonEmptyString(job.placement.node)) {
+        errors.push("placement must declare host, remote: true, node, or both");
       }
     }
   }
@@ -272,9 +277,10 @@ export function validateJobV2(job, { host = DEFAULT_HOST } = {}) {
     && job.outboxReturn === undefined
     && !isRepositoryCheckout(job.workspace)
     && ((isNonEmptyString(job.placement.host) && job.placement.host !== host)
-      || (job.placement.remote === true && !isNonEmptyString(job.placement.host)))
+      || (job.placement.remote === true && !isNonEmptyString(job.placement.host))
+      || (isNonEmptyString(job.placement.node) && job.placement.host !== host))
   ) {
-    errors.push("outboxReturn is required when a local-folder job may run off the dispatcher's host (placement.host is not the dispatcher's host, or placement.remote is true with no host)");
+    errors.push("outboxReturn is required when a local-folder job may run off the dispatcher's host (placement.host is not the dispatcher's host, or placement.remote is true with no host, or placement.node names a node while placement.host is not the dispatcher's host)");
   }
   if (job.resumeSessionId !== undefined && !isNonEmptyString(job.resumeSessionId)) {
     errors.push("resumeSessionId must be a non-empty string when present");

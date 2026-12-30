@@ -65,7 +65,7 @@
     },
     "placement": {
       "type": "object",
-      "description": "Where the job may run. Carries host, remote: true, or both: host pins the job to that host; remote: true with no host makes the job eligible on any capable node (including nodes not on the dispatcher's host). An empty placement object is not allowed.",
+      "description": "Where the job may run. Carries host, remote: true, node, or a combination: host pins the job to that host; remote: true with no host makes the job eligible on any capable node (including nodes not on the dispatcher's host); node pins the job to the one named node (and is itself the remote opt-in for that node only). An empty placement object is not allowed.",
       "additionalProperties": false,
       "anyOf": [
         { "type": "object", "required": ["host"] },
@@ -75,11 +75,13 @@
           "properties": {
             "remote": { "const": true }
           }
-        }
+        },
+        { "type": "object", "required": ["node"] }
       ],
       "properties": {
         "host": { "enum": ["vps", "mac"] },
-        "remote": { "type": "boolean" }
+        "remote": { "type": "boolean" },
+        "node": { "type": "string", "minLength": 1 }
       }
     },
     "outboxReturn": {

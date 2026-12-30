@@ -9,8 +9,10 @@
 // Checks run in a fixed order, each with its own reason text:
 //   1. node compatible (capability report present, runnerVersion not
 //      below the dispatcher's minimum)         -> never, incompatible
-//   2. host (`job.placement.host` when present; none when the job declares
-//      `remote: true` without a host, so any capable node may run it;
+//   2. node pin + host (`job.placement.node` when present: every other
+//      node answers `never`; `job.placement.host` when present; none
+//      when the job declares `remote: true` or a `node` without a host,
+//      so any capable node — respectively the named node — may run it;
 //      else the dispatcher's default host)
 //   3. remote opt-in for a node that is not on the dispatcher's host
 //   4. runtime sign-in state (`unknown` is schedulable; only `no` blocks)
@@ -129,8 +131,15 @@ export function runtimeOfJob(job) {
   return null;
 }
 
+/** The one node a job is pinned to (`placement.node`), or null. */
+export function pinnedNodeIdOf(job) {
+  const node = job?.placement?.node;
+  return isNonEmptyString(node) ? node : null;
+}
+
 function isRemoteOptIn(job) {
   return job?.placement?.remote === true
+    || (typeof job?.placement?.node === "string" && job.placement.node.length > 0)
     || job?.remote === true
     || job?.allowRemote === true;
 }
@@ -179,16 +188,26 @@ export function eligibility(job, node, {
   const nodeId = node?.nodeId ?? node?.id ?? "unknown";
   const nodeHost = hostOf(node);
 
-  // 2. Host: `placement.host` when present; no required host when the job
-  // declares `remote: true` without a host (a self-contained job runs on
-  // any capable node); else an explicit host label, else the
+  // 2. Node pin (NOT-1806): `placement.node` names the one node that may
+  // run this job; every other node answers `never`, whatever its load.
+  // On the named node every check below applies unchanged, and the pin
+  // itself is the remote opt-in for that node (see check 3).
+  const pinnedNodeId = pinnedNodeIdOf(job);
+  if (pinnedNodeId !== null && pinnedNodeId !== nodeId) {
+    return never(`node mismatch: job pinned to node ${pinnedNodeId}, not node ${nodeId}`);
+  }
+
+  // Host: `placement.host` when present; no required host when the job
+  // declares `remote: true` or a `node` pin without a host (a
+  // self-contained job runs on any capable node, respectively on its
+  // named node); else an explicit host label, else the
   // dispatcher's default host. A node with no host label (legacy
   // enrolment) passes, as the legacy claim path allowed. Explicit
   // labels can only come from the capacity read's synthetic job —
   // a stored job carries placement, never labels.
   const jobLabels = isObject(job?.labels) ? job.labels : {};
   const requiredHost = (isNonEmptyString(job?.placement?.host) ? job.placement.host
-    : job?.placement?.remote === true ? null
+    : job?.placement?.remote === true || pinnedNodeId !== null ? null
     : isNonEmptyString(jobLabels.host) ? jobLabels.host
     : dispatcherHost);
   if (requiredHost && nodeHost !== null && nodeHost !== requiredHost) {
@@ -350,6 +369,36 @@ export function eligibilityAcrossNodes(job, nodes, options = {}) {
       ...(verdict.ok === true ? {} : { kind: verdict.kind, reason: verdict.reason }),
     };
   });
+  // A pinned job's aggregate reason names its one node and that node's
+  // reason only — never one line per other node (NOT-1806). A pinned
+  // node absent from the enrolled list (removed while queued, or never
+  // enrolled on a direct read) is blocked on that node alone.
+  const pinnedNodeId = pinnedNodeIdOf(job);
+  if (pinnedNodeId !== null) {
+    const pinnedVerdict = verdicts.find((v) => v.nodeId === pinnedNodeId);
+    if (!pinnedVerdict) {
+      return {
+        verdicts,
+        state: "blocked",
+        reason: `blocked: node ${pinnedNodeId} removed`,
+      };
+    }
+    if (pinnedVerdict.ok) {
+      return { verdicts, state: "eligible", reason: `waiting: eligible on node ${pinnedVerdict.nodeId}` };
+    }
+    if (pinnedVerdict.kind === "never") {
+      return {
+        verdicts,
+        state: "blocked",
+        reason: `blocked: ${pinnedVerdict.nodeId}: ${pinnedVerdict.reason}`,
+      };
+    }
+    return {
+      verdicts,
+      state: "waiting",
+      reason: `waiting: ${pinnedVerdict.nodeId}: ${pinnedVerdict.reason}`,
+    };
+  }
   if (verdicts.length === 0) {
     return { verdicts, state: "waiting", reason: "waiting: no enrolled nodes" };
   }
