@@ -52,10 +52,21 @@ the wake callback can dispatch. The terminal itself is unchanged: the
 job remains `failed` with `worker_blocked`/`worker_failed` and the
 block's `summary` as the reason.
 
+`result.path` and `outboxReturn.resultFileName` are accepted
+independently, and the outcome above is decided from `result.path`.
+For a `blocked`/`failed` outcome the staged (and therefore
+published) bytes are that declared `result.path` file itself — e.g.
+`verdict.json` when `result.path` is `verdict.json` and
+`outboxReturn.resultFileName` is `result.json` (or absent) — never
+bytes from the `resultFileName` file. The hook likewise binds
+publication to the deciding evidence: the staged result must carry
+the outcome and the `summary` the failed terminal carries.
+
 Only that evidence publishes. A blocked/failed terminal whose staged
 result is missing, malformed (no readable outcome), or does not match
-its failure code — and every unrelated failure (`adapter_exit`,
-`result_missing`, `result_invalid`, …) or cancellation — publishes
+its failure code or summary — and every unrelated failure
+(`adapter_exit`, `result_missing`, `result_invalid`, …) or
+cancellation — publishes
 nothing: the terminal commits as failed/canceled, no bundle appears
 under the briefs destination, and any staged partials stay
 inspectable in the outbox only. A stale fence publishes nothing and

@@ -60,11 +60,17 @@
 // outbox. The one exception is a valid declared blocked/failed
 // worker result (NOT-1753): a `worker_blocked`/`worker_failed`
 // terminal whose job declares `result.path` and whose staged result
-// parses to the matching outcome publishes through the same
+// parses to the matching outcome — with the summary the terminal
+// carries, i.e. the bytes from the declared result file the node
+// read to decide the outcome, not a decoy staged under
+// `outboxReturn.resultFileName` — publishes through the same
 // deferred path (wake held until the rename lands, terminal stays
 // failed); a failed terminal without that matching evidence —
 // missing, malformed, mismatched, an unrelated failure, a
-// cancellation — publishes nothing and commits normally.
+// cancellation — publishes nothing and commits normally. The node
+// stages the declared `result.path` file itself for those two
+// failures (src/node.js), so the staged bytes are the deciding
+// bytes; the summary check here is the hook-side binding.
 // Direct callers use `publish()` = prepare + commit in one step;
 // `preparePublish()` exposes the deferred handle the hook registers
 // with the dispatcher.
@@ -161,6 +167,22 @@ function completionFailureCode(ctx) {
 function declaredResultPath(job) {
   const path = job?.result?.path;
   return typeof path === "string" && path.length > 0 ? path : null;
+}
+
+// The summary a `worker_blocked`/`worker_failed` terminal carries:
+// the node sets the failure reason to the declared result's summary
+// (truncated to 500 chars), or to the bare outcome word when the
+// result has no summary. Returns that meaningful summary, or null
+// when the terminal carries none to bind against.
+function completionFailureSummary(ctx, expectedOutcome) {
+  const candidates = [ctx?.failure?.reason, ctx?.reason];
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string" || candidate.length === 0) continue;
+    const stripped = candidate.replace(/^(?:worker_blocked|worker_failed):\s*/, "");
+    if (stripped === expectedOutcome) return null;
+    return stripped;
+  }
+  return null;
 }
 
 const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -1356,10 +1378,14 @@ export function createFencedOutbox(options) {
  * completion publishes only when it is a valid declared worker result:
  * the job declares `result.path`, the failure code is
  * `worker_blocked`/`worker_failed`, and the staged result bytes parse
- * to the matching `blocked`/`failed` agent-result outcome — the
- * leader wakes on the failure and reads that original result (and its
- * manifest) from the briefs bundle while the terminal stays failed
- * with the same code and summary. Every other non-completed
+ * to the matching `blocked`/`failed` agent-result outcome carrying
+ * the summary the terminal carries — the node stages the declared
+ * `result.path` file for those failures, so this binds publication
+ * to the deciding bytes, never to a same-outcome decoy staged under
+ * `outboxReturn.resultFileName`. The leader wakes on the failure and
+ * reads that original result (and its manifest) from the briefs
+ * bundle while the terminal stays failed with the same code and
+ * summary. Every other non-completed
  * completion (missing/invalid/mismatched staged result, an unrelated
  * failure such as `adapter_exit`/`result_missing`, a cancellation)
  * publishes nothing and is skipped — the terminal commits and its
@@ -1421,6 +1447,29 @@ export function createOutboxPreTerminalHook(outbox, { requiredKinds = [RESULT_KI
       // integrity checks decide.
       if (stagedOutcome !== undefined && (stagedOutcome === null || stagedOutcome.outcome !== expectedOutcome)) {
         return null;
+      }
+      // NOT-1753 repair: bind publication to the result used to
+      // decide the outcome. `result.path` and
+      // `outboxReturn.resultFileName` are accepted independently and
+      // the node stages resultFileName for ordinary runs, so a staged
+      // result from the other file (a decoy result.json beside the
+      // deciding verdict.json) can carry the same outcome word. The
+      // node puts the deciding result's summary in the failure
+      // reason, so when the terminal carries a meaningful summary the
+      // staged bytes must carry that same summary (reason truncation
+      // at 500 chars mirrors the node's) — otherwise these are not
+      // the deciding bytes and nothing publishes.
+      if (stagedOutcome !== undefined && stagedOutcome !== null) {
+        const expectedSummary = completionFailureSummary(ctx, expectedOutcome);
+        if (expectedSummary !== null) {
+          const stagedSummary = stagedOutcome.summary;
+          if (
+            typeof stagedSummary !== "string"
+            || stagedSummary.slice(0, 500) !== expectedSummary.slice(0, 500)
+          ) {
+            return null;
+          }
+        }
       }
       failedResultOutcome = expectedOutcome;
     }

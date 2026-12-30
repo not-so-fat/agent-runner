@@ -48,6 +48,13 @@ const fencedAgentResult = (outcome, summary) =>
   + "```\n";
 const BLOCKED_RESULT_BYTES = fencedAgentResult("blocked", "needs the missing credential");
 const FAILED_RESULT_BYTES = fencedAgentResult("failed", "tests failed in parser");
+// NOT-1753 repair: `result.path` and `outboxReturn.resultFileName` are
+// accepted independently. The outcome (and summary) is decided from
+// `result.path` (verdict.json here), so that file's bytes — not the
+// default/outbox-named result.json — are the ones that must publish.
+const BLOCKED_ALT_BYTES = fencedAgentResult("blocked", "blocked-alt: missing API key");
+const FAILED_ALT_BYTES = fencedAgentResult("failed", "failed-alt: verdict says nope");
+const DECOY_RESULT_BYTES = fencedAgentResult("blocked", "decoy from result.json");
 const SECRET = "SECRET-LEDGER-BYTES-DO-NOT-DELIVER";
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
@@ -139,6 +146,16 @@ function fakeCli({ nodeRoot }) {
         break;
       case "failedoutcome":
         writeFileSync(join(plan.cwd, "result.json"), FAILED_RESULT_BYTES);
+        break;
+      case "blockedalt":
+        // Only the declared result.path exists; no result.json at all.
+        writeFileSync(join(plan.cwd, "verdict.json"), BLOCKED_ALT_BYTES);
+        break;
+      case "failedaltboth":
+        // Both files exist: verdict.json decides (failed), result.json
+        // is a decoy (blocked, different summary/bytes).
+        writeFileSync(join(plan.cwd, "verdict.json"), FAILED_ALT_BYTES);
+        writeFileSync(join(plan.cwd, "result.json"), DECOY_RESULT_BYTES);
         break;
       case "ordinary":
         writeFileSync(join(plan.cwd, "ran.txt"), "ran\n");
@@ -531,6 +548,43 @@ exec "$(dirname "$0")/real-git" -c "url.$(dirname "$0")/origin.git.insteadOf=htt
       assert.equal(callbacks[0].terminalStatus, "failed");
       assert.equal(callbacks[0].status, "pending");
       assert.equal(readFileSync(join(destDir(jobId), "result.json"), "utf8"), bytes, `${jobId} published its original result bytes`);
+      const manifest = JSON.parse(readFileSync(join(destDir(jobId), "manifest.json"), "utf8"));
+      assert.equal(manifest.status, "published");
+      assert.equal(manifest.artifacts.result.sha256, sha256(bytes));
+      assert.equal(manifest.artifacts.result.sizeBytes, Buffer.byteLength(bytes));
+      assert.equal(service.outbox.inspect({ jobId }).status, "published");
+    }
+
+    // NOT-1753 repair: differing paths — `result.path` is verdict.json
+    // while `outboxReturn.resultFileName` is result.json. The node
+    // decides worker_blocked/worker_failed from verdict.json, so
+    // verdict.json's bytes are the result that must publish: alone
+    // (no result.json exists) and alongside a decoy result.json.
+    for (const [jobId, wsName, bytes, code, summary] of [
+      ["job-blockedalt", "blockedalt", BLOCKED_ALT_BYTES, "worker_blocked", "blocked-alt: missing API key"],
+      ["job-failedaltboth", "failedaltboth", FAILED_ALT_BYTES, "worker_failed", "failed-alt: verdict says nope"],
+    ]) {
+      await d.submit({
+        principal: PRINCIPAL,
+        job: {
+          ...makeJob(jobId, ws(wsName)),
+          result: { path: "verdict.json" },
+          outboxReturn: { destination: "briefs", resultFileName: "result.json" },
+        },
+      });
+      assert.equal(await waitTerminal(jobId), "failed", `${jobId} keeps its failed terminal`);
+      const failedStatus = await d.status({ principal: PRINCIPAL, jobId });
+      assert.equal(failedStatus.status, "failed");
+      assert.equal(failedStatus.failure?.code, code);
+      assert.equal(failedStatus.failure?.reason, summary);
+      const callbacks = await d.listCallbacks({ principal: PRINCIPAL, jobId });
+      assert.equal(callbacks.length, 1);
+      assert.equal(callbacks[0].terminalStatus, "failed");
+      assert.equal(callbacks[0].status, "pending");
+      assert.equal(
+        readFileSync(join(destDir(jobId), "result.json"), "utf8"), bytes,
+        `${jobId} published the declared result.path bytes, not resultFileName bytes`,
+      );
       const manifest = JSON.parse(readFileSync(join(destDir(jobId), "manifest.json"), "utf8"));
       assert.equal(manifest.status, "published");
       assert.equal(manifest.artifacts.result.sha256, sha256(bytes));

@@ -3840,7 +3840,19 @@ export class JobDispatcher {
     const leaderSegment = assertOutboxLeaderSegment(leader);
     if (kind === RESULT_KIND) {
       const declaredResult = declared.resultFileName ?? "result.json";
-      if (resultFileName !== undefined && resultFileName !== declaredResult) {
+      // NOT-1753 repair: `result.path` and `outboxReturn.resultFileName`
+      // are accepted independently, and a worker_blocked/worker_failed
+      // outcome is decided from `result.path` — so the node stages
+      // that declared file for those failures. Accept either declared
+      // name; any other name is still refused.
+      const declaredJobResultPath = typeof job?.result?.path === "string" && job.result.path.length > 0
+        ? job.result.path
+        : null;
+      if (
+        resultFileName !== undefined
+        && resultFileName !== declaredResult
+        && resultFileName !== declaredJobResultPath
+      ) {
         fail("validation", `staged resultFileName ${JSON.stringify(resultFileName)} does not match the exact result path declared on job ${jobId}`);
       }
     }

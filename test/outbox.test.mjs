@@ -1362,6 +1362,20 @@ test("valid blocked/failed declared results publish before wake; missing, invali
       assert.equal(existsSync(destDir("job-failed-mismatch")), false);
     }
 
+    // Mismatched summary (staged blocked carries a different summary
+    // than the worker_blocked reason the declared result produced):
+    // the staged bytes are not the result used to decide the outcome,
+    // so publication is skipped — e.g. a decoy result.json staged
+    // while result.path (verdict.json) decided the terminal.
+    {
+      const { claim } = await stageJob("job-failed-summarymismatch", { resultBytes: BLOCKED_BYTES });
+      const completed = await completeFailed("job-failed-summarymismatch", claim, {
+        code: "worker_blocked", reason: "a different block reason entirely",
+      });
+      assert.equal(completed.status, "failed");
+      assert.equal(existsSync(destDir("job-failed-summarymismatch")), false);
+    }
+
     // Unrelated failure (adapter_exit) with a valid blocked result
     // staged: skipped — arbitrary process failures never publish.
     {

@@ -1870,13 +1870,27 @@ export class LocalWorker {
         // remote client binds its opened descriptor to this same
         // authorized root (stageOne) so a swap after this check
         // cannot redirect the read.
+        //
+        // NOT-1753 repair: `result.path` and
+        // `outboxReturn.resultFileName` are accepted independently,
+        // and the worker_blocked/worker_failed outcome above was
+        // decided from `result.path`. For those two failures the
+        // staged result must therefore be that declared file — not
+        // `resultFileName` (default result.json): otherwise a
+        // verdict.json-only result never stages (and never publishes
+        // before the wake), and a decoy result.json stages instead.
         const declaredResultName = job?.outboxReturn?.resultFileName;
         const resultFileName = declaredResultName ?? this.#resultFileName;
-        const resultNameUnsafe = typeof resultFileName !== "string"
-          || resultFileName.length === 0
-          || resultFileName.startsWith("/")
-          || resultFileName.includes("\0")
-          || resultFileName.split("/").some((segment) => segment === "" || segment === "." || segment === "..");
+        const workerResultFailure = status === "failed"
+          && (failureCode === "worker_blocked" || failureCode === "worker_failed");
+        const stagedResultName = workerResultFailure && declaredResultPath !== null
+          ? declaredResultPath
+          : resultFileName;
+        const resultNameUnsafe = typeof stagedResultName !== "string"
+          || stagedResultName.length === 0
+          || stagedResultName.startsWith("/")
+          || stagedResultName.includes("\0")
+          || stagedResultName.split("/").some((segment) => segment === "" || segment === "." || segment === "..");
         const stageOne = async (kind, sourcePath, mediaType, extra = {}) => {
           // Bind the read to the root authorized for this artifact:
           // the canonical workspace root for the result, the per-run
@@ -1909,16 +1923,16 @@ export class LocalWorker {
         };
         const resolveResultPath = () => {
           if (resultNameUnsafe) {
-            throw new WorkerError("unsafe_path", `declared resultFileName ${JSON.stringify(resultFileName)} is not a safe relative path`);
+            throw new WorkerError("unsafe_path", `declared resultFileName ${JSON.stringify(stagedResultName)} is not a safe relative path`);
           }
-          const candidate = join(workspaceRoot, resultFileName);
+          const candidate = join(workspaceRoot, stagedResultName);
           const canonicalWorkspace = canonicalPath(workspaceRoot);
           const canonicalResult = canonicalPath(candidate);
           if (
             canonicalWorkspace === null || canonicalResult === null
             || !(canonicalResult === canonicalWorkspace || canonicalResult.startsWith(canonicalWorkspace + sep))
           ) {
-            throw new WorkerError("unsafe_path", `declared result path escapes the workspace root: ${resultFileName}`);
+            throw new WorkerError("unsafe_path", `declared result path escapes the workspace root: ${stagedResultName}`);
           }
           return candidate;
         };
@@ -1938,7 +1952,12 @@ export class LocalWorker {
         try { resultPath = resolveResultPath(); } catch (error) { stagingError = error; }
         const resultExtra = {
           destination: job?.outboxReturn?.destination ?? undefined,
-          resultFileName,
+          // The name actually staged: for a worker_blocked/
+          // worker_failed result this is the declared `result.path`
+          // that decided the outcome (see stagedResultName above),
+          // which the dispatcher's staging check accepts alongside
+          // `outboxReturn.resultFileName`.
+          resultFileName: stagedResultName,
         };
         let stagedResult = false;
         if (intendedCompleted) {
