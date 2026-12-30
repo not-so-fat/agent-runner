@@ -490,6 +490,21 @@ export function sanitizeFailureTail(text, secretValues = []) {
  * a zero exit with no signal, and no tails — successful runs keep the
  * exact current behaviour with no failure field.
  */
+/**
+ * The one shape a failure's result link may take:
+ * `{ artifactRef, path, sizeBytes, sha256 }` — identity and location
+ * only, never content. Anything else is dropped.
+ */
+export function normalizeFailureResultLink(input) {
+  if (input === null || typeof input !== "object") return null;
+  const { artifactRef, path, sizeBytes, sha256 } = input;
+  if (typeof artifactRef !== "string" || !/^outbox:[A-Za-z0-9][A-Za-z0-9._:-]{0,255}:result$/.test(artifactRef)) return null;
+  if (typeof path !== "string" || path.length === 0 || path.length > 4096 || !path.startsWith("/") || path.includes("\0")) return null;
+  if (!Number.isInteger(sizeBytes) || sizeBytes < 0) return null;
+  if (typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) return null;
+  return { artifactRef, path, sizeBytes, sha256 };
+}
+
 export function normalizeFailure(input, secretValues = []) {
   if (input === null || typeof input !== "object") return null;
   const exitCode = Number.isInteger(input.exitCode)
@@ -525,11 +540,16 @@ export function normalizeFailure(input, secretValues = []) {
   const capLogin = typeof input.capLogin === "string" && /^[a-z][a-z0-9_-]*:[0-9a-f]{16}$/.test(input.capLogin)
     ? input.capLogin
     : null;
+  // Link to the worker's full result file (set by the dispatcher when
+  // it publishes that file with a failed terminal): `reason` is only a
+  // short excerpt, the linked file is the whole result.
+  const result = normalizeFailureResultLink(input.result);
   const shaped = {
     ...(code ? { code } : {}),
     ...(reason ? { reason } : {}),
     ...(resetAt !== null ? { resetAt } : {}),
     ...(capLogin !== null ? { capLogin } : {}),
+    ...(result !== null ? { result } : {}),
     exitCode, signal, stderrTail, stdoutTail,
   };
   if (code || reason) return shaped;

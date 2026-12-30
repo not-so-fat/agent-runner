@@ -45,7 +45,8 @@
 //     `serverId` string alone is never trusted.
 // Node RPCs are fenced from submit/admin traffic by an allowlist: the
 // handler serves only node enrol/heartbeat/claim, fenced worker writes
-// (including fenced input-file reads), and node drain/undrain. Job
+// (including job files in both directions: fenced input-file reads and
+// fenced outbox artifact staging, each in pieces), and node drain/undrain. Job
 // submit, enrolment issuance, node removal
 // and fleet reads over this transport are refused before dispatch.
 // Revocation is dispatcher-side (`removeNode` revokes the credential
@@ -86,6 +87,7 @@ export const NODE_RPC_ALLOWLIST = Object.freeze([
   "node.claim",
   "job.appendLog",
   "job.appendArtifact",
+  "job.stageOutboxArtifact",
   "job.readInputFile",
   "job.complete",
   "job.releaseClaim",
@@ -374,6 +376,15 @@ export function createTailnetDispatcher({ dispatcher, tailnet, bind, serverId, a
       case "job.appendArtifact":
         result = await dispatcher.appendArtifact({ ...payload, nodeId, credential, peerId: verifiedPeerId });
         break;
+      case "job.stageOutboxArtifact":
+        // Fenced file return (result/transcript bytes, whole or in
+        // pieces): the same verified peer, node identity and
+        // credential as every other fenced worker write.
+        if (typeof dispatcher.stageOutboxArtifact !== "function") {
+          fail("validation", "this dispatcher does not accept outbox artifacts");
+        }
+        result = await dispatcher.stageOutboxArtifact({ ...payload, nodeId, credential, peerId: verifiedPeerId });
+        break;
       case "job.readInputFile":
         result = await dispatcher.readInputFile({ ...payload, nodeId, credential, peerId: verifiedPeerId });
         break;
@@ -545,6 +556,7 @@ export function createTailnetNodeClient({
     claimNext: (args) => call("node.claim", args, { requireRemote: true }),
     appendLog: (args) => call("job.appendLog", args),
     appendArtifact: (args) => call("job.appendArtifact", args),
+    stageOutboxArtifact: (args) => call("job.stageOutboxArtifact", args),
     readInputFile: (args) => call("job.readInputFile", args),
     complete: (args) => call("job.complete", args),
     releaseClaim: (args) => call("job.releaseClaim", args),

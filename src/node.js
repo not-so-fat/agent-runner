@@ -286,9 +286,11 @@ export function readWorkerResult(workspaceRoot, resultPath) {
   let isSymlink = false;
   try { isSymlink = lstatSync(candidate).isSymbolicLink(); } catch { isSymlink = true; }
   const parsed = parseAgentResult(bytes.toString("utf8"));
+  // An unreadable block still leaves the worker's file: its bytes ride
+  // along so the result can be returned to the owner as written.
   return parsed
     ? { state: "ok", outcome: parsed.outcome, summary: parsed.summary, bytes, isSymlink }
-    : { state: "invalid", outcome: null, summary: null, bytes: null, isSymlink: false };
+    : { state: "invalid", outcome: null, summary: null, bytes, isSymlink };
 }
 
 const isNonEmptyStringValue = (v) => typeof v === "string" && v.length > 0;
@@ -1588,6 +1590,10 @@ export class LocalWorker {
 
       let runError = null;
       let adapterAttempted = false;
+      // Wall-clock launch time (file mtimes are wall-clock): a result
+      // file last written before this run launched is a leftover of an
+      // earlier run in the same workspace, not this run's result.
+      let runLaunchedAtMs = null;
       // Deck bind preflight: initialize the node's Deck endpoint with
       // this run's scope headers (and the claim key, when the claim
       // carries one) BEFORE any spawn; the session is closed on every path.
@@ -1618,6 +1624,7 @@ export class LocalWorker {
       if (!runError) {
         try {
           adapterAttempted = true;
+          runLaunchedAtMs = Date.now();
           runResult = await this.#adapter.run(spec, {
             signal: controller.signal,
             onEvent: queueEvent,
@@ -1825,6 +1832,7 @@ export class LocalWorker {
         } else if (workerResult.state === "invalid" || workerResult.outcome === null) {
           status = "failed";
           failureCode = "result_invalid";
+          if (workerResult.isSymlink !== true) decidingResultBytes = workerResult.bytes ?? null;
           reason = `result_invalid: no readable agent-result outcome at ${declaredResultPath}`.slice(0, 500);
         } else if (workerResult.outcome === "blocked") {
           status = "failed";
@@ -1898,9 +1906,15 @@ export class LocalWorker {
         // before the wake), and a decoy result.json stages instead.
         const declaredResultName = job?.outboxReturn?.resultFileName;
         const resultFileName = declaredResultName ?? this.#resultFileName;
-        const workerResultFailure = status === "failed"
-          && (failureCode === "worker_blocked" || failureCode === "worker_failed");
-        const stagedResultName = workerResultFailure && declaredResultPath !== null
+        //
+        // File transfer: the same holds for every failed ending. The
+        // worker's result file is the owner's to read whatever the
+        // outcome (unreadable block, nonzero exit, timeout), so any
+        // failed run of a job declaring `result.path` stages that
+        // file — the bytes already read above when the outcome was
+        // read from it, the file itself otherwise.
+        const workerResultFailure = status === "failed" && declaredResultPath !== null;
+        const stagedResultName = workerResultFailure
           ? declaredResultPath
           : resultFileName;
         const resultNameUnsafe = typeof stagedResultName !== "string"
@@ -2022,9 +2036,20 @@ export class LocalWorker {
               : `required transcript unavailable: ${stagingError?.message ?? "missing"}`.slice(0, 500);
             exitCode = 1;
           }
-        } else if (resultPath && existsSync(resultPath)) {
-          // Partial result of a failed/canceled run: stage it for
-          // inspection, never publish it as a success.
+        } else if (resultPath && existsSync(resultPath) && !(() => {
+          // A failed run that never read its result (nonzero exit,
+          // timeout): return the declared file only when this run
+          // wrote it. One left in the workspace by an earlier run
+          // (older than this launch, 2 s of mtime slack) or present
+          // though nothing launched is not this run's result.
+          if (!workerResultFailure || decidingSnapshotPath !== null) return false;
+          if (runLaunchedAtMs === null) return true;
+          try { return statSync(resultPath).mtimeMs < runLaunchedAtMs - 2000; } catch { return true; }
+        })()) {
+          // Result of a failed/canceled run: staged under the claim
+          // fence. The dispatcher returns it to the owner when it is
+          // the declared `result.path` file of a failed run, and
+          // keeps anything else inspectable only.
           try {
             await stageOne(RESULT_KIND, resultPath, "application/json", resultExtra);
           } catch (error) {

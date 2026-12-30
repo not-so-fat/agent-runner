@@ -144,7 +144,7 @@
 
 import { createRequire } from "node:module";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -169,6 +169,7 @@ import {
   INPUT_FILE_CHUNK_BYTES,
   INPUT_FILE_MAX_BYTES,
   INPUT_FILE_TTL_MS,
+  OUTBOX_ARTIFACT_CHUNK_BYTES,
 } from "./protocol.js";
 import { computeCallbackBackoffMs, invokeCallbackHook } from "./callback.js";
 import { resolveTailnetConfig } from "./private-features.js";
@@ -180,7 +181,7 @@ import {
   fleetIncidentKey,
   parseFleetCursor,
 } from "./fleet.js";
-import { USAGE_LIMIT_DEFAULT_BACKOFF_MS, USAGE_LIMIT_FAILURE_CODE, normalizeFailure, parseUsageLimitReset } from "./failure.js";
+import { USAGE_LIMIT_DEFAULT_BACKOFF_MS, USAGE_LIMIT_FAILURE_CODE, normalizeFailure, normalizeFailureResultLink, parseUsageLimitReset } from "./failure.js";
 import {
   sanitizeRuntimeCapabilities,
   activeCappedUntil,
@@ -958,7 +959,16 @@ export class JobDispatcher {
     this.#inputCleanupJobs.clear();
     for (const jobId of jobIds) {
       try { this.#deleteInputFilesForJob(jobId); } catch { /* best effort; a retry sweep can redo it */ }
+      // A terminal job takes no further uploads: drop any unfinished
+      // outbox pieces it left behind.
+      this.#dropOutboxUploads(jobId);
     }
+  }
+
+  #dropOutboxUploads(jobId) {
+    if (!this.#outbox?.root) return;
+    if (typeof jobId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(jobId) || jobId.includes("..") || jobId.includes("/")) return;
+    try { rmSync(join(this.#outbox.root, "uploads", jobId), { recursive: true, force: true }); } catch { /* best effort */ }
   }
 
   #stagedInputFile(ownerId, sha256) {
@@ -1715,14 +1725,17 @@ export class JobDispatcher {
   // descriptors land in the same transaction, so a crash after the
   // filesystem rename but before activation is recoverable from the
   // persisted descriptors alone.
-  #commitTerminal(row, { status, reason = null, exitCode, failure = null, callbackStatus = "pending", descriptors = null } = {}) {
+  #commitTerminal(row, { status, reason = null, exitCode, failure = null, resultLink = null, callbackStatus = "pending", descriptors = null } = {}) {
     // Defense in depth: the worker already scrubbed and capped the
     // tails, but a completion arriving over the wire is re-normalized
     // here (pattern scrub + cap) before anything is persisted, and a
     // failure is only ever stored on a failed terminal record.
     let storedFailure = null;
     if (status === "failed") {
-      storedFailure = normalizeFailure(failure);
+      // A result link is only ever the dispatcher's own (see
+      // complete()): whatever a completion carried in is dropped.
+      const { result: _nodeSuppliedLink, ...nodeFailure } = failure && typeof failure === "object" ? failure : {};
+      storedFailure = normalizeFailure(failure && typeof failure === "object" ? nodeFailure : failure);
       if (storedFailure && storedFailure.exitCode === null && Number.isInteger(exitCode)) {
         storedFailure = { ...storedFailure, exitCode };
       }
@@ -1753,6 +1766,8 @@ export class JobDispatcher {
           stdoutTail: "",
         });
       }
+      const link = normalizeFailureResultLink(resultLink);
+      if (storedFailure && link) storedFailure = { ...storedFailure, result: link };
     }
     const event = this.#insertEvent(row, {
       kind: "terminal", status, reason, exitCode,
@@ -3797,11 +3812,23 @@ export class JobDispatcher {
    * Nothing is published here — publication still happens through
    * the dispatcher's deferred pre-terminal hook at `complete()`.
    * Requires the dispatcher to have been constructed with `outbox`.
+   *
+   * Pieces: an artifact larger than one call
+   * (OUTBOX_ARTIFACT_CHUNK_BYTES raw bytes) arrives as consecutive
+   * pieces. A call carrying `offset` is one piece of the artifact
+   * whose whole-file `sha256` and `sizeBytes` it declares; every piece
+   * passes the same fence, credential, destination and name checks.
+   * `offset` must equal the bytes already held (offset 0 starts over),
+   * repeating the last accepted piece is a no-op, and the final piece
+   * verifies the assembled bytes against the declared size and hash
+   * before they are staged exactly as a single-call upload is. A call
+   * without `offset` is the whole artifact in one message (the only
+   * form Runner <= 0.13.1 nodes send), unchanged.
    */
   async stageOutboxArtifact({
     jobId, nodeId, credential, peerId, attemptId, fencingToken,
     kind, mediaType, dataBase64, sha256, sizeBytes,
-    leaderId, destination, resultFileName,
+    leaderId, destination, resultFileName, offset,
   } = {}) {
     if (!this.#outbox) {
       fail("outbox_unavailable", "this dispatcher has no fenced outbox configured; portable staging is disabled");
@@ -3863,6 +3890,104 @@ export class JobDispatcher {
       fail("validation", "dataBase64 is not well-formed base64");
     }
     const cap = this.#outbox.maxBytes ?? 32 * 1024 * 1024;
+    // The name this result is staged under: recorded with the staged
+    // entry so publication can bind to the declared result file and
+    // the published manifest can name it for the owner.
+    const stagedName = kind === RESULT_KIND
+      ? (resultFileName ?? declared.resultFileName ?? "result.json")
+      : undefined;
+    const stageFence = () => ({
+      jobId,
+      nodeId: row.current_node_id,
+      attemptId: row.attempt_id,
+      fencingToken: row.fencing_token,
+      leaseExpiresAt: row.lease_expires_at,
+    });
+    if (offset !== undefined && offset !== null) {
+      // One piece of a larger artifact.
+      if (!Number.isInteger(offset) || offset < 0) {
+        fail("validation", "offset must be a non-negative integer");
+      }
+      if (typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) {
+        fail("validation", "a staged piece must declare the whole artifact's sha256 (64 lower-case hex characters)");
+      }
+      if (!Number.isInteger(sizeBytes) || sizeBytes < 1) {
+        fail("validation", "a staged piece must declare the whole artifact's sizeBytes");
+      }
+      if (sizeBytes > cap) {
+        fail("artifact_too_large", `staged ${kind} for job ${jobId} is ${sizeBytes} bytes, over the ${cap}-byte outbox cap`);
+      }
+      if (bytes.length > OUTBOX_ARTIFACT_CHUNK_BYTES) {
+        fail("validation", `outbox piece is ${bytes.length} bytes, over the ${OUTBOX_ARTIFACT_CHUNK_BYTES}-byte per-call limit`);
+      }
+      const uploadDir = join(this.#outbox.root, "uploads", jobId);
+      const partName = `${kind}-${row.fencing_token}-${sha256}.part`;
+      const partPath = join(uploadDir, partName);
+      let held = 0;
+      try { held = statSync(partPath).size; } catch { held = 0; }
+      if (held === 0 && offset !== 0) {
+        // Nothing held: either the final piece already landed and
+        // was staged (a retry whose response was lost), or the
+        // sender is out of step.
+        const done = this.#outbox.inspect?.({ jobId })?.artifacts?.find((a) => a.kind === kind);
+        if (done && done.sha256 === sha256 && done.sizeBytes === sizeBytes && offset + bytes.length === sizeBytes) {
+          const { stagedPath: _stagedPath, stagedExists: _stagedExists, ...entry } = done;
+          return { ...entry, deduplicated: true };
+        }
+        fail("outbox_offset_mismatch", `outbox_offset_mismatch: expected offset 0 for ${kind} of job ${jobId}, got ${offset}`);
+      }
+      if (offset === 0) {
+        // Start (or restart) this artifact; pieces of any earlier
+        // attempt or different bytes for this kind are dropped.
+        mkdirSync(uploadDir, { recursive: true, mode: 0o700 });
+        for (const name of readdirSync(uploadDir)) {
+          if (name.startsWith(`${kind}-`) && name.endsWith(".part")) {
+            try { rmSync(join(uploadDir, name), { force: true }); } catch { /* replaced below */ }
+          }
+        }
+        writeFileSync(partPath, bytes, { mode: 0o600 });
+        held = bytes.length;
+      } else if (offset === held) {
+        if (held + bytes.length > sizeBytes) {
+          fail("validation", `outbox piece at offset ${offset} exceeds the declared sizeBytes ${sizeBytes} for ${kind} of job ${jobId}`);
+        }
+        appendFileSync(partPath, bytes);
+        held += bytes.length;
+      } else if (offset + bytes.length === held) {
+        // Repeat of the last accepted piece: accepted only when the
+        // held tail is these exact bytes.
+        const tail = Buffer.alloc(bytes.length);
+        const fd = openSync(partPath, "r");
+        try { readSync(fd, tail, 0, bytes.length, offset); } finally { closeSync(fd); }
+        if (!tail.equals(bytes)) {
+          fail("outbox_offset_mismatch", `outbox_offset_mismatch: expected offset ${held} for ${kind} of job ${jobId}, got ${offset}`);
+        }
+      } else {
+        fail("outbox_offset_mismatch", `outbox_offset_mismatch: expected offset ${held} for ${kind} of job ${jobId}, got ${offset}`);
+      }
+      if (held < sizeBytes) {
+        return { kind, staged: false, complete: false, heldBytes: held, offset: held, sizeBytes, sha256 };
+      }
+      try {
+        const assembled = readFileSync(partPath);
+        if (assembled.length !== sizeBytes || sha256Hex(assembled) !== sha256) {
+          fail("integrity_mismatch", `assembled pieces do not match the declared length/hash for job ${jobId} kind ${kind}; the pieces were discarded`);
+        }
+        return this.#outbox.stage({
+          jobId,
+          leaderId: leaderSegment,
+          fence: stageFence(),
+          kind,
+          sourcePath: partPath,
+          mediaType,
+          sizeBytes,
+          sha256,
+          resultFileName: stagedName,
+        });
+      } finally {
+        try { rmSync(partPath, { force: true }); } catch { /* removed with the job's uploads at terminal */ }
+      }
+    }
     if (bytes.length > cap) {
       fail("artifact_too_large", `staged ${kind} for job ${jobId} is ${bytes.length} bytes, over the ${cap}-byte outbox cap`);
     }
@@ -3881,18 +4006,13 @@ export class JobDispatcher {
       return this.#outbox.stage({
         jobId,
         leaderId: leaderSegment,
-        fence: {
-          jobId,
-          nodeId: row.current_node_id,
-          attemptId: row.attempt_id,
-          fencingToken: row.fencing_token,
-          leaseExpiresAt: row.lease_expires_at,
-        },
+        fence: stageFence(),
         kind,
         sourcePath: tmpPath,
         mediaType,
         sizeBytes: bytes.length,
         sha256: actualSha,
+        resultFileName: stagedName,
       });
     } finally {
       try { rmSync(tmpPath, { force: true }); } catch { /* temp retained under the outbox root for inspection */ }
@@ -4036,6 +4156,28 @@ export class JobDispatcher {
         });
       }
     }
+    // A failed terminal whose result file is being published carries a
+    // link to it: `failure.reason` is a short excerpt (the node caps
+    // it), the linked file is the worker's whole result. Built here
+    // from the prepared bundle — never from node input.
+    let resultLink = null;
+    if (status === "failed") {
+      for (const entry of deferred) {
+        const handle = entry.handle;
+        const artifact = Array.isArray(handle?.artifacts)
+          ? handle.artifacts.find((a) => a?.kind === RESULT_KIND)
+          : null;
+        if (artifact && typeof handle.destination === "string" && typeof artifact.filename === "string") {
+          resultLink = {
+            artifactRef: `outbox:${jobId}:${RESULT_KIND}`,
+            path: join(handle.destination, artifact.filename),
+            sizeBytes: artifact.sizeBytes,
+            sha256: artifact.sha256,
+          };
+          break;
+        }
+      }
+    }
     let event = null;
     let record;
     const gated = deferred.length > 0;
@@ -4056,7 +4198,7 @@ export class JobDispatcher {
           this.#markRuntimeUsageLimitedTx(row, failure, reason);
         }
         event = this.#commitTerminal(row, {
-          status, reason: reason ?? null, exitCode, failure,
+          status, reason: reason ?? null, exitCode, failure, resultLink,
           callbackStatus: gated ? "held" : "pending",
           descriptors: gated ? deferred.map((entry) => entry.descriptor) : null,
         });

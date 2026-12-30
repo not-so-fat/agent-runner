@@ -24,7 +24,7 @@ import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync,
-  statSync, symlinkSync, writeFileSync,
+  statSync, symlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -1031,6 +1031,200 @@ test("portable job owned by leader:personal stages under the personal folder ins
     assert.ok(published.destination.startsWith(realpathSync(briefsRoot)), "destination resolved inside the VPS briefs root");
     assert.equal(published.destination, join(realpathSync(briefsRoot), "personal", "job-leader-personal"));
   } finally {
+    await service.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Job file transfer (2026-12-29-runner-file-transfer): the worker's
+// result file returns to the job owner in full whatever its outcome
+// or length, and no artifact is bounded by the size of one transport
+// message. Real dispatcher + node services over the node transport.
+test("file transfer: result files return in full for every failed ending and any length; a long transcript never fails a finished run", { timeout: 180_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-file-transfer-"));
+  const vpsRoot = join(root, "vps");
+  const nodeRoot = join(root, "node");
+  const vpsState = join(vpsRoot, "state");
+  const nodeState = join(nodeRoot, "state");
+  const briefsRoot = join(vpsRoot, "briefs");
+  const workspacesRoot = join(nodeRoot, "workspaces");
+  mkdirSync(workspacesRoot, { recursive: true });
+  const ws = (name) => { const dir = join(workspacesRoot, name); mkdirSync(dir, { recursive: true }); return dir; };
+
+  const MIB = 1024 * 1024;
+  const block = (outcome, summary) =>
+    "```agent-result\n" + `${JSON.stringify({ schema: "agent-result/1", outcome, summary })}\n` + "```\n";
+  // A 3,000-character summary (the owner's commands sit past char 500)
+  // inside a 9 MiB result: longer than one transport message.
+  const LONG_SUMMARY = `${"step ".repeat(120)}OWNER-COMMAND-AT-THE-END: `.padEnd(3000, "x");
+  const LONG_BLOCKED = Buffer.from(`# Result\n\n${"detail line\n".repeat(Math.ceil((9 * MIB) / 12))}\n${block("blocked", LONG_SUMMARY)}`);
+  const INVALID_RESULT = Buffer.from("# Result\n\nThe worker wrote its findings but the block below is not JSON.\n\n```agent-result\n{ outcome: done,\n```\n");
+  const EXIT1_RESULT = Buffer.from(`# Result\n\nWork finished, then the CLI crashed on exit.\n\n${block("done", "all done")}`);
+  const BIG_DONE = Buffer.from(`# Result\n\n${block("done", "finished after a long session")}`);
+  assert.ok(LONG_SUMMARY.length === 3000 && LONG_BLOCKED.length > 8 * MIB);
+
+  const service = await startDispatcherService({
+    bind: "127.0.0.1:0", stateDir: vpsState, log: () => {},
+    briefsRoot, outboxRoot: join(vpsRoot, "outbox"),
+  });
+  seedDeckKey(service.dispatcher, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+  const endpoint = `127.0.0.1:${service.address.port}`;
+  const d = service.dispatcher;
+  const controller = new AbortController();
+  let nodePromise = null;
+  let deckServer = null;
+  const destDir = (jobId) => join(briefsRoot, OWNER, jobId);
+  const waitTerminal = async (jobId) => until(
+    async () => {
+      const { status } = await d.status({ principal: PRINCIPAL, jobId });
+      return ["completed", "failed", "canceled", "lost"].includes(status) ? status : null;
+    },
+    { label: `job ${jobId} terminal`, timeoutMs: 120_000 },
+  );
+  try {
+    const adminToken = readFileSync(join(vpsState, "admin-token"), "utf8").trim();
+    const adminProxy = createHttpNodeDispatcher({ endpoint, adminToken });
+    const proxy = createHttpNodeDispatcher({ endpoint });
+    const token = await adminProxy.createEnrolmentToken({ nodeId: "portable-node" });
+    const enrolled = await proxy.enrolNodeWithToken({
+      enrolmentToken: token.enrolmentToken, nodeId: "portable-node",
+      capabilities: ["read", "write"], runtimeCapabilities: CLAUDE_ANTHROPIC_CAPABILITIES,
+      capacity: { totalWeight: 10, availableWeight: 10 }, labels: { host: "vps" }, os: "linux/x64",
+      headroom: healthyHeadroomSample(),
+    });
+    writePrivateFile(join(nodeState, "nodes", "portable-node.credential"), `${enrolled.credential}\n`);
+
+    const cli = async (plan) => {
+      const lines = [
+        `{"type":"system","subtype":"init","session_id":"session-ft-1"}\n`,
+        `{"type":"result","subtype":"success","result":"Done.","session_id":"session-ft-1"}\n`,
+      ];
+      const name = basename(plan.cwd);
+      if (name === "longblocked") writeFileSync(join(plan.cwd, "long-result.md"), LONG_BLOCKED);
+      if (name === "invalid") writeFileSync(join(plan.cwd, "invalid-result.md"), INVALID_RESULT);
+      if (name === "exit1") {
+        writeFileSync(join(plan.cwd, "exit1-result.md"), EXIT1_RESULT);
+        return { exitCode: 1, lines, stderrTail: "boom on exit" };
+      }
+      if (name === "stale") return { exitCode: 1, lines, stderrTail: "crashed before writing" };
+      if (name === "bigtranscript") {
+        writeFileSync(join(plan.cwd, "big-result.md"), BIG_DONE);
+        // ~7 MiB of assistant text: a transcript over one message.
+        const text = "t".repeat(64 * 1024);
+        for (let i = 0; i < 112; i += 1) {
+          lines.splice(1, 0, `${JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text }] }, session_id: "session-ft-1" })}\n`);
+        }
+      }
+      return { exitCode: 0, lines };
+    };
+    deckServer = createServer(async (req, res) => {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      let body = null;
+      try { body = raw ? JSON.parse(raw) : null; } catch { body = null; }
+      if (req.method === "DELETE") { res.writeHead(200, { "Content-Type": "application/json" }); return res.end("{}"); }
+      if (body?.method === "initialize") {
+        res.writeHead(200, { "Content-Type": "application/json", "mcp-session-id": "sess-ft" });
+        return res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} } } }));
+      }
+      if (body?.method === "notifications/initialized") { res.writeHead(202); return res.end(); }
+      res.writeHead(400, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ jsonrpc: "2.0", id: body?.id ?? null, error: { code: -32000, message: "BAD_REQUEST" } }));
+    });
+    await new Promise((resolve) => deckServer.listen(0, "127.0.0.1", resolve));
+    const deckUrl = `http://127.0.0.1:${deckServer.address().port}/mcp`;
+    const budget = createLinuxBudget();
+    nodePromise = runNodeService({
+      name: "portable-node", endpoint, stateDir: nodeState, workspaces: [workspacesRoot],
+      pollMs: 50, budget, launcher: fakeLauncher(budget, cli), spawnFn: cli,
+      headroomSampler: healthyHeadroomSampler(),
+      capabilityDiscovery: () => structuredClone(CLAUDE_ANTHROPIC_CAPABILITIES),
+      env: { ...process.env, NODE_NO_WARNINGS: "1", AGENT_RUNNER_CLAUDE_MCP_URL: deckUrl },
+      signal: controller.signal, log: () => {},
+    });
+    const run = async (jobId, wsName, resultName) => {
+      await d.submit({
+        principal: PRINCIPAL,
+        job: {
+          ...makeJob(jobId, ws(wsName)),
+          result: { path: resultName },
+          outboxReturn: { destination: "briefs", resultFileName: resultName },
+        },
+      });
+      const status = await waitTerminal(jobId);
+      return { status, snapshot: await d.status({ principal: PRINCIPAL, jobId }) };
+    };
+    const published = (jobId) => {
+      const manifestPath = join(destDir(jobId), "manifest.json");
+      if (!existsSync(manifestPath)) return null;
+      const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+      return { manifest, bytes: readFileSync(join(destDir(jobId), manifest.artifacts.result.filename)) };
+    };
+    const assertReturned = (jobId, bytes, { resultName, code }) => {
+      const bundle = published(jobId);
+      assert.ok(bundle, `${jobId}: the result file is published to the owner's briefs destination`);
+      assert.equal(sha256(bundle.bytes), sha256(bytes), `${jobId}: published bytes are the worker's file, in full`);
+      assert.equal(bundle.bytes.length, bytes.length);
+      assert.equal(bundle.manifest.artifacts.result.resultFileName, resultName, `${jobId}: manifest names the declared result file`);
+      assert.deepEqual(bundle.manifest.terminal, { status: code ? "failed" : "completed", failureCode: code ?? null });
+    };
+
+    // (1) blocked, 9 MiB result, 3,000-char summary.
+    const long = await run("job-longblocked", "longblocked", "long-result.md");
+    assert.equal(long.status, "failed");
+    assert.equal(long.snapshot.failure?.code, "worker_blocked");
+    assert.equal(long.snapshot.failure?.reason, LONG_SUMMARY.slice(0, 500), "the reason stays a short excerpt");
+    assertReturned("job-longblocked", LONG_BLOCKED, { resultName: "long-result.md", code: "worker_blocked" });
+    assert.deepEqual(long.snapshot.failure?.result, {
+      artifactRef: "outbox:job-longblocked:result",
+      path: join(realpathSync(briefsRoot), OWNER, "job-longblocked", "result.json"),
+      sizeBytes: LONG_BLOCKED.length,
+      sha256: sha256(LONG_BLOCKED),
+    }, "the failure links the full result it was cut from");
+    assert.ok(readFileSync(long.snapshot.failure.result.path, "utf8").includes("OWNER-COMMAND-AT-THE-END"));
+
+    // (2) result present but its block is unreadable.
+    const invalid = await run("job-invalid", "invalid", "invalid-result.md");
+    assert.equal(invalid.status, "failed");
+    assert.equal(invalid.snapshot.failure?.code, "result_invalid");
+    assertReturned("job-invalid", INVALID_RESULT, { resultName: "invalid-result.md", code: "result_invalid" });
+    assert.equal(invalid.snapshot.failure?.result?.sha256, sha256(INVALID_RESULT));
+
+    // (3) result written, then the CLI exits nonzero.
+    const exit1 = await run("job-exit1", "exit1", "exit1-result.md");
+    assert.equal(exit1.status, "failed");
+    assert.equal(exit1.snapshot.failure?.code, "adapter_exit");
+    assertReturned("job-exit1", EXIT1_RESULT, { resultName: "exit1-result.md", code: "adapter_exit" });
+
+    // (4) finished run whose transcript is longer than one message.
+    const big = await run("job-bigtranscript", "bigtranscript", "big-result.md");
+    assert.equal(big.status, "completed", `a long transcript must not fail a finished run: ${big.snapshot.reason ?? ""}`);
+    assertReturned("job-bigtranscript", BIG_DONE, { resultName: "big-result.md", code: null });
+    const transcript = published("job-bigtranscript").manifest.artifacts.transcript;
+    assert.ok(transcript.sizeBytes > 6 * MIB, `transcript ${transcript.sizeBytes} bytes is over one message`);
+    assert.equal(sha256(readFileSync(join(destDir("job-bigtranscript"), transcript.filename))), transcript.sha256);
+
+    // (3b) a result left by an earlier run in the same workspace is
+    // not this run's result: a nonzero exit that wrote nothing
+    // returns nothing.
+    writeFileSync(join(ws("stale"), "stale-result.md"), EXIT1_RESULT);
+    const old = new Date(Date.now() - 3600_000);
+    utimesSync(join(ws("stale"), "stale-result.md"), old, old);
+    const stale = await run("job-stale", "stale", "stale-result.md");
+    assert.equal(stale.status, "failed");
+    assert.equal(stale.snapshot.failure?.code, "adapter_exit");
+    assert.equal(published("job-stale"), null, "a leftover result from before the launch is not returned");
+
+    // (5) no result file at all: nothing to return, nothing published.
+    const missing = await run("job-noresult", "noresult", "none-result.md");
+    assert.equal(missing.status, "failed");
+    assert.equal(missing.snapshot.failure?.code, "result_missing");
+    assert.equal(published("job-noresult"), null);
+    assert.equal(missing.snapshot.failure?.result, undefined);
+  } finally {
+    controller.abort();
+    if (nodePromise) await nodePromise.catch(() => {});
+    if (deckServer) await new Promise((resolve) => deckServer.close(resolve));
     await service.close();
     rmSync(root, { recursive: true, force: true });
   }
