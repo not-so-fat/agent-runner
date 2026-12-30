@@ -10,18 +10,24 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import {
-  BROWSER_EDIT_TOOLS,
-  buildLaunchPlan,
-  capabilityStringsForView,
-  discoverLocalCapabilities,
-} from "../src/adapters.js";
+import * as adapters from "../src/adapters.js";
 import { validateJobV2 } from "../src/contract.js";
 import { eligibility } from "../src/eligibility.js";
 import { createJobDispatcher } from "../src/jobs.js";
 import { PROTOCOL_VERSION } from "../src/protocol.js";
-import { nodeWorkerMcpSkillServers } from "../src/service.js";
+import * as service from "../src/service.js";
 import { seedDeckKey } from "./seed-deck-key.mjs";
+
+// Namespace imports for the NOT-1820 additions (BROWSER_EDIT_TOOLS,
+// nodeWorkerMcpSkillServers): on the pre-feature base these are undefined
+// and the assertions below fail as behavior, not as a module import error,
+// so the red-first run against the base demonstrates the missing behavior.
+const {
+  buildLaunchPlan,
+  capabilityStringsForView,
+  discoverLocalCapabilities,
+} = adapters;
+const BROWSER_EDIT_TOOLS = adapters.BROWSER_EDIT_TOOLS;
 
 const DECK = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const BROWSER_COMMAND = "/usr/bin/browser-mcp";
@@ -145,6 +151,7 @@ test("missing, malformed, relative-path, or not-allowed worker MCP files leave t
 test("submit accepts requires:[tool:browser] (schema, validator, stored job) and rejects unknown requirements", () => {
   const root = join(new URL("..", import.meta.url).pathname);
   const schema = JSON.parse(readFileSync(join(root, "contract/job.schema.json"), "utf8"));
+  assert.ok(schema.properties?.requires?.items, "the schema carries a requires property");
   assert.deepEqual(schema.properties.requires.items.enum, ["tool:browser"], "the published schema closes requires to the browser vector");
 
   const { dir, file } = workerMcpDir(validFile());
@@ -224,7 +231,9 @@ test("dispatcher submit refuses a browser job unschedulable naming tool:browser 
 });
 
 async function skillServerFor(file, job) {
-  const factories = nodeWorkerMcpSkillServers(discoveryEnv(file));
+  assert.equal(typeof service.nodeWorkerMcpSkillServers, "function",
+    "the node exposes browser attachment via nodeWorkerMcpSkillServers");
+  const factories = service.nodeWorkerMcpSkillServers(discoveryEnv(file));
   assert.equal(factories.length, 1);
   return factories[0]({
     job, claim: {}, jobId: job.id, workspaceRoot: "/workspaces/fixture", deckId: DECK,
@@ -280,4 +289,66 @@ test("no requirement or readonly mode leaves the browser and its permissions abs
     const plain = buildLaunchPlan(launchSpec("claude", "edit", []), { parentEnv });
     assert.ok(!plain.argv.some((a) => a.includes("browser")), "an edit job without the requirement gets no browser at all");
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a browser entry whose tools are not exactly the six edit tools with an empty readonly list never advertises tool:browser and attaches nothing", () => {
+  assert.equal(typeof service.nodeWorkerMcpSkillServers, "function",
+    "the node exposes browser attachment via nodeWorkerMcpSkillServers");
+  const entry = (tools) => ({ browser: { command: BROWSER_COMMAND, ...(tools === undefined ? {} : { tools }) } });
+  const variants = [
+    ["missing tools", entry(undefined)],
+    ["missing edit list", entry({ readonly: [] })],
+    ["missing readonly list", entry({ edit: [...SIX] })],
+    ["edit subset", entry({ edit: SIX.slice(0, 5), readonly: [] })],
+    ["edit superset naming an extra tool", entry({ edit: [...SIX, "browser_evil"], readonly: [] })],
+    ["edit naming a substituted tool", entry({ edit: [...SIX.slice(0, 5), "browser_evil"], readonly: [] })],
+    ["edit with a duplicate", entry({ edit: [...SIX.slice(0, 5), SIX[0]], readonly: [] })],
+    ["edit not a list", entry({ edit: "browser_navigate", readonly: [] })],
+    ["readonly non-empty", entry({ edit: [...SIX], readonly: ["browser_snapshot"] })],
+  ];
+  // Control: the exact contract advertises (and therefore this test goes
+  // red on a base that advertises nothing, or accepts any valid names).
+  const control = workerMcpDir(validFile());
+  try {
+    assert.ok(capabilityStringsForView(discover(control.file)).has("tool:browser"),
+      "control: the exact six-edit/empty-readonly entry advertises tool:browser");
+  } finally { rmSync(control.dir, { recursive: true, force: true }); }
+
+  for (const [label, contents] of variants) {
+    const { dir, file } = workerMcpDir(contents);
+    try {
+      const view = discover(file);
+      assert.equal(view.tools, undefined, `${label}: no tools advertised`);
+      assert.equal(capabilityStringsForView(view).has("tool:browser"), false,
+        `${label}: tool:browser is not advertised`);
+      assert.equal(service.nodeWorkerMcpSkillServers(discoveryEnv(file)).length, 0,
+        `${label}: no browser skill server is attached`);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test("launch permissions follow the exact browser contract, never a declared edit list naming other tools", () => {
+  const parentEnv = { PATH: "/usr/bin:/bin", HOME: "/home/fixture" };
+  const server = (tools) => ({ name: "browser", command: BROWSER_COMMAND, tools });
+  const claudeAllowed = (srv) => {
+    const plan = buildLaunchPlan(launchSpec("claude", "edit", [srv]), { parentEnv });
+    return plan.argv[plan.argv.indexOf("--allowedTools") + 1];
+  };
+  const codexPins = (srv) => buildLaunchPlan(launchSpec("codex", "edit", [srv]), { parentEnv })
+    .argv.filter((a) => a.includes("mcp_servers.browser.tools."));
+
+  // Control: the exact contract grants the six.
+  const allowed = claudeAllowed(server({ edit: [...SIX], readonly: [] }));
+  for (const tool of SIX) assert.ok(allowed.includes(`mcp__browser__${tool}`), `control: ${tool} allowed`);
+  assert.equal(codexPins(server({ edit: [...SIX], readonly: [] })).length, 6, "control: six codex pins");
+
+  for (const [label, tools] of [
+    ["edit naming an extra tool", { edit: [...SIX, "browser_evil"], readonly: [] }],
+    ["edit naming a substituted tool", { edit: [...SIX.slice(0, 5), "browser_evil"], readonly: [] }],
+    ["edit subset", { edit: SIX.slice(0, 5), readonly: [] }],
+    ["readonly non-empty", { edit: [...SIX], readonly: ["browser_snapshot"] }],
+  ]) {
+    assert.ok(!claudeAllowed(server(tools)).includes("mcp__browser__"), `${label}: claude gets no browser tools`);
+    assert.deepEqual(codexPins(server(tools)), [], `${label}: codex gets no browser approval pins`);
+  }
 });
