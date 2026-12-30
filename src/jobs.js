@@ -4341,7 +4341,14 @@ export class JobDispatcher {
           .find((field) => typeof submitted?.[field] === "string" && submitted[field].length > 0);
         if (explicitPinField !== undefined) {
           row.original_node_id = submitted[explicitPinField];
-        } else if (!this.#jobHasSessionEvidence(row.job_id)) {
+        } else if (waitReason.startsWith("awaiting sign-in") || !this.#jobHasSessionEvidence(row.job_id)) {
+          // An awaiting-sign-in release is pre-session by construction
+          // (the worker only releases it when no session id arrived),
+          // but the failed launch's stderr lines were already streamed
+          // as log events before classification — and any log counts
+          // as session evidence above. Those pre-session logs must not
+          // pin the job to the node that could not sign in, or
+          // eligibility would exclude every peer for this client.
           row.original_node_id = null;
         }
       }

@@ -473,7 +473,9 @@ function authWorkerFor(d, intervals, pull, adapter, root, scratchRoot) {
 }
 
 // Adapter doubles: one whose CLI exits 1 on sign-in before any session
-// starts (no session id, no events), one that completes with a session.
+// starts (no session id, but — like a real adapter — its stderr line is
+// streamed as a log event before the failure is classified), one that
+// completes with a session.
 const AUTH_FAIL_ADAPTER = {
   runtime: "claude",
   async run() {
@@ -481,6 +483,9 @@ const AUTH_FAIL_ADAPTER = {
       exitCode: 1,
       stdoutTail: "",
       stderrTail: "Error: Authentication required. Please run 'agent login' first.\n",
+      events: [
+        { runtime: "claude", kind: "error", text: "Error: Authentication required. Please run 'agent login' first." },
+      ],
     };
   },
 };
