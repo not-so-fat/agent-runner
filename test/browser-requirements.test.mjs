@@ -263,7 +263,12 @@ test("effective launch config: requesting edit jobs get the browser command and 
     });
 
     const claude = buildLaunchPlan(launchSpec("claude", "edit", [server]), { parentEnv });
-    const mcpConfig = JSON.parse(claude.argv.find((a) => a.startsWith("--mcp-config=")).slice("--mcp-config=".length));
+    // Claude carries its MCP config by scratch file path in argv (never
+    // inline JSON — the config may carry credentials); the canonical
+    // { mcpServers } shape materialized to that file is plan.mcpConfig.
+    assert.equal(claude.claudeMcpConfigPath, "/tmp/scratch-fixture/claude-mcp-config.json");
+    assert.ok(claude.argv.includes(`--mcp-config=${claude.claudeMcpConfigPath}`));
+    const mcpConfig = claude.mcpConfig;
     assert.equal(mcpConfig.mcpServers.browser.command, BROWSER_COMMAND);
     assert.equal(mcpConfig.mcpServers.browser.tools, undefined, "the tools declaration never enters the client MCP config");
     const allowed = claude.argv[claude.argv.indexOf("--allowedTools") + 1].split(",");
