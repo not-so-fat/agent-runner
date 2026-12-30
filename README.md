@@ -695,7 +695,9 @@ set via `spec.env` or inherited from the parent environment. Daemon/dealer secre
 environment never appear in the child env, argv, MCP config, events or logs;
 event text is scrubbed of denied parent values and the run token. MCP config
 is canonical (`{ mcpServers }`) on the plan for every runtime: Claude takes
-`--mcp-config`, Codex takes `-c mcp_servers.*` overrides, Cursor materializes
+`--mcp-config=<path>` to a config file materialized mode-0600 in the private
+job scratch dir and removed on teardown (never the inline JSON, so no
+`Authorization` header reaches argv), Codex takes `-c mcp_servers.*` overrides, Cursor materializes
 `.cursor/mcp.json` under the launched workspace, and Muse applies
 `muse mcp add-json --project` from the workspace. The real spawner snapshots
 the touched project files before registering and restores them afterwards
