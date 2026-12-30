@@ -10,7 +10,8 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -153,7 +154,9 @@ for (const model of ["muse-ember-1.1", "claude-sonnet-fixture"]) {
         extraMcpServers: [{ name: "agent-deck", url }] }),
       { parentEnv: { ...PARENT_ENV, META_API_KEY: "fixture-key" } });
       const args = plan.argv;
-      assert.ok(args.includes('--mcp-config=' + JSON.stringify({ mcpServers: { "agent-deck": { type: "http", url } } })));
+      assert.ok(args.includes("--mcp-config=/tmp/scratch-fixture/claude-mcp-config.json"));
+      assert.equal(plan.claudeMcpConfigPath, "/tmp/scratch-fixture/claude-mcp-config.json");
+      assert.deepEqual(plan.mcpConfig, { mcpServers: { "agent-deck": { url } } });
       if (mode === "edit") {
         assert.equal(args[args.indexOf("--allowedTools") + 1], developerTools);
         assert.equal(args[args.indexOf("--tools") + 1], builtins);
@@ -185,12 +188,7 @@ test("snapshots argv, MCP and parsed events for claude, codex, cursor and muse",
     "--permission-mode", "acceptEdits",
     "--tools", builtins, "--allowedTools", developerTools,
     "--add-dir=/tmp/scratch-fixture",
-    `--mcp-config=${JSON.stringify({
-      mcpServers: {
-        "agent-deck": EXPECTED_MCP_CONFIG.mcpServers["agent-deck"],
-        extra: { type: "http", url: "https://mcp.example.test/sse" },
-      },
-    })}`,
+    "--mcp-config=/tmp/scratch-fixture/claude-mcp-config.json",
     "--strict-mcp-config",
   ]);
 
@@ -998,7 +996,8 @@ test("local Deck MCP binds the job deck name or UUID on every runtime with no in
         assert.ok(plan.argv.includes('mcp_servers.agent-deck.env_http_headers.x-agent-deck-workspace="AGENT_DECK_WORKSPACE_ROOT"'), deckId);
       }
       if (runtime === "claude") {
-        assert.ok(plan.argv.includes(`--mcp-config=${JSON.stringify({ mcpServers: { "agent-deck": { type: "http", url, headers } } })}`), deckId);
+        assert.ok(plan.argv.includes("--mcp-config=/tmp/scratch-fixture/claude-mcp-config.json"), deckId);
+        assert.equal(plan.claudeMcpConfigPath, "/tmp/scratch-fixture/claude-mcp-config.json");
       }
       if (runtime === "muse") {
         assert.deepEqual(JSON.parse(plan.mcpCommands[0][4]), { url, headers }, deckId);
@@ -1054,9 +1053,12 @@ test("Deck node-grant HTTP server: bearer template never embeds the grant in arg
   assert.ok(codex.argv.includes('mcp_servers.agent-deck.env_http_headers.x-agent-deck-workspace="AGENT_DECK_WORKSPACE_ROOT"'));
   assert.ok(!codex.argv.some((arg) => arg.includes("Authorization") || arg.includes(DECK.deckId)), "codex scope/bearer headers are not emitted as literals");
 
-  // Claude carries the template in --mcp-config; Muse in add-json.
+  // Claude carries the config by file path in argv (materialized 0600 in
+  // scratch at run time); Muse carries the template in add-json.
   const claude = buildLaunchPlan(spec("claude"), { parentEnv: PARENT_ENV });
-  assert.ok(claude.argv.some((arg) => arg.includes("Bearer ${AGENT_DECK_RUN_TOKEN}")));
+  assert.ok(!claude.argv.some((arg) => arg.includes("Bearer ${AGENT_DECK_RUN_TOKEN}") || arg.includes("Authorization")), "claude argv carries no Authorization template");
+  assert.equal(claude.argv[claude.argv.indexOf("--strict-mcp-config") - 1], "--mcp-config=/tmp/scratch-fixture/claude-mcp-config.json");
+  assert.equal(claude.claudeMcpConfigPath, "/tmp/scratch-fixture/claude-mcp-config.json");
   const muse = buildLaunchPlan(spec("muse"), { parentEnv: PARENT_ENV });
   assert.ok(muse.mcpCommands[0].some((arg) => arg.includes("Bearer ${AGENT_DECK_RUN_TOKEN}")));
 
@@ -1171,4 +1173,141 @@ test("capability report: discoverLocalCapabilities carries inputFiles:true (node
   // Only an explicit true survives sanitization; false/absent stay absent.
   assert.equal(api.sanitizeRuntimeCapabilities({ clients: {}, meta: {}, inputFiles: false }).inputFiles, undefined);
   assert.equal(api.sanitizeRuntimeCapabilities({ clients: {}, meta: {}, inputFiles: true }).inputFiles, true);
+});
+
+test("claude MCP config is file-backed 0600 in private scratch and removed on teardown, never in argv", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "agent-runner-claude-mcp-file-"));
+  try {
+    const scratch = join(tmp, "scratch");
+    mkdirSync(scratch, { recursive: true });
+    const SENTINEL_BEARER = "sentinel-bearer-do-not-leak-in-argv";
+    const spec = baseSpec({
+      runtime: "claude",
+      scratchDir: scratch,
+      extraMcpServers: [{
+        name: "agent-deck",
+        url: "http://127.0.0.1:1110/mcp",
+        headers: { Authorization: `Bearer ${SENTINEL_BEARER}`, "x-agent-deck-deck-id": DECK.deckId },
+      }],
+    });
+    // Pure plan: argv carries only the scratch file path.
+    const plan = buildLaunchPlan(spec, { parentEnv: PARENT_ENV });
+    assert.ok(!plan.argv.join(" ").includes("Authorization"), "argv has no Authorization");
+    assert.ok(!plan.argv.join(" ").includes(SENTINEL_BEARER), "argv has no bearer value");
+    assert.equal(plan.claudeMcpConfigPath, join(scratch, "claude-mcp-config.json"));
+
+    let during = null;
+    const adapter = createLaunchAdapter("claude", {
+      parentEnv: PARENT_ENV,
+      spawnFn: async (runPlan) => {
+        const cfgArg = runPlan.argv.find((a) => a.startsWith("--mcp-config="));
+        const cfgPath = cfgArg.slice("--mcp-config=".length);
+        during = {
+          cfgPath,
+          mode: statSync(cfgPath).mode & 0o777,
+          config: JSON.parse(readFileSync(cfgPath, "utf8")),
+          argv: [...runPlan.argv],
+        };
+        return {
+          exitCode: 0,
+          lines: ['{"type":"system","subtype":"init","session_id":"session-claude-1"}\n'],
+        };
+      },
+    });
+    const run = await adapter.run(spec);
+    assert.equal(run.exitCode, 0);
+    assert.ok(during, "spawner ran with the materialized config present");
+    assert.equal(during.cfgPath, join(scratch, "claude-mcp-config.json"));
+    assert.equal(during.mode, 0o600, "config file is mode 0600 during the run");
+    assert.equal(
+      during.config.mcpServers["agent-deck"].headers.Authorization,
+      `Bearer ${SENTINEL_BEARER}`,
+      "the file carries the same config previously serialized into argv",
+    );
+    assert.ok(!during.argv.join(" ").includes("Authorization"));
+    assert.ok(!during.argv.join(" ").includes(SENTINEL_BEARER));
+    assert.ok(!existsSync(during.cfgPath), "config file removed on teardown");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("claude file-backed MCP config completes the authenticated Deck handshake", async () => {
+  const SENTINEL_BEARER = "sentinel-handshake-bearer-value";
+  const seen = [];
+  const server = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    let body = null;
+    try { body = raw ? JSON.parse(raw) : null; } catch { body = null; }
+    seen.push({ authorization: req.headers.authorization ?? null, method: body?.method ?? null });
+    if (req.headers.authorization !== `Bearer ${SENTINEL_BEARER}`) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ jsonrpc: "2.0", id: body?.id ?? null, error: { code: -32001, message: "unauthorized" } }));
+    }
+    res.writeHead(200, { "Content-Type": "application/json", "mcp-session-id": "sess-claude-file" });
+    res.end(JSON.stringify({
+      jsonrpc: "2.0",
+      id: body?.id ?? null,
+      result: { protocolVersion: "2025-03-26", capabilities: {}, serverInfo: { name: "fixture-deck", version: "1" } },
+    }));
+  });
+  await new Promise((resolvePromise) => server.listen(0, "127.0.0.1", resolvePromise));
+  const tmp = mkdtempSync(join(tmpdir(), "agent-runner-claude-handshake-"));
+  try {
+    const url = `http://127.0.0.1:${server.address().port}/mcp`;
+    const scratch = join(tmp, "scratch");
+    mkdirSync(scratch, { recursive: true });
+    const capture = join(tmp, "capture.json");
+    const fakeClaude = join(tmp, "fake-claude.mjs");
+    writeFileSync(fakeClaude, [
+      `#!${process.execPath}`,
+      'import { readFileSync, statSync, writeFileSync } from "node:fs";',
+      'const cfgArg = process.argv.find((a) => a.startsWith("--mcp-config="));',
+      'const cfgPath = cfgArg.slice("--mcp-config=".length);',
+      'const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));',
+      'const deck = cfg.mcpServers["agent-deck"];',
+      "const expand = (v) => String(v).replace(/\\$\\{([A-Za-z_][A-Za-z0-9_]*)\\}/g, (_m, name) => process.env[name] ?? \"\");",
+      "const headers = {};",
+      "for (const [k, v] of Object.entries(deck.headers ?? {})) headers[k] = expand(v);",
+      'const res = await fetch(deck.url, { method: "POST", headers: { ...headers, "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "fake-claude", version: "1" } } }) });',
+      'writeFileSync(process.env.CAPTURE_PATH, JSON.stringify({ argv: process.argv.slice(2), cfgPath, mode: statSync(cfgPath).mode & 0o777, status: res.status }));',
+      'console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "session-claude-1" }));',
+      'console.log(JSON.stringify({ type: "result", subtype: "success", result: "Done.", session_id: "session-claude-1" }));',
+      "process.exit(res.status === 200 ? 0 : 3);",
+      "",
+    ].join("\n"));
+    chmodSync(fakeClaude, 0o755);
+
+    const adapter = createLaunchAdapter("claude", { parentEnv: PARENT_ENV });
+    const run = await adapter.run(baseSpec({
+      runtime: "claude",
+      workspaceRoot: tmp,
+      scratchDir: scratch,
+      binary: fakeClaude,
+      deck: { url, deckId: DECK.deckId, runToken: SENTINEL_BEARER },
+      extraMcpServers: [{
+        name: "agent-deck",
+        url,
+        headers: {
+          Authorization: "Bearer ${AGENT_DECK_RUN_TOKEN}",
+          "x-agent-deck-deck-id": "${AGENT_DECK_ID}",
+        },
+      }],
+      env: { CAPTURE_PATH: capture },
+    }));
+    assert.equal(run.exitCode, 0, "fake claude handshake succeeded");
+    const captured = JSON.parse(readFileSync(capture, "utf8"));
+    assert.equal(captured.status, 200);
+    assert.equal(captured.mode, 0o600);
+    assert.ok(!captured.argv.join(" ").includes("Authorization"), "argv has no Authorization");
+    assert.ok(!captured.argv.join(" ").includes(SENTINEL_BEARER), "argv has no bearer value");
+    assert.equal(captured.cfgPath, join(scratch, "claude-mcp-config.json"));
+    assert.ok(seen.some((r) => r.method === "initialize" && r.authorization === `Bearer ${SENTINEL_BEARER}`),
+      "Deck saw the authenticated initialize handshake");
+    assert.ok(!existsSync(captured.cfgPath), "config file removed on teardown");
+  } finally {
+    server.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
