@@ -1,3 +1,12 @@
+## v0.13.2
+
+Full job file transfer both ways over the Mac node transport, and valid blocked/failed portable results before wake.
+
+- Return job files in full in both directions over the node transport (#133)
+- NOT-1761: Expose readInputFile to Mac workers over tailnet (#132)
+- NOT-1753: agent-runner: Publish valid blocked and failed portable results before wake (#131)
+- Run the macOS tack-install on our own Macs (#128)
+
 ## v0.13.1
 
 Admit Runner jobs by live node headroom and publish fleet resources and quota (NOT-1728)
