@@ -46,6 +46,19 @@ alone:
 A job with no `result` keeps the exit-code rule: exit 0 completes,
 nonzero fails `adapter_exit`. (Dealer jobs set no `result`.)
 
+**Readonly jobs.** A readonly worker cannot write the result file, so
+for a readonly job declaring `result.path` the Runner takes the block
+from the worker's *final assistant message* only (Claude/Cursor
+`assistant` text, Codex `agent_message`): it extracts the fenced
+`agent-result` block there, validates it through the rules above, and
+the Runner alone writes the declared path (the final message,
+verbatim) before the file is read, staged and published exactly as an
+edit-mode result. No block in the final message is `result_missing`
+— even when an earlier message carried one — and an unreadable block
+is `result_invalid`; neither writes or publishes anything. Worker
+permissions are unchanged (readonly still has no write tool), and
+edit jobs keep deciding from the file the worker itself wrote.
+
 ## Returning the result file
 
 A job that runs on a node without access to the owner's filesystem

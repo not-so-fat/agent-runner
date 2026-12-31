@@ -1220,6 +1220,112 @@ test("job with result.path completes by the worker result outcome, with failure.
   }
 });
 
+test("readonly result.path publishes only the final assistant message block (Claude, Codex, Cursor); absent or invalid final blocks never publish", async () => {
+  // A readonly worker cannot write the declared result file (its tools
+  // have no Write), so the Runner itself must publish it from the final
+  // assistant message: extract the fenced agent-result block there,
+  // validate it through the usual result rules, and write the declared
+  // path. An earlier message carrying a block must not count — absent
+  // in the final message is result_missing — and invalid block data
+  // must not publish at all.
+  const root = tempRoot("readonly-final-result");
+  const scratchRoot = join(root, "scratch");
+  const fenced = (outcome, summary) =>
+    "# Worker result\n\n```agent-result\n"
+    + `${JSON.stringify({ schema: "agent-result/1", outcome, summary })}\n`
+    + "```\n";
+  const INVALID_FINAL = "# Worker result\n\n```agent-result\n{not-json\n```\n";
+  const linesFor = (runtime, earlier, final) => {
+    if (runtime === "codex") {
+      return [
+        `${JSON.stringify({ type: "thread.started", thread_id: "thread-readonly-1" })}\n`,
+        `${JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: earlier } })}\n`,
+        `${JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: final } })}\n`,
+        `${JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 2 } })}\n`,
+      ].join("");
+    }
+    const sessionId = runtime === "cursor" ? "chat-readonly-1" : "session-readonly-1";
+    const assistant = (text) => `${JSON.stringify({
+      type: "assistant",
+      message: { content: [{ type: "text", text }] },
+      session_id: sessionId,
+    })}\n`;
+    return `${JSON.stringify({ type: "system", subtype: "init", session_id: sessionId })}\n`
+      + assistant(earlier)
+      + assistant(final)
+      + `${JSON.stringify({ type: "result", subtype: "success", result: final, session_id: sessionId })}\n`;
+  };
+  const casesFor = (runtime) => [
+    { id: `job-ro-done-${runtime}`, earlier: "Working.", final: fenced("done", "all done"), status: "completed", code: null },
+    { id: `job-ro-absent-${runtime}`, earlier: fenced("done", "earlier done"), final: "All done, no block here.", status: "failed", code: "result_missing" },
+    { id: `job-ro-invalid-${runtime}`, earlier: "Working.", final: INVALID_FINAL, status: "failed", code: "result_invalid" },
+  ];
+  try {
+    for (const runtime of ["claude", "codex", "cursor"]) {
+      const cases = casesFor(runtime);
+      const byId = new Map(cases.map((c) => [c.id, c]));
+      const plans = new Map();
+      const cli = async (plan) => {
+        const c = byId.get(plan.env.AGENT_RUNNER_JOB_ID);
+        assert.ok(c, `unexpected job ${plan.env.AGENT_RUNNER_JOB_ID}`);
+        plans.set(c.id, plan);
+        assert.equal(plan.mode, "readonly", "readonly launch permissions are preserved");
+        // The readonly worker itself must not (and cannot) write the
+        // declared result file: only the Runner may create it.
+        assert.equal(existsSync(join(plan.cwd, "worker-result.md")), false);
+        return { exitCode: 0, lines: [linesFor(runtime, c.earlier, c.final)] };
+      };
+      const { dispatcher: d } = harness();
+      const intervals = intervalCapture();
+      const adapter = createLaunchAdapter(runtime, { parentEnv: PARENT_ENV, spawnFn: cli });
+      try {
+        const { worker } = await setupWorker({
+          dispatcher: d, intervals, adapter, workspaces: [root], scratchRoot,
+        });
+        for (const c of cases) {
+          const workspace = join(root, `ws-${c.id}`);
+          mkdirSync(workspace, { recursive: true });
+          const job = makeJob(c.id, `idem-${c.id}`, workspace);
+          job.clientId = runtime;
+          job.mode = "readonly";
+          delete job.resumeSessionId;
+          job.result = { path: "worker-result.md" };
+          await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckReadonlyGrant), job });
+          const outcome = await worker.runNext();
+          const published = join(workspace, "worker-result.md");
+          assert.equal(outcome.status, c.status, `${runtime}/${c.id} status`);
+          if (c.status === "completed") {
+            assert.equal(outcome.failure ?? null, null, `${runtime}/${c.id} has no failure`);
+            assert.equal(
+              readFileSync(published, "utf8"), c.final,
+              `${runtime}/${c.id} published file matches the final assistant message block`,
+            );
+          } else {
+            assert.equal(outcome.failure?.code, c.code, `${runtime}/${c.id} failure code`);
+            assert.equal(existsSync(published), false, `${runtime}/${c.id} publishes nothing`);
+          }
+        }
+        // Worker permissions stayed readonly for the valid run.
+        const donePlan = plans.get(`job-ro-done-${runtime}`);
+        assert.ok(donePlan, `${runtime} done plan captured`);
+        if (runtime === "claude") {
+          assert.ok(donePlan.argv.includes("dontAsk"), "claude readonly permission mode preserved");
+          assert.ok(!donePlan.argv.includes("acceptEdits"), "claude readonly never gains edit permissions");
+        } else if (runtime === "codex") {
+          assert.ok(donePlan.argv.includes("read-only"), "codex readonly sandbox preserved");
+        } else {
+          const modeAt = donePlan.argv.indexOf("--mode");
+          assert.equal(donePlan.argv[modeAt + 1], "plan", "cursor readonly plan mode preserved");
+        }
+      } finally {
+        d.close();
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("failed adapter keeps a capped, redacted stdout/stderr tail in the job failure status", async () => {
   // Fixture: a stub adapter binary that floods stderr past the tail cap,
   // echoes secret values from its (credential-bearing) environment, writes
