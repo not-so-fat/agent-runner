@@ -1361,3 +1361,71 @@ test("admission + claim: pinned container job never claimed by the wrong node, c
     assert.equal(claimPinned.jobId, pinned.id, "matching pinned node-b claims its container job");
   } finally { d.close(); }
 });
+
+test("measured malformed entries fail closed: bare strings and entries without a valid version offer nothing", async () => {
+  const { eligibility } = await import("../src/eligibility.js");
+  const { measuredCapabilityNames, sanitizeMeasuredReportFacts } = await import("../src/adapters.js");
+  const needsContainer = job({ requires: ["container"] });
+  const profile = { version: "1.0.0", status: "conforms", reason: null };
+
+  for (const capabilities of [
+    ["container"],
+    [{ name: "container", version: "24.0.7" }, "container"],
+    [{ name: "container" }],
+    [{ name: "container", version: 2407 }],
+    [{ name: "container", version: "" }],
+  ]) {
+    const view = { profile, capabilities };
+    assert.equal(measuredCapabilityNames(view).has("container"), false, `malformed entry offers nothing: ${JSON.stringify(capabilities)}`);
+    assert.equal(
+      (sanitizeMeasuredReportFacts(view).capabilities ?? []).some((entry) => entry.name === "container"),
+      false,
+      `sanitization drops malformed entry: ${JSON.stringify(capabilities)}`,
+    );
+    const verdict = eligibility(needsContainer, node({
+      runtimeCapabilities: measuredRuntimeReport({ capabilities }),
+    }));
+    assert.equal(verdict.ok, false, `malformed entry cannot claim: ${JSON.stringify(capabilities)}`);
+    assert.match(verdict.reason, /container/);
+  }
+
+  // Schema-valid form: an object entry with an explicit null version
+  // (offered, version unread) still counts.
+  assert.equal(
+    measuredCapabilityNames({ profile, capabilities: [{ name: "container", version: null }] }).has("container"),
+    true,
+  );
+});
+
+test("admission: measured submit with no enrolled nodes refuses naming the missing capability; unqualified and tool:browser retain queueing", async () => {
+  const { eligibilityAcrossNodes } = await import("../src/eligibility.js");
+  assert.equal(eligibilityAcrossNodes(job({ requires: ["container"] }), []).state, "blocked");
+  assert.match(eligibilityAcrossNodes(job({ requires: ["container"] }), []).reason, /container/);
+  assert.equal(eligibilityAcrossNodes(job(), []).state, "waiting");
+
+  const d = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
+  seedDeckKey(d, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+  try {
+    const principal = { ownerId: "owner-1" };
+    await assert.rejects(
+      d.submit({
+        principal,
+        job: submitJob({ id: "job-1834-no-nodes-container", requires: ["container"], workspace: { ...REPO_WS } }),
+      }),
+      (error) => {
+        assert.equal(error.code, "unschedulable");
+        assert.match(error.message, /container/);
+        return true;
+      },
+    );
+    assert.deepEqual(await d.list({ principal }), [], "nothing stored for a measured job with no enrolled nodes");
+
+    const plain = submitJob({ id: "job-1834-no-nodes-plain" });
+    const acceptedPlain = await d.submit({ principal, job: plain });
+    assert.equal(acceptedPlain.status, "queued", "an unqualified job still queues waiting for enrolment");
+
+    const browser = submitJob({ id: "job-1834-no-nodes-browser", requires: ["tool:browser"], mode: "edit" });
+    const acceptedBrowser = await d.submit({ principal, job: browser });
+    assert.equal(acceptedBrowser.status, "queued", "a tool:browser job retains its queue-waiting behaviour with no enrolled nodes");
+  } finally { d.close(); }
+});

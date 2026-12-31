@@ -798,7 +798,9 @@ Runner enrols it with a fresh report. The three uses:
 
 - **Submit** runs the rule against every enrolled node. When every node
   answers `never`, submit rejects `unschedulable` with the per-node
-  reasons and stores nothing. With no enrolled nodes the job queues.
+  reasons and stores nothing. With no enrolled nodes the job queues,
+  except a job declaring measured requirements (`os`/`arch`/`container`/
+  `xcode`), which refuses immediately naming the missing capability.
   For a `placement.node` job every reason (submit refusal, queued
   status, capacity, terminal failure) names the pinned node and its
   reason only; a pin naming no enrolled node is refused `unschedulable`

@@ -939,12 +939,36 @@ const NODE_PROFILE_VERSION_RE = /^\d+\.\d+\.\d+$/;
 const MEASURED_VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
 
 /**
+ * A schema-valid measured capability entry: an object carrying both a
+ * closed-vocabulary `name` and a present `version` key whose value is
+ * either `null` (offered, version unread — the schema's explicit form)
+ * or a safe-shaped version string. A bare string, a missing/non-string/
+ * malformed version, or any other shape proves nothing (fail closed).
+ * Returns `{ name, version }` or null.
+ */
+function validMeasuredEntry(entry) {
+  if (!isObject(entry) || typeof entry.name !== "string" || !MEASURED_CAPABILITY_NAME_SET.has(entry.name)) return null;
+  if (!Object.hasOwn(entry, "version")) return null;
+  if (entry.version !== null && (typeof entry.version !== "string" || !MEASURED_VERSION_RE.test(entry.version))) return null;
+  return { name: entry.name, version: entry.version };
+}
+
+/** The capability name an entry purports to offer, or null if none. */
+function measuredEntryName(entry) {
+  const name = typeof entry === "string" ? entry : isObject(entry) ? entry.name : null;
+  return typeof name === "string" && MEASURED_CAPABILITY_NAME_SET.has(name) ? name : null;
+}
+
+/**
  * The sanitized v2 facts (`profile` / `capabilities`) of an arbitrary
  * report-shaped input, or `{}` when it carries neither. Only the closed
  * vocabulary, a well-formed profile (conforming with `reason: null`, or
  * failed with one fixed reason), and version strings of a safe shape
- * survive — a malformed version becomes `null` (offered, unread version),
- * never an echoed string. A duplicated capability name drops that name.
+ * survive, never an echoed unsafe string. A duplicated or malformed
+ * capability name drops that name. An entry that is not an object with
+ * a name and a present, valid (or explicitly null) version never becomes
+ * an offered capability: a bare string such as "container" is a claim,
+ * not a measured fact.
  */
 export function sanitizeMeasuredReportFacts(view) {
   if (!isObject(view)) return {};
@@ -961,14 +985,13 @@ export function sanitizeMeasuredReportFacts(view) {
     const byName = new Map();
     const tainted = new Set();
     for (const entry of view.capabilities) {
-      const name = typeof entry === "string" ? entry
-        : isObject(entry) ? entry.name : null;
-      if (typeof name !== "string" || !MEASURED_CAPABILITY_NAME_SET.has(name)) continue;
-      if (byName.has(name)) { tainted.add(name); byName.delete(name); continue; }
+      const name = measuredEntryName(entry);
+      if (name === null) continue;
       if (tainted.has(name)) continue;
-      const rawVersion = isObject(entry) ? entry.version : null;
-      const version = typeof rawVersion === "string" && MEASURED_VERSION_RE.test(rawVersion) ? rawVersion : null;
-      byName.set(name, { name, version });
+      const valid = validMeasuredEntry(entry);
+      if (valid === null) { tainted.add(name); byName.delete(name); continue; }
+      if (byName.has(name)) { tainted.add(name); byName.delete(name); continue; }
+      byName.set(name, valid);
     }
     if (byName.size > 0) facts.capabilities = [...byName.values()];
   }
@@ -992,9 +1015,10 @@ export function measuredCapabilityNames(view) {
   const seen = new Set();
   const tainted = new Set();
   for (const entry of Array.isArray(view.capabilities) ? view.capabilities : []) {
-    const name = typeof entry === "string" ? entry
-      : isObject(entry) ? entry.name : null;
-    if (typeof name !== "string" || !MEASURED_CAPABILITY_NAME_SET.has(name)) continue;
+    const name = measuredEntryName(entry);
+    if (name === null) continue;
+    if (tainted.has(name)) continue;
+    if (validMeasuredEntry(entry) === null) { tainted.add(name); seen.delete(name); continue; }
     if (seen.has(name)) { tainted.add(name); continue; }
     seen.add(name);
   }

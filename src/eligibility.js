@@ -416,7 +416,8 @@ export function eligibility(job, node, {
 /**
  * Aggregate verdicts for one job across nodes: `{ verdicts, state }`
  * where state is `"eligible"` (some node ok), `"blocked"` (every node
- * never), `"waiting"` (no node ok, some node not_now, or no nodes),
+ * never, or no nodes and the job declares measured requirements),
+ * `"waiting"` (no node ok, some node not_now, or no nodes),
  * and `reason` is the display string (`waiting: ...` / `blocked: ...`
  * with per-node reasons, or an eligible note).
  */
@@ -466,6 +467,22 @@ export function eligibilityAcrossNodes(job, nodes, options = {}) {
     };
   }
   if (verdicts.length === 0) {
+    // No enrolled node offers anything. A job declaring measured
+    // requirements (NOT-1834) is blocked on that missing fact alone —
+    // submit refuses it immediately naming the capability — while an
+    // unqualified (or legacy tool:browser) job keeps waiting for
+    // enrolment.
+    const missingMeasured = [...new Set(
+      (Array.isArray(job?.requires) ? job.requires : [])
+        .filter((entry) => typeof entry === "string" && MEASURED_REQUIREMENT_SET.has(entry)),
+    )];
+    if (missingMeasured.length > 0) {
+      return {
+        verdicts,
+        state: "blocked",
+        reason: `blocked: incompatible: node missing ${missingMeasured.join(", ")} (job requires ${missingMeasured.join(", ")})`,
+      };
+    }
     return { verdicts, state: "waiting", reason: "waiting: no enrolled nodes" };
   }
   if (verdicts.some((v) => v.ok)) {

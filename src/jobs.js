@@ -2578,7 +2578,10 @@ export class JobDispatcher {
       // the submit is rejected `unschedulable` with per-node reasons
       // and nothing is stored (a deduplicated resubmit above returns
       // the existing job regardless of later changes). With no enrolled
-      // nodes the job queues as waiting for enrolment.
+      // nodes an unqualified (or legacy tool:browser) job queues as
+      // waiting for enrolment, but a job declaring measured
+      // requirements is `blocked` on the missing capability alone and
+      // refuses immediately naming it (NOT-1834).
       const nodes = this.#nodeRecords();
       const pinnedId = pinnedNodeIdOf(job);
       if (pinnedId !== null) {
@@ -2594,7 +2597,7 @@ export class JobDispatcher {
         }
       }
       const aggregate = eligibilityAcrossNodes(job, nodes, this.#eligibilityOptions(nodes));
-      if (nodes.length > 0 && aggregate.state === "blocked") {
+      if (aggregate.state === "blocked") {
         const pinnedVerdict = pinnedId !== null
           ? aggregate.verdicts.find((v) => v.nodeId === pinnedId) ?? null
           : null;
@@ -2602,7 +2605,9 @@ export class JobDispatcher {
           "unschedulable",
           pinnedId !== null && pinnedVerdict
             ? `unschedulable: ${pinnedVerdict.nodeId}: ${pinnedVerdict.reason}`
-            : `unschedulable: ${aggregate.verdicts.map((v) => `${v.nodeId}: ${v.reason}`).join("; ")}`,
+            : aggregate.verdicts.length > 0
+              ? `unschedulable: ${aggregate.verdicts.map((v) => `${v.nodeId}: ${v.reason}`).join("; ")}`
+              : `unschedulable: ${aggregate.reason.replace(/^blocked:\s*/, "")}`,
         );
       }
       const queuedReason = aggregate.reason;
