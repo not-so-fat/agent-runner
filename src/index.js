@@ -127,7 +127,6 @@ export {
   sanitizeMeasuredReportFacts,
   measuredCapabilityNames,
   MEASURED_CAPABILITY_NAMES,
-  NODE_PROFILE_FAILURE_REASONS,
   requiredCapabilitiesForLaunch,
   requiredCapabilitiesForJob,
   capabilityStringsForView,

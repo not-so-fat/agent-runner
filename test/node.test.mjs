@@ -3098,3 +3098,17 @@ test("unsupported served profile id still publishes a storable node_nonconformin
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("public index loads and exports the one NODE_PROFILE_FAILURE_REASONS", async () => {
+  // Regression (tack-install CI): NOT-1834 defined the fixed v2 failure
+  // reasons in adapters.js while NOT-1835 defined the same constant in
+  // node-profile.js, so the merged index re-exported it twice and the
+  // installed package core failed to load. One definition, exported
+  // once, with every surface agreeing on the same frozen list.
+  const index = await import("../src/index.js");
+  const adapters = await import("../src/adapters.js");
+  assertNodeProfileModuleLoaded();
+  assert.equal(index.NODE_PROFILE_FAILURE_REASONS, NODE_PROFILE_FAILURE_REASONS);
+  assert.equal(adapters.NODE_PROFILE_FAILURE_REASONS, NODE_PROFILE_FAILURE_REASONS);
+  assert.deepEqual([...NODE_PROFILE_FAILURE_REASONS], ["unsupported-profile", "probe-failed", "version-unavailable"]);
+});
