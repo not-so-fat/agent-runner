@@ -1013,12 +1013,16 @@ function createSystemdRunner(overrideCommand = null) {
 
 async function runNodeDoctor(flags) {
   // Fetch the dispatcher's served profile when an endpoint is
-  // configured; any fetch failure falls back to the standalone
-  // default, exactly like the node daemon's startup fetch. The
-  // check itself is the node's shared one (src/node-profile.js),
-  // run under this process's identity — the same env a job launched
-  // from here would see.
+  // configured. A failed fetch (throw or no profile received) is
+  // reported nonconforming — doctor must not exit zero against the
+  // standalone default when the served profile was never received.
+  // With no endpoint configured, the standalone default is checked,
+  // exactly like a node daemon with no fetcher. The check itself is
+  // the node's shared one (src/node-profile.js), run under this
+  // process's identity — the same env a job launched from here
+  // would see.
   let profile = null;
+  let fetchFailed = false;
   const endpoint = flags.dispatcher ?? process.env.AGENT_RUNNER_DISPATCHER ?? null;
   if (endpoint) {
     try {
@@ -1027,13 +1031,15 @@ async function runNodeDoctor(flags) {
         fetchFn: (url, opts = {}) => fetch(url, { ...opts, signal: AbortSignal.timeout(5_000) }),
       });
       profile = await dispatcher.getNodeProfile({});
+      if (profile === null || profile === undefined) fetchFailed = true;
     } catch {
-      profile = null;
+      fetchFailed = true;
     }
   }
   const report = runNodeProfileCheck(profile ?? DEFAULT_NODE_PROFILE, {
     nodeId: flags.name ?? flags.node ?? "node",
     env: process.env,
+    ...(fetchFailed ? { profileFetchFailed: true } : {}),
   });
   if (flags.json) {
     print(report);

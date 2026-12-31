@@ -3039,6 +3039,78 @@ test("dispatcher serves the standalone node-profile/1 default; checker fetches t
   }
 });
 
+test("node profile: a failed served-profile fetch is nonconforming, never false conformance to the default", async () => {
+  assertNodeProfileModuleLoaded();
+  const root = tempRoot("node-profile-fetch-failure");
+  try {
+    const home = join(root, "home");
+    const scratch = join(root, "scratch");
+    mkdirSync(home, { recursive: true });
+    mkdirSync(scratch, { recursive: true });
+    // gh and git are present, so checking only the standalone default
+    // would (falsely) report conformance even though the dispatcher's
+    // configured profile — which may require more — was never received.
+    const bin = profileBinDir(root, { gh: true });
+    const deps = { nodeId: "node-fetch-1", env: { PATH: bin }, homeDir: home, scratchDir: scratch, now: () => NOW };
+
+    let mode = "throw";
+    const checker = createNodeProfileChecker({
+      ...deps,
+      fetchProfile: async () => {
+        if (mode === "throw") throw new Error("dispatcher unreachable");
+        if (mode === "null") return null;
+        return structuredClone(DEFAULT_NODE_PROFILE);
+      },
+    });
+
+    const thrown = await checker.refresh();
+    assert.equal(thrown.conforms, false, `thrown fetch must not conform to the default, got ${JSON.stringify(thrown.checks)}`);
+    assert.equal(thrown.reason, "probe-failed");
+    assert.ok(
+      thrown.checks.some((c) => c.line === "profile: no: profile fetch failed"),
+      JSON.stringify(thrown.checks),
+    );
+    assert.equal(sanitizeNodeProfileReport(thrown) !== null, true, "fetch-failure report must be storable");
+    assert.equal(toNodeReportV2(thrown).profile.status, "failed");
+    assert.equal(toNodeReportV2(thrown).profile.reason, "probe-failed");
+
+    mode = "null";
+    const empty = await checker.refresh();
+    assert.equal(empty.conforms, false, "an empty fetch result is also a failed fetch");
+    assert.equal(empty.reason, "probe-failed");
+
+    // Recovery: a successful fetch checks the served profile again.
+    mode = "ok";
+    const recovered = await checker.refresh();
+    assert.equal(recovered.conforms, true, JSON.stringify(recovered.checks));
+
+    // Standalone (no fetcher configured) still checks the default.
+    const standalone = createNodeProfileChecker({ ...deps });
+    assert.equal((await standalone.refresh()).conforms, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("node doctor with a configured dispatcher that cannot be fetched exits nonzero instead of default conformance", () => {
+  const root = tempRoot("node-doctor-fetch-failure");
+  try {
+    const home = join(root, "home");
+    const scratch = join(root, "scratch");
+    mkdirSync(home, { recursive: true });
+    mkdirSync(scratch, { recursive: true });
+    const bin = profileBinDir(root, { gh: true });
+    const env = { PATH: bin, HOME: home, TMPDIR: scratch, AGENT_RUNNER_DISPATCHER: "http://127.0.0.1:9" };
+    const result = spawnSync(process.execPath, [BIN, "node", "doctor"], { encoding: "utf8", env, timeout: 30_000 });
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.ok(result.stdout.includes("profile: no: profile fetch failed"), `doctor stdout must include the fetch-failure line, got: ${result.stdout} ${result.stderr}`);
+    assert.ok(result.stdout.includes("conforms: false"), `doctor stdout must include conforms: false, got: ${result.stdout} ${result.stderr}`);
+    assert.ok(!result.stdout.includes("conforms: true"), result.stdout);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("repeated profile failures emit one node_nonconforming per incident; recovery and recurrence emit a new one; jobs still flow", async () => {
   // Literal report fixtures (see profileReportFixture): this test
   // drives the dispatcher/pull surfaces that predate the profile

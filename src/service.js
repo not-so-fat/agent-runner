@@ -1255,8 +1255,10 @@ export async function runNodeService({
   // The report rides every heartbeat; nonconformance is report-only
   // fleet state (one deduplicated incident), never a claim gate.
   // Fetching needs the node credential, bound after enrolment below;
-  // until then (and whenever the fetch fails) the standalone default
-  // profile is checked. Created here — after the PATH augmentation
+  // the first refresh runs only after that binding. A fetch that
+  // throws or returns no profile (dispatcher not yet bound) reports
+  // nonconforming rather than conformance to an unchecked default.
+  // Created here — after the PATH augmentation
   // and the worker-MCP snapshot — so the check sees exactly the
   // environment and browser offer the worker runs with.
   let profileDispatcher = null;

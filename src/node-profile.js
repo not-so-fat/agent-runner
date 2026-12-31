@@ -21,7 +21,10 @@
 // Publishing uses the fixed v2 failure vocabulary
 // (`contract/node-report.schema.json`): a failed profile carries
 // exactly one of `unsupported-profile` (the served profile id/version
-// is not understood here), `probe-failed` (a version probe errored),
+// is not understood here), `probe-failed` (a version probe errored, or
+// fetching the served profile itself failed — a profile that was
+// never received is never checked against a fallback and reported
+// conforming),
 // or `version-unavailable` (a required binary/version is missing or
 // unreadable, or a required writable/PATH check failed). The detail
 // lives in the per-check lines (`tools.gh: no: binary not found`),
@@ -210,6 +213,11 @@ function writableProbe(dir) {
  * `probeTimeoutMs`, `now`, and `optionalCapabilities` overrides
  * (`{ browser: { offered, version } }` etc. — production wiring
  * supplies the browser offer from its worker-MCP snapshot).
+ * `profileFetchFailed` marks a failed fetch of the served profile:
+ * no profile was received, so the check reports nonconformance
+ * (`profile: no: profile fetch failed`, reason `probe-failed`)
+ * instead of checking a fallback profile and possibly presenting
+ * false conformance to a profile that was never received.
  */
 export function runNodeProfileCheck(profile = DEFAULT_NODE_PROFILE, {
   nodeId = "node",
@@ -223,6 +231,7 @@ export function runNodeProfileCheck(profile = DEFAULT_NODE_PROFILE, {
   optionalCapabilities: optionalOverrides = {},
   platform = process.platform,
   arch = process.arch,
+  profileFetchFailed = false,
 } = {}) {
   const validation = validateNodeProfile(profile);
   const malformed = !validation.ok;
@@ -257,6 +266,11 @@ export function runNodeProfileCheck(profile = DEFAULT_NODE_PROFILE, {
       ...(kind ? { failureKind: kind } : {}),
     });
   };
+
+  if (profileFetchFailed) {
+    push("profile", true, false, "profile fetch failed", { kind: "probe-failed" });
+    return finalizeReport({ served, nodeId, checkedAt, checks, capabilities });
+  }
 
   if (malformed || served.id !== NODE_PROFILE_ID || !SUPPORTED_PROFILE_VERSIONS.has(served.version)) {
     push("profile", true, false, "unsupported profile version", { kind: "unsupported-profile" });
@@ -436,11 +450,15 @@ export function sanitizeNodeProfileReport(report) {
 
 /**
  * Create the node's profile checker: fetch the served profile and
- * run the shared check, caching the report between refreshes. A
- * failed fetch falls back to the standalone default (or the
- * configured `profile`) — serving is best-effort, checking never
- * blocks node startup. The caller invokes `refresh()` at startup
- * and on its five-minute timer; heartbeats carry `report()`.
+ * run the shared check, caching the report between refreshes. The
+ * standalone default (or the configured `profile`) applies only when
+ * no `fetchProfile` is supplied: once a fetcher is configured, a
+ * fetch that throws or returns no profile is a failed fetch and the
+ * report is nonconforming (`probe-failed`) — never false conformance
+ * to a fallback profile that was never received from the dispatcher.
+ * Checking never blocks node startup: the failure is reported, not
+ * thrown. The caller invokes `refresh()` at startup and on its
+ * five-minute timer; heartbeats carry `report()`.
  */
 export function createNodeProfileChecker({
   fetchProfile = null,
@@ -462,11 +480,16 @@ export function createNodeProfileChecker({
       if (inflight !== null) return inflight;
       inflight = (async () => {
         let served = null;
+        let fetchFailed = false;
         if (typeof fetchProfile === "function") {
-          try { served = await fetchProfile(); } catch { served = null; }
+          try {
+            served = await fetchProfile();
+            if (served === null || served === undefined) fetchFailed = true;
+          } catch { fetchFailed = true; }
         }
-        const effective = served ?? profile ?? DEFAULT_NODE_PROFILE;
-        cached = runNodeProfileCheck(effective, checkDeps);
+        cached = fetchFailed
+          ? runNodeProfileCheck(DEFAULT_NODE_PROFILE, { ...checkDeps, profileFetchFailed: true })
+          : runNodeProfileCheck(served ?? profile ?? DEFAULT_NODE_PROFILE, checkDeps);
         cachedAt = nowFn();
         return cached;
       })().finally(() => { inflight = null; });
