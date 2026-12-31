@@ -1,13 +1,9 @@
-# Shared worker-deck approvals — Runner/Box integration contract
+# Shared worker-deck approvals
+
+See [ARCHITECTURE.md](../ARCHITECTURE.md) for the current module boundaries.
 
 Version: `agent-runner-worker-decks/1` (policy export/import),
 `agent-runner-worker-decks-catalog/1` (Deck catalog).
-
-This document is the versioned integration between this repository
-(agent-runner, the dispatcher) and box (leader provisioning). It ships
-with Runner support only: box switches provisioning, submit lookup and
-the cutover steps to it in its own release. Until box activates it,
-legacy operation is preserved — see "Activation" below.
 
 ## Model
 
@@ -16,26 +12,13 @@ policy for a caller is an ordered, caller-first list of `{id, name}`
 deck pairs: the caller deck itself first, then its approved worker
 decks. Every leader grant bound to that caller shares the one policy —
 personal and another leader using the same caller deck submit to the
-approved workers by name (resolved box-side) or UUID, without a
+approved workers by name or UUID, without a
 per-leader approval list that could silently split the shared approval.
 
 Approval is by deck **UUID** only. Names are display data: they are
 refreshed from the Deck catalog by UUID, and a new deck reusing a name
 never inherits the old deck's approval. v2 jobs stay UUID-only
-(`deckId` is a UUID); name resolution happens in box, from the scoped
-read below.
-
-## Who derives what
-
-- **Box admin integration** resolves names through the authenticated
-  Deck catalog and invokes the local CLI with validated UUID/name
-  pairs. Runner never looks names up in Deck.
-- **The dispatcher** derives the caller from the grant registration
-  (the managed binding below), never from the request or the job. It
-  enforces current policy in the admission transaction and rechecks
-  queued work at claim.
-- **Leaders** read their caller's approved decks through the scoped
-  read, which returns only `policy ∩ grant` for their own caller.
+(`deckId` is a UUID). Use the scoped read below to resolve names.
 
 ## Local CLI: `agent-runner worker-decks`
 
@@ -78,7 +61,7 @@ Rules, all fail-closed before anything is written:
 
 `--refresh --catalog <file>` updates display names by UUID from a
 refreshed catalog without changing the approved UUIDs, their order, or
-the revision. Box runs it at setup and on catalog change; until a
+the revision. Until a
 rename is refreshed, name-based submission uses the stored (stale)
 name only for the same UUID — never for a new UUID reusing the name.
 
@@ -91,14 +74,11 @@ the dispatcher database (`runner_grants.caller_deck_id`); the
 authenticated grant rebuilt by the dispatcher carries `callerDeckId`,
 and the dispatcher derives the policy caller from that registration.
 
-- Box provisions `grant issue --owner leader:<name>` with self first,
-  using the caller's policy list (`worker-decks` show) for the deck
-  set and standing-key setup.
 - `--keep-if-unchanged` keeps the existing reference when the deck
   list and caller binding already match (Runner 0.9.0 `grant issue`
   rotates on every issue): it prints `{..., "unchanged": true}` with
   no reference. Any drift rotates and returns the fresh reference;
-  box must store it and refresh the affected leaders' references
+  store it and refresh the affected leaders' references
   before resuming submissions. Reconciliation is reported incomplete
   until every affected leader has the refreshed grant; retry against
   the current policy revision (`--meta` / `--expected-revision`).
@@ -117,8 +97,7 @@ authenticated exactly like submit) returns
 `{callerId, revision, decks}` where `decks` is the caller-first
 policy array intersected with the presenting grant's provisioned
 decks, in policy order. Workers approved for the caller but not yet
-provisioned on this grant are excluded — box surfaces an addition
-only after grant reconciliation. A bound caller with no policy row
+provisioned on this grant are excluded. A bound caller with no policy row
 (or any leader caller after migration completes) fails
 `worker_deck_policy_missing` rather than returning an empty list.
 From the CLI, `agent-runner worker-decks [--json]` with no caller, under
@@ -158,7 +137,7 @@ Error codes added: `worker_deck_policy_missing`,
 `worker_deck_not_approved`, `worker_deck_revision_conflict`,
 `worker_deck_import_conflict`, `worker_deck_ambiguous`,
 `worker_deck_self_target`. These pass through the HTTP owner RPC and
-the typed client unchanged so box can reconcile and retry.
+the typed client unchanged so callers can reconcile and retry.
 
 ## Migration: atomic import/export
 
@@ -202,31 +181,14 @@ one transaction and records migration completion
 Migration fixtures live in `test/fixtures/worker-decks/`
 (`catalog.json`, `legacy-export.json`).
 
-## Cutover / rollback (box-owned runbook, Runner mechanics)
+## Policy migration
 
-1. Ship capable Runner first; freeze legacy approval edits. Export
-   each legacy caller's JSON answer once, enumerate every stored
-   caller plus configured leader decks (dormant included), and compare
-   against raw approval IDs and the live catalog (orphan IDs or grant
-   drift stop the cutover; never union conflicting lists).
-2. `worker-decks --import` the compared export in one transaction;
-   verify `worker-decks --export` matches and scoped reads return the
-   same authorized UUID sets per leader as before.
-3. Switch box provisioning (managed `--caller` binding +
-   `--keep-if-unchanged`), standing-key enumeration, name→UUID submit
-   lookup (scoped read), version pins and runbooks together; disable
-   legacy writers. No fallback to legacy approvals after cutover.
-   Runner-side, activation is exactly: policy rows exist for the
-   callers, grants are bound, and the recorded migration completion
-   makes missing rows fail closed for leader callers.
-4. Rollback before reopening edits: switch box back with the legacy
-   store intact (kept read-only through rollback). After edits have
-   reopened, pause submissions, `--export` current Runner policy,
-   reconcile grants, compare again, and only then revert; if parity
-   fails, keep submissions paused.
-5. Retire the legacy Deck CLI/store only after all consumers pass
-   without it; keep the rollback export until the previous box
-   release is retired.
+Before importing, freeze approval edits and export the existing lists.
+Compare each caller's UUIDs with its grant and the current catalog.
+Resolve discrepancies before running `worker-decks --import`.
+Compare `worker-decks --export` and scoped reads with the original lists.
+Keep the export for rollback. If edits resume, pause submissions and
+reconcile the latest export with grants before reverting.
 
 ## Evidence
 
