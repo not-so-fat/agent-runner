@@ -36,6 +36,7 @@ export {
   INPUT_FILE_TTL_MS,
   inputFilesErrors,
   JOB_REQUIREMENT_BROWSER,
+  JOB_REQUIREMENT_MEASURED,
   JOB_REQUIREMENTS,
   jobRequiresErrors,
   validateJobForGrant,
@@ -123,6 +124,7 @@ export {
   PROBE_TIMEOUT_MS,
   probeRuntimeSignIn,
   sanitizeRuntimeCapabilities,
+<<<<<<< HEAD
   NODE_REPORT_CONTRACT_VERSION,
   NODE_PROFILE_VERSION,
   NODE_CAPABILITY_NAMES,
@@ -132,6 +134,12 @@ export {
   probeToolVersion,
   probeContainerCapability,
   probeXcodeCapability,
+=======
+  sanitizeMeasuredReportFacts,
+  measuredCapabilityNames,
+  MEASURED_CAPABILITY_NAMES,
+  NODE_PROFILE_FAILURE_REASONS,
+>>>>>>> origin/main
   requiredCapabilitiesForLaunch,
   requiredCapabilitiesForJob,
   capabilityStringsForView,
@@ -321,6 +329,8 @@ export {
   DISPATCHER_DEFAULT_HOST,
   MIN_RUNNER_VERSION,
   BLOCKED_EXPIRY_MS,
+  MEASURED_REQUIREMENTS,
+  measuredOfferedForNode,
   eligibility,
   eligibilityAcrossNodes,
   nodeCompatibility,
