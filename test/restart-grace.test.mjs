@@ -22,8 +22,11 @@ import { GOLDEN_VECTORS, PROTOCOL_VERSION } from "../src/protocol.js";
 import { createJobDispatcher, STALE_AFTER_MS } from "../src/jobs.js";
 import { createGrantStore } from "../src/grants.js";
 import { createHttpTransport } from "../src/http.js";
+import { EventEmitter } from "node:events";
+
 import { createSubmitClient } from "../src/client.js";
 import { discoverLocalCapabilities } from "../src/adapters.js";
+import { startDispatcherService } from "../src/service.js";
 import { seedDeckKey } from "./seed-deck-key.mjs";
 
 const BIN = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "agent-runner.js");
@@ -332,6 +335,191 @@ test("dispatcher daemon exits within 5s of SIGTERM with an open 60s long-poll, l
     client?.close();
     if (child.exitCode === null) child.kill("SIGKILL");
     await exited.catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// --- Shutdown vs in-flight callbacks (repair round 3) ---------------------
+// `close()` must not close the database beneath a callback delivery that
+// is parked inside the hook: when the hook later resolves, the dispatcher
+// must not touch the closed database (no closed-database error), and the
+// abandoned attempt must stay pending for redelivery after a restart.
+// Through the service, `close()` instead settles the in-flight callback
+// (bounded) before closing the database, so a callback resolving during
+// shutdown is acknowledged and persisted.
+
+// Spawn double whose hook stays in flight until `release(code)`.
+function deferredHook() {
+  const calls = [];
+  let parked = null;
+  let queuedCode = null;
+  const spawn = (cmd, argv, opts) => {
+    calls.push({ cmd, argv: [...argv], shell: opts?.shell });
+    const child = new EventEmitter();
+    child.kill = () => queueMicrotask(() => child.emit("close", null, "SIGKILL"));
+    if (queuedCode !== null) {
+      const code = queuedCode;
+      queuedCode = null;
+      queueMicrotask(() => child.emit("close", code, null));
+    } else {
+      parked = child;
+    }
+    return child;
+  };
+  return {
+    calls,
+    spawn,
+    isParked: () => parked !== null,
+    release(code) {
+      const child = parked;
+      parked = null;
+      queueMicrotask(() => child.emit("close", code, null));
+    },
+    queueNext(code) { queuedCode = code; },
+  };
+}
+
+async function untilParked(hook) {
+  for (let i = 0; i < 100 && !hook.isParked(); i += 1) {
+    // eslint-disable-next-line no-await-in-loop
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.ok(hook.isParked(), "callback hook invocation is in flight");
+}
+
+// A completed job with one pending callback delivery on `dispatcher`.
+async function completedJobWithPendingCallback(d, jobId) {
+  seedDeckKey(d, GOLDEN_VECTORS.deckEditJob.deckId);
+  await d.submit({ principal: OWNER, job: makeJob(jobId), wakeTarget: "wake-target-A" });
+  await d.enrollNode({
+    nodeId: "node-1", capabilities: ["read", "write"], runnerVersion: PROTOCOL_VERSION,
+    runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+  });
+  const claimed = await d.claimNext({ nodeId: "node-1" });
+  await d.complete({
+    jobId, nodeId: "node-1", attemptId: claimed.attemptId,
+    fencingToken: claimed.fencingToken, status: "completed", exitCode: 0,
+  });
+  const pending = await d.listCallbacks({ principal: OWNER, jobId });
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].status, "pending");
+  assert.equal(pending[0].attempts, 0);
+}
+
+test("shutdown: a callback resolving after dispatcher close does not touch the closed database and stays pending", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-close-callback-"));
+  const dbPath = join(root, "dispatcher.db");
+  let t = NOW;
+  let n = 0;
+  const now = () => t;
+  const idGenerator = () => `id-${++n}`;
+  const hook = deferredHook();
+  const d = createJobDispatcher({
+    path: dbPath, now, idGenerator,
+    callbackHook: "/hooks/wake", callbackSpawn: hook.spawn,
+    callbackBaseMs: 1_000, callbackMaxMs: 30_000,
+  });
+  let reopened;
+  try {
+    await completedJobWithPendingCallback(d, "job-close-callback-1");
+
+    // Start a delivery; the hook stays parked inside invokeCallbackHook.
+    const inflight = d.dispatchCallbacks();
+    await untilParked(hook);
+
+    // Close the dispatcher (database closed) while the hook is still in
+    // flight, then let the hook resolve with exit 0 during shutdown.
+    d.close();
+    hook.release(0);
+
+    // Must settle without a closed-database error; the attempt is
+    // abandoned, not persisted, so no outcome is reported for it.
+    const outcomes = await inflight;
+    assert.deepEqual(outcomes, []);
+
+    // After a restart the delivery is still pending with zero attempts
+    // (the abandoned attempt neither acked nor counted) and redelivers.
+    const ackHook = deferredHook();
+    ackHook.queueNext(0);
+    reopened = createJobDispatcher({
+      path: dbPath, now, idGenerator,
+      callbackHook: "/hooks/wake", callbackSpawn: ackHook.spawn,
+      callbackBaseMs: 1_000, callbackMaxMs: 30_000,
+    });
+    const pending = await reopened.listCallbacks({ principal: OWNER, jobId: "job-close-callback-1" });
+    assert.equal(pending[0].status, "pending");
+    assert.equal(pending[0].attempts, 0);
+    const redelivered = await reopened.dispatchCallbacks();
+    assert.equal(redelivered.length, 1);
+    assert.equal(redelivered[0].acked, true);
+    assert.equal(redelivered[0].attempts, 1);
+    const acked = await reopened.listCallbacks({ principal: OWNER, jobId: "job-close-callback-1" });
+    assert.equal(acked[0].status, "acked");
+  } finally {
+    d.close();
+    reopened?.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("shutdown: service close settles an in-flight callback before closing the database", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-service-close-callback-"));
+  const stateDir = join(root, "state");
+  mkdirSync(stateDir, { recursive: true });
+  const dbPath = join(stateDir, "dispatcher.db");
+  let t = NOW;
+  let n = 0;
+  const now = () => t;
+  const idGenerator = () => `id-${++n}`;
+
+  // Seed one pending callback delivery, then stop that dispatcher.
+  const seed = createJobDispatcher({
+    path: dbPath, now, idGenerator,
+    callbackHook: "/hooks/wake", callbackSpawn: deferredHook().spawn,
+  });
+  await completedJobWithPendingCallback(seed, "job-service-close-callback-1");
+  seed.close();
+
+  const hook = deferredHook();
+  const port = await freePort();
+  const service = await startDispatcherService({
+    bind: `127.0.0.1:${port}`,
+    stateDir,
+    dbPath,
+    wakeHook: "/hooks/wake",
+    callbackSpawn: hook.spawn,
+    sweepIntervalMs: 60_000,
+    now,
+    log: () => {},
+  });
+  let reopened;
+  let serviceClosed = false;
+  try {
+    // In-flight delivery parked inside the hook.
+    const inflight = service.dispatcher.dispatchCallbacks();
+    await untilParked(hook);
+
+    // Begin service shutdown, then let the hook resolve during it: the
+    // close must wait (bounded) for the callback chain to settle and
+    // persist the acknowledgement before the database is closed.
+    const closing = service.close();
+    serviceClosed = true;
+    hook.release(0);
+    const outcomes = await inflight;
+    assert.equal(outcomes.length, 1);
+    assert.equal(outcomes[0].acked, true);
+    await closing;
+
+    // The acknowledgement survived the shutdown: reopening the same
+    // database shows the delivery acked, never to be redelivered.
+    reopened = createJobDispatcher({ path: dbPath, now, idGenerator });
+    const acked = await reopened.listCallbacks({ principal: OWNER, jobId: "job-service-close-callback-1" });
+    assert.equal(acked.length, 1);
+    assert.equal(acked[0].status, "acked");
+    assert.equal(acked[0].attempts, 1);
+  } finally {
+    if (!serviceClosed) await service.close();
+    reopened?.close();
     rmSync(root, { recursive: true, force: true });
   }
 });

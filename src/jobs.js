@@ -1216,6 +1216,14 @@ export class JobDispatcher {
     // `#closed` and settles from its last-read snapshot instead of
     // touching the closed database, so shutdown leaves no timer holding
     // the process alive and logs no closed-database error (NOT-1844).
+    // In-flight callback deliveries are guarded the same way: a hook
+    // resolving after this point finds `#closed` in `#dispatchDue` /
+    // `#recoverHeld` and abandons the attempt (the delivery stays
+    // pending for redelivery) instead of entering `#tx` on the closed
+    // database. The service close path additionally settles the
+    // callback chain (bounded) before calling `close()`, so a callback
+    // that resolves during an orderly shutdown still persists its
+    // acknowledgement — see `callbacksSettled`.
     for (const jobId of [...this.#waiters.keys()]) this.#notify(jobId);
     this.#db.close();
     if (this.#inputFilesDirIsTemp && this.#inputFilesDir) {
@@ -4834,6 +4842,20 @@ export class JobDispatcher {
   }
 
   /**
+   * Resolves once every queued callback delivery/recovery has settled.
+   * Never rejects: hook failures are outcomes and the chain swallows
+   * dispatch errors. Shutdown coordination (NOT-1844): the service
+   * close path awaits this — bounded — before `close()` closes the
+   * database, so a callback resolving during shutdown persists its
+   * acknowledgement instead of touching a closed database; a callback
+   * still parked at the bound is abandoned by the `#closed` guards in
+   * `#dispatchDue` / `#recoverHeld` and stays pending for redelivery.
+   */
+  callbacksSettled() {
+    return this.#callbackChain;
+  }
+
+  /**
    * Deliver due pending callbacks through the configured hook only.
    * Serialized per dispatcher. Each due row is invoked once per call with
    * its current wake target and run id as separate argv entries; exit 0
@@ -4884,6 +4906,9 @@ export class JobDispatcher {
   }
 
   async #recoverHeld() {
+    // Shutdown guard (NOT-1844): a queued recovery settling after
+    // `close()` must not read or write the closed database.
+    if (this.#closed) return [];
     const held = this.#db.prepare(
       "SELECT job_id FROM callback_outbox WHERE status = 'held' ORDER BY created_at ASC, job_id ASC",
     ).all();
@@ -4901,9 +4926,14 @@ export class JobDispatcher {
             // eslint-disable-next-line no-await-in-loop
             await entry.commit();
           }
+          // Shutdown landed while the commit ran: leave the row held
+          // (the idempotent commit is retried on the next recovery)
+          // rather than activating it through the closed database.
+          if (this.#closed) return results;
           this.#activateHeld(jobId);
           results.push({ jobId, recovered: true, error: null });
         } catch (error) {
+          if (this.#closed) return results;
           const message = error?.message ?? String(error);
           this.#recordHeldError(jobId, message);
           results.push({ jobId, recovered: false, error: message });
@@ -4938,6 +4968,10 @@ export class JobDispatcher {
           // eslint-disable-next-line no-await-in-loop
           if (!(await this.#recoverDeferredPublication(descriptor))) published = false;
         }
+        // Shutdown landed while the recoverer ran: leave the row
+        // held for the next dispatcher's recovery (recoverers are
+        // idempotent) instead of touching the closed database.
+        if (this.#closed) return results;
         if (!published) {
           const message = "deferred publication not yet durable at its destination";
           this.#recordHeldError(jobId, message);
@@ -4947,6 +4981,7 @@ export class JobDispatcher {
         this.#activateHeld(jobId);
         results.push({ jobId, recovered: true, error: null });
       } catch (error) {
+        if (this.#closed) return results;
         const message = error?.message ?? String(error);
         this.#recordHeldError(jobId, message);
         results.push({ jobId, recovered: false, error: message });
@@ -4956,13 +4991,18 @@ export class JobDispatcher {
   }
 
   async #dispatchDue(limit) {
+    // Shutdown guard (NOT-1844): a delivery queued behind `close()` —
+    // e.g. a sweep that started dispatching as shutdown began — must
+    // not read the closed database.
+    if (this.#closed) return [];
     // Held deliveries recover (or stay held) before anything is
     // selected: a callback can never dispatch ahead of its bundle.
     await this.#recoverHeld();
-    if (!this.#callbackHook) return [];
+    if (this.#closed || !this.#callbackHook) return [];
     const outcomes = [];
     const attempted = new Set();
     for (;;) {
+      if (this.#closed) break;
       if (limit !== undefined && outcomes.length >= limit) break;
       const attemptedIds = [...attempted];
       const exclusion = attemptedIds.length > 0
@@ -4986,6 +5026,14 @@ export class JobDispatcher {
         runId: delivery.runId,
         timeoutMs: this.#callbackTimeoutMs,
       });
+      // Shutdown landed while the hook ran and `close()` has closed
+      // the database (NOT-1844): abandon this attempt — neither
+      // acknowledge nor count it — instead of entering `#tx` on the
+      // closed database. The delivery stays pending and is
+      // redelivered after the next start; the service close path
+      // settles the chain before `close()` when it can, so this is
+      // only the bound-exceeded backstop.
+      if (this.#closed) break;
       const hookAcked = outcome.exitCode === 0;
       const attempts = delivery.attempts + 1;
       const settledAt = this.#now();
