@@ -644,13 +644,32 @@ const TOOL_VERSION_PROBES = Object.freeze({
  * without a leading `v`. Anything else in the output — banners, paths,
  * marker text — is discarded, so only a bounded version string can ever
  * leave a probe. Returns null when the output carries no version token.
+ *
+ * The bound is structural, not just a total length: each numeric core
+ * component is capped, and a suffix survives only when it has at most
+ * four segments of at most eight characters each and the whole token
+ * fits in 64 characters. A suffix outside that bound — marker text
+ * glued onto a valid version, say — is dropped wholesale and only the
+ * numeric core is kept, so no unbounded (or partial) payload rides the
+ * token into `versions`, `clients.*.version`, or a capability version.
  */
 export function normalizeVersion(raw) {
   const text = Buffer.isBuffer(raw)
     ? raw.toString("utf8")
     : typeof raw === "string" ? raw : "";
-  const match = /v?(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?)/.exec(text);
-  return match ? match[1] : null;
+  const match = /v?(\d+\.\d+(?:\.\d+)?)/.exec(text);
+  if (!match) return null;
+  const core = match[1];
+  if (core.split(".").some((part) => part.length > 10)) return null;
+  const rest = text.slice(match.index + match[0].length);
+  const suffixMatch = /^([-+][0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)/.exec(rest);
+  if (!suffixMatch) return core;
+  const suffix = suffixMatch[1];
+  const segments = suffix.slice(1).split(/[.-]/);
+  const bounded = segments.length <= 4
+    && segments.every((segment) => segment.length <= 8)
+    && core.length + suffix.length <= 64;
+  return bounded ? core + suffix : core;
 }
 
 // Run one version-shaped probe as the job user (the node's own env) and
@@ -697,12 +716,15 @@ export function probeToolVersion(name, {
 
 /**
  * Whether this node can actually run containers: the `docker` binary
- * must exist AND `docker version` must succeed against its daemon. An
- * absent binary or an unusable daemon both give `available: false` —
- * presence of the CLI alone never advertises the capability. On success
- * the version is the first version token of the answer; a daemon that
- * answers without one still counts as working, with its failure reason
- * recorded as `version-unavailable`.
+ * must exist AND `docker version --format {{.Server.Version}}` must
+ * succeed against its daemon. An absent binary or an unusable daemon
+ * both give `available: false` — presence of the CLI alone never
+ * advertises the capability. The server-scoped format matters: plain
+ * `docker version` prints the Client section first, so its first
+ * version token is the CLI's, not the daemon's whose availability is
+ * being measured. On success the version is that server token; a
+ * daemon that answers without one still counts as working, with its
+ * failure reason recorded as `version-unavailable`.
  */
 export function probeContainerCapability({
   env = process.env,
@@ -717,7 +739,7 @@ export function probeContainerCapability({
   try {
     // SIGKILL on timeout for the same hard-bound reason as
     // `runVersionProbe`: a hung docker CLI must never wedge discovery.
-    out = execFileSyncFn("docker", ["version"], {
+    out = execFileSyncFn("docker", ["version", "--format", "{{.Server.Version}}"], {
       env, timeout: probeTimeoutMs, killSignal: "SIGKILL", encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"], windowHide: true, maxBuffer: 64 * 1024,
     });

@@ -31,7 +31,7 @@ import { createJobDispatcher, JobError } from "../src/jobs.js";
 import { seedDeckKey } from "./seed-deck-key.mjs";
 import { createPullNode } from "../src/leases.js";
 import { createLocalWorker } from "../src/node.js";
-import { BROWSER_EDIT_TOOLS, createLaunchAdapter, discoverLocalCapabilities, sanitizeRuntimeCapabilities } from "../src/adapters.js";
+import { BROWSER_EDIT_TOOLS, createLaunchAdapter, discoverLocalCapabilities, normalizeVersion, sanitizeRuntimeCapabilities } from "../src/adapters.js";
 import { buildFleetSnapshot, validateFleetSnapshot } from "../src/fleet.js";
 import { createSubmitClient } from "../src/client.js";
 import { createLinuxBudget, createLinuxUnitLauncher, createSpawnRunner, unitNameForJobId } from "../src/linux-budget.js";
@@ -2805,7 +2805,10 @@ const TOOL_SCRIPTS = {
   gh: `echo "gh version 2.62.0 (2024-11-14)"`,
   git: `echo "git version 2.47.1"`,
   node: `echo "v22.14.0"`,
-  docker: `echo "Docker version 24.0.7, build afdd6b4"`,
+  // Like real `docker version`: the plain form prints the Client
+  // section first (99.0.0 here), while `--format {{.Server.Version}}`
+  // prints only the daemon's version.
+  docker: `if [ "$1" = "version" ] && [ "$2" = "--format" ]; then echo "24.0.7"; exit 0; fi\necho "Client: Docker version 99.0.0, API version 1.47"`,
   xcodebuild: `printf 'Xcode 16.2\\nBuild version 16C5032\\n'`,
 };
 
@@ -2905,15 +2908,16 @@ test("measured node report: working docker fixture gives container true, absent 
 test("measured node report: marker text in probe stdout/stderr never reaches the report or fleet output; failures use fixed reasons", async () => {
   const STDOUT_MARKER = "MARKER_STDOUT_SECRET";
   const STDERR_MARKER = "MARKER_STDERR_SECRET";
+  const GLUED_MARKER = "MARKERGLUEDSECRET";
   const root = tempRoot("node-report-markers");
   const { dispatcher: d } = harness();
   try {
     const report = measuredReport(toolBinDir({
       ...TOOL_SCRIPTS,
-      claude: `if [ "$1" = "--version" ]; then echo "${STDOUT_MARKER} claude 2.0.59"; echo "${STDERR_MARKER}" >&2; exit 0; fi\necho "${STDERR_MARKER}" >&2\nexit 0`,
+      claude: `if [ "$1" = "--version" ]; then echo "claude 2.0.59-${GLUED_MARKER}"; echo "${STDERR_MARKER}" >&2; exit 0; fi\necho "${STDERR_MARKER}" >&2\nexit 0`,
       gh: `echo "${STDOUT_MARKER}"; echo "${STDERR_MARKER}" >&2; exit 1`,
       git: `echo "${STDOUT_MARKER}"; exit 0`,
-      docker: `echo "${STDOUT_MARKER} Docker version 24.0.7"; echo "${STDERR_MARKER}" >&2; exit 0`,
+      docker: `if [ "$1" = "version" ] && [ "$2" = "--format" ]; then echo "24.0.7"; exit 0; fi\necho "${STDOUT_MARKER} Client: Docker version 99.0.0"; echo "${STDERR_MARKER}" >&2; exit 0`,
     }).env);
 
     // Only the normalized version token survives a chatty probe.
@@ -2932,6 +2936,7 @@ test("measured node report: marker text in probe stdout/stderr never reaches the
     for (const reason of Object.values(report.failures ?? {})) assert.ok(FIXED.has(reason), reason);
     assert.ok(!JSON.stringify(report).includes(STDOUT_MARKER), "report carries no stdout marker");
     assert.ok(!JSON.stringify(report).includes(STDERR_MARKER), "report carries no stderr marker");
+    assert.ok(!JSON.stringify(report).includes(GLUED_MARKER), "report carries no marker glued onto a version");
     // The sanitizer alone also strips markers smuggled into version fields.
     const sanitized = sanitizeRuntimeCapabilities({
       ...report,
@@ -2946,6 +2951,7 @@ test("measured node report: marker text in probe stdout/stderr never reaches the
     const fleetJson = JSON.stringify(fleet);
     assert.ok(!fleetJson.includes(STDOUT_MARKER), "fleet output carries no stdout marker");
     assert.ok(!fleetJson.includes(STDERR_MARKER), "fleet output carries no stderr marker");
+    assert.ok(!fleetJson.includes(GLUED_MARKER), "fleet output carries no marker glued onto a version");
     const node = fleet.nodes.find((n) => n.nodeId === "node-markers-1");
     assert.equal(node.runtimeCapabilities.failures.gh, "probe-failed");
 
@@ -2988,6 +2994,22 @@ test("measured node report: marker text in probe stdout/stderr never reaches the
     d.close();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("measured node report: normalizeVersion bounds the suffix so glued marker text cannot ride a version token", () => {
+  // Ordinary bounded suffixes survive.
+  assert.equal(normalizeVersion("tool 1.2.3-beta.1"), "1.2.3-beta.1");
+  assert.equal(normalizeVersion("tool 1.2.3+build.20240101"), "1.2.3+build.20240101");
+  assert.equal(normalizeVersion("v22.14.0"), "22.14.0");
+  // Marker text glued onto a version is dropped with the suffix: the
+  // numeric core is kept, the alphanumeric payload never leaves.
+  assert.equal(normalizeVersion("2.0.59-MARKERSECRET"), "2.0.59");
+  const longSuffix = "2.0.59-" + "A".repeat(4096);
+  const bounded = normalizeVersion(longSuffix);
+  assert.equal(bounded, "2.0.59");
+  assert.ok(bounded.length <= 64, "normalized token is length-bounded");
+  // A many-segment suffix cannot smuggle payload either.
+  assert.equal(normalizeVersion("1.2.3-" + "secretsegment.".repeat(20) + "x"), "1.2.3");
 });
 
 test("measured node report: a version probe that ignores SIGTERM is hard-killed at its timeout, not left hanging", () => {

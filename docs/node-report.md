@@ -79,8 +79,10 @@ them keep their exact shape. A measured report adds:
   in the shape above (the fleet read completes it with the node's
   `nodeId`). `os` is `<platform>-<os release>` and `arch` is the
   process architecture. `container` is offered only when `docker
-  version` actually answers against its daemon: an absent binary or an
-  unusable daemon reports `container: false` and offers nothing.
+  version --format {{.Server.Version}}` actually answers against its
+  daemon (the server-scoped format, so the reported version is the
+  daemon's, not the CLI client's): an absent binary or an unusable
+  daemon reports `container: false` and offers nothing.
   `browser` is offered when a valid node-local browser MCP tool is
   configured (version `null`: an MCP server is not probed as a version
   command). `xcode` is offered only on macOS when `xcodebuild -version`
@@ -96,7 +98,11 @@ them keep their exact shape. A measured report adds:
 
 Probes run as the job user with the node's own environment, and their
 output never crosses the wire: a version probe keeps only the first
-version-shaped token in the output, and a failed probe's
+version-shaped token in the output, bounded structurally (capped
+numeric components; a suffix with at most four segments of at most
+eight characters, whole token at most 64 characters -- an over-bound
+suffix such as marker text glued onto a version is dropped wholesale,
+keeping only the numeric core), and a failed probe's
 stdout/stderr/error text is never read -- only the outcome branch
 becomes a fixed reason. The sanitizer re-derives every field above
 from any input report (closed capability names, per-name version
