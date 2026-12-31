@@ -559,7 +559,7 @@ export class WorkspacePreparer {
           if (result.exitCode === 1) return false;
           throw gitFailure(result, { fallbackCode: "workspace_push_failed", token: tokenRef.value, action: "ancestor verification" });
         },
-        push: async ({ branch, signal: pushSignal } = {}) => {
+        push: async ({ branch, signal: pushSignal, acceptPublished = false } = {}) => {
           if (disposed || !tokenRef.value) {
             throw new WorkspaceError("workspace_push_denied", "workspace was already disposed; its per-run credential is gone");
           }
@@ -574,21 +574,38 @@ export class WorkspacePreparer {
             );
           }
           const pushEnv = this.#gitEnv(tokenRef.value, paths);
-          const current = await this.#run(["rev-parse", "HEAD"], { cwd: checkoutDir, env: pushEnv, signal: pushSignal, token: tokenRef.value, fallbackCode: "workspace_push_failed" });
-          if (current.exitCode !== 0) {
-            throw gitFailure(current, { fallbackCode: "workspace_push_failed", token: tokenRef.value, action: "push verification" });
-          }
-          const result = await this.#run(
-            // Use the original clone URL, not a job-edited origin.pushurl.
-            // A checkout's pre-push hook must never inherit the node token.
-            ["-c", "credential.helper=", "-c", "core.hooksPath=/dev/null",
-              "push", "--no-tags", repositoryUrl(request.repository), `HEAD:refs/heads/${target}`],
+          const sha = await prepared.currentHead({ signal: pushSignal });
+          const ref = `refs/heads/${target}`;
+          // Use the original URL and never expose the token to checkout hooks.
+          const url = repositoryUrl(request.repository);
+          const git = (...args) => this.#run(
+            ["-c", "credential.helper=", "-c", "core.hooksPath=/dev/null", ...args],
             { cwd: checkoutDir, env: pushEnv, signal: pushSignal, token: tokenRef.value, fallbackCode: "workspace_push_failed" },
           );
-          if (result.exitCode !== 0) {
-            throw gitFailure(result, { fallbackCode: "workspace_push_failed", authCode: "workspace_push_denied", token: tokenRef.value, action: "branch push" });
+          const result = await git("push", "--no-tags", url, `HEAD:${ref}`);
+          const publication = { repository: request.repository, branch: target, sha };
+          if (result.exitCode === 0) return publication;
+
+          // A worker may have pushed a rewritten HEAD to its PR while
+          // leaving the per-run branch on the pre-rebase history. GitHub
+          // keeps the PR head ref even after deleting the source branch.
+          if (acceptPublished && target.startsWith("runner/") && /\[rejected\].*\((non-fast-forward|fetch first)\)/.test(result.stderr)) {
+            const refs = await git("ls-remote", "--refs", url, "refs/heads/*", "refs/pull/*/head");
+            if (refs.exitCode === 0) {
+              const tips = refs.stdout.split("\n").map(line => line.split("\t"));
+              if (tips.some(([tip]) => tip === sha)) return { ...publication, alreadyPublished: true };
+
+              // The run branch itself may have advanced beyond HEAD.
+              const tip = tips.find(([, name]) => name === ref)?.[0];
+              if (isSha(tip)) {
+                const fetched = await git("fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", url, ref);
+                if (fetched.exitCode === 0 && await prepared.isAncestor(sha, tip, { signal: pushSignal })) {
+                  return { ...publication, alreadyPublished: true };
+                }
+              }
+            }
           }
-          return { repository: request.repository, branch: target, sha: String(current.stdout ?? "").trim().toLowerCase() };
+          throw gitFailure(result, { fallbackCode: "workspace_push_failed", authCode: "workspace_push_denied", token: tokenRef.value, action: "branch push" });
         },
         dispose: async () => {
           if (disposed) return;

@@ -28,7 +28,8 @@ requires SQLite).
 | `@not-so-fat/agent-runner/darwin` | Mac process groups, pressure telemetry and shared caffeinate leases. |
 | `@not-so-fat/agent-runner/eligibility` | The one eligibility rule (`eligibility(job, node)`) deciding submit, claim and status, plus node compatibility and version comparison. |
 | `@not-so-fat/agent-runner/quota` | Centralized runtime quota probes by provider account: one deduplicated allowance per (client, account) across every machine sharing it, 60s freshness, reset propagation, `unknown` on stale/failed probes, credentials kept local and out of diagnostics. |
-| `@not-so-fat/agent-runner/fleet` | Fleet snapshot projection (healthy/drained nodes, running jobs, queue reasons, per-account quota counted once) and the deduplicated health-event log (`node_lost` / `login_expired` / `account_capped`) with cursor replay. |
+| `@not-so-fat/agent-runner/fleet` | Fleet snapshot projection (healthy/drained nodes, running jobs, queue reasons, per-account quota counted once, node-profile conformance) and the deduplicated health-event log (`node_lost` / `login_expired` / `account_capped` / `node_nonconforming`) with cursor replay. |
+| `@not-so-fat/agent-runner/node-profile` | The one `node-profile/1` the dispatcher serves (standalone default unless configured) and the shared check a node runs at startup and every five minutes under its job identity — tool/client versions, PATH, writable home and scratch — also behind `agent-runner node doctor`. Report-only: a nonconforming node is fleet state with one deduplicated incident, never a scheduling gate, and optional capabilities (browser, container, xcode, os, arch) are reported separately from conformance. |
 | `@not-so-fat/agent-runner/http` | Production loopback HTTP transport: dispatcher server, SubmitClient transport and node RPC client. |
 | `@not-so-fat/agent-runner/grants` | Durable leader grant registry (hashed references, registry-bound decks). |
 | `@not-so-fat/agent-runner/service` | Dispatcher and pull-node daemons behind `dispatcher --bind` and `node --name`. |
@@ -159,10 +160,7 @@ A v2 job carries only what the caller decides:
   (`{host, remote, node}`; must carry `host`, `remote: true`, `node`, or a
   combination — an empty
   `placement` object is rejected `invalid_job` naming `placement`. A
-  `host` pins the job to that host class (`vps` or `mac`); any other
-  `host` value names one enrolled node id and means exactly
-  `placement.node` (it is stored as the node pin, and a `host` and
-  `node` naming different nodes is rejected `invalid_job`). `remote: true` with **no** host makes
+  `host` pins the job to that host. `remote: true` with **no** host makes
   a self-contained job eligible on any capable node, including nodes not
   on the dispatcher's host — Runner then picks the least busy one (see
   "Eligibility and runtime capabilities"). `node` pins the job to the one
@@ -1616,6 +1614,13 @@ preparation failure completes the job with the named workspace error
 — no launch, and no fallback to a local workspace or owner
 credential. `createFakeGit` is the deterministic git double behind
 the focused evidence.
+
+If Git rejects the final push to a `runner/` branch as non-fast-forward,
+a successful edit still completes and returns its result when the remote
+branch contains HEAD or a remote branch or pull request points directly
+to HEAD. Runner reports `published: true` with `head` set and `pushedSha`
+null in that case. It never force-pushes. If it cannot verify publication,
+the push failure stands.
 
 Committed progress is not lost when an edit run fails, times out, or
 is canceled. During node finalization — after the run's terminal

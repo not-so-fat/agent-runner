@@ -2280,9 +2280,9 @@ export class LocalWorker {
             reason = `workspace_push_denied: credential for ${prepared.repository ?? job.workspace?.repository} does not permit pushing`;
           } else {
             try {
-              const pushed = await prepared.push({ signal: controller.signal });
-              outcome.pushedSha = pushed?.sha ?? outcome.checkoutSha;
-              outcome.head = outcome.pushedSha;
+              const pushed = await prepared.push({ signal: controller.signal, acceptPublished: true });
+              outcome.head = pushed?.sha ?? outcome.checkoutSha;
+              outcome.pushedSha = pushed?.alreadyPublished ? null : outcome.head;
               outcome.published = true;
             } catch (error) {
               status = "failed";

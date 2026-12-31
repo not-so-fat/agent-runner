@@ -183,6 +183,11 @@ import {
   fleetIncidentKey,
   parseFleetCursor,
 } from "./fleet.js";
+import {
+  DEFAULT_NODE_PROFILE,
+  normalizeNodeProfile,
+  sanitizeNodeProfileReport,
+} from "./node-profile.js";
 import { USAGE_LIMIT_DEFAULT_BACKOFF_MS, USAGE_LIMIT_FAILURE_CODE, normalizeFailure, normalizeFailureResultLink, parseUsageLimitReset } from "./failure.js";
 import {
   sanitizeRuntimeCapabilities,
@@ -444,7 +449,8 @@ CREATE TABLE IF NOT EXISTS nodes (
   mcp_endpoint TEXT,
   runtime_capabilities_json TEXT,
   runner_version TEXT,
-  headroom_json TEXT
+  headroom_json TEXT,
+  node_profile_json TEXT
 );
 CREATE TABLE IF NOT EXISTS enrolment_tokens (
   token_hash TEXT PRIMARY KEY,
@@ -546,6 +552,12 @@ export class JobDispatcher {
   #headroomRequiredOption = undefined;
   #dispatcherHost = DISPATCHER_DEFAULT_HOST;
   #minRunnerVersion = MIN_RUNNER_VERSION;
+  // The one node profile this dispatcher serves (NOT-1835): the
+  // standalone `node-profile/1` default unless one is configured.
+  // Nodes fetch it at startup and every five minutes and check
+  // themselves against it; the served value is configuration, never
+  // node input, so it is validated once at construction.
+  #nodeProfile = DEFAULT_NODE_PROFILE;
   #preTerminalHook = null;
   #onPlacementEvaluation = null;
   #recoverDeferredPublication = null;
@@ -580,6 +592,7 @@ export class JobDispatcher {
     recoverDeferredPublication = null,
     dispatcherHost = DISPATCHER_DEFAULT_HOST,
     minRunnerVersion = MIN_RUNNER_VERSION,
+    nodeProfile = null,
     quotaRegistry = null,
     headroomLimits = null,
     headroomProfile = undefined,
@@ -752,6 +765,9 @@ export class JobDispatcher {
       throw new TypeError("dispatcherHost must be a non-empty string");
     }
     this.#dispatcherHost = dispatcherHost;
+    this.#nodeProfile = nodeProfile === null || nodeProfile === undefined
+      ? DEFAULT_NODE_PROFILE
+      : normalizeNodeProfile(nodeProfile);
     this.#minRunnerVersion = minRunnerVersion;
     if (log !== null && log !== undefined && typeof log !== "function") {
       throw new TypeError("log must be a function or null (disabled)");
@@ -1135,6 +1151,7 @@ export class JobDispatcher {
       ["runtime_capabilities_json", "TEXT"],
       ["runner_version", "TEXT"],
       ["headroom_json", "TEXT"],
+      ["node_profile_json", "TEXT"],
     ];
     for (const [name, type] of additions) {
       if (!columns.has(name)) this.#db.exec(`ALTER TABLE nodes ADD COLUMN ${name} ${type}`);
@@ -1255,6 +1272,15 @@ export class JobDispatcher {
     }
   }
 
+  #nodeProfileOf(row) {
+    if (!row?.node_profile_json) return null;
+    try {
+      return sanitizeNodeProfileReport(JSON.parse(row.node_profile_json));
+    } catch {
+      return null;
+    }
+  }
+
   #nodeRecord(row) {
     const labels = JSON.parse(row.labels_json ?? "{}");
     return {
@@ -1283,6 +1309,7 @@ export class JobDispatcher {
       peerBound: row.peer_id != null,
       mcpEndpoint: row.mcp_endpoint ?? null,
       runtimeCapabilities: this.#runtimeCapabilitiesOf(row),
+      nodeProfile: this.#nodeProfileOf(row),
       headroom: (() => {
         try {
           return row.headroom_json ? projectHeadroomSample(JSON.parse(row.headroom_json)) : null;
@@ -1332,6 +1359,13 @@ export class JobDispatcher {
     if (fields.headroom !== undefined && fields.headroom !== null) {
       const verdict = validateHeadroomSample(fields.headroom);
       if (!verdict.ok) errors.push(...verdict.errors);
+    }
+    // Node-profile report (NOT-1835): sanitized to the allowlisted
+    // check-report shape before storage; a malformed report is
+    // refused rather than stored as implied conformance evidence.
+    if (fields.nodeProfile !== undefined && fields.nodeProfile !== null
+      && sanitizeNodeProfileReport(fields.nodeProfile) === null) {
+      errors.push("nodeProfile must be a node-profile/1 check report when present");
     }
     if (errors.length > 0) fail("validation", errors.join("; "));
   }
@@ -2254,6 +2288,24 @@ export class JobDispatcher {
     };
   }
 
+  // -- node profile (NOT-1835) ---------------------------------------------------
+
+  /**
+   * The one node profile this dispatcher serves: the configured
+   * profile, else the standalone `node-profile/1` default. A node
+   * fetching under its identity (`nodeId` + `credential`) is checked
+   * like every other node call; an unauthenticated fetch simply
+   * serves the same non-secret profile (doctor's standalone path).
+   * The returned copy is detached from the stored configuration.
+   */
+  async getNodeProfile({ nodeId, credential, peerId } = {}) {
+    if (nodeId !== undefined) {
+      const row = this.#requireNodeRow(nodeId);
+      this.#checkNodeCredential(row, credential, peerId);
+    }
+    return structuredClone(this.#nodeProfile);
+  }
+
   // -- fleet snapshot / health events -------------------------------------------
   //
   // The fleet projection reads only ids, statuses, reasons and
@@ -3096,17 +3148,18 @@ export class JobDispatcher {
   async enrolNodeWithToken({
     enrolmentToken, nodeId, capabilities = [], labels = {}, os, kind,
     freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, peerId, mcpEndpoint,
-    runtimeCapabilities, runnerVersion, headroom,
+    runtimeCapabilities, runnerVersion, headroom, nodeProfile,
   } = {}) {
     if (typeof enrolmentToken !== "string" || enrolmentToken.length === 0) {
       fail("validation", "enrolmentToken must be a non-empty string");
     }
     if (typeof nodeId !== "string" || nodeId.length === 0) fail("validation", "nodeId must be a non-empty string");
-    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind, runtimeCapabilities, runnerVersion, headroom });
+    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind, runtimeCapabilities, runnerVersion, headroom, nodeProfile });
     this.#requireRemoteEnrolment(kind, peerId, mcpEndpoint);
     const boundPeerId = kind === TAILNET_NODE_KIND ? peerId : null;
     const boundMcpEndpoint = kind === TAILNET_NODE_KIND ? mcpEndpoint : null;
     const safeRuntimeCapabilities = sanitizeRuntimeCapabilities(runtimeCapabilities);
+    const safeNodeProfile = sanitizeNodeProfileReport(nodeProfile);
     const headroomJson = headroom ? JSON.stringify(projectHeadroomSample(headroom)) : null;
     const at = this.#now();
     const enrolCheck = validateNodeEnrol({
@@ -3151,25 +3204,27 @@ export class JobDispatcher {
           `UPDATE nodes SET capabilities_json = ?, labels_json = ?, kind = ?, os = ?,
              free_cpu = ?, free_ram_mb = ?, free_slots = ?, load = ?, cli_login = ?, cli_account = ?,
              credential_hash = ?, peer_id = ?, mcp_endpoint = ?, runtime_capabilities_json = ?, runner_version = ?,
-             headroom_json = ?,
+             headroom_json = ?, node_profile_json = ?,
              state = 'active', draining = 0, available = 1,
              enrolled_at = ?, heartbeat_at = ?
            WHERE node_id = ?`,
         ).run(JSON.stringify(capabilities), snap.labelsJson, snap.kind, snap.os,
           snap.freeCpu, snap.freeRamMb, snap.freeSlots, snap.load, snap.cliLogin, snap.cliAccount,
           credentialHash, boundPeerId, boundMcpEndpoint,
-          safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null, runnerVersion ?? null, headroomJson, at, at, nodeId);
+          safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null, runnerVersion ?? null, headroomJson,
+          safeNodeProfile ? JSON.stringify(safeNodeProfile) : null, at, at, nodeId);
       } else {
         this.#db.prepare(
           `INSERT INTO nodes (node_id, capabilities_json, available,
              enrolled_at, heartbeat_at, credential_hash, state, kind, labels_json, os,
              free_cpu, free_ram_mb, free_slots, load, cli_login, cli_account, peer_id, mcp_endpoint,
-             runtime_capabilities_json, runner_version, headroom_json)
-           VALUES (?, ?, 1, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             runtime_capabilities_json, runner_version, headroom_json, node_profile_json)
+           VALUES (?, ?, 1, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(nodeId, JSON.stringify(capabilities), at, at, credentialHash, snap.kind,
           snap.labelsJson, snap.os, snap.freeCpu, snap.freeRamMb, snap.freeSlots, snap.load,
           snap.cliLogin, snap.cliAccount, boundPeerId, boundMcpEndpoint,
-          safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null, runnerVersion ?? null, headroomJson);
+          safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null, runnerVersion ?? null, headroomJson,
+          safeNodeProfile ? JSON.stringify(safeNodeProfile) : null);
       }
       return { ...this.#nodeRecord(this.#requireNodeRow(nodeId)), credential };
     });
@@ -3185,11 +3240,12 @@ export class JobDispatcher {
    * single-use token (`unauthorized`). New pull nodes should use
    * `createEnrolmentToken` + `enrolNodeWithToken` instead.
    */
-  async enrollNode({ nodeId, capabilities = [], labels, os, kind, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, peerId, mcpEndpoint, runtimeCapabilities, runnerVersion, headroom } = {}) {
+  async enrollNode({ nodeId, capabilities = [], labels, os, kind, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, peerId, mcpEndpoint, runtimeCapabilities, runnerVersion, headroom, nodeProfile } = {}) {
     if (typeof nodeId !== "string" || nodeId.length === 0) fail("validation", "nodeId must be a non-empty string");
-    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind, runtimeCapabilities, runnerVersion, headroom });
+    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind, runtimeCapabilities, runnerVersion, headroom, nodeProfile });
     this.#requireRemoteEnrolment(kind, peerId, mcpEndpoint);
     const safeRuntimeCapabilities = sanitizeRuntimeCapabilities(runtimeCapabilities);
+    const safeNodeProfile = sanitizeNodeProfileReport(nodeProfile);
     const at = this.#now();
     this.#tx(() => {
       const existing = this.#nodeRow(nodeId);
@@ -3200,8 +3256,8 @@ export class JobDispatcher {
       const headroomJson = headroom ? JSON.stringify(projectHeadroomSample(headroom)) : null;
       this.#db.prepare(
         `INSERT INTO nodes (node_id, capabilities_json, available, enrolled_at, heartbeat_at,
-           state, kind, labels_json, os, free_cpu, free_ram_mb, free_slots, load, cli_login, cli_account, peer_id, mcp_endpoint, runtime_capabilities_json, runner_version, headroom_json)
-         VALUES (?, ?, 1, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           state, kind, labels_json, os, free_cpu, free_ram_mb, free_slots, load, cli_login, cli_account, peer_id, mcp_endpoint, runtime_capabilities_json, runner_version, headroom_json, node_profile_json)
+         VALUES (?, ?, 1, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(node_id) DO UPDATE SET capabilities_json = excluded.capabilities_json,
            available = 1, state = 'active', draining = 0,
            heartbeat_at = excluded.heartbeat_at,
@@ -3212,13 +3268,15 @@ export class JobDispatcher {
            peer_id = excluded.peer_id, mcp_endpoint = excluded.mcp_endpoint,
            runner_version = excluded.runner_version,
            headroom_json = excluded.headroom_json,
+           node_profile_json = excluded.node_profile_json,
            runtime_capabilities_json = excluded.runtime_capabilities_json`,
       ).run(nodeId, JSON.stringify(capabilities), at, at, snap.kind,
         snap.labelsJson ?? "{}", snap.os, snap.freeCpu, snap.freeRamMb, snap.freeSlots,
         snap.load, snap.cliLogin, snap.cliAccount,
         kind === TAILNET_NODE_KIND ? peerId : null,
         kind === TAILNET_NODE_KIND ? mcpEndpoint : null,
-        safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null, runnerVersion ?? null, headroomJson);
+        safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null, runnerVersion ?? null, headroomJson,
+        safeNodeProfile ? JSON.stringify(safeNodeProfile) : null);
       return this.#nodeRecord(this.#requireNodeRow(nodeId));
     });
     // Enrolment is a recovery observation for a returning node.
@@ -3468,13 +3526,13 @@ export class JobDispatcher {
    */
   async heartbeatNode({
     nodeId, credential, peerId, runningJobIds = [], os, labels, freeCpu, freeRamMb,
-    freeSlots, load, cliLogin, cliAccount, ts, runtimeCapabilities, runnerVersion, headroom,
+    freeSlots, load, cliLogin, cliAccount, ts, runtimeCapabilities, runnerVersion, headroom, nodeProfile,
   } = {}) {
     if (ts !== undefined && !Number.isFinite(ts)) fail("validation", "ts must be a finite number when present");
     if (!Array.isArray(runningJobIds) || runningJobIds.some((v) => typeof v !== "string" || v.length === 0)) {
       fail("validation", "runningJobIds must be an array of non-empty strings");
     }
-    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, runtimeCapabilities, runnerVersion, headroom });
+    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, runtimeCapabilities, runnerVersion, headroom, nodeProfile });
     const at = this.#now();
     const record = this.#tx(() => {
       const row = this.#requireNodeRow(nodeId);
@@ -3511,6 +3569,11 @@ export class JobDispatcher {
         const safe = runtimeCapabilities === null
           ? null
           : sanitizeRuntimeCapabilities(runtimeCapabilities);
+        params.push(safe ? JSON.stringify(safe) : null);
+      }
+      if (nodeProfile !== undefined) {
+        sets.push("node_profile_json = ?");
+        const safe = nodeProfile === null ? null : sanitizeNodeProfileReport(nodeProfile);
         params.push(safe ? JSON.stringify(safe) : null);
       }
       params.push(nodeId);

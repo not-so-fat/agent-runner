@@ -20,6 +20,9 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { JOB_MODES, RUNTIME_EFFORTS } from "./protocol.js";
 import { FAILURE_TAIL_MAX_BYTES, buildFailure, capFailureTail, sanitizeFailureTail, scrubFailureSecrets } from "./failure.js";
 import { isLoginFingerprint } from "./usage-caps.js";
+import { NODE_PROFILE_FAILURE_REASONS, NODE_PROFILE_VERSION } from "./node-profile.js";
+
+export { NODE_PROFILE_FAILURE_REASONS, NODE_PROFILE_VERSION };
 
 export class AdapterRegistry {
   #adapters = new Map();
@@ -613,8 +616,7 @@ export function probeRuntimeSignIn(runtime, {
 
 /** Node-report contract version the measured facts are reported under. */
 export const NODE_REPORT_CONTRACT_VERSION = "2.0.0";
-/** Conformance profile version a measured node reports against. */
-export const NODE_PROFILE_VERSION = "1.0.0";
+/** Conformance profile version: the one definition lives in node-profile.js (re-exported above). */
 /** Closed v2 capability names, in report order. */
 export const NODE_CAPABILITY_NAMES = Object.freeze(["os", "arch", "container", "browser", "xcode"]);
 /** Tools whose versions a measured report normalizes. */
@@ -1218,10 +1220,9 @@ function sanitizeReason(state, rawReason, binary) {
 /** Capability names a v2 node report may offer. */
 export const MEASURED_CAPABILITY_NAMES = Object.freeze(["os", "arch", "container", "browser", "xcode"]);
 const MEASURED_CAPABILITY_NAME_SET = new Set(MEASURED_CAPABILITY_NAMES);
-/** Fixed failure reasons a failed v2 profile may carry. */
-export const NODE_PROFILE_FAILURE_REASONS = Object.freeze([
-  "unsupported-profile", "probe-failed", "version-unavailable",
-]);
+// NODE_PROFILE_FAILURE_REASONS is defined once in ./node-profile.js (the
+// leaf module owning the served profile) and re-exported above for the
+// measured-capability readers here; do not redefine it.
 const NODE_PROFILE_VERSION_RE = /^\d+\.\d+\.\d+$/;
 const MEASURED_VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
 
