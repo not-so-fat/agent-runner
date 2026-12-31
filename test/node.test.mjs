@@ -2959,6 +2959,14 @@ test("node profile: a non-numeric served version is invalid and never reaches a 
     const passing = runNodeProfileCheck(DEFAULT_NODE_PROFILE, deps);
     assert.equal(passing.conforms, true);
     assert.equal(sanitizeNodeProfileReport({ ...passing, version: "future" }), null);
+    // Fleet snapshot validation likewise rejects a hand-built profile
+    // carrying a non-numeric version (the projection sanitizes it to
+    // null, but a snapshot assembled by hand must not validate either).
+    const snapshot = buildFleetSnapshot({ now: NOW, nodes: [{ nodeId: "node-version-1", heartbeatAt: NOW }] });
+    snapshot.nodes[0].profile = { ...passing, version: "future" };
+    const fleetVerdict = validateFleetSnapshot(snapshot);
+    assert.equal(fleetVerdict.ok, false, `fleet profile version "future" must be invalid, got ${JSON.stringify(fleetVerdict)}`);
+    assert.ok(fleetVerdict.errors.some((e) => e.includes(".profile")), JSON.stringify(fleetVerdict));
 
     // A well-shaped but unimplemented version still validates as a
     // profile shape and is reported unsupported at check time, with
