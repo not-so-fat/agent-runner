@@ -195,3 +195,104 @@ test("paged event reads drain every event in order with advancing cursors", asyn
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("oversized events are bounded by encoded bytes in the query, before materialisation", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-heap-large-"));
+  let t = 1_700_000_000_000;
+  let n = 0;
+  const dispatcher = createJobDispatcher({
+    path: join(dir, "dispatcher.db"),
+    now: () => t,
+    idGenerator: () => `id-${++n}`,
+  });
+  try {
+    seedDeckKey(dispatcher, GOLDEN_VECTORS.deckEditJob.deckId);
+    await dispatcher.enrollNode({
+      nodeId: "node-1",
+      capabilities: ["read", "write"],
+      runnerVersion: PROTOCOL_VERSION,
+      runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+    });
+    const owner = { ownerId: "owner-a", sessionId: "s1" };
+    const g = GOLDEN_VECTORS.deckEditJob;
+    async function makeJob(id) {
+      const job = {
+        contractVersion: "2.0.0",
+        id,
+        clientId: "claude",
+        mode: g.mode,
+        deckId: g.deckId.replace(/^deck-/, ""),
+        workspace: { path: g.workspace.path },
+        prompt: g.prompt,
+        wakeTarget: g.wakeTarget,
+      };
+      await dispatcher.submit({ principal: owner, job, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant) });
+      return dispatcher.claimNext({ nodeId: "node-1" });
+    }
+    async function append(claim, jobId, text) {
+      t += 1;
+      await dispatcher.appendLog({
+        jobId, nodeId: "node-1", attemptId: claim.attemptId, fencingToken: claim.fencingToken,
+        stream: "stdout", text,
+      });
+    }
+
+    // Materialisation bound: 200 events of ~1 MB each. One seq-0 read must
+    // never turn all 200 into JS strings (log text is uncapped, so a
+    // JS-side byte check after `.all()` still allocates ~200 MB on the
+    // read even though it returns a single event). The peak is sampled
+    // synchronously after the (synchronous-bodied) read returns and
+    // before any GC: rows materialised by the read are unreachable but
+    // uncollected at that point, so they still count in heapUsed.
+    const largeClaim = await makeJob("job-large-1");
+    // Reads start after the small submit/claim preamble events, at the
+    // first log event.
+    const { snapshot: largePreamble } = await dispatcher.status({ principal: owner, jobId: "job-large-1" });
+    const largeText = "y".repeat(1024 * 1024);
+    for (let i = 0; i < 200; i += 1) await append(largeClaim, "job-large-1", `${i}:${largeText}`);
+    const baseline = heapAfterGc();
+    let maxPeakHeapUsed = 0;
+    for (let read = 0; read < 5; read += 1) {
+      const pending = dispatcher.readEvents({ principal: owner, jobId: "job-large-1", afterSeq: largePreamble.seq });
+      maxPeakHeapUsed = Math.max(maxPeakHeapUsed, process.memoryUsage().heapUsed);
+      const result = await pending;
+      assert.equal(result.events.length, 1, "oversized first event is returned alone (at-least-one rule)");
+    }
+    const peakGrowthMB = (maxPeakHeapUsed - baseline.heapUsed) / MB;
+    assert.ok(
+      peakGrowthMB < 64,
+      `one read materialised ${peakGrowthMB.toFixed(1)} MB of heap beyond baseline (limit 64 MB); the byte bound must be applied by the query before rows reach JS`,
+    );
+    const afterLarge = heapAfterGc();
+    assert.ok(
+      afterLarge.rss / MB < 300,
+      `process RSS ${(afterLarge.rss / MB).toFixed(1)} MB after oversized-event reads exceeds 300 MB`,
+    );
+
+    // Encoded-byte bound: "é" is 1 UTF-16 code unit but 2 UTF-8 bytes, so
+    // a 200,000-char text is ~400 KB of event_json. Two such events are
+    // ~800 KB encoded (over the 512 KB page) but only ~400K in string
+    // length — a `.length` check would wrongly return both.
+    const mbClaim = await makeJob("job-multibyte-1");
+    const { snapshot: mbPreamble } = await dispatcher.status({ principal: owner, jobId: "job-multibyte-1" });
+    const mbText = "é".repeat(200_000);
+    for (let i = 0; i < 4; i += 1) await append(mbClaim, "job-multibyte-1", `${i}:${mbText}`);
+    const firstPage = await dispatcher.readEvents({ principal: owner, jobId: "job-multibyte-1", afterSeq: mbPreamble.seq });
+    assert.equal(
+      firstPage.events.length,
+      1,
+      `multibyte page returned ${firstPage.events.length} events (${firstPage.events
+        .map((e) => Buffer.byteLength(JSON.stringify(e)))
+        .join("+")} encoded bytes); the 512 KB bound must charge encoded bytes, not string length`,
+    );
+    // Paging still advances one oversized event at a time to exhaustion.
+    const secondPage = await dispatcher.readEvents({
+      principal: owner, jobId: "job-multibyte-1", afterSeq: firstPage.afterSeq,
+    });
+    assert.equal(secondPage.events.length, 1);
+    assert.ok(secondPage.events[0].seq > firstPage.events[0].seq, "cursor advances past the oversized event");
+  } finally {
+    dispatcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
