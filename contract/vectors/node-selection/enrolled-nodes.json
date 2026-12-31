@@ -1,0 +1,42 @@
+{
+  "description": "Enrolled-node fixture inventory for NOT-1832 contextual validation: every node the selection fixtures may pin or require capabilities from. `node-b` is the known pin carried by contract/vectors/leader-node-pin.json. Reports validate against contract/node-report.schema.json. A failed profile is enrolled (its name is known) but conforms to nothing, so it satisfies no requirement.",
+  "nodes": [
+    {
+      "nodeId": "node-b",
+      "report": {
+        "contractVersion": "2.0.0",
+        "nodeId": "node-b",
+        "profile": { "version": "1.0.0", "status": "conforms", "reason": null },
+        "capabilities": [
+          { "name": "os", "version": "darwin-27.3.0" },
+          { "name": "arch", "version": "arm64" },
+          { "name": "container", "version": "24.0.7" },
+          { "name": "browser", "version": "2026.1" }
+        ]
+      }
+    },
+    {
+      "nodeId": "node-mac-1",
+      "report": {
+        "contractVersion": "2.0.0",
+        "nodeId": "node-mac-1",
+        "profile": { "version": "1.0.0", "status": "conforms", "reason": null },
+        "capabilities": [
+          { "name": "os", "version": "darwin-27.3.0" },
+          { "name": "arch", "version": "arm64" },
+          { "name": "browser", "version": "2026.1" },
+          { "name": "xcode", "version": "16.2" }
+        ]
+      }
+    },
+    {
+      "nodeId": "node-old",
+      "report": {
+        "contractVersion": "2.0.0",
+        "nodeId": "node-old",
+        "profile": { "version": "0.9.0", "status": "failed", "reason": "unsupported-profile" },
+        "capabilities": []
+      }
+    }
+  ]
+}

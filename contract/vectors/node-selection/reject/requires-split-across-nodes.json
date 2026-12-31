@@ -1,0 +1,17 @@
+{
+  "input": {
+    "contractVersion": "2.0.0",
+    "id": "leader-container-xcode-split-1",
+    "clientId": "claude",
+    "mode": "edit",
+    "deckId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    "workspace": {
+      "repository": "not-so-fat/agent-runner",
+      "ref": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "prompt": "Run the check in a container with Xcode, on one node.",
+    "requires": ["container", "xcode"]
+  },
+  "offendingNames": ["container", "xcode"]
+}

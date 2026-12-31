@@ -1,0 +1,108 @@
+# Node report v2 and capability selection
+
+Specification for the node report a node sends about its own profile
+and capabilities, and how a job's `requires` and `placement.node`
+are checked against it. The schema is
+`contract/node-report.schema.json`; the job-side vocabulary lives in
+`contract/job.schema.json`. Fixtures live in
+`contract/vectors/node-selection/` and are exercised by
+`test/contract.test.mjs`.
+
+This slice is specification only (NOT-1832): it changes no runtime
+behavior. The submit door still accepts only the pilot `tool:browser`
+requirement (NOT-1820) and refuses the other specified requirements
+by name; the conformance scheduling gate that enforces this document
+against live node reports is a later slice. Nothing here adds job
+secret support: a `secrets` field is not part of either contract and
+is rejected by name (see the `secrets` reject vector).
+
+## Node report
+
+A v2 node report is a closed object -- unknown fields are rejected:
+
+| Field | Meaning |
+| --- | --- |
+| `contractVersion` | Always `"2.0.0"` for this report contract. |
+| `nodeId` | The reporting node's id; the same name a job may pin with `placement.node`. |
+| `profile` | Conformance profile (below). |
+| `capabilities` | Offered capabilities with versions (below). |
+
+### Profile
+
+`profile.version` is the profile version the node reports against
+(currently `"1.0.0"`). `profile.status` is:
+
+- `conforms` -- the node meets that profile. `profile.reason` must
+  be `null`.
+- `failed` -- the node does not meet it. `profile.reason` must be
+  exactly one of the fixed failure reasons:
+
+| Reason | Meaning |
+| --- | --- |
+| `unsupported-profile` | The reported profile version is not understood by the reader. |
+| `probe-failed` | A capability probe errored. |
+| `version-unavailable` | A capability's version could not be read. |
+
+Any other `reason` string, a non-null reason on a conforming
+profile, a missing `version`, or any other status value is invalid
+against the schema. A failed profile is a well-formed report: the
+node is known, but it conforms to nothing and satisfies no
+requirement.
+
+### Capabilities and versions
+
+`capabilities` holds at most one entry per offered capability:
+`{ "name": ..., "version": ... }`. The closed name set is `os`,
+`arch`, `container`, `browser`, and `xcode`. Presence of an entry
+means the capability is offered; `version` is the probed version
+string (for example an OS release for `os`, a toolchain release for
+`xcode`), or `null` when the capability is offered but its version
+could not be read. An unknown capability name is invalid against the
+schema, and so is a repeated name: the schema caps each name at one
+entry (`contains` with `maxContains: 1`), so a valid report never
+carries two conflicting versions for one capability
+(`reject/capability-duplicate-name.json`).
+
+## Job requirements (`requires`)
+
+A v2 job may declare `requires`: capability strings a claiming node
+must offer. The specified vocabulary is `tool:browser` plus the
+node-report capability names `os`, `arch`, `container`, and `xcode`.
+Existing semantics are preserved:
+
+- `tool:browser` (NOT-1820) requires the node's browser MCP server;
+  only requesting edit jobs receive the browser and its tool
+  permissions. A node reporting the `browser` capability offers
+  `tool:browser`.
+- `placement.node` (NOT-1806) pins the job to the one named node;
+  the pin is itself the remote opt-in for that node, and an unknown
+  node name is refused at submit. A pin is checked against the
+  enrolled inventory below exactly as before.
+
+## Contextual validation against the enrolled inventory
+
+Schema validation alone cannot know which nodes exist or what they
+offer. Selection is therefore also checked contextually against an
+enrolled-node inventory (fixture:
+`contract/vectors/node-selection/enrolled-nodes.json`):
+
+- A `requires` entry outside the vocabulary above is an unknown
+  capability; the error names the offending entry
+  (`reject/requires-unknown-capability.json` names `"gpu"`).
+- A `placement.node` naming a node absent from the inventory is
+  unenrolled; the error names the offending node against the
+  enrolled list (`reject/placement-unenrolled-node.json` names
+  `"node-ghost"`).
+- A pinned node must be conforming and offer every required
+  capability. An unpinned job's requirements must all be offered by
+  one single enrolled conforming node — splitting them across nodes
+  does not satisfy the job, because no node can claim it
+  (`reject/requires-split-across-nodes.json`: `container` and
+  `xcode` are each offered by a different fixture node, so
+  `requires: ["container", "xcode"]` is rejected naming both). A
+  failed-profile node offers nothing.
+
+The positive fixture `leader-container-pin.json` -- a v2 job with
+`requires: ["container"]` pinned to the enrolled `node-b`, whose
+report conforms and offers `container` -- is accepted by both the
+job schema and this contextual check.
