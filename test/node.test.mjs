@@ -51,6 +51,8 @@ let createNodeProfileChecker;
 let runNodeProfileCheck;
 let sanitizeNodeProfileReport;
 let toNodeReportV2;
+let validateNodeProfile;
+let normalizeNodeProfile;
 let nodeProfileLoadError = null;
 try {
   ({
@@ -62,6 +64,8 @@ try {
     runNodeProfileCheck,
     sanitizeNodeProfileReport,
     toNodeReportV2,
+    validateNodeProfile,
+    normalizeNodeProfile,
   } = await import("../src/node-profile.js"));
 } catch (error) {
   nodeProfileLoadError = error;
@@ -2839,6 +2843,43 @@ function profileBinDir(root, { gh = true } = {}) {
   return bin;
 }
 
+// A literal sanitized-shape profile report, deliberately NOT produced
+// by runNodeProfileCheck: the incident test below drives only
+// pre-existing surfaces (dispatcher enrol/heartbeat/fleet events and
+// the pull node's claim), so on a tree without the node-profile
+// feature it fails on the incident assertions themselves (no stored
+// profile, no node_nonconforming event) rather than on a module-load
+// error. Report production from the real check is covered above.
+function profileReportFixture(conforms, nodeId = "node-profile-1") {
+  const check = (name, ok, reason, version = null) => ({
+    name,
+    required: true,
+    ok,
+    status: ok ? "yes" : "no",
+    reason,
+    line: `${name}: ${ok ? "yes" : "no"}: ${reason}`,
+    version: ok ? version : null,
+  });
+  return {
+    id: "node-profile/1",
+    version: "1.0.0",
+    nodeId,
+    conforms,
+    status: conforms ? "conforms" : "failed",
+    reason: conforms ? null : "version-unavailable",
+    checkedAt: NOW,
+    checks: [
+      check("tools.gh", conforms, conforms ? "gh version 2.62.0 (2024-11-14)" : "binary not found", "gh version 2.62.0 (2024-11-14)"),
+      check("tools.git", true, "git version 2.47.1", "git version 2.47.1"),
+      check("tools.node", true, "v22.0.0", "v22.0.0"),
+      check("path", true, "1 entry"),
+      check("home.writable", true, "writable"),
+      check("scratch.writable", true, "writable"),
+    ],
+    capabilities: [],
+  };
+}
+
 test("node profile: missing gh yields conforms false and the tools.gh line; restoring gh clears it", () => {
   assertNodeProfileModuleLoaded();
   const root = tempRoot("node-profile");
@@ -2873,6 +2914,60 @@ test("node profile: missing gh yields conforms false and the tools.gh line; rest
     assert.equal(passing.status, "conforms");
     assert.equal(passing.reason, null);
     assert.equal(passing.checks.find((c) => c.name === "tools.gh").line.startsWith("tools.gh: yes:"), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("node profile: a non-numeric served version is invalid and never reaches a v2 report", () => {
+  assertNodeProfileModuleLoaded();
+  const root = tempRoot("node-profile-version");
+  try {
+    const home = join(root, "home");
+    const scratch = join(root, "scratch");
+    mkdirSync(home, { recursive: true });
+    mkdirSync(scratch, { recursive: true });
+    const bin = profileBinDir(root, { gh: true });
+    const deps = { nodeId: "node-version-1", env: { PATH: bin }, homeDir: home, scratchDir: scratch, now: () => NOW };
+    // The v2 contract's version shape (contract/node-report.schema.json).
+    const v2Version = /^[0-9]+\.[0-9]+\.[0-9]+$/;
+
+    // "future" (any non-numeric version) is a malformed profile, not
+    // an accepted version: validation rejects it, normalization
+    // refuses it, and the check reports unsupported-profile under
+    // the understood fallback version instead of copying it through.
+    const future = { ...structuredClone(DEFAULT_NODE_PROFILE), version: "future" };
+    const verdict = validateNodeProfile(future);
+    assert.equal(verdict.ok, false, `version "future" must be invalid, got ${JSON.stringify(verdict)}`);
+    assert.ok(verdict.errors.some((e) => e.includes("version")), JSON.stringify(verdict));
+    assert.throws(() => normalizeNodeProfile(future), /version/);
+
+    const report = runNodeProfileCheck(future, deps);
+    assert.equal(report.conforms, false);
+    assert.equal(report.reason, "unsupported-profile");
+    assert.match(report.version, v2Version, `report version must stay v2-valid, got ${report.version}`);
+    const v2 = toNodeReportV2(report);
+    assert.match(v2.profile.version, v2Version, `v2 profile version must match the contract, got ${v2.profile.version}`);
+    assert.equal(v2.profile.status, "failed");
+    assert.equal(v2.profile.reason, "unsupported-profile");
+
+    // The projection and the storage sanitizer refuse to propagate a
+    // malformed version even from a hand-built report.
+    const direct = toNodeReportV2({ nodeId: "n", version: "future", conforms: false, reason: "unsupported-profile", capabilities: [] });
+    assert.match(direct.profile.version, v2Version, `direct v2 version must fall back, got ${direct.profile.version}`);
+    const passing = runNodeProfileCheck(DEFAULT_NODE_PROFILE, deps);
+    assert.equal(passing.conforms, true);
+    assert.equal(sanitizeNodeProfileReport({ ...passing, version: "future" }), null);
+
+    // A well-shaped but unimplemented version still validates as a
+    // profile shape and is reported unsupported at check time, with
+    // its served version preserved (and v2-valid).
+    const futureSemver = { ...structuredClone(DEFAULT_NODE_PROFILE), version: "9.9.9" };
+    assert.equal(validateNodeProfile(futureSemver).ok, true);
+    const unsupported = runNodeProfileCheck(futureSemver, deps);
+    assert.equal(unsupported.reason, "unsupported-profile");
+    assert.equal(unsupported.version, "9.9.9");
+    assert.equal(toNodeReportV2(unsupported).profile.version, "9.9.9");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -2936,21 +3031,15 @@ test("dispatcher serves the standalone node-profile/1 default; checker fetches t
 });
 
 test("repeated profile failures emit one node_nonconforming per incident; recovery and recurrence emit a new one; jobs still flow", async () => {
-  assertNodeProfileModuleLoaded();
+  // Literal report fixtures (see profileReportFixture): this test
+  // drives the dispatcher/pull surfaces that predate the profile
+  // feature, so a tree without the feature fails here on the
+  // incident assertions below, not on a module load.
   const root = tempRoot("node-profile-fleet");
   const workspace = join(root, "ws");
   mkdirSync(workspace, { recursive: true });
-  const home = join(root, "home");
-  const scratch = join(root, "scratch");
-  mkdirSync(home, { recursive: true });
-  mkdirSync(scratch, { recursive: true });
-  const bin = profileBinDir(root, { gh: false });
-  const deps = { nodeId: "node-profile-1", env: { PATH: bin }, homeDir: home, scratchDir: scratch, now: () => NOW };
-  const failing = runNodeProfileCheck(DEFAULT_NODE_PROFILE, deps);
-  fakeBinary(bin, "gh", "gh version 2.62.0 (2024-11-14)");
-  const passing = runNodeProfileCheck(DEFAULT_NODE_PROFILE, deps);
-  assert.equal(failing.conforms, false);
-  assert.equal(passing.conforms, true);
+  const failing = profileReportFixture(false);
+  const passing = profileReportFixture(true);
 
   const { dispatcher: d } = harness();
   const intervals = intervalCapture();
@@ -2981,12 +3070,16 @@ test("repeated profile failures emit one node_nonconforming per incident; recove
 
     let snapshot = await d.fleetSnapshot({});
     const fleetNode = snapshot.nodes.find((n) => n.nodeId === "node-profile-1");
-    assert.equal(fleetNode.profile.conforms, false);
+    assert.equal(
+      fleetNode?.profile?.conforms,
+      false,
+      `fleet must store the failing profile report, got profile=${JSON.stringify(fleetNode?.profile ?? null)}`,
+    );
     assert.ok(
       fleetNode.profile.checks.some((c) => c.line === "tools.gh: no: binary not found"),
       JSON.stringify(fleetNode.profile),
     );
-    assert.equal((await nonconformingEvents()).length, 1);
+    assert.equal((await nonconformingEvents()).length, 1, "first failing report must emit exactly one node_nonconforming incident");
 
     // Repeating the same failing observation emits nothing further.
     await pull.heartbeatNow();
@@ -3001,7 +3094,11 @@ test("repeated profile failures emit one node_nonconforming per incident; recove
     reported = passing;
     await pull.heartbeatNow();
     snapshot = await d.fleetSnapshot({});
-    assert.equal(snapshot.nodes.find((n) => n.nodeId === "node-profile-1").profile.conforms, true);
+    assert.equal(
+      snapshot.nodes.find((n) => n.nodeId === "node-profile-1")?.profile?.conforms,
+      true,
+      `recovery report must be stored as conforming, got profile=${JSON.stringify(snapshot.nodes.find((n) => n.nodeId === "node-profile-1")?.profile ?? null)}`,
+    );
     assert.equal((await nonconformingEvents()).length, 1);
 
     // ...and a recurrence is a new incident.

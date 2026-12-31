@@ -53,6 +53,16 @@ export const NODE_PROFILE_FAILURE_REASONS = Object.freeze([
 
 const SUPPORTED_PROFILE_VERSIONS = new Set([NODE_PROFILE_VERSION]);
 
+// A served profile version is publishable only in the numeric
+// major.minor.patch shape the v2 contract requires
+// (`contract/node-report.schema.json`: ^[0-9]+\.[0-9]+\.[0-9]+$). Any
+// other non-empty string (e.g. "future") is a malformed profile, never
+// a version to copy into a v2 report. A well-shaped but unimplemented
+// version (e.g. "9.9.9") still validates here and is reported as
+// `unsupported-profile` by the check instead.
+const PROFILE_VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+$/;
+const isProfileVersion = (v) => typeof v === "string" && PROFILE_VERSION_RE.test(v);
+
 const tool = (name, binary) => Object.freeze({ name, binary, versionArgs: Object.freeze(["--version"]) });
 const client = (name, binary, required = false) =>
   Object.freeze({ name, binary, versionArgs: Object.freeze(["--version"]), required });
@@ -87,7 +97,9 @@ export function validateNodeProfile(profile) {
   const errors = [];
   if (!isObject(profile)) return { ok: false, errors: ["node profile must be an object"] };
   if (!isNonEmptyString(profile.id)) errors.push("node profile id must be a non-empty string");
-  if (!isNonEmptyString(profile.version)) errors.push("node profile version must be a non-empty string");
+  if (!isProfileVersion(profile.version)) {
+    errors.push("node profile version must be a numeric major.minor.patch version string");
+  }
   for (const field of ["requiredTools", "clients"]) {
     const entries = profile[field];
     if (entries === undefined) continue;
@@ -340,7 +352,10 @@ export function toNodeReportV2(report) {
     contractVersion: "2.0.0",
     nodeId: isNonEmptyString(report.nodeId) ? report.nodeId : "node",
     profile: {
-      version: isNonEmptyString(report.version) ? report.version : NODE_PROFILE_VERSION,
+      // Only a numeric major.minor.patch version may be published:
+      // a malformed served version falls back to the one version this
+      // build understands rather than emitting an invalid v2 report.
+      version: isProfileVersion(report.version) ? report.version : NODE_PROFILE_VERSION,
       status: report.conforms === true ? "conforms" : "failed",
       reason: report.conforms === true
         ? null
@@ -374,7 +389,10 @@ export function sanitizeNodeProfileReport(report) {
       || report.conforms !== false
       || report.reason !== "unsupported-profile") return null;
   }
-  if (!isNonEmptyString(report.version) || typeof report.conforms !== "boolean") return null;
+  // The version must be in the publishable major.minor.patch shape
+  // (and short enough to survive the bound below untruncated), or
+  // the stored report could never project onto a valid v2 report.
+  if (!isProfileVersion(report.version) || report.version.length > 40 || typeof report.conforms !== "boolean") return null;
   if (report.conforms && report.reason !== null) return null;
   if (!report.conforms && !NODE_PROFILE_FAILURE_REASONS.includes(report.reason)) return null;
   if (!Array.isArray(report.checks)) return null;
