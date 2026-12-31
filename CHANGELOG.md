@@ -1,3 +1,21 @@
+## v0.15.0
+
+Report measured node capabilities and a fleet profile, keep status reads and dispatcher memory bounded, and keep running jobs across a quick dispatcher restart
+
+- NOT-1843: agent-runner: Dispatcher heap stays bounded under VPS job and event volume (#151)
+- NOT-1844: agent-runner: A dispatcher restart within a few lease windows does not lose running jobs (#152)
+- docs: clarify module coupling and ownership approval (#154)
+- Document Runner architecture and link contributor guidance (#153)
+- NOT-1839: agent-runner: Status and list reads do not run queue sweeps (#148)
+- Recognize published edits after a rejected final Runner push (#150)
+- Revert "Let placement.host name one enrolled node (#147)" (#149)
+- NOT-1835: agent-runner: Serve a fleet profile and report node drift through node doctor (#146)
+- NOT-1833: agent-runner: Report measured node capabilities and tool versions (#145)
+- NOT-1834: agent-runner: Enforce measured capabilities alongside named pins at submit and claim (#144)
+- Let placement.host name one enrolled node (#147)
+- NOT-1830: agent-runner: Publish readonly results from the final assistant message (#143)
+- NOT-1832: agent-runner: Specify node report v2 and capability and node selection (#142)
+
 ## v0.14.0
 
 Route jobs by required tools with on-demand browser MCP, pin jobs to a named node, move jobs after sign-in failures, and keep the Deck credential out of Claude worker arguments
