@@ -125,7 +125,6 @@ export {
   probeRuntimeSignIn,
   sanitizeRuntimeCapabilities,
   NODE_REPORT_CONTRACT_VERSION,
-  NODE_PROFILE_VERSION,
   NODE_CAPABILITY_NAMES,
   TOOL_VERSION_NAMES,
   NODE_PROBE_FAILURE_REASONS,
@@ -136,7 +135,6 @@ export {
   sanitizeMeasuredReportFacts,
   measuredCapabilityNames,
   MEASURED_CAPABILITY_NAMES,
-  NODE_PROFILE_FAILURE_REASONS,
   requiredCapabilitiesForLaunch,
   requiredCapabilitiesForJob,
   capabilityStringsForView,
@@ -292,6 +290,20 @@ export {
   CLAIM_YIELD_WINDOW_MS,
 } from "./jobs.js";
 export { PullNode, createPullNode } from "./leases.js";
+export {
+  NODE_PROFILE_ID,
+  NODE_PROFILE_VERSION,
+  NODE_PROFILE_CHECK_INTERVAL_MS,
+  NODE_PROFILE_FAILURE_REASONS,
+  DEFAULT_NODE_PROFILE,
+  validateNodeProfile,
+  normalizeNodeProfile,
+  runNodeProfileCheck,
+  formatNodeProfileLines,
+  toNodeReportV2,
+  sanitizeNodeProfileReport,
+  createNodeProfileChecker,
+} from "./node-profile.js";
 export {
   WORKER_DECKS_CONTRACT,
   WORKER_DECKS_CATALOG_CONTRACT,
