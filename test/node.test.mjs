@@ -2819,7 +2819,6 @@ test("local admission gate serializes exclusive admission sections", async () =>
   assert.deepEqual(order, ["first:start", "first:end", "second:start"]);
 });
 
-<<<<<<< HEAD
 // -- Node profile / doctor (NOT-1835) ----------------------------------------
 // One node-profile/1 served by the dispatcher (standalone default when
 // none is configured); the shared check runs under the job identity at
@@ -3108,7 +3107,109 @@ test("repeated profile failures emit one node_nonconforming per incident; recove
     await pull.heartbeatNow();
     snapshot = await d.fleetSnapshot({});
     assert.equal((await nonconformingEvents()).length, 2);
-=======
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("unsupported served profile id still publishes a storable node_nonconforming report; jobs still flow", async () => {
+  assertNodeProfileModuleLoaded();
+  const root = tempRoot("node-profile-unsupported");
+  const workspace = join(root, "ws");
+  mkdirSync(workspace, { recursive: true });
+  const home = join(root, "home");
+  const scratch = join(root, "scratch");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(scratch, { recursive: true });
+  const bin = profileBinDir(root, { gh: true });
+
+  // A dispatcher serving a profile id this build does not understand:
+  // the checker must still publish a failed unsupported-profile report
+  // the dispatcher can store, not a report heartbeat refuses.
+  const checker = createNodeProfileChecker({
+    fetchProfile: async () => ({
+      ...structuredClone(DEFAULT_NODE_PROFILE),
+      id: "node-profile/2",
+      version: "9.9.9",
+    }),
+    nodeId: "node-profile-unsupported-1",
+    env: { PATH: bin },
+    homeDir: home,
+    scratchDir: scratch,
+    now: () => NOW,
+  });
+  const unsupported = await checker.refresh();
+  assert.equal(unsupported.conforms, false);
+  assert.equal(unsupported.reason, "unsupported-profile");
+  assert.equal(unsupported.version, "9.9.9", "served version is preserved for the fleet");
+  assert.ok(
+    sanitizeNodeProfileReport(unsupported) !== null,
+    `unsupported-profile report must be storable by the dispatcher, got id=${unsupported.id}`,
+  );
+  // The unknown-id allowance is failure-only: an unknown id claiming
+  // conformance (or a different failure) is never stored as evidence.
+  assert.equal(sanitizeNodeProfileReport({ ...unsupported, id: "node-profile/2", conforms: true, reason: null }), null);
+  assert.equal(sanitizeNodeProfileReport({ ...unsupported, id: "node-profile/2", reason: "version-unavailable" }), null);
+
+  const { dispatcher: d } = harness();
+  const intervals = intervalCapture();
+  try {
+    const token = await d.createEnrolmentToken({ nodeId: "node-profile-unsupported-1" });
+    const pull = createPullNode({
+      dispatcher: d,
+      nodeId: "node-profile-unsupported-1",
+      enrolmentToken: token.enrolmentToken,
+      enrol: {
+        capabilities: ["read", "write"],
+        labels: { host: "vps" },
+        os: "linux/x64",
+        runnerVersion: PROTOCOL_VERSION,
+        runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+        nodeProfile: unsupported,
+      },
+      snapshot: () => ({ runtimeCapabilities: ALL_RUNTIME_CAPABILITIES, nodeProfile: unsupported }),
+      setIntervalFn: intervals.setIntervalFn,
+      clearIntervalFn: intervals.clearIntervalFn,
+    });
+    await pull.enrol();
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-profile-unsupported-1", "idem-profile-unsupported-1", workspace) });
+
+    const nonconformingEvents = async () =>
+      (await d.readFleetHealthEvents({})).events.filter((e) => e.type === "node_nonconforming");
+
+    let snapshot = await d.fleetSnapshot({});
+    const fleetNode = snapshot.nodes.find((n) => n.nodeId === "node-profile-unsupported-1");
+    assert.equal(fleetNode.profile.conforms, false);
+    assert.equal(fleetNode.profile.reason, "unsupported-profile");
+    assert.equal((await nonconformingEvents()).length, 1);
+
+    // Repeating the same failing observation emits nothing further...
+    await pull.heartbeatNow();
+    assert.equal((await nonconformingEvents()).length, 1);
+
+    // ...and report-only still holds: an eligible job flows.
+    const claim = await pull.claimNext();
+    assert.equal(claim?.jobId, "job-profile-unsupported-1");
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("public index loads and exports the one NODE_PROFILE_FAILURE_REASONS", async () => {
+  // Regression (tack-install CI): NOT-1834 defined the fixed v2 failure
+  // reasons in adapters.js while NOT-1835 defined the same constant in
+  // node-profile.js, so the merged index re-exported it twice and the
+  // installed package core failed to load. One definition, exported
+  // once, with every surface agreeing on the same frozen list.
+  const index = await import("../src/index.js");
+  const adapters = await import("../src/adapters.js");
+  assertNodeProfileModuleLoaded();
+  assert.equal(index.NODE_PROFILE_FAILURE_REASONS, NODE_PROFILE_FAILURE_REASONS);
+  assert.equal(adapters.NODE_PROFILE_FAILURE_REASONS, NODE_PROFILE_FAILURE_REASONS);
+  assert.deepEqual([...NODE_PROFILE_FAILURE_REASONS], ["unsupported-profile", "probe-failed", "version-unavailable"]);
+});
 // -- measured node report v2 facts (NOT-1833) --------------------------------
 
 function toolBinDir(scripts) {
@@ -3224,111 +3325,12 @@ test("measured node report: working docker fixture gives container true, absent 
     assert.deepEqual(node.runtimeCapabilities.versions, working.versions);
     assert.deepEqual(node.runtimeCapabilities.tools, ["browser"]);
     assert.equal(node.runtimeCapabilities.clients.claude.version, "2.0.59");
->>>>>>> origin/main
   } finally {
     d.close();
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-<<<<<<< HEAD
-test("unsupported served profile id still publishes a storable node_nonconforming report; jobs still flow", async () => {
-  assertNodeProfileModuleLoaded();
-  const root = tempRoot("node-profile-unsupported");
-  const workspace = join(root, "ws");
-  mkdirSync(workspace, { recursive: true });
-  const home = join(root, "home");
-  const scratch = join(root, "scratch");
-  mkdirSync(home, { recursive: true });
-  mkdirSync(scratch, { recursive: true });
-  const bin = profileBinDir(root, { gh: true });
-
-  // A dispatcher serving a profile id this build does not understand:
-  // the checker must still publish a failed unsupported-profile report
-  // the dispatcher can store, not a report heartbeat refuses.
-  const checker = createNodeProfileChecker({
-    fetchProfile: async () => ({
-      ...structuredClone(DEFAULT_NODE_PROFILE),
-      id: "node-profile/2",
-      version: "9.9.9",
-    }),
-    nodeId: "node-profile-unsupported-1",
-    env: { PATH: bin },
-    homeDir: home,
-    scratchDir: scratch,
-    now: () => NOW,
-  });
-  const unsupported = await checker.refresh();
-  assert.equal(unsupported.conforms, false);
-  assert.equal(unsupported.reason, "unsupported-profile");
-  assert.equal(unsupported.version, "9.9.9", "served version is preserved for the fleet");
-  assert.ok(
-    sanitizeNodeProfileReport(unsupported) !== null,
-    `unsupported-profile report must be storable by the dispatcher, got id=${unsupported.id}`,
-  );
-  // The unknown-id allowance is failure-only: an unknown id claiming
-  // conformance (or a different failure) is never stored as evidence.
-  assert.equal(sanitizeNodeProfileReport({ ...unsupported, id: "node-profile/2", conforms: true, reason: null }), null);
-  assert.equal(sanitizeNodeProfileReport({ ...unsupported, id: "node-profile/2", reason: "version-unavailable" }), null);
-
-  const { dispatcher: d } = harness();
-  const intervals = intervalCapture();
-  try {
-    const token = await d.createEnrolmentToken({ nodeId: "node-profile-unsupported-1" });
-    const pull = createPullNode({
-      dispatcher: d,
-      nodeId: "node-profile-unsupported-1",
-      enrolmentToken: token.enrolmentToken,
-      enrol: {
-        capabilities: ["read", "write"],
-        labels: { host: "vps" },
-        os: "linux/x64",
-        runnerVersion: PROTOCOL_VERSION,
-        runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
-        nodeProfile: unsupported,
-      },
-      snapshot: () => ({ runtimeCapabilities: ALL_RUNTIME_CAPABILITIES, nodeProfile: unsupported }),
-      setIntervalFn: intervals.setIntervalFn,
-      clearIntervalFn: intervals.clearIntervalFn,
-    });
-    await pull.enrol();
-    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-profile-unsupported-1", "idem-profile-unsupported-1", workspace) });
-
-    const nonconformingEvents = async () =>
-      (await d.readFleetHealthEvents({})).events.filter((e) => e.type === "node_nonconforming");
-
-    let snapshot = await d.fleetSnapshot({});
-    const fleetNode = snapshot.nodes.find((n) => n.nodeId === "node-profile-unsupported-1");
-    assert.equal(fleetNode.profile.conforms, false);
-    assert.equal(fleetNode.profile.reason, "unsupported-profile");
-    assert.equal((await nonconformingEvents()).length, 1);
-
-    // Repeating the same failing observation emits nothing further...
-    await pull.heartbeatNow();
-    assert.equal((await nonconformingEvents()).length, 1);
-
-    // ...and report-only still holds: an eligible job flows.
-    const claim = await pull.claimNext();
-    assert.equal(claim?.jobId, "job-profile-unsupported-1");
-  } finally {
-    d.close();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("public index loads and exports the one NODE_PROFILE_FAILURE_REASONS", async () => {
-  // Regression (tack-install CI): NOT-1834 defined the fixed v2 failure
-  // reasons in adapters.js while NOT-1835 defined the same constant in
-  // node-profile.js, so the merged index re-exported it twice and the
-  // installed package core failed to load. One definition, exported
-  // once, with every surface agreeing on the same frozen list.
-  const index = await import("../src/index.js");
-  const adapters = await import("../src/adapters.js");
-  assertNodeProfileModuleLoaded();
-  assert.equal(index.NODE_PROFILE_FAILURE_REASONS, NODE_PROFILE_FAILURE_REASONS);
-  assert.equal(adapters.NODE_PROFILE_FAILURE_REASONS, NODE_PROFILE_FAILURE_REASONS);
-  assert.deepEqual([...NODE_PROFILE_FAILURE_REASONS], ["unsupported-profile", "probe-failed", "version-unavailable"]);
-=======
 test("measured node report: marker text in probe stdout/stderr never reaches the report or fleet output; failures use fixed reasons", async () => {
   const STDOUT_MARKER = "MARKER_STDOUT_SECRET";
   const STDERR_MARKER = "MARKER_STDERR_SECRET";
@@ -3452,5 +3454,4 @@ test("measured node report: a version probe that ignores SIGTERM is hard-killed 
   assert.ok(elapsedMs < 10_000, `discovery returned promptly (${elapsedMs}ms) despite a SIGTERM-ignoring probe`);
   assert.equal(report.versions.claude, null);
   assert.equal(report.failures.claude, "probe-failed");
->>>>>>> origin/main
 });

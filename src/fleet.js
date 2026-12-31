@@ -26,17 +26,13 @@
 // generators are injected, so tests run on doubles and virtual time.
 
 import { CONTRACT_VERSION, CONTRACT_MAJOR, isSupportedContractVersion } from "./protocol.js";
-<<<<<<< HEAD
-import { sanitizeRuntimeCapabilities } from "./adapters.js";
-import { sanitizeNodeProfileReport } from "./node-profile.js";
-=======
 import {
   NODE_CAPABILITY_NAMES,
   NODE_PROBE_FAILURE_REASONS,
   TOOL_VERSION_NAMES,
   sanitizeRuntimeCapabilities,
 } from "./adapters.js";
->>>>>>> origin/main
+import { sanitizeNodeProfileReport } from "./node-profile.js";
 import { nodeCompatibility } from "./eligibility.js";
 import {
   HEADROOM_CONTRACT,
@@ -190,12 +186,10 @@ function projectNode(node, now, staleAfterMs, runningJobIds, { minRunnerVersion,
     runningJobIds: [...runningJobIds],
     headroom: projectHeadroom(node, now, runningJobIds, headroomLimits, headroomFreshAfterMs),
     runtimeCapabilities: report,
-<<<<<<< HEAD
     // Node-profile conformance (NOT-1835): the node's last shared
     // check report, allowlist-sanitized. Report-only fleet state —
     // a nonconforming node still claims otherwise eligible work.
     profile: sanitizeNodeProfileReport(node?.nodeProfile ?? node?.profile),
-=======
     // Measured node facts (NOT-1833): the sanitized v2 report (completed
     // with this node's id), normalized tool versions, and whether a
     // container engine actually answers. Present only when the node's
@@ -205,7 +199,6 @@ function projectNode(node, now, staleAfterMs, runningJobIds, { minRunnerVersion,
     ...(report?.nodeReport ? { nodeReport: { ...report.nodeReport, nodeId: nodeIdOf(node) } } : {}),
     ...(report?.versions ? { versions: { ...report.versions } } : {}),
     ...(typeof report?.container === "boolean" ? { container: report.container } : {}),
->>>>>>> origin/main
     // Feasibility read for a leader choosing a client: each client's
     // sign-in state + reason, and the model constraints this node
     // meets. No secrets, no probe output (the report is sanitized).
@@ -436,11 +429,8 @@ const NODE_KEYS = new Set([
   "load", "cliLogin", "cliAccount", "cliSignedIn", "enrolledAt",
   "heartbeatAt", "runningJobIds", "runtimeCapabilities", "headroom",
   "host", "online", "runnerVersion", "compatible", "compatibility",
-<<<<<<< HEAD
   "clients", "modelConstraints", "profile",
-=======
   "clients", "modelConstraints", "nodeReport", "versions", "container",
->>>>>>> origin/main
 ]);
 const JOB_KEYS = new Set([
   "jobId", "status", "nodeId", "clientId", "accountId", "reason",
@@ -583,11 +573,10 @@ function validateFleetNode(node, i, errors) {
       errors.push(`${path}.runtimeCapabilities must be a sanitized capability view (booleans/provider names only) or null`);
     }
   }
-<<<<<<< HEAD
   if ("profile" in node && node.profile !== null) {
     const view = node.profile;
     const badProfile = !isObject(view)
-      || !isNonEmptyString(view.id) || !isNonEmptyString(view.version)
+      || !isNonEmptyString(view.id) || !(typeof view.version === "string" && /^\d+\.\d+\.\d+$/.test(view.version))
       || typeof view.conforms !== "boolean"
       || !["conforms", "failed"].includes(view.status)
       || (view.conforms && (view.status !== "conforms" || view.reason !== null))
@@ -601,7 +590,7 @@ function validateFleetNode(node, i, errors) {
     if (badProfile) {
       errors.push(`${path}.profile must be a sanitized node-profile report or null`);
     }
-=======
+  }
   // Measured node facts (NOT-1833): a working-container boolean,
   // normalized tool versions (version tokens or null, never raw probe
   // output), and the v2 node report completed with the node id.
@@ -639,7 +628,6 @@ function validateFleetNode(node, i, errors) {
           || (typeof entry.version === "string" && /^[^\s]{1,64}$/.test(entry.version)));
       });
     if (badReport) errors.push(`${path}.nodeReport must be a v2 node report (profile plus closed capabilities with versions)`);
->>>>>>> origin/main
   }
 }
 
