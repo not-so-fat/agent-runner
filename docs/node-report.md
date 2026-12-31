@@ -8,22 +8,11 @@ are checked against it. The schema is
 `contract/vectors/node-selection/` and are exercised by
 `test/contract.test.mjs`.
 
-<<<<<<< HEAD
 This document was specified in NOT-1832 (specification only at that
-point); NOT-1833 adds the measured reporting: a node now probes these
+point). NOT-1833 adds the measured reporting: a node now probes these
 facts at startup and on the five-minute capability cadence and carries
 them in its enrolment/heartbeat capability report, and the fleet read
-shows them per node. The submit door still accepts only the pilot
-`tool:browser` requirement (NOT-1820) and refuses the other specified
-requirements by name; the conformance scheduling gate that enforces
-this document against live node reports is a later slice, so the
-measured facts below are reported and shown, not yet scheduled on.
-Nothing here adds job secret support: a `secrets` field is not part of
-either contract and is rejected by name (see the `secrets` reject
-vector).
-=======
-This slice was specification only (NOT-1832, schema and fixtures): it
-changed no runtime behavior. The runtime gate landed in NOT-1834:
+shows them per node. The runtime gate landed in NOT-1834:
 eligibility (`src/eligibility.js` check 1c, shared by submit admission
 and claim) enforces `requires` against the measured facts a node
 reports — a conforming profile's capability entries, carried on the
@@ -34,7 +23,6 @@ enrolment capability string never proves a measured name; the legacy
 also offers `tool:browser`. Nothing here adds job secret support: a
 `secrets` field is not part of either contract and is rejected by name
 (see the `secrets` reject vector).
->>>>>>> origin/main
 
 ## Node report
 

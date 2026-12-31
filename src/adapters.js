@@ -599,8 +599,8 @@ export function probeRuntimeSignIn(runtime, {
 // macOS, plus normalized versions for claude, codex, gh, git and node.
 // The facts ride the same sanitized capability view as the sign-in
 // report, so enrolment and every heartbeat carry them to the fleet
-// read; they are reporting only in this slice — no scheduling gate
-// consumes them yet (the conformance gate is a later slice).
+// read; the NOT-1834 eligibility gate consumes the conforming
+// profile's entries at submit and claim.
 //
 // Probe output safety is the same rule as the sign-in probes, stricter:
 // a version probe keeps ONLY the first version-shaped token in the
@@ -1410,18 +1410,17 @@ export function sanitizeRuntimeCapabilities(view) {
     ...(Array.isArray(view.tools) && view.tools.some((name) => KNOWN_TOOL_NAME_SET.has(name))
       ? { tools: [...new Set(view.tools.filter((name) => KNOWN_TOOL_NAME_SET.has(name)))] }
       : {}),
-<<<<<<< HEAD
     ...(toolVersions !== null ? { versions: toolVersions } : {}),
     ...(container !== undefined ? { container } : {}),
     ...(nodeReport !== null ? { nodeReport } : {}),
     ...(probeFailures !== null ? { failures: probeFailures } : {}),
-=======
-    // Measured v2 facts (NOT-1834): a well-formed profile and the closed
-    // capability entries survive sanitization (duplicated names dropped);
-    // anything else is dropped, so a stored report can be judged at claim
-    // time without trusting echoed strings.
+    // Measured v2 facts (NOT-1834): a well-formed top-level profile and
+    // the closed capability entries survive sanitization (duplicated
+    // names dropped); anything else is dropped, so a stored report can
+    // be judged at claim time without trusting echoed strings. These
+    // `profile`/`capabilities` keys are disjoint from the nested
+    // `nodeReport` above, so both report shapes survive.
     ...sanitizeMeasuredReportFacts(view),
->>>>>>> origin/main
   };
 }
 
