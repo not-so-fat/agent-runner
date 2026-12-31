@@ -31,7 +31,8 @@ import { createJobDispatcher, JobError } from "../src/jobs.js";
 import { seedDeckKey } from "./seed-deck-key.mjs";
 import { createPullNode } from "../src/leases.js";
 import { createLocalWorker } from "../src/node.js";
-import { createLaunchAdapter, discoverLocalCapabilities } from "../src/adapters.js";
+import { BROWSER_EDIT_TOOLS, createLaunchAdapter, discoverLocalCapabilities, normalizeVersion, sanitizeRuntimeCapabilities } from "../src/adapters.js";
+import { buildFleetSnapshot, validateFleetSnapshot } from "../src/fleet.js";
 import { createSubmitClient } from "../src/client.js";
 import { createLinuxBudget, createLinuxUnitLauncher, createSpawnRunner, unitNameForJobId } from "../src/linux-budget.js";
 import { createDarwinBudget, createDarwinLauncher, createDarwinSpawnChild } from "../src/darwin.js";
@@ -2818,6 +2819,7 @@ test("local admission gate serializes exclusive admission sections", async () =>
   assert.deepEqual(order, ["first:start", "first:end", "second:start"]);
 });
 
+<<<<<<< HEAD
 // -- Node profile / doctor (NOT-1835) ----------------------------------------
 // One node-profile/1 served by the dispatcher (standalone default when
 // none is configured); the shared check runs under the job identity at
@@ -3106,12 +3108,130 @@ test("repeated profile failures emit one node_nonconforming per incident; recove
     await pull.heartbeatNow();
     snapshot = await d.fleetSnapshot({});
     assert.equal((await nonconformingEvents()).length, 2);
+=======
+// -- measured node report v2 facts (NOT-1833) --------------------------------
+
+function toolBinDir(scripts) {
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-toolbin-"));
+  for (const [name, body] of Object.entries(scripts)) {
+    const path = join(dir, name);
+    writeFileSync(path, `#!/bin/sh\n${body}\n`);
+    chmodSync(path, 0o755);
+  }
+  const home = mkdtempSync(join(tmpdir(), "agent-runner-toolhome-"));
+  return { dir, home, env: { PATH: dir, HOME: home } };
+}
+
+const TOOL_SCRIPTS = {
+  claude: `if [ "$1" = "--version" ]; then echo "claude 2.0.59 (Claude Code)"; exit 0; fi\nexit 0`,
+  codex: `if [ "$1" = "--version" ]; then echo "codex-cli 0.57.0"; exit 0; fi\nexit 0`,
+  "cursor-agent": `echo '{"hasAccessToken":true}'`,
+  muse: "exit 0",
+  gh: `echo "gh version 2.62.0 (2024-11-14)"`,
+  git: `echo "git version 2.47.1"`,
+  node: `echo "v22.14.0"`,
+  // Like real `docker version`: the plain form prints the Client
+  // section first (99.0.0 here), while `--format {{.Server.Version}}`
+  // prints only the daemon's version.
+  docker: `if [ "$1" = "version" ] && [ "$2" = "--format" ]; then echo "24.0.7"; exit 0; fi\necho "Client: Docker version 99.0.0, API version 1.47"`,
+  xcodebuild: `printf 'Xcode 16.2\\nBuild version 16C5032\\n'`,
+};
+
+function measuredReport(env) {
+  return discoverLocalCapabilities({
+    env,
+    platform: "darwin",
+    arch: "arm64",
+    osRelease: () => "27.3.0",
+    workerMcpServers: {
+      browser: { command: "browser-mcp", tools: { edit: [...BROWSER_EDIT_TOOLS], readonly: [] } },
+    },
+  });
+}
+
+async function enrolHeartbeatFleet(d, nodeId, report) {
+  const token = await d.createEnrolmentToken({ nodeId });
+  const enrolled = await d.enrolNodeWithToken({
+    enrolmentToken: token.enrolmentToken,
+    nodeId,
+    capabilities: ["read", "write"],
+    labels: { host: "vps" },
+    os: "linux/x64",
+    runnerVersion: PROTOCOL_VERSION,
+    runtimeCapabilities: report,
+  });
+  await d.heartbeatNode({
+    nodeId,
+    credential: enrolled.credential,
+    runtimeCapabilities: report,
+    runnerVersion: PROTOCOL_VERSION,
+  });
+  return d.fleetSnapshot({ principal: OWNER });
+}
+
+test("measured node report: working docker fixture gives container true, absent or unusable docker gives container false, versions normalized, fleet shows capabilities and versions", async () => {
+  const root = tempRoot("node-report-v2");
+  const { dispatcher: d } = harness();
+  try {
+    // Working fixture: every tool answers `--version`, docker's daemon
+    // answers, and Xcode reports its version as the job user would see it.
+    const working = measuredReport(toolBinDir(TOOL_SCRIPTS).env);
+    assert.equal(working.container, true);
+    assert.deepEqual(working.versions, {
+      claude: "2.0.59", codex: "0.57.0", gh: "2.62.0", git: "2.47.1", node: "22.14.0",
+    });
+    assert.equal(working.clients.claude.version, "2.0.59", "existing client report preserved, plus its version");
+    assert.equal(working.clients.codex.version, "0.57.0");
+    assert.equal(working.clients.claude.state, "yes", "existing sign-in report preserved");
+    assert.deepEqual(working.tools, ["browser"], "existing tool report preserved");
+    assert.deepEqual(working.nodeReport, {
+      contractVersion: "2.0.0",
+      profile: { version: "1.0.0", status: "conforms", reason: null },
+      capabilities: [
+        { name: "os", version: "darwin-27.3.0" },
+        { name: "arch", version: "arm64" },
+        { name: "container", version: "24.0.7" },
+        { name: "browser", version: null },
+        { name: "xcode", version: "16.2" },
+      ],
+    });
+
+    // Absent docker: no binary on PATH at all.
+    const absentScripts = { ...TOOL_SCRIPTS };
+    delete absentScripts.docker;
+    const absent = measuredReport(toolBinDir(absentScripts).env);
+    assert.equal(absent.container, false);
+    assert.equal(absent.failures.container, "binary-not-found");
+    assert.ok(!absent.nodeReport.capabilities.some((c) => c.name === "container"));
+
+    // Unusable daemon: the binary exists but cannot reach a daemon.
+    const unusable = measuredReport(toolBinDir({
+      ...TOOL_SCRIPTS,
+      docker: `echo "Cannot connect to the Docker daemon" >&2\nexit 1`,
+    }).env);
+    assert.equal(unusable.container, false);
+    assert.equal(unusable.failures.container, "daemon-unavailable");
+    assert.ok(!unusable.nodeReport.capabilities.some((c) => c.name === "container"));
+
+    // Enrolment + heartbeat carry the measured report into fleet --json.
+    const fleet = await enrolHeartbeatFleet(d, "node-measured-1", working);
+    assert.deepEqual(validateFleetSnapshot(fleet), { ok: true, errors: [] });
+    const node = fleet.nodes.find((n) => n.nodeId === "node-measured-1");
+    assert.ok(node, "fleet snapshot carries the measured node");
+    assert.equal(node.container, true);
+    assert.deepEqual(node.versions, working.versions);
+    assert.deepEqual(node.nodeReport, { ...working.nodeReport, nodeId: "node-measured-1" });
+    assert.deepEqual(node.runtimeCapabilities.versions, working.versions);
+    assert.deepEqual(node.runtimeCapabilities.tools, ["browser"]);
+    assert.equal(node.runtimeCapabilities.clients.claude.version, "2.0.59");
+>>>>>>> origin/main
   } finally {
     d.close();
     rmSync(root, { recursive: true, force: true });
   }
 });
 
+<<<<<<< HEAD
 test("unsupported served profile id still publishes a storable node_nonconforming report; jobs still flow", async () => {
   assertNodeProfileModuleLoaded();
   const root = tempRoot("node-profile-unsupported");
@@ -3208,4 +3328,129 @@ test("public index loads and exports the one NODE_PROFILE_FAILURE_REASONS", asyn
   assert.equal(index.NODE_PROFILE_FAILURE_REASONS, NODE_PROFILE_FAILURE_REASONS);
   assert.equal(adapters.NODE_PROFILE_FAILURE_REASONS, NODE_PROFILE_FAILURE_REASONS);
   assert.deepEqual([...NODE_PROFILE_FAILURE_REASONS], ["unsupported-profile", "probe-failed", "version-unavailable"]);
+=======
+test("measured node report: marker text in probe stdout/stderr never reaches the report or fleet output; failures use fixed reasons", async () => {
+  const STDOUT_MARKER = "MARKER_STDOUT_SECRET";
+  const STDERR_MARKER = "MARKER_STDERR_SECRET";
+  const GLUED_MARKER = "MARKERGLUEDSECRET";
+  const root = tempRoot("node-report-markers");
+  const { dispatcher: d } = harness();
+  try {
+    const report = measuredReport(toolBinDir({
+      ...TOOL_SCRIPTS,
+      claude: `if [ "$1" = "--version" ]; then echo "claude 2.0.59-${GLUED_MARKER}"; echo "${STDERR_MARKER}" >&2; exit 0; fi\necho "${STDERR_MARKER}" >&2\nexit 0`,
+      gh: `echo "${STDOUT_MARKER}"; echo "${STDERR_MARKER}" >&2; exit 1`,
+      git: `echo "${STDOUT_MARKER}"; exit 0`,
+      docker: `if [ "$1" = "version" ] && [ "$2" = "--format" ]; then echo "24.0.7"; exit 0; fi\necho "${STDOUT_MARKER} Client: Docker version 99.0.0"; echo "${STDERR_MARKER}" >&2; exit 0`,
+    }).env);
+
+    // Only the normalized version token survives a chatty probe.
+    assert.equal(report.versions.claude, "2.0.59");
+    assert.equal(report.container, true);
+    assert.deepEqual(
+      report.nodeReport.capabilities.find((c) => c.name === "container"),
+      { name: "container", version: "24.0.7" },
+    );
+    // Failing / versionless probes report fixed reasons, never raw output.
+    assert.equal(report.versions.gh, null);
+    assert.equal(report.versions.git, null);
+    assert.equal(report.failures.gh, "probe-failed");
+    assert.equal(report.failures.git, "version-unavailable");
+    const FIXED = new Set(["binary-not-found", "daemon-unavailable", "probe-failed", "version-unavailable", "unsupported-profile"]);
+    for (const reason of Object.values(report.failures ?? {})) assert.ok(FIXED.has(reason), reason);
+    assert.ok(!JSON.stringify(report).includes(STDOUT_MARKER), "report carries no stdout marker");
+    assert.ok(!JSON.stringify(report).includes(STDERR_MARKER), "report carries no stderr marker");
+    assert.ok(!JSON.stringify(report).includes(GLUED_MARKER), "report carries no marker glued onto a version");
+    // The sanitizer alone also strips markers smuggled into version fields.
+    const sanitized = sanitizeRuntimeCapabilities({
+      ...report,
+      versions: { ...report.versions, gh: STDOUT_MARKER },
+    });
+    assert.equal(sanitized.versions.gh, null);
+    assert.ok(!JSON.stringify(sanitized).includes(STDOUT_MARKER));
+
+    // Neither the stored report nor fleet output contains the markers.
+    const fleet = await enrolHeartbeatFleet(d, "node-markers-1", report);
+    assert.deepEqual(validateFleetSnapshot(fleet), { ok: true, errors: [] });
+    const fleetJson = JSON.stringify(fleet);
+    assert.ok(!fleetJson.includes(STDOUT_MARKER), "fleet output carries no stdout marker");
+    assert.ok(!fleetJson.includes(STDERR_MARKER), "fleet output carries no stderr marker");
+    assert.ok(!fleetJson.includes(GLUED_MARKER), "fleet output carries no marker glued onto a version");
+    const node = fleet.nodes.find((n) => n.nodeId === "node-markers-1");
+    assert.equal(node.runtimeCapabilities.failures.gh, "probe-failed");
+
+    // Defense in depth at the fleet projection itself: a node record
+    // already poisoned with marker text in version/failure fields is
+    // re-sanitized before it can be shown.
+    const poisoned = buildFleetSnapshot({
+      now: NOW,
+      nodes: [{
+        nodeId: "node-poison",
+        state: "active",
+        available: true,
+        heartbeatAt: NOW,
+        runtimeCapabilities: {
+          ...report,
+          versions: { ...report.versions, gh: STDOUT_MARKER },
+          clients: { ...report.clients, claude: { ...report.clients.claude, version: STDERR_MARKER } },
+          failures: { gh: STDOUT_MARKER },
+          nodeReport: {
+            ...report.nodeReport,
+            capabilities: [
+              { name: "os", version: STDOUT_MARKER },
+              { name: "container", version: `${STDERR_MARKER} 24.0.7` },
+            ],
+          },
+        },
+      }],
+    });
+    assert.deepEqual(validateFleetSnapshot(poisoned), { ok: true, errors: [] });
+    const poisonedJson = JSON.stringify(poisoned);
+    assert.ok(!poisonedJson.includes(STDOUT_MARKER), "fleet projection strips stdout marker");
+    assert.ok(!poisonedJson.includes(STDERR_MARKER), "fleet projection strips stderr marker");
+    const poisonNode = poisoned.nodes[0];
+    assert.equal(poisonNode.versions.gh, null);
+    assert.deepEqual(poisonNode.nodeReport.capabilities, [
+      { name: "os", version: null },
+      { name: "container", version: "24.0.7" },
+    ]);
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("measured node report: normalizeVersion bounds the suffix so glued marker text cannot ride a version token", () => {
+  // Ordinary bounded suffixes survive.
+  assert.equal(normalizeVersion("tool 1.2.3-beta.1"), "1.2.3-beta.1");
+  assert.equal(normalizeVersion("tool 1.2.3+build.20240101"), "1.2.3+build.20240101");
+  assert.equal(normalizeVersion("v22.14.0"), "22.14.0");
+  // Marker text glued onto a version is dropped with the suffix: the
+  // numeric core is kept, the alphanumeric payload never leaves.
+  assert.equal(normalizeVersion("2.0.59-MARKERSECRET"), "2.0.59");
+  const longSuffix = "2.0.59-" + "A".repeat(4096);
+  const bounded = normalizeVersion(longSuffix);
+  assert.equal(bounded, "2.0.59");
+  assert.ok(bounded.length <= 64, "normalized token is length-bounded");
+  // A many-segment suffix cannot smuggle payload either.
+  assert.equal(normalizeVersion("1.2.3-" + "secretsegment.".repeat(20) + "x"), "1.2.3");
+});
+
+test("measured node report: a version probe that ignores SIGTERM is hard-killed at its timeout, not left hanging", () => {
+  // Regression (PR #145 CI): the node-shutdown suite's fake claude
+  // ignores SIGTERM, so the new `claude --version` startup probe wedged
+  // node enrolment forever — execFileSync's timeout sends SIGTERM by
+  // default, which such a binary simply ignores. The probe timeout
+  // must be a hard bound. (`auth` still exits 0, like the real CLI
+  // probe path and the shutdown fake.)
+  const { env } = toolBinDir({
+    claude: `if [ "$1" = "--version" ]; then trap '' TERM; while :; do :; done; fi\nexit 0`,
+  });
+  const startedAt = Date.now();
+  const report = discoverLocalCapabilities({ env, probeTimeoutMs: 400 });
+  const elapsedMs = Date.now() - startedAt;
+  assert.ok(elapsedMs < 10_000, `discovery returned promptly (${elapsedMs}ms) despite a SIGTERM-ignoring probe`);
+  assert.equal(report.versions.claude, null);
+  assert.equal(report.failures.claude, "probe-failed");
+>>>>>>> origin/main
 });

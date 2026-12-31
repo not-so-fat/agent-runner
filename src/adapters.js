@@ -14,7 +14,7 @@
 import { sendInput } from "./worker-input.js";
 import { spawn, execFile, execFileSync } from "node:child_process";
 import { accessSync, constants as fsConstants } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { homedir, release as osRelease, tmpdir } from "node:os";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, unlinkSync, writeFileSync, chmodSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { JOB_MODES, RUNTIME_EFFORTS } from "./protocol.js";
@@ -593,6 +593,243 @@ export function probeRuntimeSignIn(runtime, {
   }
 }
 
+// -- measured node facts (v2 report, NOT-1833) ---------------------------------
+//
+// Alongside the sign-in view, discovery measures the node itself as the
+// job user sees it: OS and architecture, whether a container engine
+// actually answers (a present binary with a dead daemon is NOT a working
+// container capability), the node-local browser tool, and Xcode on
+// macOS, plus normalized versions for claude, codex, gh, git and node.
+// The facts ride the same sanitized capability view as the sign-in
+// report, so enrolment and every heartbeat carry them to the fleet
+// read; the NOT-1834 eligibility gate consumes the conforming
+// profile's entries at submit and claim.
+//
+// Probe output safety is the same rule as the sign-in probes, stricter:
+// a version probe keeps ONLY the first version-shaped token in the
+// output (`normalizeVersion`) and discards everything else, and a
+// failed probe's stdout/stderr/error text is never read at all — only
+// the branch taken (absent binary, timed out, exited non-zero, no
+// version token) is recorded, as one of the fixed failure reasons
+// below. Marker text injected into a probe's stdout or stderr therefore
+// cannot reach a stored report or the fleet output.
+
+/** Node-report contract version the measured facts are reported under. */
+export const NODE_REPORT_CONTRACT_VERSION = "2.0.0";
+/** Conformance profile version a measured node reports against. */
+export const NODE_PROFILE_VERSION = "1.0.0";
+/** Closed v2 capability names, in report order. */
+export const NODE_CAPABILITY_NAMES = Object.freeze(["os", "arch", "container", "browser", "xcode"]);
+/** Tools whose versions a measured report normalizes. */
+export const TOOL_VERSION_NAMES = Object.freeze(["claude", "codex", "gh", "git", "node"]);
+/**
+ * The only failure reasons a measured probe may report. `unsupported-profile`
+ * is the v2 profile vocabulary's reader-side reason; the rest name the
+ * probe outcome branch. Raw probe output never becomes a reason.
+ */
+export const NODE_PROBE_FAILURE_REASONS = Object.freeze([
+  "binary-not-found", "daemon-unavailable", "probe-failed",
+  "version-unavailable", "unsupported-profile",
+]);
+const NODE_CAPABILITY_SET = new Set(NODE_CAPABILITY_NAMES);
+const NODE_PROBE_FAILURE_SET = new Set(NODE_PROBE_FAILURE_REASONS);
+const TOOL_VERSION_PROBES = Object.freeze({
+  claude: Object.freeze({ binary: "claude", args: Object.freeze(["--version"]) }),
+  codex: Object.freeze({ binary: "codex", args: Object.freeze(["--version"]) }),
+  gh: Object.freeze({ binary: "gh", args: Object.freeze(["--version"]) }),
+  git: Object.freeze({ binary: "git", args: Object.freeze(["--version"]) }),
+  node: Object.freeze({ binary: "node", args: Object.freeze(["--version"]) }),
+});
+
+/**
+ * Extract the one version-shaped token from raw probe output: the first
+ * `v?N.N(.N)?` (with an optional `-`/`+` suffix) in the text, returned
+ * without a leading `v`. Anything else in the output — banners, paths,
+ * marker text — is discarded, so only a bounded version string can ever
+ * leave a probe. Returns null when the output carries no version token.
+ *
+ * The bound is structural, not just a total length: each numeric core
+ * component is capped, and a suffix survives only when it has at most
+ * four segments of at most eight characters each and the whole token
+ * fits in 64 characters. A suffix outside that bound — marker text
+ * glued onto a valid version, say — is dropped wholesale and only the
+ * numeric core is kept, so no unbounded (or partial) payload rides the
+ * token into `versions`, `clients.*.version`, or a capability version.
+ */
+export function normalizeVersion(raw) {
+  const text = Buffer.isBuffer(raw)
+    ? raw.toString("utf8")
+    : typeof raw === "string" ? raw : "";
+  const match = /v?(\d+\.\d+(?:\.\d+)?)/.exec(text);
+  if (!match) return null;
+  const core = match[1];
+  if (core.split(".").some((part) => part.length > 10)) return null;
+  const rest = text.slice(match.index + match[0].length);
+  const suffixMatch = /^([-+][0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)/.exec(rest);
+  if (!suffixMatch) return core;
+  const suffix = suffixMatch[1];
+  const segments = suffix.slice(1).split(/[.-]/);
+  const bounded = segments.length <= 4
+    && segments.every((segment) => segment.length <= 8)
+    && core.length + suffix.length <= 64;
+  return bounded ? core + suffix : core;
+}
+
+// Run one version-shaped probe as the job user (the node's own env) and
+// keep only the normalized version token. Never throws and never reads
+// the error's stdout/stderr/message: the outcome is `{ version, reason }`
+// with `reason` null on success or one fixed failure reason otherwise.
+// The timeout kill is SIGKILL, not execFileSync's default SIGTERM: a
+// hung or TERM-ignoring binary would otherwise keep the synchronous
+// probe (and with it node enrolment/startup) waiting forever — the
+// timeout must be a hard bound.
+function runVersionProbe(binary, args, { env, binaryAvailable, probeTimeoutMs, execFileSyncFn }) {
+  if (binaryAvailable(binary) !== true) return { version: null, reason: "binary-not-found" };
+  let out;
+  try {
+    out = execFileSyncFn(binary, args, {
+      env, timeout: probeTimeoutMs, killSignal: "SIGKILL", encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"], windowHide: true, maxBuffer: 64 * 1024,
+    });
+  } catch (error) {
+    if (error?.code === "ENOENT") return { version: null, reason: "binary-not-found" };
+    return { version: null, reason: "probe-failed" };
+  }
+  const version = normalizeVersion(out);
+  return version === null
+    ? { version: null, reason: "version-unavailable" }
+    : { version, reason: null };
+}
+
+/**
+ * Probe one tool's version (`claude|codex|gh|git|node --version`):
+ * `{ version, reason }` — the normalized version token, or null plus a
+ * fixed failure reason. Raw output never leaves this probe.
+ */
+export function probeToolVersion(name, {
+  env = process.env,
+  binaryAvailable = (n) => binaryOnPath(n, env),
+  probeTimeoutMs = PROBE_TIMEOUT_MS,
+  execFileSyncFn = execFileSync,
+} = {}) {
+  const spec = TOOL_VERSION_PROBES[name];
+  if (!spec) return { version: null, reason: "version-unavailable" };
+  return runVersionProbe(spec.binary, spec.args, { env, binaryAvailable, probeTimeoutMs, execFileSyncFn });
+}
+
+/**
+ * Whether this node can actually run containers: the `docker` binary
+ * must exist AND `docker version --format {{.Server.Version}}` must
+ * succeed against its daemon. An absent binary or an unusable daemon
+ * both give `available: false` — presence of the CLI alone never
+ * advertises the capability. The server-scoped format matters: plain
+ * `docker version` prints the Client section first, so its first
+ * version token is the CLI's, not the daemon's whose availability is
+ * being measured. On success the version is that server token; a
+ * daemon that answers without one still counts as working, with its
+ * failure reason recorded as `version-unavailable`.
+ */
+export function probeContainerCapability({
+  env = process.env,
+  binaryAvailable = (n) => binaryOnPath(n, env),
+  probeTimeoutMs = PROBE_TIMEOUT_MS,
+  execFileSyncFn = execFileSync,
+} = {}) {
+  if (binaryAvailable("docker") !== true) {
+    return { available: false, version: null, reason: "binary-not-found" };
+  }
+  let out;
+  try {
+    // SIGKILL on timeout for the same hard-bound reason as
+    // `runVersionProbe`: a hung docker CLI must never wedge discovery.
+    out = execFileSyncFn("docker", ["version", "--format", "{{.Server.Version}}"], {
+      env, timeout: probeTimeoutMs, killSignal: "SIGKILL", encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"], windowHide: true, maxBuffer: 64 * 1024,
+    });
+  } catch (error) {
+    if (error?.code === "ENOENT") return { available: false, version: null, reason: "binary-not-found" };
+    return { available: false, version: null, reason: "daemon-unavailable" };
+  }
+  const version = normalizeVersion(out);
+  return version === null
+    ? { available: true, version: null, reason: "version-unavailable" }
+    : { available: true, version, reason: null };
+}
+
+/**
+ * Xcode as the job user sees it: on macOS, `xcodebuild -version` must
+ * answer with a version token. Off macOS the capability simply does not
+ * exist here (`reason: null` — absence is not a probe failure).
+ */
+export function probeXcodeCapability({
+  env = process.env,
+  platform = process.platform,
+  binaryAvailable = (n) => binaryOnPath(n, env),
+  probeTimeoutMs = PROBE_TIMEOUT_MS,
+  execFileSyncFn = execFileSync,
+} = {}) {
+  if (platform !== "darwin") return { available: false, version: null, reason: null };
+  const result = runVersionProbe("xcodebuild", ["-version"], { env, binaryAvailable, probeTimeoutMs, execFileSyncFn });
+  return { available: result.version !== null, version: result.version, reason: result.reason };
+}
+
+// Sanitizers for the measured facts, applied by
+// `sanitizeRuntimeCapabilities` to any view (measured or hand-built):
+// only the closed capability names, deduped, with per-name version
+// shapes survive; tool versions keep only their normalized token;
+// failure reasons keep only the fixed vocabulary. Anything smuggled
+// into one of these fields is dropped or re-derived, never stored.
+function sanitizeCapabilityVersion(name, raw) {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > 64) return null;
+  if (name === "os") {
+    return /^(?:[a-z][a-z0-9]*-)?[0-9][0-9A-Za-z.-]*$/.test(raw) || /^[a-z][a-z0-9]*$/.test(raw)
+      ? raw : null;
+  }
+  if (name === "arch") return /^[a-z0-9_][a-z0-9_-]*$/i.test(raw) ? raw : null;
+  return normalizeVersion(raw);
+}
+
+function sanitizeNodeReport(raw) {
+  if (!isObject(raw)) return null;
+  if (raw.contractVersion !== undefined && raw.contractVersion !== NODE_REPORT_CONTRACT_VERSION) return null;
+  const profileRaw = isObject(raw.profile) ? raw.profile : {};
+  const profileVersion = normalizeVersion(profileRaw.version);
+  if (profileVersion === null || !/^\d+\.\d+\.\d+$/.test(profileVersion)) return null;
+  const failed = profileRaw.status === "failed";
+  const profile = {
+    version: profileVersion,
+    status: failed ? "failed" : "conforms",
+    reason: failed
+      ? (NODE_PROBE_FAILURE_SET.has(profileRaw.reason) ? profileRaw.reason : "probe-failed")
+      : null,
+  };
+  const capabilities = [];
+  const seen = new Set();
+  for (const entry of Array.isArray(raw.capabilities) ? raw.capabilities : []) {
+    if (!isObject(entry) || !NODE_CAPABILITY_SET.has(entry.name) || seen.has(entry.name)) continue;
+    seen.add(entry.name);
+    capabilities.push({ name: entry.name, version: sanitizeCapabilityVersion(entry.name, entry.version) });
+  }
+  capabilities.sort((a, b) => NODE_CAPABILITY_NAMES.indexOf(a.name) - NODE_CAPABILITY_NAMES.indexOf(b.name));
+  return { contractVersion: NODE_REPORT_CONTRACT_VERSION, profile, capabilities };
+}
+
+function sanitizeToolVersions(raw) {
+  if (!isObject(raw)) return null;
+  const out = {};
+  for (const name of TOOL_VERSION_NAMES) out[name] = normalizeVersion(raw[name]);
+  return out;
+}
+
+function sanitizeProbeFailures(raw) {
+  if (!isObject(raw)) return null;
+  const out = {};
+  for (const name of [...TOOL_VERSION_NAMES, "container", "xcode"]) {
+    if (NODE_PROBE_FAILURE_SET.has(raw[name])) out[name] = raw[name];
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 // -- worker MCP servers (NOT-1820) ----------------------------------------------
 //
 // A node may carry node-local MCP servers a job can require by name
@@ -794,6 +1031,9 @@ export function discoverLocalCapabilities({
   loginFor = null,
   loginFingerprints = null,
   workerMcpServers = null,
+  platform = process.platform,
+  arch = process.arch,
+  osRelease: osReleaseFn = osRelease,
 } = {}) {
   const meta = readMetaCredential(env, { readFile });
   const metaAvailable = meta.key !== null;
@@ -839,6 +1079,25 @@ export function discoverLocalCapabilities({
       providers: [...new Set([...museProviders, ...(metaAvailable ? ["meta"] : [])])],
     },
   };
+  // Measured node facts (NOT-1833): tool versions, a working container
+  // engine, and Xcode, all probed as the job user through the same seams
+  // as the sign-in probes. Probe failures are recorded only as fixed
+  // reasons; raw output never enters the view (see the probe section).
+  const probeOptions = {
+    env, binaryAvailable, execFileSyncFn,
+    ...(probeTimeoutMs !== undefined ? { probeTimeoutMs } : {}),
+  };
+  const failures = {};
+  const versions = {};
+  for (const name of TOOL_VERSION_NAMES) {
+    const probed = probeToolVersion(name, probeOptions);
+    versions[name] = probed.version;
+    if (probed.reason !== null) failures[name] = probed.reason;
+  }
+  const containerProbe = probeContainerCapability(probeOptions);
+  if (containerProbe.reason !== null) failures.container = containerProbe.reason;
+  const xcodeProbe = probeXcodeCapability({ ...probeOptions, platform });
+  if (xcodeProbe.reason !== null) failures.xcode = xcodeProbe.reason;
   const clients = {};
   for (const runtime of LAUNCH_RUNTIMES) {
     const binary = binaryAvailable(RUNTIME_INFO[runtime].binary) === true;
@@ -863,6 +1122,11 @@ export function discoverLocalCapabilities({
       providers: usableProviders,
       state,
       reason,
+      // Normalized tool version for the two probed runtimes (NOT-1833);
+      // the sanitizer keeps only the version token, never probe output.
+      ...((runtime === "claude" || runtime === "codex") && versions[runtime] !== null
+        ? { version: versions[runtime] }
+        : {}),
       ...(loginFingerprint !== null ? { loginFingerprint } : {}),
     };
   }
@@ -880,6 +1144,21 @@ export function discoverLocalCapabilities({
       : (isObject(supplied) ? Object.keys(supplied) : []);
     toolNames = names.filter((name) => KNOWN_TOOL_NAME_SET.has(name));
   } catch { toolNames = []; }
+  // The v2 capability facts (NOT-1833): OS/architecture are always
+  // offered; container only when a daemon actually answered; the
+  // browser only when a valid node-local browser tool is configured
+  // (its version is not probed — the MCP server is not a version
+  // command — so it reports `version: null`); Xcode only when
+  // `xcodebuild -version` answered on macOS.
+  let releaseText = "";
+  try { releaseText = typeof osReleaseFn === "function" ? String(osReleaseFn() ?? "") : ""; } catch { releaseText = ""; }
+  const capabilities = [
+    { name: "os", version: sanitizeCapabilityVersion("os", releaseText ? `${platform}-${releaseText}` : String(platform ?? "")) },
+    { name: "arch", version: sanitizeCapabilityVersion("arch", String(arch ?? "")) },
+    ...(containerProbe.available ? [{ name: "container", version: containerProbe.version }] : []),
+    ...(toolNames.includes(BROWSER_MCP_SERVER_NAME) ? [{ name: "browser", version: null }] : []),
+    ...(xcodeProbe.available ? [{ name: "xcode", version: xcodeProbe.version }] : []),
+  ];
   return sanitizeRuntimeCapabilities({
     clients,
     meta: { available: metaAvailable, source: metaAvailable ? meta.source : null },
@@ -888,6 +1167,14 @@ export function discoverLocalCapabilities({
     // report always carries `inputFiles: true`.
     inputFiles: true,
     ...(toolNames.length > 0 ? { tools: toolNames } : {}),
+    versions,
+    container: containerProbe.available,
+    nodeReport: {
+      contractVersion: NODE_REPORT_CONTRACT_VERSION,
+      profile: { version: NODE_PROFILE_VERSION, status: "conforms", reason: null },
+      capabilities,
+    },
+    ...(Object.keys(failures).length > 0 ? { failures } : {}),
   });
 }
 
@@ -1080,6 +1367,10 @@ export function sanitizeRuntimeCapabilities(view) {
       providers,
       state,
       reason: sanitizeReason(state, raw.reason, binary),
+      // Normalized tool version (NOT-1833): only the version token a
+      // probe extracted survives; any other string is dropped here, so
+      // probe output smuggled into a hand-built report cannot be stored.
+      ...(normalizeVersion(raw.version) !== null ? { version: normalizeVersion(raw.version) } : {}),
       ...(cappedUntil !== null ? { cappedUntil } : {}),
       ...(loginFingerprint !== null ? { loginFingerprint } : {}),
       ...(capLogin !== null ? { capLogin } : {}),
@@ -1089,6 +1380,20 @@ export function sanitizeRuntimeCapabilities(view) {
   const metaRaw = isObject(view.meta) ? view.meta : {};
   const metaAvailable = metaRaw.available === true
     && (metaRaw.source === "env" || metaRaw.source === "muse-auth");
+  // Measured node facts (NOT-1833): present only when the input view
+  // carries them, so legacy hand-built views keep their exact shape.
+  // Every field is re-derived above: versions keep only their token,
+  // the v2 report keeps only closed names with per-name version shapes,
+  // failures keep only fixed reasons, and `container` falls back to
+  // whether the sanitized report offers the capability.
+  const toolVersions = sanitizeToolVersions(view.versions);
+  const nodeReport = sanitizeNodeReport(view.nodeReport);
+  const probeFailures = sanitizeProbeFailures(view.failures);
+  const container = typeof view.container === "boolean"
+    ? view.container
+    : nodeReport !== null
+      ? nodeReport.capabilities.some((c) => c.name === "container")
+      : undefined;
   return {
     clients,
     meta: {
@@ -1107,10 +1412,16 @@ export function sanitizeRuntimeCapabilities(view) {
     ...(Array.isArray(view.tools) && view.tools.some((name) => KNOWN_TOOL_NAME_SET.has(name))
       ? { tools: [...new Set(view.tools.filter((name) => KNOWN_TOOL_NAME_SET.has(name)))] }
       : {}),
-    // Measured v2 facts (NOT-1834): a well-formed profile and the closed
-    // capability entries survive sanitization (duplicated names dropped);
-    // anything else is dropped, so a stored report can be judged at claim
-    // time without trusting echoed strings.
+    ...(toolVersions !== null ? { versions: toolVersions } : {}),
+    ...(container !== undefined ? { container } : {}),
+    ...(nodeReport !== null ? { nodeReport } : {}),
+    ...(probeFailures !== null ? { failures: probeFailures } : {}),
+    // Measured v2 facts (NOT-1834): a well-formed top-level profile and
+    // the closed capability entries survive sanitization (duplicated
+    // names dropped); anything else is dropped, so a stored report can
+    // be judged at claim time without trusting echoed strings. These
+    // `profile`/`capabilities` keys are disjoint from the nested
+    // `nodeReport` above, so both report shapes survive.
     ...sanitizeMeasuredReportFacts(view),
   };
 }

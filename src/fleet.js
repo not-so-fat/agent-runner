@@ -26,8 +26,17 @@
 // generators are injected, so tests run on doubles and virtual time.
 
 import { CONTRACT_VERSION, CONTRACT_MAJOR, isSupportedContractVersion } from "./protocol.js";
+<<<<<<< HEAD
 import { sanitizeRuntimeCapabilities } from "./adapters.js";
 import { sanitizeNodeProfileReport } from "./node-profile.js";
+=======
+import {
+  NODE_CAPABILITY_NAMES,
+  NODE_PROBE_FAILURE_REASONS,
+  TOOL_VERSION_NAMES,
+  sanitizeRuntimeCapabilities,
+} from "./adapters.js";
+>>>>>>> origin/main
 import { nodeCompatibility } from "./eligibility.js";
 import {
   HEADROOM_CONTRACT,
@@ -181,10 +190,22 @@ function projectNode(node, now, staleAfterMs, runningJobIds, { minRunnerVersion,
     runningJobIds: [...runningJobIds],
     headroom: projectHeadroom(node, now, runningJobIds, headroomLimits, headroomFreshAfterMs),
     runtimeCapabilities: report,
+<<<<<<< HEAD
     // Node-profile conformance (NOT-1835): the node's last shared
     // check report, allowlist-sanitized. Report-only fleet state —
     // a nonconforming node still claims otherwise eligible work.
     profile: sanitizeNodeProfileReport(node?.nodeProfile ?? node?.profile),
+=======
+    // Measured node facts (NOT-1833): the sanitized v2 report (completed
+    // with this node's id), normalized tool versions, and whether a
+    // container engine actually answers. Present only when the node's
+    // report carries them, so legacy reports keep their exact shape.
+    // The report was re-sanitized above, so no raw probe output can
+    // appear here even if a stored record was poisoned.
+    ...(report?.nodeReport ? { nodeReport: { ...report.nodeReport, nodeId: nodeIdOf(node) } } : {}),
+    ...(report?.versions ? { versions: { ...report.versions } } : {}),
+    ...(typeof report?.container === "boolean" ? { container: report.container } : {}),
+>>>>>>> origin/main
     // Feasibility read for a leader choosing a client: each client's
     // sign-in state + reason, and the model constraints this node
     // meets. No secrets, no probe output (the report is sanitized).
@@ -415,7 +436,11 @@ const NODE_KEYS = new Set([
   "load", "cliLogin", "cliAccount", "cliSignedIn", "enrolledAt",
   "heartbeatAt", "runningJobIds", "runtimeCapabilities", "headroom",
   "host", "online", "runnerVersion", "compatible", "compatibility",
+<<<<<<< HEAD
   "clients", "modelConstraints", "profile",
+=======
+  "clients", "modelConstraints", "nodeReport", "versions", "container",
+>>>>>>> origin/main
 ]);
 const JOB_KEYS = new Set([
   "jobId", "status", "nodeId", "clientId", "accountId", "reason",
@@ -558,6 +583,7 @@ function validateFleetNode(node, i, errors) {
       errors.push(`${path}.runtimeCapabilities must be a sanitized capability view (booleans/provider names only) or null`);
     }
   }
+<<<<<<< HEAD
   if ("profile" in node && node.profile !== null) {
     const view = node.profile;
     const badProfile = !isObject(view)
@@ -575,6 +601,45 @@ function validateFleetNode(node, i, errors) {
     if (badProfile) {
       errors.push(`${path}.profile must be a sanitized node-profile report or null`);
     }
+=======
+  // Measured node facts (NOT-1833): a working-container boolean,
+  // normalized tool versions (version tokens or null, never raw probe
+  // output), and the v2 node report completed with the node id.
+  if ("container" in node && typeof node.container !== "boolean") {
+    errors.push(`${path}.container must be a boolean`);
+  }
+  if ("versions" in node && node.versions !== null) {
+    const badVersions = !isObject(node.versions)
+      || Object.keys(node.versions).some((key) => !TOOL_VERSION_NAMES.includes(key))
+      || Object.values(node.versions).some((v) => !(v === null
+        || (typeof v === "string" && /^\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?$/.test(v))));
+    if (badVersions) errors.push(`${path}.versions must map each probed tool to a normalized version or null`);
+  }
+  if ("nodeReport" in node && node.nodeReport !== null) {
+    const view = node.nodeReport;
+    const profile = isObject(view) ? view.profile : null;
+    const seenNames = new Set();
+    const badReport = !isObject(view)
+      || Object.keys(view).some((key) => !["contractVersion", "nodeId", "profile", "capabilities"].includes(key))
+      || view.contractVersion !== "2.0.0"
+      || !isNonEmptyString(view.nodeId)
+      || !isObject(profile)
+      || Object.keys(profile).some((key) => !["version", "status", "reason"].includes(key))
+      || !(typeof profile.version === "string" && /^\d+\.\d+\.\d+$/.test(profile.version))
+      || !["conforms", "failed"].includes(profile.status)
+      || !(profile.status === "conforms"
+        ? profile.reason === null
+        : NODE_PROBE_FAILURE_REASONS.includes(profile.reason))
+      || !Array.isArray(view.capabilities)
+      || view.capabilities.some((entry) => {
+        if (!isObject(entry) || Object.keys(entry).some((key) => !["name", "version"].includes(key))) return true;
+        if (!NODE_CAPABILITY_NAMES.includes(entry.name) || seenNames.has(entry.name)) return true;
+        seenNames.add(entry.name);
+        return !(entry.version === null
+          || (typeof entry.version === "string" && /^[^\s]{1,64}$/.test(entry.version)));
+      });
+    if (badReport) errors.push(`${path}.nodeReport must be a v2 node report (profile plus closed capabilities with versions)`);
+>>>>>>> origin/main
   }
 }
 
