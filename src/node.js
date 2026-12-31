@@ -342,33 +342,6 @@ function writeRunnerResult(workspaceRoot, resultPath, text) {
   }
 }
 
-/**
- * Remove a non-directory at the declared result path when it sits
- * inside the workspace. Used on the readonly absent/invalid paths so
- * no stale or worker-planted bytes at that path can be staged or
- * published in place of the (missing/invalid) final-message block:
- * invalid data cannot publish.
- */
-function removeResultCandidate(workspaceRoot, resultPath) {
-  try {
-    const candidate = join(workspaceRoot, resultPath);
-    const canonicalWorkspace = canonicalPath(workspaceRoot);
-    const canonicalResult = canonicalPath(candidate);
-    if (
-      canonicalWorkspace === null || canonicalResult === null
-      || !(canonicalResult === canonicalWorkspace || canonicalResult.startsWith(canonicalWorkspace + sep))
-    ) {
-      return;
-    }
-    try {
-      if (lstatSync(candidate).isDirectory()) return;
-    } catch {
-      return;
-    }
-    rmSync(candidate, { force: true });
-  } catch { /* best-effort: staging still refuses anything unsafe */ }
-}
-
 const isNonEmptyStringValue = (v) => typeof v === "string" && v.length > 0;
 
 const TERMINAL_STATUSES = new Set(TERMINAL_JOB_STATUSES);
@@ -1941,6 +1914,13 @@ export class LocalWorker {
       // e.g. result.json) may name a different file that was never
       // written.
       let runnerWrittenResult = false;
+      // True on the readonly absent/invalid paths below: the Runner
+      // wrote nothing, so the declared path must neither be decided
+      // from nor staged/published — a file already sitting at
+      // `result.path` is left untouched and explicitly skipped by
+      // staging (the failed-job staging path targets that path, so
+      // merely not writing/deleting it would publish it).
+      let suppressReadonlyResultStaging = false;
       if (status === "completed" && declaredResultPath !== null) {
         let workerResult = null;
         if ((job.mode ?? "readonly") === "readonly") {
@@ -1960,25 +1940,29 @@ export class LocalWorker {
           // carrying a block does not count. An absent block in the
           // final message is result_missing even when an earlier
           // message carried one; a present-but-unreadable block is
-          // result_invalid. Neither writes nor publishes anything.
-          // Edit mode never enters this branch: its worker-written
-          // file keeps deciding the outcome as before.
+          // result_invalid. Neither writes nor publishes anything,
+          // and neither touches a file already at the declared path:
+          // that file is left exactly as found and staging skips it
+          // explicitly (suppressReadonlyResultStaging). Edit mode
+          // never enters this branch: its worker-written file keeps
+          // deciding the outcome as before.
           const finalText = typeof runResult?.finalAssistantText === "string"
             ? runResult.finalAssistantText
             : (finalAssistantTextFromEvents(runResult?.events)
               ?? lastMessageEventText);
           const block = typeof finalText === "string" ? extractAgentResultBlock(finalText) : null;
           if (block === null) {
-            removeResultCandidate(workspaceRoot, declaredResultPath);
+            suppressReadonlyResultStaging = true;
             status = "failed";
             failureCode = "result_missing";
             reason = `result_missing: required result not found at ${declaredResultPath}`.slice(0, 500);
           } else if (!parseAgentResult(block)) {
-            removeResultCandidate(workspaceRoot, declaredResultPath);
+            suppressReadonlyResultStaging = true;
             status = "failed";
             failureCode = "result_invalid";
             reason = `result_invalid: no readable agent-result outcome at ${declaredResultPath}`.slice(0, 500);
           } else if (!writeRunnerResult(workspaceRoot, declaredResultPath, finalText)) {
+            suppressReadonlyResultStaging = true;
             status = "failed";
             failureCode = "result_invalid";
             reason = `result_invalid: no readable agent-result outcome at ${declaredResultPath}`.slice(0, 500);
@@ -2084,7 +2068,14 @@ export class LocalWorker {
         // `resultFileName`/`result.json` (e.g. worker-result.md), and
         // staging the configured name instead would fail a valid
         // completion whose result was in fact written.
-        const workerResultFailure = status === "failed" && declaredResultPath !== null;
+        //
+        // The readonly absent/invalid outcomes are the exception:
+        // suppressReadonlyResultStaging keeps them out of
+        // workerResultFailure (so the declared path is not selected
+        // for staging) and the failed-staging branch below skips the
+        // result stage explicitly, so a pre-existing file at
+        // result.path is neither staged nor published.
+        const workerResultFailure = status === "failed" && declaredResultPath !== null && !suppressReadonlyResultStaging;
         const stagedResultName = (workerResultFailure || runnerWrittenResult)
           ? declaredResultPath
           : resultFileName;
@@ -2207,7 +2198,7 @@ export class LocalWorker {
               : `required transcript unavailable: ${stagingError?.message ?? "missing"}`.slice(0, 500);
             exitCode = 1;
           }
-        } else if (resultPath && existsSync(resultPath) && !(() => {
+        } else if (!suppressReadonlyResultStaging && resultPath && existsSync(resultPath) && !(() => {
           // A failed run that never read its result (nonzero exit,
           // timeout): return the declared file only when this run
           // wrote it. One left in the workspace by an earlier run

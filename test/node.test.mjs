@@ -1276,8 +1276,17 @@ async function runReadonlyFinalCases(cases, { withOutbox = false } = {}) {
         plans.set(c.id, plan);
         assert.equal(plan.mode, "readonly", "readonly launch permissions are preserved");
         // The readonly worker itself must not (and cannot) write the
-        // declared result file: only the Runner may create it.
-        assert.equal(existsSync(join(plan.cwd, "worker-result.md")), false);
+        // declared result file: only the Runner may create it. A
+        // pre-existing file (c.preexisting) must still be byte-for-byte
+        // untouched by the worker.
+        if (c.preexisting !== undefined) {
+          assert.equal(
+            readFileSync(join(plan.cwd, "worker-result.md"), "utf8"), c.preexisting,
+            `${runtime}/${c.id} worker left the pre-existing result file untouched`,
+          );
+        } else {
+          assert.equal(existsSync(join(plan.cwd, "worker-result.md")), false);
+        }
         return { exitCode: 0, lines: [readonlyFinalLines(runtime, c)] };
       };
       const { dispatcher: d } = harness();
@@ -1301,6 +1310,9 @@ async function runReadonlyFinalCases(cases, { withOutbox = false } = {}) {
         for (const c of byId.values()) {
           const workspace = join(root, `ws-${c.id}`);
           mkdirSync(workspace, { recursive: true });
+          if (c.preexisting !== undefined) {
+            writeFileSync(join(workspace, "worker-result.md"), c.preexisting);
+          }
           const job = makeJob(c.id, `idem-${c.id}`, workspace);
           job.clientId = runtime;
           job.mode = "readonly";
@@ -1318,7 +1330,23 @@ async function runReadonlyFinalCases(cases, { withOutbox = false } = {}) {
             );
           } else {
             assert.equal(outcome.failure?.code, c.code, `${runtime}/${c.id} failure code`);
-            assert.equal(existsSync(published), false, `${runtime}/${c.id} publishes nothing`);
+            if (c.expectReason !== undefined) {
+              assert.equal(outcome.failure?.reason, c.expectReason, `${runtime}/${c.id} failure reason`);
+              assert.equal(outcome.reason, c.expectReason, `${runtime}/${c.id} outcome reason`);
+            }
+            // Default failed expectation: nothing was published. A case
+            // may instead expect exact file bytes at the declared path
+            // (a Runner-written blocked result, or a pre-existing file
+            // the Runner must leave untouched).
+            const expectFile = c.expectFile !== undefined ? c.expectFile : null;
+            if (expectFile === null) {
+              assert.equal(existsSync(published), false, `${runtime}/${c.id} publishes nothing`);
+            } else {
+              assert.equal(
+                readFileSync(published, "utf8"), expectFile,
+                `${runtime}/${c.id} file at the declared path matches the expected bytes`,
+              );
+            }
           }
         }
       } finally {
@@ -1424,6 +1452,66 @@ test("readonly result.path stages the Runner-written declared path through the o
     assert.equal(resultStages[0].bytes, final, `${runtime} staged bytes match the final assistant message`);
   }
 });
+test("readonly result.path blocked final block fails worker_blocked and returns the result (Claude, Codex, Cursor)", async () => {
+  // The completion table is unchanged for readonly jobs: a valid final
+  // block with outcome blocked is a worker_blocked failure carrying the
+  // block summary as its reason, and the Runner-written result file is
+  // staged/returned exactly like an edit-mode blocked result.
+  const final = readonlyFenced("blocked", "needs the missing credential");
+  const cases = ["claude", "codex", "cursor"].map((runtime) => ({
+    id: `job-ro-blocked-${runtime}`,
+    runtime,
+    earlier: "Working.",
+    final,
+    status: "failed",
+    code: "worker_blocked",
+    expectReason: "needs the missing credential",
+    expectFile: final,
+  }));
+  const { staged } = await runReadonlyFinalCases(cases, { withOutbox: true });
+  for (const runtime of ["claude", "codex", "cursor"]) {
+    const resultStages = staged.filter((s) => s.jobId === `job-ro-blocked-${runtime}` && s.kind === "result");
+    assert.equal(resultStages.length, 1, `${runtime} blocked result staged exactly once for return`);
+    assert.equal(resultStages[0].resultFileName, "worker-result.md", `${runtime} blocked result staged under the declared result.path name`);
+    assert.equal(resultStages[0].bytes, final, `${runtime} blocked staged bytes match the final assistant message`);
+  }
+});
+
+test("readonly result.path absent or invalid final block preserves a pre-existing file and skips result staging (Claude, Codex, Cursor)", async () => {
+  // Regression: an absent/invalid readonly final block must leave a
+  // file already at result.path untouched AND must not stage it — the
+  // failed-job staging path targets result.path, so deleting the file
+  // was never the only thing keeping it from publishing.
+  const preexisting = "pre-existing sentinel bytes\n";
+  const cases = ["claude", "codex", "cursor"].flatMap((runtime) => [
+    {
+      id: `job-ro-absent-pre-${runtime}`,
+      runtime,
+      earlier: readonlyFenced("done", "earlier done"),
+      final: "All done, no block here.",
+      status: "failed",
+      code: "result_missing",
+      preexisting,
+      expectFile: preexisting,
+    },
+    {
+      id: `job-ro-invalid-pre-${runtime}`,
+      runtime,
+      earlier: "Working.",
+      final: READONLY_INVALID_FINAL,
+      status: "failed",
+      code: "result_invalid",
+      preexisting,
+      expectFile: preexisting,
+    },
+  ]);
+  const { staged } = await runReadonlyFinalCases(cases, { withOutbox: true });
+  for (const c of cases) {
+    const resultStages = staged.filter((s) => s.jobId === c.id && s.kind === "result");
+    assert.equal(resultStages.length, 0, `${c.runtime}/${c.id} stages no result for the ${c.code} readonly outcome`);
+  }
+});
+
 test("failed adapter keeps a capped, redacted stdout/stderr tail in the job failure status", async () => {
   // Fixture: a stub adapter binary that floods stderr past the tail cap,
   // echoes secret values from its (credential-bearing) environment, writes

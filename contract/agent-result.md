@@ -59,7 +59,9 @@ in an assistant message: a result event carrying one does not count
 when no assistant message exists. No block in the final message is
 `result_missing`
 — even when an earlier message carried one — and an unreadable block
-is `result_invalid`; neither writes or publishes anything. Worker
+is `result_invalid`; neither writes or publishes anything, and
+neither touches a file already at the declared path (it is left
+untouched and its staging is skipped). Worker
 permissions are unchanged (readonly still has no write tool), and
 edit jobs keep deciding from the file the worker itself wrote.
 
@@ -74,6 +76,7 @@ the result file itself — not an excerpt — is returned to the owner:
 | `completed` (`done`/`partial`) | present | yes |
 | `failed` `worker_blocked` / `worker_failed` | present | yes |
 | `failed` `result_invalid` (block unreadable) | present | yes |
+| `failed` `result_invalid` (readonly) | Runner wrote nothing — an invalid readonly final block returns nothing, even if a pre-existing file sits at `result.path` (left untouched and never staged) | nothing |
 | `failed` for any other reason (`adapter_exit`, timeout, …) | present | yes |
 | `failed` `result_missing`, or any failure before a result was written | absent | nothing to return |
 | `canceled` | either | no (the owner ended the run) |
