@@ -2,6 +2,9 @@
 
 Reviewed: 2026-12-30 at 24ac133
 
+Changes to **Owns** or **Does not own** require Yusuke’s approval.
+The leader decides changes to every other section.
+
 ## Purpose
 
 Runner lets a caller submit an agent job, follow its progress and collect its result.
@@ -36,6 +39,9 @@ A dispatcher schedules the job and a pull node runs it.
   for the requested repository and ref.
 
 ## Contracts
+
+A module names another module only in its **Uses** table.
+Only `agent-box` knows the internals of two modules.
 
 Provides
 
@@ -80,7 +86,5 @@ Uses
   with `npm install -g @not-so-fat/agent-runner@<version>` and restart them.
 
 ## Open questions
-
-- 2026-12-30: **The coupling principle, as written in rule 4.** Your words (2026-12-30): "any of our modules except box should couple together, that is principle" and "Runner is user of deck, that is OK." The reading, from [[Sources/Ideas/personal/2026-12-30-runner-node-consistency]] and not yet confirmed by you: a module may use another through its published interface; no module carries another module's concepts; setup that knows two modules' internals lives in the box. Rule 4 turns that into "a module names another module only in its Uses table". Is that the rule you mean?
 
 - 2026-12-30: **Runner's contract names its callers.** The test vectors are called `dealer-developer` and `leader-edit`, and agent-dealer's copy notes Runner fields such as `audit.dealerJob`. Is that Runner carrying Dealer's concept, or only an example name?
