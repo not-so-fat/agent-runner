@@ -72,7 +72,7 @@
     },
     "placement": {
       "type": "object",
-      "description": "Where the job may run. Carries host, remote: true, node, or a combination: host pins the job to that host; remote: true with no host makes the job eligible on any capable node (including nodes not on the dispatcher's host); node pins the job to the one named node (and is itself the remote opt-in for that node only). An empty placement object is not allowed.",
+      "description": "Where the job may run. Carries host, remote: true, node, or a combination: host pins the job to that host class (vps, mac) or, when it names an enrolled node id, to that one node exactly as node does; remote: true with no host makes the job eligible on any capable node (including nodes not on the dispatcher's host); node pins the job to the one named node (and is itself the remote opt-in for that node only). An empty placement object is not allowed.",
       "additionalProperties": false,
       "anyOf": [
         { "type": "object", "required": ["host"] },
@@ -86,7 +86,7 @@
         { "type": "object", "required": ["node"] }
       ],
       "properties": {
-        "host": { "enum": ["vps", "mac"] },
+        "host": { "type": "string", "minLength": 1, "description": "A host class (vps, mac) or the id of one enrolled node. A node id is the same pin as node (stored as node); an id naming no enrolled node is refused unschedulable at submit." },
         "remote": { "type": "boolean" },
         "node": { "type": "string", "minLength": 1 }
       }

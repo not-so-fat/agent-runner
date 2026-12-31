@@ -232,6 +232,38 @@ test("a Mac repository checkout needs no outboxReturn; a Mac local folder still 
   assert.equal(validateJobV2({ ...leaderMac, outboxReturn: { destination: "briefs" } }).ok, true);
 });
 
+test("placement.host names a host class or one node: a node id validates (schema too) and expands to the node pin; host classes stay hosts; empty or conflicting names are rejected", () => {
+  const base = {
+    contractVersion: JOB_CONTRACT_VERSION,
+    id: "leader-named-node-1",
+    clientId: "claude",
+    mode: "edit",
+    deckId: DECK,
+    workspace: { path: "/workspaces/leader-portable" },
+    prompt: "Edit the README on the named node.",
+    placement: { host: "node-b", remote: true },
+    outboxReturn: { destination: "briefs", resultFileName: "result.json" },
+  };
+  assert.deepEqual(schemaErrors(base, schema), [], "a node-id host validates against the schema");
+  assert.deepEqual(validateJobV2(base), { ok: true, errors: [], code: null });
+  const named = prepareJobSubmission(base, { ownerId: "owner-a" });
+  assert.equal(named.ok, true, named.message);
+  assert.deepEqual(named.job.placement, { remote: true, node: "node-b" }, "a node-id host is stored as placement.node");
+  for (const host of ["mac", "vps"]) {
+    const cls = prepareJobSubmission({ ...base, placement: { host, remote: true } }, { ownerId: "owner-a" });
+    assert.equal(cls.ok, true, cls.message);
+    assert.deepEqual(cls.job.placement, { host, remote: true }, `host class ${host} stays a host`);
+  }
+  const noOutbox = validateJobV2({ ...base, outboxReturn: undefined });
+  assert.ok(noOutbox.errors.some((e) => e.includes("outboxReturn is required")), "a named node off the dispatcher host needs outboxReturn like any pin");
+  const empty = validateJobV2({ ...base, placement: { host: "", remote: true } });
+  assert.ok(empty.errors.some((e) => e.includes("placement.host must be one of vps, mac, or an enrolled node id")), empty.errors.join("; "));
+  const conflict = validateJobV2({ ...base, placement: { host: "node-b", node: "node-c" } });
+  assert.equal(conflict.code, "invalid_job");
+  assert.ok(conflict.errors.some((e) => e.includes("placement.host names node node-b but placement.node names node node-c")), conflict.errors.join("; "));
+  assert.equal(validateJobV2({ ...base, placement: { host: "node-b", node: "node-b" } }).ok, true, "host and node naming the same node agree");
+});
+
 test("placement host is optional with remote:true; empty placement and a remote local-folder job without outboxReturn are rejected", () => {
   const base = {
     contractVersion: JOB_CONTRACT_VERSION,
