@@ -77,7 +77,7 @@ async function enrolBoundNode(d, nodeId) {
 // Build a dispatcher on a real file with one node holding one running
 // job, then "stop" it (close) with the job still running. Returns the
 // pieces a restarted dispatcher needs to continue the job.
-async function runningJobFixture(root, jobId) {
+async function runningJobFixture(root, jobId, downtimeMs = DOWNTIME_MS) {
   let t = NOW;
   let n = 0;
   const now = () => t;
@@ -93,7 +93,7 @@ async function runningJobFixture(root, jobId) {
   // Stop the "dispatcher": the DB file persists, the job stays running,
   // and the clock advances past both the lease and the stale window.
   first.close();
-  t += DOWNTIME_MS;
+  t += downtimeMs;
   return {
     dbPath,
     now,
@@ -143,6 +143,49 @@ test("restart grace: a job running across a 90s dispatcher restart completes aft
     assert.equal(terminals.length, 1);
     assert.equal(terminals[0].payload.status, "completed");
     assert.notEqual(terminals[0].payload.status, "lost");
+  } finally {
+    second?.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("restart grace: a pre-restart lease expiring shortly after startup completes after the node's next heartbeat", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-restart-grace-short-lease-"));
+  let second;
+  try {
+    // Restart 55s into a 60s lease: the lease is still valid at
+    // startup and expires 5s after it, while the node's next 15s
+    // heartbeat is still well inside the one-stale-window grace.
+    const fx = await runningJobFixture(root, "job-restart-short-lease", 55_000);
+    const restartAt = fx.now();
+    assert.equal(fx.leaseExpiresAt - restartAt, 5_000, "lease expires 5s after the restart");
+
+    second = createJobDispatcher({ path: fx.dbPath, now: fx.now, idGenerator: fx.idGenerator });
+
+    // A sweep after that expiry (but inside the grace window) must
+    // not mark the job lost: its current lease term began before
+    // this dispatcher started.
+    fx.tick(10_000);
+    const swept = await second.expireStaleNodes();
+    assert.deepEqual(swept.lostJobIds, []);
+    assert.equal((await second.status({ principal: OWNER, jobId: "job-restart-short-lease" })).status, "running");
+
+    // The node's next heartbeat (at start + 15s, inside the grace
+    // window) renews the just-expired lease, and the fenced
+    // completion then lands normally with no `lost` terminal event.
+    fx.tick(5_000);
+    const heartbeat = await second.heartbeatNode({
+      nodeId: "node-vps-1", credential: fx.credential, runningJobIds: ["job-restart-short-lease"],
+    });
+    assert.deepEqual(heartbeat.renewedJobIds, ["job-restart-short-lease"]);
+    const completed = await second.complete({ ...fx.fence, status: "completed", exitCode: 0 });
+    assert.equal(completed.status, "completed");
+    assert.equal((await second.status({ principal: OWNER, jobId: "job-restart-short-lease" })).status, "completed");
+
+    const { events } = await second.readEvents({ principal: OWNER, jobId: "job-restart-short-lease", afterSeq: 0 });
+    const terminals = events.filter((e) => e.kind === "terminal");
+    assert.equal(terminals.length, 1);
+    assert.equal(terminals[0].payload.status, "completed");
   } finally {
     second?.close();
     rmSync(root, { recursive: true, force: true });

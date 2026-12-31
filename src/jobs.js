@@ -536,13 +536,13 @@ export class JobDispatcher {
   #callbackChain = Promise.resolve();
   #waiters = new Map();
   // Construction time on the injected clock (NOT-1844 restart grace):
-  // leases that already expired by this instant expired while a
-  // previous dispatcher process was down, when their node could not
-  // renew them. For one stale window after start that downtime does
-  // not count against such leases or their nodes (see
-  // `#restartGraceLease`); leases acquired after start — every lease
-  // of a fresh dispatcher — are never covered, so behaviour without
-  // a restart is unchanged.
+  // a lease whose current term began before this instant was live
+  // across a previous dispatcher process's downtime, when its node
+  // could not renew it. For one stale window after start that
+  // downtime does not count against such leases or their nodes (see
+  // `#restartGraceLease`); leases whose current term began at or
+  // after start — every lease of a fresh dispatcher — are never
+  // covered, so behaviour without a restart is unchanged.
   #startedAt;
   #closed = false;
   #quotaRegistry = null;
@@ -1179,19 +1179,23 @@ export class JobDispatcher {
     }
   }
 
-  // NOT-1844 restart grace: a lease that had already expired by the
-  // instant this dispatcher started (`expiresAt <= #startedAt`) lapsed
-  // while no dispatcher was up to receive the node's heartbeat renewals,
-  // so for one stale window after start the downtime does not count
-  // against it: the sweep does not mark its job lost, a heartbeat in
-  // the window renews it, and a fenced write in the window is current.
-  // At or after `#startedAt + STALE_AFTER_MS` the lease is treated
-  // exactly as before, so a node that stays silent after the restart
-  // still loses its job at that first sweep. Leases expiring after
-  // start are never covered.
+  // NOT-1844 restart grace: a lease whose current term began before
+  // this dispatcher started (its term start, `expiresAt - #leaseMs`,
+  // is before `#startedAt` — for a lease claimed or last renewed by a
+  // previous dispatcher process) was live across the restart, so
+  // for one stale window after start the downtime does not count
+  // against it: the sweep does not mark its job lost — whether its
+  // expiry fell during the downtime or shortly after startup, before
+  // the node's next heartbeat — a heartbeat in the window renews it,
+  // and a fenced write in the window is current. At or after
+  // `#startedAt + STALE_AFTER_MS` the lease is treated exactly as
+  // before, so a node that stays silent after the restart still
+  // loses its job at that first sweep. Leases whose current term
+  // began at or after start (issued or renewed by this dispatcher)
+  // are never covered.
   #restartGraceLease(expiresAt, at) {
     return expiresAt != null
-      && expiresAt <= this.#startedAt
+      && expiresAt - this.#leaseMs < this.#startedAt
       && at < this.#startedAt + STALE_AFTER_MS;
   }
 
@@ -3538,8 +3542,9 @@ export class JobDispatcher {
         if (job.current_node_id !== nodeId || job.status !== "running") continue;
         if (job.lease_id == null || job.lease_expires_at == null) continue;
         // An expired lease is never resurrected — except a pre-restart
-        // lease inside the restart-grace window, whose expiry fell in
-        // dispatcher downtime (NOT-1844; see `#restartGraceLease`).
+        // lease inside the restart-grace window, whose current term
+        // began before this dispatcher started (NOT-1844; see
+        // `#restartGraceLease`).
         if (at >= job.lease_expires_at && !this.#restartGraceLease(job.lease_expires_at, at)) continue;
         this.#db.prepare("UPDATE jobs SET lease_expires_at = ?, updated_at = ? WHERE job_id = ?")
           .run(at + this.#leaseMs, at, jobId);
@@ -3568,9 +3573,10 @@ export class JobDispatcher {
    * are retained, and the job is never requeued or auto-retried. A
    * repeat sweep appends nothing. For one stale window after this
    * dispatcher starts, downtime before the start does not count
-   * (NOT-1844): no node is marked stale, and a lease that expired at
-   * or before the start does not lose its job — a silent node's jobs
-   * are lost by the first sweep at or after start + STALE_AFTER_MS.
+   * (NOT-1844): no node is marked stale, and a lease whose current
+   * term began before the start does not lose its job — a silent
+   * node's jobs are lost by the first sweep at or after
+   * start + STALE_AFTER_MS.
    */
   async expireStaleNodes() {
     this.#sweepStaleInputFiles();
@@ -4626,9 +4632,11 @@ export class JobDispatcher {
          ORDER BY created_at ASC, job_id ASC`,
       ).all(at);
       for (const candidate of expired) {
-        // Restart grace (NOT-1844): a lease already expired at this
-        // dispatcher's start lapsed during dispatcher downtime and is
-        // not swept inside the first stale window after start.
+        // Restart grace (NOT-1844): a lease whose current term began
+        // before this dispatcher's start lapsed (or lapses shortly
+        // after start, before the node's next heartbeat) across
+        // dispatcher downtime and is not swept inside the first
+        // stale window after start.
         if (this.#restartGraceLease(candidate.lease_expires_at, at)) continue;
         const row = { ...candidate };
         row.fencing_token += 1;
