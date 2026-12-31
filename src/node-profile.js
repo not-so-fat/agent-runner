@@ -25,7 +25,10 @@
 // or `version-unavailable` (a required binary/version is missing or
 // unreadable, or a required writable/PATH check failed). The detail
 // lives in the per-check lines (`tools.gh: no: binary not found`),
-// never in free-form words on the published profile.
+// never in free-form words on the published profile. An
+// `unsupported-profile` failure is normalized onto `node-profile/1`
+// (see `finalizeReport`) so the dispatcher can always store it and
+// the heartbeat rides on — report-only, jobs keep flowing.
 //
 // This module opens no sockets and starts no timer; fetching is an
 // injected async function and the caller owns the cadence.
@@ -304,9 +307,23 @@ function finalizeReport({ served, nodeId, checkedAt, checks, capabilities }) {
     else if (failing.some((c) => c.failureKind === "probe-failed")) reason = "probe-failed";
     else reason = "version-unavailable";
   }
+  // An unsupported served profile (unknown id and/or version) is
+  // still a report the dispatcher must be able to store, so the
+  // heartbeat can publish it as `node_nonconforming` instead of
+  // being refused wholesale. Normalize the published id onto
+  // `node-profile/1` — a foreign id would be rejected by
+  // `sanitizeNodeProfileReport` and break the report-only job flow
+  // with it. The served version is kept when it is a well-formed
+  // version token (the fixed `unsupported-profile` reason still
+  // names what was served); otherwise the supported version stands
+  // in, keeping the v2 projection schema-valid.
+  const unsupported = reason === "unsupported-profile";
   const report = {
-    id: served.id,
-    version: served.version,
+    id: unsupported ? NODE_PROFILE_ID : served.id,
+    version: unsupported
+      && !(isNonEmptyString(served.version) && /^[0-9]+\.[0-9]+\.[0-9]+$/.test(served.version))
+      ? NODE_PROFILE_VERSION
+      : served.version,
     nodeId,
     conforms,
     status: conforms ? "conforms" : "failed",
@@ -355,7 +372,16 @@ const REPORT_CHECK_KEYS = new Set(["name", "required", "ok", "status", "reason",
  * rebuilt from their parts so no smuggled text survives.
  */
 export function sanitizeNodeProfileReport(report) {
-  if (!isObject(report) || report.id !== NODE_PROFILE_ID) return null;
+  if (!isObject(report)) return null;
+  // A report naming a profile id this build does not know is
+  // accepted only as the one failure it can honestly be — a
+  // nonconforming `unsupported-profile` report (for example from a
+  // node checker predating this normalization, reporting a future
+  // served profile) — and normalized onto `node-profile/1` in the
+  // projection below. It can never produce a conforming report,
+  // and any other shape under a foreign id stays rejected.
+  if (report.id !== NODE_PROFILE_ID
+    && !(report.conforms === false && report.reason === "unsupported-profile")) return null;
   if (!isNonEmptyString(report.version) || typeof report.conforms !== "boolean") return null;
   if (report.conforms && report.reason !== null) return null;
   if (!report.conforms && !NODE_PROFILE_FAILURE_REASONS.includes(report.reason)) return null;
