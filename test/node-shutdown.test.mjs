@@ -71,6 +71,11 @@ function writeFakeClaude(path, pidFile, modeFile) {
 import { readFileSync, writeFileSync } from "node:fs";
 const args = process.argv.slice(2);
 if (args[0] === "auth") process.exit(0);
+// Capability discovery (NOT-1833) also probes \`claude --version\` at
+// node startup; answer it like the real CLI instead of falling into
+// the run loop below (which, in ignore-term mode, would wedge the
+// probe — the SIGKILL probe timeout in adapters.js is the backstop).
+if (args[0] === "--version") { process.stdout.write("2.0.0 (Claude Code)" + String.fromCharCode(10)); process.exit(0); }
 writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
 let mode = "";
 try { mode = readFileSync(${JSON.stringify(modeFile)}, "utf8").trim(); } catch { mode = ""; }
