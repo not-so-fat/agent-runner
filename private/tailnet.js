@@ -93,6 +93,7 @@ export const NODE_RPC_ALLOWLIST = Object.freeze([
   "job.releaseClaim",
   "node.drain",
   "node.undrain",
+  "node.getProfile",
 ]);
 const NODE_RPC_SET = new Set(NODE_RPC_ALLOWLIST);
 
@@ -400,6 +401,12 @@ export function createTailnetDispatcher({ dispatcher, tailnet, bind, serverId, a
       case "node.undrain":
         result = await dispatcher.undrainNode({ nodeId, credential, peerId: verifiedPeerId });
         break;
+      case "node.getProfile":
+        if (typeof dispatcher.getNodeProfile !== "function") {
+          fail("validation", "this dispatcher does not serve a node profile");
+        }
+        result = await dispatcher.getNodeProfile({ nodeId, credential, peerId: verifiedPeerId });
+        break;
       default:
         fail("forbidden", `tailnet node RPC fence: ${rpc} is refused`);
     }
@@ -562,6 +569,7 @@ export function createTailnetNodeClient({
     releaseClaim: (args) => call("job.releaseClaim", args),
     drainNode: (args) => call("node.drain", args),
     undrainNode: (args) => call("node.undrain", args),
+    getNodeProfile: (args) => call("node.getProfile", args),
   };
 }
 

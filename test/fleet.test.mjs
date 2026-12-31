@@ -244,6 +244,7 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
           runningJobIds: ["job-fleet-1"],
           headroom: headroomUnknown(["job-fleet-1"]),
           runtimeCapabilities: FLEET_REPORT,
+          profile: null,
           nodeReport: { ...FLEET_REPORT.nodeReport, nodeId: "node-vps-1" },
           versions: FLEET_REPORT.versions,
           container: FLEET_REPORT.container,
@@ -280,6 +281,7 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
           runningJobIds: [],
           headroom: headroomUnknown([]),
           runtimeCapabilities: FLEET_REPORT,
+          profile: null,
           nodeReport: { ...FLEET_REPORT.nodeReport, nodeId: "node-vps-2" },
           versions: FLEET_REPORT.versions,
           container: FLEET_REPORT.container,
@@ -857,7 +859,13 @@ test("headroom invalid/stale readings refuse and recovery restores eligibility",
     assert.match(projected.refusalReason, /headroom stale/);
     const queued = await d.status({ principal: OWNER_A, jobId: "job-headroom-2" });
     assert.equal(queued.status, "queued");
-    assert.match(queued.snapshot.reason ?? queued.reason ?? "", /headroom/);
+    // The headroom sample went stale with the clock tick alone; the
+    // queued reason `status` displays is the stored reason the sweep
+    // maintains (pure reads evaluate nothing, NOT-1839), so one sweep
+    // tick refreshes it to the headroom refusal.
+    await d.expireStaleNodes();
+    const sweptQueued = await d.status({ principal: OWNER_A, jobId: "job-headroom-2" });
+    assert.match(sweptQueued.snapshot.reason ?? sweptQueued.reason ?? "", /headroom/);
 
     // Recovery: a fresh sample restores eligibility and the claim lands once.
     const recovered = parseLinuxHeadroomSample({

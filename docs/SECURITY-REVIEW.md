@@ -1,5 +1,7 @@
 # Security review — public npm distribution of `@not-so-fat/agent-runner`
 
+See [ARCHITECTURE.md](../ARCHITECTURE.md) for the current module boundaries.
+
 Ticket: NOT-1644. Reviewed tree: the NOT-1644 branch on top of the
 v0.12.3 release commit `4fb37f3` (package version 0.12.3). This review is
 redacted: it records findings by class and location only, never values.
