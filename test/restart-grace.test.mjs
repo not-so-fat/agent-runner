@@ -1,0 +1,294 @@
+// NOT-1844: a dispatcher restart shorter than a few lease windows must
+// not lose running jobs, and the dispatcher daemon must exit promptly
+// on SIGTERM even with an open long-poll wait.
+//
+// Restart grace: time the dispatcher itself was down (before the new
+// dispatcher's start) does not count toward node staleness or lease
+// expiry. A node that heartbeats within one stale window (60s) after
+// the restart renews its pre-restart lease and finishes normally; a
+// node that stays silent is still marked offline/lost, but only by a
+// sweep at or after start + 60s, never earlier.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createServer } from "node:net";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { GOLDEN_VECTORS, PROTOCOL_VERSION } from "../src/protocol.js";
+import { createJobDispatcher, STALE_AFTER_MS } from "../src/jobs.js";
+import { createGrantStore } from "../src/grants.js";
+import { createHttpTransport } from "../src/http.js";
+import { createSubmitClient } from "../src/client.js";
+import { discoverLocalCapabilities } from "../src/adapters.js";
+import { seedDeckKey } from "./seed-deck-key.mjs";
+
+const BIN = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "agent-runner.js");
+const NOW = 1_700_000_000_000;
+const OWNER = { ownerId: "owner-a", sessionId: "s1" };
+const LEADER_DECK = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const DOWNTIME_MS = 90_000;
+
+const ALL_RUNTIME_CAPABILITIES = discoverLocalCapabilities({
+  env: {
+    PATH: "/usr/bin:/bin",
+    HOME: "/home/fixture",
+    ANTHROPIC_API_KEY: "fixture-anthropic-key",
+    OPENAI_API_KEY: "fixture-openai-key",
+    CURSOR_API_KEY: "fixture-cursor-key",
+  },
+  binaryAvailable: () => true,
+  fileExists: () => false,
+});
+
+function makeJob(id) {
+  const g = GOLDEN_VECTORS.deckEditJob;
+  return {
+    contractVersion: "2.0.0",
+    id,
+    clientId: "claude",
+    mode: g.mode,
+    deckId: g.deckId.replace(/^deck-/, ""),
+    workspace: { path: g.workspace.path },
+    prompt: g.prompt,
+    wakeTarget: g.wakeTarget,
+    ...(g.resumeSessionId ? { resumeSessionId: g.resumeSessionId } : {}),
+  };
+}
+
+async function enrolBoundNode(d, nodeId) {
+  const token = await d.createEnrolmentToken({ nodeId });
+  const enrolled = await d.enrolNodeWithToken({
+    enrolmentToken: token.enrolmentToken,
+    nodeId,
+    capabilities: ["read", "write"],
+    capacity: { totalWeight: 10, availableWeight: 10 },
+    labels: { pool: "local-vps" },
+    os: "linux/x64",
+    runnerVersion: PROTOCOL_VERSION,
+    runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+  });
+  return enrolled;
+}
+
+// Build a dispatcher on a real file with one node holding one running
+// job, then "stop" it (close) with the job still running. Returns the
+// pieces a restarted dispatcher needs to continue the job.
+async function runningJobFixture(root, jobId) {
+  let t = NOW;
+  let n = 0;
+  const now = () => t;
+  const idGenerator = () => `id-${++n}`;
+  const dbPath = join(root, "dispatcher.db");
+  const first = createJobDispatcher({ path: dbPath, now, idGenerator });
+  seedDeckKey(first, GOLDEN_VECTORS.deckEditJob.deckId);
+  const enrolled = await enrolBoundNode(first, "node-vps-1");
+  await first.submit({ principal: OWNER, job: makeJob(jobId) });
+  const claimed = await first.claimNext({ nodeId: "node-vps-1", credential: enrolled.credential });
+  assert.equal(claimed.jobId, jobId);
+  assert.equal(claimed.job?.status ?? "running", "running");
+  // Stop the "dispatcher": the DB file persists, the job stays running,
+  // and the clock advances past both the lease and the stale window.
+  first.close();
+  t += DOWNTIME_MS;
+  return {
+    dbPath,
+    now,
+    idGenerator,
+    credential: enrolled.credential,
+    fence: {
+      jobId,
+      nodeId: "node-vps-1",
+      credential: enrolled.credential,
+      attemptId: claimed.attemptId,
+      fencingToken: claimed.fencingToken,
+    },
+    leaseExpiresAt: claimed.lease?.expiresAt,
+    tick(ms) { t += ms; return t; },
+  };
+}
+
+test("restart grace: a job running across a 90s dispatcher restart completes after the node's next heartbeat", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-restart-grace-"));
+  let second;
+  try {
+    const fx = await runningJobFixture(root, "job-restart-1");
+    // The pre-restart lease expired during the downtime.
+    assert.ok(fx.leaseExpiresAt <= fx.now(), "lease expired while the dispatcher was down");
+
+    // Restart on the same database; its first sweep lands inside the
+    // grace window. The job must still be running (not lost).
+    second = createJobDispatcher({ path: fx.dbPath, now: fx.now, idGenerator: fx.idGenerator });
+    const swept = await second.expireStaleNodes();
+    assert.deepEqual(swept.lostJobIds, []);
+    assert.equal((await second.status({ principal: OWNER, jobId: "job-restart-1" })).status, "running");
+    assert.equal((await second.getNode({ nodeId: "node-vps-1" })).state, "active");
+
+    // The node's next heartbeat (within the grace window) renews the
+    // expired lease, and the fenced completion then lands normally.
+    fx.tick(15_000);
+    const heartbeat = await second.heartbeatNode({
+      nodeId: "node-vps-1", credential: fx.credential, runningJobIds: ["job-restart-1"],
+    });
+    assert.deepEqual(heartbeat.renewedJobIds, ["job-restart-1"]);
+    const completed = await second.complete({ ...fx.fence, status: "completed", exitCode: 0 });
+    assert.equal(completed.status, "completed");
+    assert.equal((await second.status({ principal: OWNER, jobId: "job-restart-1" })).status, "completed");
+
+    const { events } = await second.readEvents({ principal: OWNER, jobId: "job-restart-1", afterSeq: 0 });
+    const terminals = events.filter((e) => e.kind === "terminal");
+    assert.equal(terminals.length, 1);
+    assert.equal(terminals[0].payload.status, "completed");
+    assert.notEqual(terminals[0].payload.status, "lost");
+  } finally {
+    second?.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("restart grace: a node that never heartbeats again is lost at the first sweep at or after start + one stale window, not earlier", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-restart-grace-silent-"));
+  let second;
+  try {
+    const fx = await runningJobFixture(root, "job-restart-2");
+    second = createJobDispatcher({ path: fx.dbPath, now: fx.now, idGenerator: fx.idGenerator });
+    const restartAt = fx.now();
+
+    // Inside the grace window the silent node/job are untouched.
+    fx.tick(STALE_AFTER_MS - 1_000);
+    const early = await second.expireStaleNodes();
+    assert.deepEqual(early.lostJobIds, []);
+    assert.deepEqual(early.offlineNodeIds, []);
+    assert.equal((await second.status({ principal: OWNER, jobId: "job-restart-2" })).status, "running");
+    assert.equal((await second.getNode({ nodeId: "node-vps-1" })).state, "active");
+
+    // At exactly one stale window after the new dispatcher's start,
+    // the first sweep marks the node offline and the job lost.
+    fx.tick(1_000);
+    assert.equal(fx.now() - restartAt, STALE_AFTER_MS);
+    const swept = await second.expireStaleNodes();
+    assert.deepEqual(swept.offlineNodeIds, ["node-vps-1"]);
+    assert.deepEqual(swept.lostJobIds, ["job-restart-2"]);
+    assert.equal((await second.getNode({ nodeId: "node-vps-1" })).state, "offline");
+    assert.equal((await second.status({ principal: OWNER, jobId: "job-restart-2" })).status, "lost");
+  } finally {
+    second?.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+async function waitForHealth(port, child, output) {
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) throw new Error(`dispatcher exited early\n${output()}`);
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/healthz`);
+      if (res.ok) return;
+    } catch { /* not up yet */ }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`dispatcher never became healthy\n${output()}`);
+}
+
+test("dispatcher daemon exits within 5s of SIGTERM with an open 60s long-poll, logging no closed-database error", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-sigterm-"));
+  const stateDir = join(root, "state");
+  mkdirSync(stateDir, { recursive: true });
+  const dbPath = join(stateDir, "dispatcher.db");
+  const port = await freePort();
+  const endpoint = `127.0.0.1:${port}`;
+
+  // Seed the grant registry and standing Deck key the daemon will open.
+  const grants = createGrantStore({ path: dbPath });
+  const issued = grants.issue({ ownerId: "leader:personal", deckIds: [LEADER_DECK] });
+  grants.close();
+  seedDeckKey(dbPath, LEADER_DECK);
+
+  const child = spawn(process.execPath, [BIN, "dispatcher", "--bind", endpoint], {
+    env: { ...process.env, AGENT_RUNNER_STATE_DIR: stateDir },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (d) => { stdout += d; });
+  child.stderr.on("data", (d) => { stderr += d; });
+  const output = () => `stdout:\n${stdout}\nstderr:\n${stderr}`;
+  const exited = new Promise((resolve) => child.once("close", (code, signal) => resolve({ code, signal })));
+  let client;
+  let longPoll;
+  try {
+    await waitForHealth(port, child, output);
+    assert.ok(existsSync(dbPath));
+
+    client = createSubmitClient({
+      transport: createHttpTransport({ endpoint }),
+      ownerId: "leader:personal",
+      grantId: issued.grantId ?? "grant-leader-personal-edit-1",
+      authReference: issued.reference,
+    });
+    const queued = await client.submit({
+      contractVersion: "2.0.0",
+      id: "job-sigterm-1",
+      clientId: "claude",
+      prompt: "Say done.",
+      mode: "edit",
+      deckId: LEADER_DECK,
+      workspace: { path: "/nonexistent" },
+      wakeTarget: "job-sigterm-1",
+    }, { wakeTarget: "job-sigterm-1" });
+    assert.equal(queued.status, "queued");
+
+    // Open a 60s long-poll events wait parked past the last event.
+    longPoll = fetch(`http://${endpoint}/v1/rpc`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        type: "events.wait",
+        payload: {
+          jobId: "job-sigterm-1",
+          auth: {
+            ownerId: "leader:personal",
+            grantId: issued.grantId ?? "grant-leader-personal-edit-1",
+            reference: issued.reference,
+          },
+          cursor: { jobId: "job-sigterm-1", afterSeq: 1_000_000 },
+          timeoutMs: 60_000,
+        },
+      }),
+    });
+    // The socket is destroyed by the shutdown; swallow the rejection.
+    longPoll.catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 500));
+
+    const sentAt = Date.now();
+    child.kill("SIGTERM");
+    const outcome = await Promise.race([
+      exited,
+      new Promise((resolve) => setTimeout(() => resolve({ timeout: true }), 5_000)),
+    ]);
+    const elapsedMs = Date.now() - sentAt;
+    assert.equal(outcome.timeout, undefined, `dispatcher did not exit within 5s of SIGTERM\n${output()}`);
+    assert.equal(outcome.code, 0, `dispatcher exit code: ${JSON.stringify(outcome)}\n${output()}`);
+    assert.ok(elapsedMs < 5_000, `dispatcher took ${elapsedMs}ms to exit after SIGTERM`);
+    assert.doesNotMatch(`${stdout}\n${stderr}`, /database.*closed|connection is not open|not open/i, output());
+  } finally {
+    client?.close();
+    if (child.exitCode === null) child.kill("SIGKILL");
+    await exited.catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+  }
+});
