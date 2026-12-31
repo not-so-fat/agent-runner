@@ -2697,3 +2697,21 @@ test("measured node report: marker text in probe stdout/stderr never reaches the
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("measured node report: a version probe that ignores SIGTERM is hard-killed at its timeout, not left hanging", () => {
+  // Regression (PR #145 CI): the node-shutdown suite's fake claude
+  // ignores SIGTERM, so the new `claude --version` startup probe wedged
+  // node enrolment forever — execFileSync's timeout sends SIGTERM by
+  // default, which such a binary simply ignores. The probe timeout
+  // must be a hard bound. (`auth` still exits 0, like the real CLI
+  // probe path and the shutdown fake.)
+  const { env } = toolBinDir({
+    claude: `if [ "$1" = "--version" ]; then trap '' TERM; while :; do :; done; fi\nexit 0`,
+  });
+  const startedAt = Date.now();
+  const report = discoverLocalCapabilities({ env, probeTimeoutMs: 400 });
+  const elapsedMs = Date.now() - startedAt;
+  assert.ok(elapsedMs < 10_000, `discovery returned promptly (${elapsedMs}ms) despite a SIGTERM-ignoring probe`);
+  assert.equal(report.versions.claude, null);
+  assert.equal(report.failures.claude, "probe-failed");
+});

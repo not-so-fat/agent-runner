@@ -657,12 +657,16 @@ export function normalizeVersion(raw) {
 // keep only the normalized version token. Never throws and never reads
 // the error's stdout/stderr/message: the outcome is `{ version, reason }`
 // with `reason` null on success or one fixed failure reason otherwise.
+// The timeout kill is SIGKILL, not execFileSync's default SIGTERM: a
+// hung or TERM-ignoring binary would otherwise keep the synchronous
+// probe (and with it node enrolment/startup) waiting forever — the
+// timeout must be a hard bound.
 function runVersionProbe(binary, args, { env, binaryAvailable, probeTimeoutMs, execFileSyncFn }) {
   if (binaryAvailable(binary) !== true) return { version: null, reason: "binary-not-found" };
   let out;
   try {
     out = execFileSyncFn(binary, args, {
-      env, timeout: probeTimeoutMs, encoding: "utf8",
+      env, timeout: probeTimeoutMs, killSignal: "SIGKILL", encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"], windowHide: true, maxBuffer: 64 * 1024,
     });
   } catch (error) {
@@ -711,8 +715,10 @@ export function probeContainerCapability({
   }
   let out;
   try {
+    // SIGKILL on timeout for the same hard-bound reason as
+    // `runVersionProbe`: a hung docker CLI must never wedge discovery.
     out = execFileSyncFn("docker", ["version"], {
-      env, timeout: probeTimeoutMs, encoding: "utf8",
+      env, timeout: probeTimeoutMs, killSignal: "SIGKILL", encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"], windowHide: true, maxBuffer: 64 * 1024,
     });
   } catch (error) {
