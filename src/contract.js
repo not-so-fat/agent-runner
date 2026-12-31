@@ -60,6 +60,21 @@ export const INVALID_JOB_CODE = "invalid_job";
 export const JOB_CLIENT_IDS = Object.freeze(["claude", "codex", "cursor", "muse"]);
 /** Default placement host when a v2 job declares no placement. */
 export const DEFAULT_HOST = "vps";
+/** Host classes `placement.host` may name; any other value names one node. */
+export const PLACEMENT_HOST_CLASSES = Object.freeze(["vps", "mac"]);
+
+/**
+ * The node a `placement.host` names, or null when it names a host class
+ * (vps, mac) or is absent. A named node is the same pin as
+ * `placement.node`: the door rewrites it so claim, status and capacity
+ * see one shape, and an unknown name is refused at submit by name.
+ */
+export function placementHostNodeOf(placement) {
+  const host = isObject(placement) ? placement.host : undefined;
+  return typeof host === "string" && host.length > 0 && !PLACEMENT_HOST_CLASSES.includes(host)
+    ? host
+    : null;
+}
 
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
@@ -231,8 +246,15 @@ export function validateJobV2(job, { host = DEFAULT_HOST } = {}) {
       errors.push("placement must be an object ({host, remote, node}) when present");
     } else {
       checkUnknownFields(job.placement, new Set(["host", "remote", "node"]), "placement", errors);
-      if (job.placement.host !== undefined && !["vps", "mac"].includes(job.placement.host)) {
-        errors.push("placement.host must be one of vps, mac");
+      // `host` is a host class (vps, mac) or the id of one enrolled node
+      // (the same pin as `placement.node`; an unknown name is refused
+      // `unschedulable` at submit, naming it and the enrolled nodes).
+      if (job.placement.host !== undefined && !isNonEmptyString(job.placement.host)) {
+        errors.push("placement.host must be one of vps, mac, or an enrolled node id");
+      }
+      const hostNode = placementHostNodeOf(job.placement);
+      if (hostNode !== null && isNonEmptyString(job.placement.node) && job.placement.node !== hostNode) {
+        errors.push(`placement.host names node ${hostNode} but placement.node names node ${job.placement.node}; name one node`);
       }
       if (job.placement.remote !== undefined && typeof job.placement.remote !== "boolean") {
         errors.push("placement.remote must be a boolean when present");
@@ -338,7 +360,15 @@ export function expandJobV2(job, { ownerId, grant, grantId, now = Date.now } = {
   // `audit.attemptId` for the linked-retry yield (NOT-1318, see the
   // header note); node hints inside audit are never read.
   if (job.result !== undefined) expanded.result = structuredClone(job.result);
-  if (job.placement !== undefined) expanded.placement = structuredClone(job.placement);
+  if (job.placement !== undefined) {
+    expanded.placement = structuredClone(job.placement);
+    // A node-name host is stored as the node pin it means.
+    const hostNode = placementHostNodeOf(job.placement);
+    if (hostNode !== null) {
+      delete expanded.placement.host;
+      expanded.placement.node = hostNode;
+    }
+  }
   if (job.audit !== undefined) expanded.audit = structuredClone(job.audit);
   if (job.resumeSessionId !== undefined) expanded.resumeSessionId = job.resumeSessionId;
   if (job.wakeTarget !== undefined) expanded.wakeTarget = structuredClone(job.wakeTarget);
