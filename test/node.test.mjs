@@ -37,15 +37,37 @@ import { createLinuxBudget, createLinuxUnitLauncher, createSpawnRunner, unitName
 import { createDarwinBudget, createDarwinLauncher, createDarwinSpawnChild } from "../src/darwin.js";
 import { FAILURE_TAIL_MAX_BYTES, buildFailure, capFailureTail, scrubFailureSecrets } from "../src/failure.js";
 import { startDispatcherService } from "../src/service.js";
-import {
-  DEFAULT_NODE_PROFILE,
-  NODE_PROFILE_CHECK_INTERVAL_MS,
-  NODE_PROFILE_FAILURE_REASONS,
-  NODE_PROFILE_ID,
-  createNodeProfileChecker,
-  runNodeProfileCheck,
-  toNodeReportV2,
-} from "../src/node-profile.js";
+// NOT-1835 node-profile module is loaded guarded: a tree without
+// src/node-profile.js (e.g. the pre-NOT-1835 base) must still load
+// this file so the profile tests below actually run and report
+// their own verdict instead of being masked by a load-time
+// ERR_MODULE_NOT_FOUND. Tests that need the module assert the load
+// first, so they fail by name, not by crash.
+let DEFAULT_NODE_PROFILE;
+let NODE_PROFILE_CHECK_INTERVAL_MS;
+let NODE_PROFILE_FAILURE_REASONS;
+let NODE_PROFILE_ID;
+let createNodeProfileChecker;
+let runNodeProfileCheck;
+let sanitizeNodeProfileReport;
+let toNodeReportV2;
+let nodeProfileLoadError = null;
+try {
+  ({
+    DEFAULT_NODE_PROFILE,
+    NODE_PROFILE_CHECK_INTERVAL_MS,
+    NODE_PROFILE_FAILURE_REASONS,
+    NODE_PROFILE_ID,
+    createNodeProfileChecker,
+    runNodeProfileCheck,
+    sanitizeNodeProfileReport,
+    toNodeReportV2,
+  } = await import("../src/node-profile.js"));
+} catch (error) {
+  nodeProfileLoadError = error;
+}
+const assertNodeProfileModuleLoaded = () =>
+  assert.ok(nodeProfileLoadError === null, "node-profile module must load to run the profile check");
 import { createFakeGit, createWorkspacePreparer } from "../src/workspace.js";
 
 const NOW = 1_700_000_000_000;
@@ -2818,6 +2840,7 @@ function profileBinDir(root, { gh = true } = {}) {
 }
 
 test("node profile: missing gh yields conforms false and the tools.gh line; restoring gh clears it", () => {
+  assertNodeProfileModuleLoaded();
   const root = tempRoot("node-profile");
   try {
     const home = join(root, "home");
@@ -2866,8 +2889,8 @@ test("node doctor prints the tools.gh line and exits nonzero; restoring gh exits
     const env = { PATH: bin, HOME: home, TMPDIR: scratch };
     const missing = spawnSync(process.execPath, [BIN, "node", "doctor"], { encoding: "utf8", env });
     assert.equal(missing.status, 1, missing.stdout + missing.stderr);
-    assert.ok(missing.stdout.includes("tools.gh: no: binary not found"), missing.stdout);
-    assert.ok(missing.stdout.includes("conforms: false"), missing.stdout);
+    assert.ok(missing.stdout.includes("tools.gh: no: binary not found"), `doctor stdout must include the tools.gh line, got: ${missing.stdout} ${missing.stderr}`);
+    assert.ok(missing.stdout.includes("conforms: false"), `doctor stdout must include conforms: false, got: ${missing.stdout} ${missing.stderr}`);
 
     fakeBinary(bin, "gh", "gh version 2.62.0 (2024-11-14)");
     const restored = spawnSync(process.execPath, [BIN, "node", "doctor"], { encoding: "utf8", env });
@@ -2880,6 +2903,7 @@ test("node doctor prints the tools.gh line and exits nonzero; restoring gh exits
 });
 
 test("dispatcher serves the standalone node-profile/1 default; checker fetches the served profile", async () => {
+  assertNodeProfileModuleLoaded();
   const { dispatcher: d } = harness();
   try {
     assert.equal(DEFAULT_NODE_PROFILE.id, "node-profile/1");
@@ -2912,6 +2936,7 @@ test("dispatcher serves the standalone node-profile/1 default; checker fetches t
 });
 
 test("repeated profile failures emit one node_nonconforming per incident; recovery and recurrence emit a new one; jobs still flow", async () => {
+  assertNodeProfileModuleLoaded();
   const root = tempRoot("node-profile-fleet");
   const workspace = join(root, "ws");
   mkdirSync(workspace, { recursive: true });
@@ -2984,6 +3009,90 @@ test("repeated profile failures emit one node_nonconforming per incident; recove
     await pull.heartbeatNow();
     snapshot = await d.fleetSnapshot({});
     assert.equal((await nonconformingEvents()).length, 2);
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("unsupported served profile id still publishes a storable node_nonconforming report; jobs still flow", async () => {
+  assertNodeProfileModuleLoaded();
+  const root = tempRoot("node-profile-unsupported");
+  const workspace = join(root, "ws");
+  mkdirSync(workspace, { recursive: true });
+  const home = join(root, "home");
+  const scratch = join(root, "scratch");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(scratch, { recursive: true });
+  const bin = profileBinDir(root, { gh: true });
+
+  // A dispatcher serving a profile id this build does not understand:
+  // the checker must still publish a failed unsupported-profile report
+  // the dispatcher can store, not a report heartbeat refuses.
+  const checker = createNodeProfileChecker({
+    fetchProfile: async () => ({
+      ...structuredClone(DEFAULT_NODE_PROFILE),
+      id: "node-profile/2",
+      version: "9.9.9",
+    }),
+    nodeId: "node-profile-unsupported-1",
+    env: { PATH: bin },
+    homeDir: home,
+    scratchDir: scratch,
+    now: () => NOW,
+  });
+  const unsupported = await checker.refresh();
+  assert.equal(unsupported.conforms, false);
+  assert.equal(unsupported.reason, "unsupported-profile");
+  assert.equal(unsupported.version, "9.9.9", "served version is preserved for the fleet");
+  assert.ok(
+    sanitizeNodeProfileReport(unsupported) !== null,
+    `unsupported-profile report must be storable by the dispatcher, got id=${unsupported.id}`,
+  );
+  // The unknown-id allowance is failure-only: an unknown id claiming
+  // conformance (or a different failure) is never stored as evidence.
+  assert.equal(sanitizeNodeProfileReport({ ...unsupported, id: "node-profile/2", conforms: true, reason: null }), null);
+  assert.equal(sanitizeNodeProfileReport({ ...unsupported, id: "node-profile/2", reason: "version-unavailable" }), null);
+
+  const { dispatcher: d } = harness();
+  const intervals = intervalCapture();
+  try {
+    const token = await d.createEnrolmentToken({ nodeId: "node-profile-unsupported-1" });
+    const pull = createPullNode({
+      dispatcher: d,
+      nodeId: "node-profile-unsupported-1",
+      enrolmentToken: token.enrolmentToken,
+      enrol: {
+        capabilities: ["read", "write"],
+        labels: { host: "vps" },
+        os: "linux/x64",
+        runnerVersion: PROTOCOL_VERSION,
+        runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+        nodeProfile: unsupported,
+      },
+      snapshot: () => ({ runtimeCapabilities: ALL_RUNTIME_CAPABILITIES, nodeProfile: unsupported }),
+      setIntervalFn: intervals.setIntervalFn,
+      clearIntervalFn: intervals.clearIntervalFn,
+    });
+    await pull.enrol();
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-profile-unsupported-1", "idem-profile-unsupported-1", workspace) });
+
+    const nonconformingEvents = async () =>
+      (await d.readFleetHealthEvents({})).events.filter((e) => e.type === "node_nonconforming");
+
+    let snapshot = await d.fleetSnapshot({});
+    const fleetNode = snapshot.nodes.find((n) => n.nodeId === "node-profile-unsupported-1");
+    assert.equal(fleetNode.profile.conforms, false);
+    assert.equal(fleetNode.profile.reason, "unsupported-profile");
+    assert.equal((await nonconformingEvents()).length, 1);
+
+    // Repeating the same failing observation emits nothing further...
+    await pull.heartbeatNow();
+    assert.equal((await nonconformingEvents()).length, 1);
+
+    // ...and report-only still holds: an eligible job flows.
+    const claim = await pull.claimNext();
+    assert.equal(claim?.jobId, "job-profile-unsupported-1");
   } finally {
     d.close();
     rmSync(root, { recursive: true, force: true });

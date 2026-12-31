@@ -305,7 +305,13 @@ function finalizeReport({ served, nodeId, checkedAt, checks, capabilities }) {
     else reason = "version-unavailable";
   }
   const report = {
-    id: served.id,
+    // Always publish under the one id this build understands: an
+    // unsupported served profile keeps its served `version` and the
+    // fixed `unsupported-profile` reason, but retaining an unknown id
+    // would make the report unstorable (sanitizeNodeProfileReport
+    // rejects unknown ids), so heartbeat could never publish the
+    // nonconforming incident.
+    id: NODE_PROFILE_ID,
     version: served.version,
     nodeId,
     conforms,
@@ -351,11 +357,23 @@ const REPORT_CHECK_KEYS = new Set(["name", "required", "ok", "status", "reason",
 /**
  * Allowlist-sanitize a profile report crossing a trust boundary
  * (heartbeat storage, fleet projection). Returns null when the value
- * is not a well-formed report for this profile id; check lines are
- * rebuilt from their parts so no smuggled text survives.
+ * is not a well-formed report for this profile id — except a failed
+ * `unsupported-profile` report under an unknown id, which is
+ * normalized to this id so the failure can be published and stored.
+ * Check lines are rebuilt from their parts so no smuggled text survives.
  */
 export function sanitizeNodeProfileReport(report) {
-  if (!isObject(report) || report.id !== NODE_PROFILE_ID) return null;
+  if (!isObject(report)) return null;
+  if (report.id !== NODE_PROFILE_ID) {
+    // An unknown profile id is storable only as a failed
+    // unsupported-profile report (normalized to the known id below):
+    // a node must be able to publish that it cannot understand the
+    // served profile. A conforming (or otherwise-reasoned) report
+    // under an unknown id is never implied conformance evidence.
+    if (!isNonEmptyString(report.id)
+      || report.conforms !== false
+      || report.reason !== "unsupported-profile") return null;
+  }
   if (!isNonEmptyString(report.version) || typeof report.conforms !== "boolean") return null;
   if (report.conforms && report.reason !== null) return null;
   if (!report.conforms && !NODE_PROFILE_FAILURE_REASONS.includes(report.reason)) return null;
