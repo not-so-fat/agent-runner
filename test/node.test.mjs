@@ -1682,14 +1682,23 @@ test("failed adapter keeps a capped, redacted stdout/stderr tail in the job fail
     assert.ok(!statusJson.includes(SECRET), "status API never carries the secret");
     assert.ok(!statusJson.includes("grant-ref-deck-edit-1"), "status API never carries the grant reference");
 
-    // The terminal event records the same structured failure.
-    const replay = await d.readEvents({ principal: LEADER, jobId: "job-fail-stub-1" });
-    const terminal = replay.events.find((e) => e.kind === "terminal");
+    // The terminal event records the same structured failure. Event reads
+    // return one bounded page at a time (NOT-1843), so drain by cursor —
+    // this job's stderr flood produced more events than one page holds.
+    const replayEvents = [];
+    let replayCursor;
+    for (;;) {
+      const page = await d.readEvents({ principal: LEADER, jobId: "job-fail-stub-1", cursor: replayCursor });
+      replayEvents.push(...page.events);
+      replayCursor = page.cursor;
+      if (page.events.length === 0) break;
+    }
+    const terminal = replayEvents.find((e) => e.kind === "terminal");
     assert.equal(terminal?.payload?.status, "failed");
     assert.equal(terminal?.payload?.exitCode, 1);
     assert.equal(terminal?.payload?.failure?.exitCode, 1);
     assert.match(terminal?.payload?.failure?.stderrTail ?? "", /stub-adapter: boom/);
-    assert.ok(!JSON.stringify(replay.events).includes(SECRET), "log events never carry the secret");
+    assert.ok(!JSON.stringify(replayEvents).includes(SECRET), "log events never carry the secret");
 
     // The typed client behind `agent-runner status` passes the failure
     // through its snapshot mapping unchanged.

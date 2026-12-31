@@ -299,6 +299,20 @@ const TERMINAL = new Set(TERMINAL_JOB_STATUSES);
 export { BLOCKED_EXPIRY_MS, MIN_RUNNER_VERSION };
 const UNASSIGNED_NODE = "unassigned";
 
+// Bound on one events read (NOT-1843): a seq-0 read on a job with thousands
+// of events used to materialise and JSON.parse every event after the cursor
+// on every call (~3.4 MB of live objects per read at VPS volume). At
+// ~2.6 reads/s that churn ballooned the V8 heap pages the allocator retained
+// (RSS 1.2 GB within ~20 minutes of a restart). A read now returns at most
+// this many events (and at most EVENT_PAGE_MAX_JSON_BYTES of event_json,
+// always at least one event); the returned cursor/afterSeq point at the last
+// event returned, so callers page forward exactly as before. The byte
+// bound is enforced by the query itself (see #eventsAfter), not by a JS
+// check after materialisation: log text is uncapped, so 200 large events
+// must never become 200 large JS strings on a single read.
+const EVENT_PAGE_SIZE = 200;
+const EVENT_PAGE_MAX_JSON_BYTES = 512 * 1024;
+
 function fail(code, message) {
   throw new JobError(code, message);
 }
@@ -1923,11 +1937,36 @@ export class JobDispatcher {
     } catch { /* bookkeeping never masks the publication failure */ }
   }
 
+  // One bounded page of events after the cursor, oldest first. The byte
+  // bound is applied inside SQLite, before any event_json string reaches
+  // JS: the inner query takes at most EVENT_PAGE_SIZE rows, the window
+  // functions compute each row's encoded byte length
+  // (LENGTH(CAST(... AS BLOB)) — bytes, not UTF-16 code units, so
+  // multibyte text is charged its true size) and the cumulative bytes
+  // before it, and the outer filter keeps only rows that fit the
+  // EVENT_PAGE_MAX_JSON_BYTES budget (always at least one row, so a
+  // single oversized event still makes progress). Log text has no size
+  // cap, so bounding in JS after `.all()` would still materialise up to
+  // EVENT_PAGE_SIZE arbitrarily large strings on one read; with the bound
+  // in the query, `.all()` only ever hands over one bounded page.
+  // Callers advance by the returned afterSeq/cursor, which points at the
+  // last event of the page.
   #eventsAfter(jobId, afterSeq) {
     const rows = this.#db.prepare(
-      "SELECT event_json FROM events WHERE job_id = ? AND seq > ? ORDER BY seq ASC",
-    ).all(jobId, afterSeq);
-    return rows.map((r) => JSON.parse(r.event_json));
+      `SELECT event_json FROM (
+         SELECT seq, event_json, byte_len,
+           SUM(byte_len) OVER (
+             ORDER BY seq ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+           ) - byte_len AS prev_bytes,
+           ROW_NUMBER() OVER (ORDER BY seq ASC) AS rn
+         FROM (
+           SELECT seq, event_json, length(CAST(event_json AS BLOB)) AS byte_len
+           FROM events WHERE job_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?
+         )
+       ) WHERE rn = 1 OR prev_bytes + byte_len <= ?
+       ORDER BY seq ASC`,
+    ).all(jobId, afterSeq, EVENT_PAGE_SIZE, EVENT_PAGE_MAX_JSON_BYTES);
+    return rows.map((row) => JSON.parse(row.event_json));
   }
 
   // The full worker fence is required: fencing token, holding node and
