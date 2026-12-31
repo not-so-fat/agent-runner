@@ -53,7 +53,7 @@ import {
   missingCapabilities,
   requiredCapabilitiesForJob,
 } from "./adapters.js";
-import { DEFAULT_HOST, placementHostNodeOf } from "./contract.js";
+import { DEFAULT_HOST } from "./contract.js";
 import { PROTOCOL_VERSION, TAILNET_NODE_KIND } from "./protocol.js";
 import { evaluateHeadroom } from "./headroom.js";
 
@@ -136,13 +136,10 @@ export function runtimeOfJob(job) {
   return null;
 }
 
-/**
- * The one node a job is pinned to (`placement.node`, or a
- * `placement.host` naming a node rather than a host class), or null.
- */
+/** The one node a job is pinned to (`placement.node`), or null. */
 export function pinnedNodeIdOf(job) {
   const node = job?.placement?.node;
-  return isNonEmptyString(node) ? node : placementHostNodeOf(job?.placement);
+  return isNonEmptyString(node) ? node : null;
 }
 
 /**
@@ -179,7 +176,7 @@ export function measuredOfferedForNode(node, report = isObject(node?.runtimeCapa
 
 function isRemoteOptIn(job) {
   return job?.placement?.remote === true
-    || pinnedNodeIdOf(job) !== null
+    || (typeof job?.placement?.node === "string" && job.placement.node.length > 0)
     || job?.remote === true
     || job?.allowRemote === true;
 }
@@ -272,8 +269,7 @@ export function eligibility(job, node, {
   // labels can only come from the capacity read's synthetic job —
   // a stored job carries placement, never labels.
   const jobLabels = isObject(job?.labels) ? job.labels : {};
-  const requiredHost = (isNonEmptyString(job?.placement?.host) && placementHostNodeOf(job.placement) === null
-    ? job.placement.host
+  const requiredHost = (isNonEmptyString(job?.placement?.host) ? job.placement.host
     : job?.placement?.remote === true || pinnedNodeId !== null ? null
     : isNonEmptyString(jobLabels.host) ? jobLabels.host
     : dispatcherHost);

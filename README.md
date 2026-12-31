@@ -160,10 +160,7 @@ A v2 job carries only what the caller decides:
   (`{host, remote, node}`; must carry `host`, `remote: true`, `node`, or a
   combination — an empty
   `placement` object is rejected `invalid_job` naming `placement`. A
-  `host` pins the job to that host class (`vps` or `mac`); any other
-  `host` value names one enrolled node id and means exactly
-  `placement.node` (it is stored as the node pin, and a `host` and
-  `node` naming different nodes is rejected `invalid_job`). `remote: true` with **no** host makes
+  `host` pins the job to that host. `remote: true` with **no** host makes
   a self-contained job eligible on any capable node, including nodes not
   on the dispatcher's host — Runner then picks the least busy one (see
   "Eligibility and runtime capabilities"). `node` pins the job to the one
