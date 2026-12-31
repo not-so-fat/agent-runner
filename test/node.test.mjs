@@ -37,6 +37,15 @@ import { createLinuxBudget, createLinuxUnitLauncher, createSpawnRunner, unitName
 import { createDarwinBudget, createDarwinLauncher, createDarwinSpawnChild } from "../src/darwin.js";
 import { FAILURE_TAIL_MAX_BYTES, buildFailure, capFailureTail, scrubFailureSecrets } from "../src/failure.js";
 import { startDispatcherService } from "../src/service.js";
+import {
+  DEFAULT_NODE_PROFILE,
+  NODE_PROFILE_CHECK_INTERVAL_MS,
+  NODE_PROFILE_FAILURE_REASONS,
+  NODE_PROFILE_ID,
+  createNodeProfileChecker,
+  runNodeProfileCheck,
+  toNodeReportV2,
+} from "../src/node-profile.js";
 import { createFakeGit, createWorkspacePreparer } from "../src/workspace.js";
 
 const NOW = 1_700_000_000_000;
@@ -2489,4 +2498,202 @@ test("local admission gate serializes exclusive admission sections", async () =>
   });
   await Promise.all([first, second]);
   assert.deepEqual(order, ["first:start", "first:end", "second:start"]);
+});
+
+// -- Node profile / doctor (NOT-1835) ----------------------------------------
+// One node-profile/1 served by the dispatcher (standalone default when
+// none is configured); the shared check runs under the job identity at
+// startup and every five minutes; nonconformance is report-only fleet
+// state with one deduplicated incident per episode.
+
+function fakeBinary(dir, name, versionLine) {
+  const path = join(dir, name);
+  writeFileSync(path, `#!/bin/sh\necho '${versionLine}'\n`);
+  chmodSync(path, 0o755);
+  return path;
+}
+
+function profileBinDir(root, { gh = true } = {}) {
+  const bin = join(root, "bin");
+  mkdirSync(bin, { recursive: true });
+  if (gh) fakeBinary(bin, "gh", "gh version 2.62.0 (2024-11-14)");
+  fakeBinary(bin, "git", "git version 2.47.1");
+  fakeBinary(bin, "claude", "2.0.55 (Claude Code)");
+  fakeBinary(bin, "codex", "codex-cli 0.77.0");
+  fakeBinary(bin, "cursor-agent", "1.0.0");
+  fakeBinary(bin, "muse", "muse 1.2.3");
+  return bin;
+}
+
+test("node profile: missing gh yields conforms false and the tools.gh line; restoring gh clears it", () => {
+  const root = tempRoot("node-profile");
+  try {
+    const home = join(root, "home");
+    const scratch = join(root, "scratch");
+    mkdirSync(home, { recursive: true });
+    mkdirSync(scratch, { recursive: true });
+    const bin = profileBinDir(root, { gh: false });
+    const deps = { nodeId: "node-doctor-1", env: { PATH: bin }, homeDir: home, scratchDir: scratch, now: () => NOW };
+
+    const failing = runNodeProfileCheck(DEFAULT_NODE_PROFILE, deps);
+    assert.equal(failing.id, NODE_PROFILE_ID);
+    assert.equal(failing.conforms, false);
+    assert.equal(failing.status, "failed");
+    assert.ok(NODE_PROFILE_FAILURE_REASONS.includes(failing.reason), `fixed v2 reason: ${failing.reason}`);
+    const ghCheck = failing.checks.find((c) => c.name === "tools.gh");
+    assert.equal(ghCheck.line, "tools.gh: no: binary not found");
+    assert.equal(ghCheck.ok, false);
+    // The published v2 report carries the same fixed failure.
+    const v2 = toNodeReportV2(failing);
+    assert.equal(v2.contractVersion, "2.0.0");
+    assert.equal(v2.profile.status, "failed");
+    assert.equal(v2.profile.reason, failing.reason);
+    // Optional capabilities stay separate: none offered, yet the only
+    // conformance failures are the missing required tool's.
+    assert.deepEqual(failing.checks.filter((c) => c.required && !c.ok).map((c) => c.name), ["tools.gh"]);
+
+    fakeBinary(bin, "gh", "gh version 2.62.0 (2024-11-14)");
+    const passing = runNodeProfileCheck(DEFAULT_NODE_PROFILE, deps);
+    assert.equal(passing.conforms, true);
+    assert.equal(passing.status, "conforms");
+    assert.equal(passing.reason, null);
+    assert.equal(passing.checks.find((c) => c.name === "tools.gh").line.startsWith("tools.gh: yes:"), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("node doctor prints the tools.gh line and exits nonzero; restoring gh exits zero", () => {
+  const root = tempRoot("node-doctor");
+  try {
+    const home = join(root, "home");
+    const scratch = join(root, "scratch");
+    mkdirSync(home, { recursive: true });
+    mkdirSync(scratch, { recursive: true });
+    const bin = profileBinDir(root, { gh: false });
+    const env = { PATH: bin, HOME: home, TMPDIR: scratch };
+    const missing = spawnSync(process.execPath, [BIN, "node", "doctor"], { encoding: "utf8", env });
+    assert.equal(missing.status, 1, missing.stdout + missing.stderr);
+    assert.ok(missing.stdout.includes("tools.gh: no: binary not found"), missing.stdout);
+    assert.ok(missing.stdout.includes("conforms: false"), missing.stdout);
+
+    fakeBinary(bin, "gh", "gh version 2.62.0 (2024-11-14)");
+    const restored = spawnSync(process.execPath, [BIN, "node", "doctor"], { encoding: "utf8", env });
+    assert.equal(restored.status, 0, restored.stdout + restored.stderr);
+    assert.ok(restored.stdout.includes("conforms: true"), restored.stdout);
+    assert.ok(!restored.stdout.includes("tools.gh: no: binary not found"), restored.stdout);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("dispatcher serves the standalone node-profile/1 default; checker fetches the served profile", async () => {
+  const { dispatcher: d } = harness();
+  try {
+    assert.equal(DEFAULT_NODE_PROFILE.id, "node-profile/1");
+    assert.equal(NODE_PROFILE_CHECK_INTERVAL_MS, 300_000);
+    assert.deepEqual(await d.getNodeProfile(), structuredClone(DEFAULT_NODE_PROFILE));
+
+    const root = tempRoot("node-profile-fetch");
+    try {
+      const home = join(root, "home");
+      const scratch = join(root, "scratch");
+      mkdirSync(home, { recursive: true });
+      const bin = profileBinDir(root, { gh: false });
+      const checker = createNodeProfileChecker({
+        fetchProfile: async () => ({ ...structuredClone(DEFAULT_NODE_PROFILE), version: "9.9.9" }),
+        nodeId: "node-doctor-1",
+        env: { PATH: bin },
+        homeDir: home,
+        scratchDir: scratch,
+        now: () => NOW,
+      });
+      const report = await checker.refresh();
+      assert.equal(report.conforms, false);
+      assert.equal(report.reason, "unsupported-profile");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  } finally {
+    d.close();
+  }
+});
+
+test("repeated profile failures emit one node_nonconforming per incident; recovery and recurrence emit a new one; jobs still flow", async () => {
+  const root = tempRoot("node-profile-fleet");
+  const workspace = join(root, "ws");
+  mkdirSync(workspace, { recursive: true });
+  const home = join(root, "home");
+  const scratch = join(root, "scratch");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(scratch, { recursive: true });
+  const bin = profileBinDir(root, { gh: false });
+  const deps = { nodeId: "node-profile-1", env: { PATH: bin }, homeDir: home, scratchDir: scratch, now: () => NOW };
+  const failing = runNodeProfileCheck(DEFAULT_NODE_PROFILE, deps);
+  fakeBinary(bin, "gh", "gh version 2.62.0 (2024-11-14)");
+  const passing = runNodeProfileCheck(DEFAULT_NODE_PROFILE, deps);
+  assert.equal(failing.conforms, false);
+  assert.equal(passing.conforms, true);
+
+  const { dispatcher: d } = harness();
+  const intervals = intervalCapture();
+  let reported = failing;
+  try {
+    const token = await d.createEnrolmentToken({ nodeId: "node-profile-1" });
+    const pull = createPullNode({
+      dispatcher: d,
+      nodeId: "node-profile-1",
+      enrolmentToken: token.enrolmentToken,
+      enrol: {
+        capabilities: ["read", "write"],
+        labels: { host: "vps" },
+        os: "linux/x64",
+        runnerVersion: PROTOCOL_VERSION,
+        runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+        nodeProfile: failing,
+      },
+      snapshot: () => ({ runtimeCapabilities: ALL_RUNTIME_CAPABILITIES, nodeProfile: reported }),
+      setIntervalFn: intervals.setIntervalFn,
+      clearIntervalFn: intervals.clearIntervalFn,
+    });
+    await pull.enrol();
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-profile-1", "idem-profile-1", workspace) });
+
+    const nonconformingEvents = async () =>
+      (await d.readFleetHealthEvents({})).events.filter((e) => e.type === "node_nonconforming");
+
+    let snapshot = await d.fleetSnapshot({});
+    const fleetNode = snapshot.nodes.find((n) => n.nodeId === "node-profile-1");
+    assert.equal(fleetNode.profile.conforms, false);
+    assert.ok(
+      fleetNode.profile.checks.some((c) => c.line === "tools.gh: no: binary not found"),
+      JSON.stringify(fleetNode.profile),
+    );
+    assert.equal((await nonconformingEvents()).length, 1);
+
+    // Repeating the same failing observation emits nothing further.
+    await pull.heartbeatNow();
+    snapshot = await d.fleetSnapshot({});
+    assert.equal((await nonconformingEvents()).length, 1);
+
+    // Report only: an otherwise eligible job still flows to this node.
+    const claim = await pull.claimNext();
+    assert.equal(claim?.jobId, "job-profile-1");
+
+    // Recovery rearms the incident without a new event...
+    reported = passing;
+    await pull.heartbeatNow();
+    snapshot = await d.fleetSnapshot({});
+    assert.equal(snapshot.nodes.find((n) => n.nodeId === "node-profile-1").profile.conforms, true);
+    assert.equal((await nonconformingEvents()).length, 1);
+
+    // ...and a recurrence is a new incident.
+    reported = failing;
+    await pull.heartbeatNow();
+    snapshot = await d.fleetSnapshot({});
+    assert.equal((await nonconformingEvents()).length, 2);
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });

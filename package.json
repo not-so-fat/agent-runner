@@ -38,7 +38,8 @@
     "./deck-keys": "./src/deck-keys.js",
     "./service": "./src/service.js",
     "./package.json": "./package.json",
-    "./eligibility": "./src/eligibility.js"
+    "./eligibility": "./src/eligibility.js",
+    "./node-profile": "./src/node-profile.js"
   },
   "bin": {
     "agent-runner": "./bin/agent-runner.js"

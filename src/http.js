@@ -52,6 +52,7 @@ const WAIT_TIMEOUT_MS = 25_000;
 export const NODE_RPC_METHODS = Object.freeze([
   "enrolNodeWithToken",
   "heartbeatNode",
+  "getNodeProfile",
   "claimNext",
   "appendLog",
   "appendArtifact",

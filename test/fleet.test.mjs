@@ -244,6 +244,7 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
           runningJobIds: ["job-fleet-1"],
           headroom: headroomUnknown(["job-fleet-1"]),
           runtimeCapabilities: FLEET_REPORT,
+          profile: null,
           clients: FLEET_CLIENTS,
           modelConstraints: [{
             constraint: "ember", model: "muse-ember-*", met: false,
@@ -277,6 +278,7 @@ test("dispatcher fleet snapshot matches the two-node fixture, accounts counted o
           runningJobIds: [],
           headroom: headroomUnknown([]),
           runtimeCapabilities: FLEET_REPORT,
+          profile: null,
           clients: FLEET_CLIENTS,
           modelConstraints: [{
             constraint: "ember", model: "muse-ember-*", met: false,

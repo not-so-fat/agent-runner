@@ -50,6 +50,11 @@ import {
 import { createDeckKeyStore } from "../src/private-features.js";
 import { prepareJobSubmission } from "../src/contract.js";
 import {
+  DEFAULT_NODE_PROFILE,
+  formatNodeProfileLines,
+  runNodeProfileCheck,
+} from "../src/node-profile.js";
+import {
   defaultStateDir,
   dispatcherDbPath,
   ignoredDeckTokenFileNotice,
@@ -103,6 +108,12 @@ Commands:
                     Production: --db <file> + already-enrolled --node/--credential
                     claims queued work with the real adapter + unit launcher.
                     --fixture: in-memory smoke fixture (golden job + fake CLI).
+  node doctor       Run the shared node-profile check under this
+                    process's job identity (tool/client versions, PATH,
+                    writable home and scratch); prints one line per
+                    check and exits nonzero when nonconforming.
+                    --json prints the full report; --dispatcher fetches
+                    the served profile (else the standalone default)
   dispatcher <verb> Operate a --db dispatcher file: enrol|claim|heartbeat|drain|undrain|status
   dispatcher --bind <host:port>
                     Run the dispatcher daemon (HTTP; state in
@@ -1000,8 +1011,44 @@ function createSystemdRunner(overrideCommand = null) {
   };
 }
 
+async function runNodeDoctor(flags) {
+  // Fetch the dispatcher's served profile when an endpoint is
+  // configured; any fetch failure falls back to the standalone
+  // default, exactly like the node daemon's startup fetch. The
+  // check itself is the node's shared one (src/node-profile.js),
+  // run under this process's identity — the same env a job launched
+  // from here would see.
+  let profile = null;
+  const endpoint = flags.dispatcher ?? process.env.AGENT_RUNNER_DISPATCHER ?? null;
+  if (endpoint) {
+    try {
+      const dispatcher = createHttpNodeDispatcher({
+        endpoint,
+        fetchFn: (url, opts = {}) => fetch(url, { ...opts, signal: AbortSignal.timeout(5_000) }),
+      });
+      profile = await dispatcher.getNodeProfile({});
+    } catch {
+      profile = null;
+    }
+  }
+  const report = runNodeProfileCheck(profile ?? DEFAULT_NODE_PROFILE, {
+    nodeId: flags.name ?? flags.node ?? "node",
+    env: process.env,
+  });
+  if (flags.json) {
+    print(report);
+  } else {
+    for (const line of formatNodeProfileLines(report)) {
+      process.stdout.write(`${line}\n`);
+    }
+    process.stdout.write(`conforms: ${report.conforms}\n`);
+  }
+  return report.conforms ? 0 : 1;
+}
+
 async function runNodeCommand(rest, flags) {
   const [sub] = rest;
+  if (sub === "doctor") return runNodeDoctor(flags);
   if (sub !== "run-one") throw new CliError("node command requires the run-one subcommand");
   const runtime = flags.runtime ?? "claude";
   const workspace = resolve(flags.workspace ?? process.cwd());
