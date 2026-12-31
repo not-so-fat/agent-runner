@@ -176,7 +176,7 @@ function fakeLauncher(budget, order, spawnFn) {
   return launcher;
 }
 
-async function setupWorker({ dispatcher, intervals, adapter, budget, launcher, workspaces, scratchRoot, runToken, workspacePreparer = null, skillServers = [{ name: "agent-deck", command: "deck-mcp" }] }) {
+async function setupWorker({ dispatcher, intervals, adapter, budget, launcher, workspaces, scratchRoot, runToken, outbox = null, workspacePreparer = null, skillServers = [{ name: "agent-deck", command: "deck-mcp" }] }) {
   const token = await dispatcher.createEnrolmentToken({ nodeId: "node-vps-1" });
   const pull = createPullNode({
     dispatcher,
@@ -203,6 +203,7 @@ async function setupWorker({ dispatcher, intervals, adapter, budget, launcher, w
     workspaces,
     workspacePreparer,
     scratchRoot,
+    outbox,
     deck: { url: "https://deck.example.test", deckId: "node-default", ...(runToken ? { runToken } : {}) },
     skillServers,
     grantReferences: { "grant-deck-edit-1": "grant-ref-deck-edit-1" },
@@ -1218,6 +1219,297 @@ test("job with result.path completes by the worker result outcome, with failure.
   } finally {
     d.close();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Readonly final-message result fixtures (NOT-1830): a readonly worker
+// cannot write the declared result file (its tools have no Write), so
+// the Runner itself must publish it from the final assistant message:
+// extract the fenced agent-result block there, validate it through the
+// usual result rules, and write the declared path. Each test below is
+// independent so a failure in the valid-block cases cannot mask the
+// absent/invalid cases.
+function readonlyFinalLines(runtime, { earlier = null, final = null, resultOnlyBlock = null } = {}) {
+  if (runtime === "codex") {
+    const lines = [`${JSON.stringify({ type: "thread.started", thread_id: "thread-readonly-1" })}\n`];
+    if (earlier !== null) {
+      lines.push(`${JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: earlier } })}\n`);
+    }
+    if (final !== null) {
+      lines.push(`${JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: final } })}\n`);
+    }
+    lines.push(`${JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 2 } })}\n`);
+    return lines.join("");
+  }
+  const sessionId = runtime === "cursor" ? "chat-readonly-1" : "session-readonly-1";
+  const assistant = (text) => `${JSON.stringify({
+    type: "assistant",
+    message: { content: [{ type: "text", text }] },
+    session_id: sessionId,
+  })}\n`;
+  const lines = [`${JSON.stringify({ type: "system", subtype: "init", session_id: sessionId })}\n`];
+  if (earlier !== null) lines.push(assistant(earlier));
+  if (final !== null) lines.push(assistant(final));
+  lines.push(`${JSON.stringify({ type: "result", subtype: "success", result: resultOnlyBlock ?? final ?? "Done.", session_id: sessionId })}\n`);
+  return lines.join("");
+}
+
+const readonlyFenced = (outcome, summary) =>
+  "# Worker result\n\n```agent-result\n"
+  + `${JSON.stringify({ schema: "agent-result/1", outcome, summary })}\n`
+  + "```\n";
+const READONLY_INVALID_FINAL = "# Worker result\n\n```agent-result\n{not-json\n```\n";
+
+// Runs one readonly job per case (grouped by runtime, one dispatcher
+// each) and asserts the per-case status, failure code and published
+// file. Returns the captured launch plans and outbox stage calls.
+async function runReadonlyFinalCases(cases, { withOutbox = false } = {}) {
+  const root = tempRoot("readonly-final-result");
+  const scratchRoot = join(root, "scratch");
+  const plans = new Map();
+  const staged = [];
+  try {
+    for (const runtime of [...new Set(cases.map((c) => c.runtime))]) {
+      const byId = new Map(cases.filter((c) => c.runtime === runtime).map((c) => [c.id, c]));
+      const cli = async (plan) => {
+        const c = byId.get(plan.env.AGENT_RUNNER_JOB_ID);
+        assert.ok(c, `unexpected job ${plan.env.AGENT_RUNNER_JOB_ID}`);
+        plans.set(c.id, plan);
+        assert.equal(plan.mode, "readonly", "readonly launch permissions are preserved");
+        // The readonly worker itself must not (and cannot) write the
+        // declared result file: only the Runner may create it. A
+        // pre-existing file (c.preexisting) must still be byte-for-byte
+        // untouched by the worker.
+        if (c.preexisting !== undefined) {
+          assert.equal(
+            readFileSync(join(plan.cwd, "worker-result.md"), "utf8"), c.preexisting,
+            `${runtime}/${c.id} worker left the pre-existing result file untouched`,
+          );
+        } else {
+          assert.equal(existsSync(join(plan.cwd, "worker-result.md")), false);
+        }
+        return { exitCode: 0, lines: [readonlyFinalLines(runtime, c)] };
+      };
+      const { dispatcher: d } = harness();
+      const intervals = intervalCapture();
+      const adapter = createLaunchAdapter(runtime, { parentEnv: PARENT_ENV, spawnFn: cli });
+      // Recording outbox double: staging reads the source bytes exactly
+      // as a fenced outbox would, so a missing source fails staging.
+      const outbox = withOutbox ? {
+        async stage({ jobId, kind, sourcePath, mediaType, resultFileName }) {
+          const bytes = readFileSync(sourcePath, "utf8");
+          staged.push({ jobId, kind, sourcePath, mediaType, resultFileName, bytes });
+          return { stagedRef: `outbox:${jobId}:${kind}`, mediaType, sizeBytes: Buffer.byteLength(bytes) };
+        },
+        async inspect() { return { status: "staged", artifacts: [] }; },
+        async publish() { return { status: "published" }; },
+      } : null;
+      try {
+        const { worker } = await setupWorker({
+          dispatcher: d, intervals, adapter, workspaces: [root], scratchRoot, outbox,
+        });
+        for (const c of byId.values()) {
+          const workspace = join(root, `ws-${c.id}`);
+          mkdirSync(workspace, { recursive: true });
+          if (c.preexisting !== undefined) {
+            writeFileSync(join(workspace, "worker-result.md"), c.preexisting);
+          }
+          const job = makeJob(c.id, `idem-${c.id}`, workspace);
+          job.clientId = runtime;
+          job.mode = "readonly";
+          delete job.resumeSessionId;
+          job.result = { path: "worker-result.md" };
+          await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckReadonlyGrant), job });
+          const outcome = await worker.runNext();
+          const published = join(workspace, "worker-result.md");
+          assert.equal(outcome.status, c.status, `${runtime}/${c.id} status (reason: ${outcome.reason ?? outcome.failure?.reason ?? "none"}; appendErrors: ${JSON.stringify(outcome.appendErrors)}; completionError: ${JSON.stringify(outcome.completionError)})`);
+          if (c.status === "completed") {
+            assert.equal(outcome.failure ?? null, null, `${runtime}/${c.id} has no failure`);
+            assert.equal(
+              readFileSync(published, "utf8"), c.final,
+              `${runtime}/${c.id} published file matches the final assistant message block`,
+            );
+          } else {
+            assert.equal(outcome.failure?.code, c.code, `${runtime}/${c.id} failure code`);
+            if (c.expectReason !== undefined) {
+              assert.equal(outcome.failure?.reason, c.expectReason, `${runtime}/${c.id} failure reason`);
+              assert.equal(outcome.reason, c.expectReason, `${runtime}/${c.id} outcome reason`);
+            }
+            // Default failed expectation: nothing was published. A case
+            // may instead expect exact file bytes at the declared path
+            // (a Runner-written blocked result, or a pre-existing file
+            // the Runner must leave untouched).
+            const expectFile = c.expectFile !== undefined ? c.expectFile : null;
+            if (expectFile === null) {
+              assert.equal(existsSync(published), false, `${runtime}/${c.id} publishes nothing`);
+            } else {
+              assert.equal(
+                readFileSync(published, "utf8"), expectFile,
+                `${runtime}/${c.id} file at the declared path matches the expected bytes`,
+              );
+            }
+          }
+        }
+      } finally {
+        d.close();
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+  return { plans, staged };
+}
+
+test("readonly result.path publishes the final assistant message block (Claude, Codex, Cursor)", async () => {
+  const cases = ["claude", "codex", "cursor"].map((runtime) => ({
+    id: `job-ro-done-${runtime}`,
+    runtime,
+    earlier: "Working.",
+    final: readonlyFenced("done", "all done"),
+    status: "completed",
+    code: null,
+  }));
+  const { plans } = await runReadonlyFinalCases(cases);
+  // Worker permissions stayed readonly for every adapter.
+  for (const runtime of ["claude", "codex", "cursor"]) {
+    const plan = plans.get(`job-ro-done-${runtime}`);
+    assert.ok(plan, `${runtime} done plan captured`);
+    if (runtime === "claude") {
+      assert.ok(plan.argv.includes("dontAsk"), "claude readonly permission mode preserved");
+      assert.ok(!plan.argv.includes("acceptEdits"), "claude readonly never gains edit permissions");
+    } else if (runtime === "codex") {
+      assert.ok(plan.argv.includes("read-only"), "codex readonly sandbox preserved");
+    } else {
+      const modeAt = plan.argv.indexOf("--mode");
+      assert.equal(plan.argv[modeAt + 1], "plan", "cursor readonly plan mode preserved");
+    }
+  }
+});
+
+test("readonly result.path absent or invalid final block never publishes (Claude, Codex, Cursor)", async () => {
+  // Absent in the final message is result_missing even when an earlier
+  // message carried a block; a present-but-invalid block is
+  // result_invalid. Neither writes nor publishes anything.
+  const cases = ["claude", "codex", "cursor"].flatMap((runtime) => [
+    {
+      id: `job-ro-absent-${runtime}`,
+      runtime,
+      earlier: readonlyFenced("done", "earlier done"),
+      final: "All done, no block here.",
+      status: "failed",
+      code: "result_missing",
+    },
+    {
+      id: `job-ro-invalid-${runtime}`,
+      runtime,
+      earlier: "Working.",
+      final: READONLY_INVALID_FINAL,
+      status: "failed",
+      code: "result_invalid",
+    },
+  ]);
+  await runReadonlyFinalCases(cases);
+});
+
+test("readonly result.path requires an assistant message: a result-event block alone is result_missing", async () => {
+  // The final-assistant-message rule is strict: a result event carrying
+  // a valid block does not count when no assistant message exists.
+  const cases = ["claude", "codex", "cursor"].map((runtime) => ({
+    id: `job-ro-resultonly-${runtime}`,
+    runtime,
+    earlier: null,
+    final: null,
+    resultOnlyBlock: readonlyFenced("done", "result event only"),
+    status: "failed",
+    code: "result_missing",
+  }));
+  await runReadonlyFinalCases(cases);
+});
+
+test("readonly result.path stages the Runner-written declared path through the outbox on success", async () => {
+  // The Runner writes `result.path` (worker-result.md), which differs
+  // from the worker's configured staging name (result.json by
+  // default): staging must stage the Runner-written declared path, or
+  // a valid readonly completion fails staging instead of completing
+  // and publishing.
+  const final = readonlyFenced("done", "staged done");
+  const cases = ["claude", "codex", "cursor"].map((runtime) => ({
+    id: `job-ro-staged-${runtime}`,
+    runtime,
+    earlier: "Working.",
+    final,
+    status: "completed",
+    code: null,
+  }));
+  const { staged } = await runReadonlyFinalCases(cases, { withOutbox: true });
+  for (const runtime of ["claude", "codex", "cursor"]) {
+    const resultStages = staged.filter((s) => s.jobId === `job-ro-staged-${runtime}` && s.kind === "result");
+    assert.equal(resultStages.length, 1, `${runtime} staged exactly one result`);
+    assert.ok(
+      resultStages[0].sourcePath.endsWith(join(`ws-job-ro-staged-${runtime}`, "worker-result.md")),
+      `${runtime} staged the Runner-written declared path, got ${resultStages[0].sourcePath}`,
+    );
+    assert.equal(resultStages[0].resultFileName, "worker-result.md", `${runtime} staged under the declared result.path name`);
+    assert.equal(resultStages[0].bytes, final, `${runtime} staged bytes match the final assistant message`);
+  }
+});
+test("readonly result.path blocked final block fails worker_blocked and returns the result (Claude, Codex, Cursor)", async () => {
+  // The completion table is unchanged for readonly jobs: a valid final
+  // block with outcome blocked is a worker_blocked failure carrying the
+  // block summary as its reason, and the Runner-written result file is
+  // staged/returned exactly like an edit-mode blocked result.
+  const final = readonlyFenced("blocked", "needs the missing credential");
+  const cases = ["claude", "codex", "cursor"].map((runtime) => ({
+    id: `job-ro-blocked-${runtime}`,
+    runtime,
+    earlier: "Working.",
+    final,
+    status: "failed",
+    code: "worker_blocked",
+    expectReason: "needs the missing credential",
+    expectFile: final,
+  }));
+  const { staged } = await runReadonlyFinalCases(cases, { withOutbox: true });
+  for (const runtime of ["claude", "codex", "cursor"]) {
+    const resultStages = staged.filter((s) => s.jobId === `job-ro-blocked-${runtime}` && s.kind === "result");
+    assert.equal(resultStages.length, 1, `${runtime} blocked result staged exactly once for return`);
+    assert.equal(resultStages[0].resultFileName, "worker-result.md", `${runtime} blocked result staged under the declared result.path name`);
+    assert.equal(resultStages[0].bytes, final, `${runtime} blocked staged bytes match the final assistant message`);
+  }
+});
+
+test("readonly result.path absent or invalid final block preserves a pre-existing file and skips result staging (Claude, Codex, Cursor)", async () => {
+  // Regression: an absent/invalid readonly final block must leave a
+  // file already at result.path untouched AND must not stage it — the
+  // failed-job staging path targets result.path, so deleting the file
+  // was never the only thing keeping it from publishing.
+  const preexisting = "pre-existing sentinel bytes\n";
+  const cases = ["claude", "codex", "cursor"].flatMap((runtime) => [
+    {
+      id: `job-ro-absent-pre-${runtime}`,
+      runtime,
+      earlier: readonlyFenced("done", "earlier done"),
+      final: "All done, no block here.",
+      status: "failed",
+      code: "result_missing",
+      preexisting,
+      expectFile: preexisting,
+    },
+    {
+      id: `job-ro-invalid-pre-${runtime}`,
+      runtime,
+      earlier: "Working.",
+      final: READONLY_INVALID_FINAL,
+      status: "failed",
+      code: "result_invalid",
+      preexisting,
+      expectFile: preexisting,
+    },
+  ]);
+  const { staged } = await runReadonlyFinalCases(cases, { withOutbox: true });
+  for (const c of cases) {
+    const resultStages = staged.filter((s) => s.jobId === c.id && s.kind === "result");
+    assert.equal(resultStages.length, 0, `${c.runtime}/${c.id} stages no result for the ${c.code} readonly outcome`);
   }
 });
 
