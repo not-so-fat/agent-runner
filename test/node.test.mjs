@@ -568,12 +568,17 @@ test("a launch failing on sign-in before a session starts requeues and completes
     // client (its heartbeat snapshot still probes `yes`).
     assert.equal(await worker.runNext(), null, "the marked node does not reclaim the job");
 
-    // Blocked expiry: the first status read stamps the blocked
-    // transition; after BLOCKED_EXPIRY_MS the job ends failed with
-    // a reason naming the sign-in failure and the node.
+    // Blocked expiry: the first sweep stamps the blocked transition;
+    // after BLOCKED_EXPIRY_MS the job ends failed with a reason naming
+    // the sign-in failure and the node. Reads are pure (NOT-1839): a
+    // status read alone never expires it — the service sweep does.
     const queued = await d.status({ principal: OWNER, jobId: "job-auth-blocked" });
     assert.equal(queued.status, "queued");
+    await d.expireStaleNodes();
     tick(600_000);
+    const notSwept = await d.status({ principal: OWNER, jobId: "job-auth-blocked" });
+    assert.equal(notSwept.status, "queued", "status read does not sweep blocked expiry");
+    await d.expireStaleNodes();
     const ended = await d.status({ principal: OWNER, jobId: "job-auth-blocked" });
     assert.equal(ended.status, "failed");
     assert.match(ended.reason, /runtime_auth_failed/);

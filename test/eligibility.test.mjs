@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -453,6 +453,10 @@ test("blocked for 10 minutes (fake clock) ends failed: unschedulable with reason
     assert.match(blocked.snapshot.reason, /^blocked: /);
 
     now += 11 * 60_000;
+    // A status read alone does not expire the job: reads are pure, and
+    // expiry rides the periodic service sweep (`expireStaleNodes`).
+    const stillQueued = await d.status({ principal: { ownerId: "owner-1" }, jobId: j.id });
+    assert.equal(stillQueued.status, "queued", "status read does not sweep blocked expiry");
     await d.expireStaleNodes();
     const after = await d.status({ principal: { ownerId: "owner-1" }, jobId: j.id });
     assert.equal(after.status, "failed");
@@ -500,8 +504,12 @@ test("blocked expiry is measured from the transition to blocked, not from submis
     assert.match(stillBlocked.snapshot.reason, /^blocked: /);
 
     // Eleven minutes after the transition: blocked continuously for
-    // over 10 minutes, so it ends failed: unschedulable.
+    // over 10 minutes. A status read alone still does not expire it —
+    // only the periodic service sweep does.
     now += 2 * 60_000;
+    const notSwept = await d.status({ principal: { ownerId: "owner-1" }, jobId: j.id });
+    assert.equal(notSwept.status, "queued", "status read does not sweep blocked expiry");
+    await d.expireStaleNodes();
     const after = await d.status({ principal: { ownerId: "owner-1" }, jobId: j.id });
     assert.equal(after.status, "failed");
     assert.match(after.reason, /^unschedulable:/);
@@ -509,6 +517,86 @@ test("blocked expiry is measured from the transition to blocked, not from submis
     const { events } = await d.readEvents({ principal: { ownerId: "owner-1" }, jobId: j.id });
     assert.ok(events.some((e) => e.kind === "terminal" && e.payload.status === "failed"), "terminal event emitted");
   } finally { d.close(); }
+});
+
+test("status/list reads are pure: 50 blocked queued jobs, 100 status + 10 list reads cause zero sweep writes or placement-expiry effects; one service sweep expires them", async () => {
+  // NOT-1839: reads used to sweep stale inputs and re-evaluate every
+  // queued job's placement in a transaction before answering. The sweep
+  // placement pass's only effects are its writes (blocked_since /
+  // pinned_wait_since stamps, terminal commits, callback rows), so an
+  // unchanged database over 110 reads proves no sweep ran during them.
+  const { DatabaseSync } = await import("node:sqlite");
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-read-sweep-"));
+  const dbPath = join(dir, "jobs.sqlite");
+  let now = 1_700_000_000_000;
+  const d = createJobDispatcher({ path: dbPath, now: () => now });
+  seedDeckKey(d, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+  const snapshotDb = () => {
+    const db = new DatabaseSync(dbPath);
+    try {
+      const jobs = db.prepare(
+        "SELECT job_id, status, blocked_since, pinned_wait_since, fencing_token, next_seq, updated_at FROM jobs ORDER BY job_id ASC",
+      ).all().map((r) => ({ ...r }));
+      const events = db.prepare("SELECT COUNT(*) AS n FROM events").get().n;
+      const callbacks = db.prepare("SELECT COUNT(*) AS n FROM callback_outbox").get().n;
+      const staged = db.prepare("SELECT COUNT(*) AS n FROM staged_input_files").get().n;
+      return { jobs, events, callbacks, staged };
+    } finally { db.close(); }
+  };
+  try {
+    // Jobs queue waiting while the only node is unavailable (submit
+    // refuses a job no node can ever run), then a heartbeat signs the
+    // node out for Claude: every job is now blocked.
+    await enroll(d);
+    await d.setNodeAvailable("node-1", false);
+    const ids = [];
+    for (let i = 0; i < 50; i += 1) {
+      const job = submitJob({ id: `job-read-sweep-${i}`, idempotencyKey: `idem-read-sweep-${i}` });
+      const submitted = await d.submit({ principal: { ownerId: "owner-1" }, job });
+      assert.equal(submitted.status, "queued");
+      ids.push(job.id);
+    }
+    // The heartbeat that flips the jobs to blocked also stamps each
+    // blocked timer (its own expiry pass); from here the clock runs
+    // past the expiry deadline with no sweep in between.
+    await d.heartbeatNode({
+      nodeId: "node-1", runtimeCapabilities: runtimeReport({ claude: "no" }),
+      runnerVersion: PROTOCOL_VERSION,
+    });
+    const before = snapshotDb();
+    assert.equal(before.jobs.length, 50);
+    assert.ok(before.jobs.every((r) => r.status === "queued" && r.blocked_since != null && r.pinned_wait_since == null),
+      "the sweep stamped every blocked timer");
+
+    // Past the blocked-expiry deadline: a read-time sweep would expire
+    // every job (a transaction over the whole queue) on the first read.
+    now += 11 * 60_000;
+    for (let i = 0; i < 100; i += 1) {
+      const st = await d.status({ principal: { ownerId: "owner-1" }, jobId: ids[i % ids.length] });
+      assert.equal(st.status, "queued");
+      assert.match(st.snapshot.reason, /^blocked: /);
+    }
+    for (let i = 0; i < 10; i += 1) {
+      const listed = await d.list({ principal: { ownerId: "owner-1" } });
+      assert.equal(listed.length, 50);
+      assert.ok(listed.every((r) => r.status === "queued"));
+    }
+    assert.deepEqual(snapshotDb(), before,
+      "110 reads wrote nothing: no placement-expiry stamps, no terminal commits, no callbacks");
+
+    // One service-sweep tick (the 5 s timer calls expireStaleNodes,
+    // which runs both the stale-input sweep and blocked expiry)
+    // expires every blocked job with no read in between.
+    const swept = await d.expireStaleNodes();
+    assert.equal(swept.blockedExpiredJobIds.length, 50);
+    const after = snapshotDb();
+    assert.ok(after.jobs.every((r) => r.status === "failed"));
+    assert.equal(after.callbacks, 50, "one owner wake per expired job");
+    assert.ok(after.events > before.events, "terminal events were committed by the sweep");
+  } finally {
+    d.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("heartbeat carries runnerVersion and capability report; no-report/old node is incompatible in fleet and claims nothing", async () => {

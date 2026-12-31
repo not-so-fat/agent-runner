@@ -900,8 +900,9 @@ export class JobDispatcher {
 
   // Delete staged-but-unbound input files once 24h have passed since
   // staging (virtual clock). A file bound to a live job is kept; its
-  // deletion rides the job's terminal transition. Lazy: run at the head
-  // of the operations that observe staging state.
+  // deletion rides the job's terminal transition. Runs from the
+  // periodic service sweep and the heads of the operations that
+  // observe staging state — never from `status`/`list` reads.
   #sweepStaleInputFiles() {
     try {
       const at = this.#now();
@@ -2023,7 +2024,8 @@ export class JobDispatcher {
   }
 
   // Sweep blocked jobs, then notify their waiters. Safe to call after
-  // any node/job change and at the head of reads and the stale sweep.
+  // any node/job change and from the periodic service sweep; reads
+  // (`status`/`list`) deliberately never call it.
   #expireBlockedJobs() {
     let expired = [];
     try { expired = this.#sweepBlockedJobs(); } catch { return []; }
@@ -2767,19 +2769,24 @@ export class JobDispatcher {
     };
   }
 
-  /** Job + status snapshot for the owner; a different owner fails `forbidden`. */
+  /**
+   * Job + status snapshot for the owner; a different owner fails `forbidden`.
+   * Pure read: no stale-input sweep and no blocked-expiry pass — those run
+   * only on the dispatcher's periodic sweep (`expireStaleNodes`), so a
+   * chatty poller cannot make a read re-evaluate the whole queue.
+   */
   async status({ principal, jobId } = {}) {
-    this.#sweepStaleInputFiles();
-    this.#expireBlockedJobs();
     const row = this.#requireJob(jobId);
     requireOwner(row, principal);
     return { ...this.#record(row), snapshot: this.#statusSnapshot(row) };
   }
 
-  /** Owner-scoped list, oldest first; other owners' jobs are never included. */
+  /**
+   * Owner-scoped list, oldest first; other owners' jobs are never included.
+   * Pure read, like `status`: the stale-input sweep and blocked expiry run
+   * only on the dispatcher's periodic sweep (`expireStaleNodes`).
+   */
   async list({ principal, status } = {}) {
-    this.#sweepStaleInputFiles();
-    this.#expireBlockedJobs();
     const ownerId = requirePrincipal(principal);
     const sql = status
       ? "SELECT * FROM jobs WHERE owner_id = ? AND status = ? ORDER BY created_at ASC, job_id ASC"

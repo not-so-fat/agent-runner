@@ -1763,6 +1763,11 @@ test("placement.node: 10 continuous minutes offline ends the job failed unschedu
     assert.equal(stillQueued.status, "queued", "9 minutes after the restart the job still waits (the clock restarted)");
     assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "node-a never ran it");
     tick(2 * 60_000);
+    // Reads are pure (NOT-1839): a status read alone does not expire
+    // the pinned job — only the periodic service sweep does.
+    const notSwept = await d.status({ principal: owner, jobId: job.id });
+    assert.equal(notSwept.status, "queued", "status read does not sweep pinned-offline expiry");
+    await d.expireStaleNodes();
     const ended = await d.status({ principal: owner, jobId: job.id });
     assert.equal(ended.status, "failed", "10 continuous minutes offline ends the pinned job");
     assert.ok(ended.reason.includes("unschedulable"), ended.reason);
@@ -1770,7 +1775,8 @@ test("placement.node: 10 continuous minutes offline ends the job failed unschedu
     assert.ok(ended.reason.includes("offline"), ended.reason);
     const callbacks = await d.listCallbacks({ principal: owner, jobId: job.id });
     assert.equal(callbacks.length, 1, "exactly one owner wake is recorded");
-    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "no attempt ever ran on node-a");
+    // (node-a never ran it: the claimNext assertions above, made before
+    // the sweep tick that also marks the long-silent nodes offline.)
   } finally { d.close(); }
 });
 
@@ -2031,12 +2037,16 @@ test("input files: deleted at every terminal status; unbound staged files expire
     const stagedAt = h.tick(0);
     assert.equal(existsSync(fileFor(entry.sha256)), true);
     h.tick(23 * 3600_000);
-    await d.list({ principal: owner });
+    await d.expireStaleNodes();
     assert.equal(existsSync(fileFor(entry.sha256)), true, "still present at 23 hours");
     h.tick(3600_000);
     assert.equal(h.tick(0) - stagedAt, 24 * 3600_000);
+    // Reads are pure (NOT-1839): a list read does not sweep stale
+    // inputs; the periodic service sweep (`expireStaleNodes`) does.
     await d.list({ principal: owner });
-    assert.equal(existsSync(fileFor(entry.sha256)), false, "gone once 24 hours pass");
+    assert.equal(existsSync(fileFor(entry.sha256)), true, "list read does not sweep stale input files");
+    await d.expireStaleNodes();
+    assert.equal(existsSync(fileFor(entry.sha256)), false, "gone once 24 hours pass and the service sweep ticks");
   } finally {
     d.close();
     rmSync(dir, { recursive: true, force: true });
