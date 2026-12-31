@@ -48,7 +48,7 @@
     "prompt": { "type": "string", "minLength": 1 },
     "requires": {
       "type": "array",
-      "description": "Capability strings a node must offer before it may claim this job (advertised by node discovery, enforced by eligibility). `tool:browser` is the pilot vector (NOT-1820), the node's browser MCP server; only requesting edit jobs receive the browser and its tool permissions. `os`, `arch`, `container`, and `xcode` are the node-report v2 capability names (contract/node-report.schema.json, NOT-1832); a node advertising the `browser` capability also satisfies `tool:browser`. Unknown requirements are rejected at submit. This vocabulary is specified ahead of the runtime conformance gate: the current submit door accepts only `tool:browser` and refuses the rest by name until that gate lands.",
+      "description": "Capability strings a node must offer before it may claim this job (advertised by node discovery, enforced by eligibility). `tool:browser` is the pilot vector (NOT-1820), the node's browser MCP server; only requesting edit jobs receive the browser and its tool permissions. `os`, `arch`, `container`, and `xcode` are the node-report v2 capability names (contract/node-report.schema.json, NOT-1832); a node advertising the `browser` capability also satisfies `tool:browser`. a node satisfies a measured name only with a conforming v2 profile offering it (NOT-1834). Unknown requirements are rejected at submit.",
       "minItems": 1,
       "uniqueItems": true,
       "items": { "enum": ["tool:browser", "os", "arch", "container", "xcode"] }
