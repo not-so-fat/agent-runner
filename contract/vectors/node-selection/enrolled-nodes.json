@@ -11,8 +11,7 @@
           { "name": "os", "version": "darwin-27.3.0" },
           { "name": "arch", "version": "arm64" },
           { "name": "container", "version": "24.0.7" },
-          { "name": "browser", "version": "2026.1" },
-          { "name": "xcode", "version": "16.2" }
+          { "name": "browser", "version": "2026.1" }
         ]
       }
     },

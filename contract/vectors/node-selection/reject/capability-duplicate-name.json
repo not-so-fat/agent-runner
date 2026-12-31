@@ -1,0 +1,11 @@
+{
+  "report": {
+    "contractVersion": "2.0.0",
+    "nodeId": "node-bad-5",
+    "profile": { "version": "1.0.0", "status": "conforms", "reason": null },
+    "capabilities": [
+      { "name": "container", "version": "24.0.7" },
+      { "name": "container", "version": "25.0.0" }
+    ]
+  }
+}

@@ -57,7 +57,14 @@
     },
     "capabilities": {
       "type": "array",
-      "description": "Capabilities the node offers, one entry per capability name. Presence of an entry means the capability is offered; `version` is the probed version string, or null when the capability is offered but its version could not be read. The browser capability (name `browser`) is the node-local browser MCP server: it satisfies a job requirement of `tool:browser` (NOT-1820) as well as the plain `browser` name.",
+      "description": "Capabilities the node offers, at most one entry per capability name (enforced by the `contains` clauses below: each name may appear zero or one time, so a valid report never carries two conflicting versions for one capability). Presence of an entry means the capability is offered; `version` is the probed version string, or null when the capability is offered but its version could not be read. The browser capability (name `browser`) is the node-local browser MCP server: it satisfies a job requirement of `tool:browser` (NOT-1820) as well as the plain `browser` name.",
+      "allOf": [
+        { "contains": { "type": "object", "required": ["name"], "properties": { "name": { "const": "os" } } }, "minContains": 0, "maxContains": 1 },
+        { "contains": { "type": "object", "required": ["name"], "properties": { "name": { "const": "arch" } } }, "minContains": 0, "maxContains": 1 },
+        { "contains": { "type": "object", "required": ["name"], "properties": { "name": { "const": "container" } } }, "minContains": 0, "maxContains": 1 },
+        { "contains": { "type": "object", "required": ["name"], "properties": { "name": { "const": "browser" } } }, "minContains": 0, "maxContains": 1 },
+        { "contains": { "type": "object", "required": ["name"], "properties": { "name": { "const": "xcode" } } }, "minContains": 0, "maxContains": 1 }
+      ],
       "items": {
         "type": "object",
         "additionalProperties": false,

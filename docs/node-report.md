@@ -51,14 +51,17 @@ requirement.
 
 ### Capabilities and versions
 
-`capabilities` holds one entry per offered capability:
+`capabilities` holds at most one entry per offered capability:
 `{ "name": ..., "version": ... }`. The closed name set is `os`,
 `arch`, `container`, `browser`, and `xcode`. Presence of an entry
 means the capability is offered; `version` is the probed version
 string (for example an OS release for `os`, a toolchain release for
 `xcode`), or `null` when the capability is offered but its version
 could not be read. An unknown capability name is invalid against the
-schema.
+schema, and so is a repeated name: the schema caps each name at one
+entry (`contains` with `maxContains: 1`), so a valid report never
+carries two conflicting versions for one capability
+(`reject/capability-duplicate-name.json`).
 
 ## Job requirements (`requires`)
 
@@ -91,9 +94,13 @@ enrolled-node inventory (fixture:
   enrolled list (`reject/placement-unenrolled-node.json` names
   `"node-ghost"`).
 - A pinned node must be conforming and offer every required
-  capability; an unpinned job's requirements must be offered by at
-  least one enrolled conforming node. A failed-profile node offers
-  nothing.
+  capability. An unpinned job's requirements must all be offered by
+  one single enrolled conforming node — splitting them across nodes
+  does not satisfy the job, because no node can claim it
+  (`reject/requires-split-across-nodes.json`: `container` and
+  `xcode` are each offered by a different fixture node, so
+  `requires: ["container", "xcode"]` is rejected naming both). A
+  failed-profile node offers nothing.
 
 The positive fixture `leader-container-pin.json` -- a v2 job with
 `requires: ["container"]` pinned to the enrolled `node-b`, whose
