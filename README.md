@@ -1,11 +1,16 @@
 # agent-runner
 
-Standalone Node scheduler and worker runtime, published as the public,
-versioned npm package `@not-so-fat/agent-runner` (currently `0.14.0`).
-The package has zero dependencies and requires Node >= 22.5.0 (the
-`jobs` subpath uses `node:sqlite`, added in Node 22.5.0; it is loaded
-lazily at dispatcher construction, so importing the package root never
-requires SQLite).
+Use the Node.js scheduler and worker runtime to submit a job and follow it to completion.
+Install the CLI (currently `0.14.0`) with Node.js 22.5 or later.
+
+```sh
+npm install -g @not-so-fat/agent-runner
+agent-runner --help
+```
+
+[Start a dispatcher and worker](#production-transport-dispatcher-and-node-daemons)
+or see [ARCHITECTURE.md](ARCHITECTURE.md) for responsibilities, interfaces,
+state and deployment options.
 
 ## Entry points
 
@@ -28,22 +33,12 @@ requires SQLite).
 | `@not-so-fat/agent-runner/darwin` | Mac process groups, pressure telemetry and shared caffeinate leases. |
 | `@not-so-fat/agent-runner/eligibility` | The one eligibility rule (`eligibility(job, node)`) deciding submit, claim and status, plus node compatibility and version comparison. |
 | `@not-so-fat/agent-runner/quota` | Centralized runtime quota probes by provider account: one deduplicated allowance per (client, account) across every machine sharing it, 60s freshness, reset propagation, `unknown` on stale/failed probes, credentials kept local and out of diagnostics. |
-| `@not-so-fat/agent-runner/fleet` | Fleet snapshot projection (healthy/drained nodes, running jobs, queue reasons, per-account quota counted once) and the deduplicated health-event log (`node_lost` / `login_expired` / `account_capped`) with cursor replay. |
+| `@not-so-fat/agent-runner/fleet` | Fleet snapshot projection (healthy/drained nodes, running jobs, queue reasons, per-account quota counted once, node-profile conformance) and the deduplicated health-event log (`node_lost` / `login_expired` / `account_capped` / `node_nonconforming`) with cursor replay. |
+| `@not-so-fat/agent-runner/node-profile` | The one `node-profile/1` the dispatcher serves (standalone default unless configured) and the shared check a node runs at startup and every five minutes under its job identity — tool/client versions, PATH, writable home and scratch — also behind `agent-runner node doctor`. |
 | `@not-so-fat/agent-runner/http` | Production loopback HTTP transport: dispatcher server, SubmitClient transport and node RPC client. |
 | `@not-so-fat/agent-runner/grants` | Durable leader grant registry (hashed references, registry-bound decks). |
 | `@not-so-fat/agent-runner/service` | Dispatcher and pull-node daemons behind `dispatcher --bind` and `node --name`. |
 | `@not-so-fat/agent-runner/workspace` | Disposable GitHub checkouts with per-run credentials: exact repository/ref grant validation, job-scoped git transport, checkout-SHA verification, authorized-branch push, and cleanup on failure/cancel/dispose. |
-
-Private owner features — the fenced outbox publisher, the signed
-tailnet transport, the Deck MCP endpoint client and the durable
-standing Deck key store — live in this repository's `private/`
-directory and are **not** in the public tarball, its export map or its
-dependency graph. An owner checkout running from the repository tree
-loads them automatically (`src/private-features.js`); a public install
-fails closed (`private_module_unavailable`) the moment one is
-configured, and otherwise runs the full local core (protocol,
-contract, loopback dispatcher, local worker) with no private module
-present.
 
 The package also installs an `agent-runner` binary:
 
@@ -80,9 +75,7 @@ accepted, any other major fails validation):
   (`idempotencyKey`, `owner`, `grantId`, `accountId`, `profileId`,
   `requiredScopes`, `constraints`, `outbox`, `callback`, `createdAt`,
   `resumeAffinity`, `dealerJob`) is no longer declared, validated or
-  read: a job carrying one is refused by name as an unknown field
-  (today's v1 box and Dealer shapes are kept as reject vectors,
-  `contract/vectors/reject/v1-box.json` and `v1-dealer.json`). `model` is passed
+  read: a job carrying one is refused by name as an unknown field. `model` is passed
   verbatim to the runtime CLI, and `effort` becomes that CLI's effort
   pin at launch — Claude `--effort`, Codex
   `-c model_reasoning_effort="…"`, Muse `--reasoning-effort`. Effort
@@ -131,17 +124,12 @@ entry point and round-trip in `test/protocol.test.mjs`.
 
 ## Job contract v2
 
-Runner publishes one job contract a caller (the box, Dealer) can test
-against: `contract/job.schema.json` (a closed JSON Schema, shipped in the
-npm package), its executable twin in `@not-so-fat/agent-runner/contract`
-(`validateJobV2`), and golden examples in `contract/vectors/` — each file
-carries the exact v2 `job` to send, for leader edit, leader read-only,
-leader portable (Mac), leader resume, Dealer developer (any capable node)
-and Dealer reviewer. `contract/vectors/reject/*.json`
+Use the [job schema and examples](ARCHITECTURE.md#contracts) with
+`validateJobV2` from `@not-so-fat/agent-runner/contract` to check a job
+before submitting it. Files in `contract/vectors/reject/*.json`
 carry the expected error code for jobs the door refuses (a top-level
 `labels`, a deck-name `deckId`, `model: null`, `model: ""`, an empty
-`placement` object, and the
-retired v1 box and Dealer shapes).
+`placement` object, and v1 jobs).
 
 A v2 job carries only what the caller decides:
 
@@ -159,10 +147,7 @@ A v2 job carries only what the caller decides:
   (`{host, remote, node}`; must carry `host`, `remote: true`, `node`, or a
   combination — an empty
   `placement` object is rejected `invalid_job` naming `placement`. A
-  `host` pins the job to that host class (`vps` or `mac`); any other
-  `host` value names one enrolled node id and means exactly
-  `placement.node` (it is stored as the node pin, and a `host` and
-  `node` naming different nodes is rejected `invalid_job`). `remote: true` with **no** host makes
+  `host` pins the job to that host. `remote: true` with **no** host makes
   a self-contained job eligible on any capable node, including nodes not
   on the dispatcher's host — Runner then picks the least busy one (see
   "Eligibility and runtime capabilities"). `node` pins the job to the one
@@ -200,13 +185,11 @@ the dispatcher record, `accountId`/`createdAt` are record columns,
 the wake handle is the record's wake-target column (default
 `job-events:<id>`), and there is no deduplication key field — a repeat
 submit with the same owner and `id` returns the first job. An unknown
-top-level field is rejected by name with `invalid_job` (so a box sending
+top-level field is rejected by name with `invalid_job` (so a caller sending
 `labels` fails naming `labels`, never queues silently).
 
 **Contract v1 is retired at the submit door.** A job whose
-`contractVersion` major is 1 — today's box shape and today's Dealer
-shape, kept as `contract/vectors/reject/v1-box.json` and
-`v1-dealer.json` — is rejected with
+`contractVersion` major is 1 is rejected with
 `invalid_job: contractVersion 1 is retired; send 2.0.0` and nothing
 is stored. There is no converter: each fact has the one v2 field
 (runtime and model are `clientId`/`model`, effort is the top-level
@@ -247,14 +230,13 @@ Exit 0 with `done`/`partial` completes; `blocked` fails
 block's `summary` as the reason; a missing file fails `result_missing`,
 an unreadable outcome `result_invalid`, and a nonzero CLI exit
 `adapter_exit` (the result is not read). A job with no `result` keeps
-the exit-code rule — Dealer jobs set none and are unchanged. Every
+the exit-code rule. Every
 failed terminal job carries one shape in its status snapshot and its
 terminal event: `{ status, failure: { code, reason } }` (adapter exit
 code/signal and capped tails ride alongside `code`/`reason`).
 
 Focused evidence: `node --test test/contract.test.mjs` — every golden
-vector validates against the schema, every reject vector (including
-the retired v1 box and Dealer shapes) fails with its named code, a
+vector validates against the schema, every reject vector fails with its named code, a
 v1 job is rejected at submit with the retired-version message and
 nothing stored, a v2 submit takes its owner from the grant and
 dedupes by owner+id with no second row, a v2 job submitted end to
@@ -861,9 +843,7 @@ Runner enrols it with a fresh report. The three uses:
 
 A queued job that stays `blocked` (every node `never`) for 10 minutes
 ends `failed: unschedulable` with the reasons; the terminal commit
-emits the outbox delivery that wakes the owner. The dispatcher's
-sweep (`expireStaleNodes`, run on its timer by the production service)
-owns this expiry. `dispatcher.capacity(...)` reports the same per-node
+emits the outbox delivery that wakes the owner. `dispatcher.capacity(...)` reports the same per-node
 verdicts (also `GET /capacity`).
 
 ### Sign-in probes
@@ -1170,17 +1150,10 @@ AGENT_RUNNER_DECK_MCP_URL=http://vps.example.ts.net:1110/mcp \
   `deck_bind_failed` with Deck's own message as the reason, and no CLI
   is started. Redirects are never followed.
 
-The dispatcher also keeps one standing Deck key per deck UUID in its own
-database (`private/standing-keys.js`, table `deck_keys`), so a key does not have to
-be delivered to a machine by hand: the operator stores it once on the
-dispatcher and at most one key exists for any deck. The raw key is stored
-as-is in the dispatcher database — whose file mode stays as it is — because
-the dispatcher reads it back to send with the job: on `claimNext` it
-attaches the key stored for the claimed job's `deckId` to the claim
-returned to that authenticated node (both transports), and to nothing
-else. It is a Deck agent grant
-(`adg_...`), not a Runner grant (`rgr_...`, see `grant issue` above), and it
-never appears in stdout, stderr, logs, job records or events. Commands
+See [Data and secrets](ARCHITECTURE.md#data-and-secrets) before storing a
+standing key. Use a deck agent grant (`adg_...`), not a Runner grant (`rgr_...`).
+
+Commands
 (next to `grant`, on the dispatcher database given by `--db` or the default
 state dir):
 
@@ -1204,10 +1177,8 @@ acts on the one stored key.
 
 At submit, after the existing grant and deck authorization passes, the
 dispatcher refuses a job whose `deckId` has no stored Deck key with code
-`deck_key_missing` and the message `Runner holds no Deck key for deck
-<uuid>; run box setup or: agent-runner deck-key set --deck <uuid>` —
-nothing is stored and no job is created, instead of starting a job that
-would die at Deck's pre-launch bind check. `agent-runner submit --dry-run`
+`deck_key_missing`. No job is created.
+`agent-runner submit --dry-run`
 reports the same verdict when it can read the local dispatcher database;
 without one (a remote dispatcher over HTTP, the fixture transport) it
 cannot see the key store, so it does not invent a `deck_key_missing`
@@ -1216,7 +1187,7 @@ the dispatcher at submit. The order matters: a submitter whose Runner
 grant does not list the deck gets the existing grant refusal, so it
 learns nothing about which decks have keys. A dispatcher that starts
 with an empty key store therefore refuses every submit until its keys
-are set (box setup sets them in the same pass that installs the Runner).
+are set.
 Presence only is checked at submit — the key is never validated against
 Deck there; Deck's own answer at the pre-launch bind check stays the
 source of truth.
@@ -1617,6 +1588,13 @@ preparation failure completes the job with the named workspace error
 credential. `createFakeGit` is the deterministic git double behind
 the focused evidence.
 
+If Git rejects the final push to a `runner/` branch as non-fast-forward,
+a successful edit still completes and returns its result when the remote
+branch contains HEAD or a remote branch or pull request points directly
+to HEAD. Runner reports `published: true` with `head` set and `pushedSha`
+null in that case. It never force-pushes. If it cannot verify publication,
+the push failure stands.
+
 Committed progress is not lost when an edit run fails, times out, or
 is canceled. During node finalization — after the run's terminal
 status and reason are settled, before the checkout is disposed — an
@@ -1723,14 +1701,8 @@ node --test test/workspace.test.mjs     # disposable GitHub workspace / per-run 
 
 ## Pack and install locally (offline)
 
-Distribution is by versioned tarball, also published publicly to npm
-under MIT as `@not-so-fat/agent-runner` (see
-[docs/SECURITY-REVIEW.md](docs/SECURITY-REVIEW.md) for the reviewed
-payload). The manifest is publishable, has no dependencies, and has no
-install scripts, so `--ignore-scripts` installs work unchanged.
-
 ```sh
-# Inspect exactly what would ship (five entry points + binary):
+# Inspect exactly what would ship:
 npm pack --dry-run --json
 
 # Build the tarball (not-so-fat-agent-runner-0.14.0.tgz):

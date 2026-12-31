@@ -50,6 +50,11 @@ import {
 import { createDeckKeyStore } from "../src/private-features.js";
 import { prepareJobSubmission } from "../src/contract.js";
 import {
+  DEFAULT_NODE_PROFILE,
+  formatNodeProfileLines,
+  runNodeProfileCheck,
+} from "../src/node-profile.js";
+import {
   defaultStateDir,
   dispatcherDbPath,
   ignoredDeckTokenFileNotice,
@@ -103,6 +108,12 @@ Commands:
                     Production: --db <file> + already-enrolled --node/--credential
                     claims queued work with the real adapter + unit launcher.
                     --fixture: in-memory smoke fixture (golden job + fake CLI).
+  node doctor       Run the shared node-profile check under this
+                    process's job identity (tool/client versions, PATH,
+                    writable home and scratch); prints one line per
+                    check and exits nonzero when nonconforming.
+                    --json prints the full report; --dispatcher fetches
+                    the served profile (else the standalone default)
   dispatcher <verb> Operate a --db dispatcher file: enrol|claim|heartbeat|drain|undrain|status
   dispatcher --bind <host:port>
                     Run the dispatcher daemon (HTTP; state in
@@ -463,8 +474,23 @@ async function runDispatcherDaemon(flags) {
   }
   const signal = untilSignal();
   await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
-  await service.close();
-  return 0;
+  // Exit promptly and explicitly (NOT-1844), mirroring `runNodeDaemon`:
+  // after SIGTERM the daemon must not stay alive (heartbeat-less and
+  // lease-blind) because some handle still holds the event loop — a
+  // parked 60s long-poll wait timer, an in-flight callback delivery, a
+  // sweep in progress, or anything not yet enumerated. Bound the
+  // graceful close, then exit outright: systemd's stop timeout must
+  // never be the thing that ends this process.
+  let closeTimer;
+  const closeTimedOut = new Promise((resolve) => {
+    closeTimer = setTimeout(() => resolve("timeout"), 3_000);
+  });
+  const closeResult = await Promise.race([
+    service.close().then(() => "closed", () => "error"),
+    closeTimedOut,
+  ]);
+  clearTimeout(closeTimer);
+  process.exit(closeResult === "error" ? 1 : 0);
 }
 
 async function runNodeDaemon(flags) {
@@ -1000,8 +1026,50 @@ function createSystemdRunner(overrideCommand = null) {
   };
 }
 
+async function runNodeDoctor(flags) {
+  // Fetch the dispatcher's served profile when an endpoint is
+  // configured. A failed fetch (throw or no profile received) is
+  // reported nonconforming — doctor must not exit zero against the
+  // standalone default when the served profile was never received.
+  // With no endpoint configured, the standalone default is checked,
+  // exactly like a node daemon with no fetcher. The check itself is
+  // the node's shared one (src/node-profile.js), run under this
+  // process's identity — the same env a job launched from here
+  // would see.
+  let profile = null;
+  let fetchFailed = false;
+  const endpoint = flags.dispatcher ?? process.env.AGENT_RUNNER_DISPATCHER ?? null;
+  if (endpoint) {
+    try {
+      const dispatcher = createHttpNodeDispatcher({
+        endpoint,
+        fetchFn: (url, opts = {}) => fetch(url, { ...opts, signal: AbortSignal.timeout(5_000) }),
+      });
+      profile = await dispatcher.getNodeProfile({});
+      if (profile === null || profile === undefined) fetchFailed = true;
+    } catch {
+      fetchFailed = true;
+    }
+  }
+  const report = runNodeProfileCheck(profile ?? DEFAULT_NODE_PROFILE, {
+    nodeId: flags.name ?? flags.node ?? "node",
+    env: process.env,
+    ...(fetchFailed ? { profileFetchFailed: true } : {}),
+  });
+  if (flags.json) {
+    print(report);
+  } else {
+    for (const line of formatNodeProfileLines(report)) {
+      process.stdout.write(`${line}\n`);
+    }
+    process.stdout.write(`conforms: ${report.conforms}\n`);
+  }
+  return report.conforms ? 0 : 1;
+}
+
 async function runNodeCommand(rest, flags) {
   const [sub] = rest;
+  if (sub === "doctor") return runNodeDoctor(flags);
   if (sub !== "run-one") throw new CliError("node command requires the run-one subcommand");
   const runtime = flags.runtime ?? "claude";
   const workspace = resolve(flags.workspace ?? process.cwd());

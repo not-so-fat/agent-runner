@@ -13,7 +13,8 @@
 // Health transitions are published from a deduplicated incident log.
 // `FleetHealthLog` (and the durable dispatcher log built on the same
 // condition helper) emits one event per incident for a lost node, an
-// expired CLI login and a newly capped account: repeating the observation
+// expired CLI login, a newly capped account and a node failing its
+// node-profile check (`node_nonconforming`): repeating the observation
 // while the condition holds — a repeated expiry sweep, a repeated failed
 // heartbeat, another snapshot read — emits nothing further. Recovery
 // (a heartbeat, a fresh login, quota freed or a cap raised) rearms the
@@ -31,6 +32,7 @@ import {
   TOOL_VERSION_NAMES,
   sanitizeRuntimeCapabilities,
 } from "./adapters.js";
+import { sanitizeNodeProfileReport } from "./node-profile.js";
 import { nodeCompatibility } from "./eligibility.js";
 import {
   HEADROOM_CONTRACT,
@@ -41,7 +43,7 @@ import {
 /** Silence after which a node snapshot counts as lost for fleet health. */
 export const FLEET_STALE_AFTER_MS = 60_000;
 
-export const FLEET_HEALTH_TYPES = Object.freeze(["node_lost", "login_expired", "account_capped"]);
+export const FLEET_HEALTH_TYPES = Object.freeze(["node_lost", "login_expired", "account_capped", "node_nonconforming"]);
 export const FLEET_NODE_HEALTH = Object.freeze(["healthy", "drained", "offline", "removed"]);
 
 const KNOWN_HEALTH_TYPES = new Set(FLEET_HEALTH_TYPES);
@@ -184,6 +186,10 @@ function projectNode(node, now, staleAfterMs, runningJobIds, { minRunnerVersion,
     runningJobIds: [...runningJobIds],
     headroom: projectHeadroom(node, now, runningJobIds, headroomLimits, headroomFreshAfterMs),
     runtimeCapabilities: report,
+    // Node-profile conformance (NOT-1835): the node's last shared
+    // check report, allowlist-sanitized. Report-only fleet state —
+    // a nonconforming node still claims otherwise eligible work.
+    profile: sanitizeNodeProfileReport(node?.nodeProfile ?? node?.profile),
     // Measured node facts (NOT-1833): the sanitized v2 report (completed
     // with this node's id), normalized tool versions, and whether a
     // container engine actually answers. Present only when the node's
@@ -423,6 +429,7 @@ const NODE_KEYS = new Set([
   "load", "cliLogin", "cliAccount", "cliSignedIn", "enrolledAt",
   "heartbeatAt", "runningJobIds", "runtimeCapabilities", "headroom",
   "host", "online", "runnerVersion", "compatible", "compatibility",
+  "clients", "modelConstraints", "profile",
   "clients", "modelConstraints", "nodeReport", "versions", "container",
 ]);
 const JOB_KEYS = new Set([
@@ -564,6 +571,24 @@ function validateFleetNode(node, i, errors) {
       || !(view.meta.provider === null || view.meta.provider === "meta");
     if (badView) {
       errors.push(`${path}.runtimeCapabilities must be a sanitized capability view (booleans/provider names only) or null`);
+    }
+  }
+  if ("profile" in node && node.profile !== null) {
+    const view = node.profile;
+    const badProfile = !isObject(view)
+      || !isNonEmptyString(view.id) || !(typeof view.version === "string" && /^\d+\.\d+\.\d+$/.test(view.version))
+      || typeof view.conforms !== "boolean"
+      || !["conforms", "failed"].includes(view.status)
+      || (view.conforms && (view.status !== "conforms" || view.reason !== null))
+      || (!view.conforms && view.status !== "failed")
+      || !Array.isArray(view.checks)
+      || view.checks.some((check) => !isObject(check)
+        || !isNonEmptyString(check.name) || typeof check.required !== "boolean"
+        || typeof check.ok !== "boolean" || !["yes", "no"].includes(check.status)
+        || !isNonEmptyString(check.reason) || !isNonEmptyString(check.line))
+      || !Array.isArray(view.capabilities ?? []);
+    if (badProfile) {
+      errors.push(`${path}.profile must be a sanitized node-profile report or null`);
     }
   }
   // Measured node facts (NOT-1833): a working-container boolean,
@@ -805,6 +830,21 @@ export function fleetIncidentConditions(snapshot, previouslySignedIn = {}) {
     if (loginGone && !signedIn) {
       conditions.push({ type: "login_expired", nodeId: node.nodeId, reason: "cli login expired" });
     }
+    // Node-profile conformance (NOT-1835): one incident per
+    // nonconforming episode, reusing the same dedup/rearm machinery
+    // as every other condition. The reason carries the failing
+    // required check lines verbatim (e.g. `tools.gh: no: binary not
+    // found`). Report-only: this never feeds eligibility.
+    if (node?.profile?.conforms === false) {
+      const lines = (node.profile.checks ?? [])
+        .filter((check) => check?.required === true && check?.ok === false && isNonEmptyString(check.line))
+        .map((check) => check.line);
+      conditions.push({
+        type: "node_nonconforming",
+        nodeId: node.nodeId,
+        reason: (lines.length > 0 ? lines.join("; ") : "node does not conform to node-profile/1").slice(0, 500),
+      });
+    }
   }
   const accounts = Array.isArray(snapshot?.accounts) ? [...snapshot.accounts] : [];
   accounts.sort((a, b) => accountKey(a.clientId, a.accountId).localeCompare(accountKey(b.clientId, b.accountId)));
@@ -841,7 +881,7 @@ export function validateFleetHealthEvent(event) {
     errors.push(`type must be one of ${FLEET_HEALTH_TYPES.join(", ")}`);
   }
   if (!isNonEmptyString(event.reason)) errors.push("reason must be a non-empty string");
-  if (event.type === "node_lost" || event.type === "login_expired") {
+  if (event.type === "node_lost" || event.type === "login_expired" || event.type === "node_nonconforming") {
     if (!isNonEmptyString(event.nodeId)) errors.push(`${event.type} nodeId must be a non-empty string`);
   }
   if (event.type === "account_capped") {

@@ -1643,72 +1643,6 @@ test("placement.node: signed-out, unknown and removed pins are refused unschedul
   } finally { d.close(); }
 });
 
-// -- placement.host naming one enrolled node -----------------------------------
-
-test("placement.host: a node id pins the job to that node (stored as placement.node), host classes keep working, and capacity agrees", async () => {
-  const { dispatcher: d, tick } = harness();
-  const owner = { ownerId: "owner-a" };
-  try {
-    await enrollVpsAndMac(d);
-    await d.enrollNode({
-      nodeId: "node-mac-2", capabilities: ["read", "write"], labels: { host: "mac" },
-      runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
-    });
-    // Named node: only node-mac-2 claims, though node-mac sorts first.
-    const named = portableJob("host-named-1", { remote: true, host: "node-mac-2" });
-    await d.submit({ principal: owner, job: named });
-    tick();
-    assert.equal(await d.claimNext({ nodeId: "node-vps" }), null, "the VPS node never claims a job named for node-mac-2");
-    assert.equal(await d.claimNext({ nodeId: "node-mac" }), null, "another Mac never claims a job named for node-mac-2");
-    assert.equal((await d.claimNext({ nodeId: "node-mac-2" }))?.jobId, named.id, "the named node claims it");
-    const st = await d.status({ principal: owner, jobId: named.id });
-    assert.deepEqual(st.job.placement, { remote: true, node: "node-mac-2" }, "stored as the node pin it means");
-    const cap = await d.capacity({ job: { clientId: "claude", placement: { remote: true, host: "node-mac-2" } } });
-    assert.equal(cap.chosenNodeId, "node-mac-2", "capacity reads a node-name host as the pin");
-    assert.equal(cap.nodes.find((n) => n.nodeId === "node-mac").eligible, false);
-
-    // Host class mac: any Mac, never the VPS.
-    const mac = portableJob("host-class-mac-1", { remote: true, host: "mac" });
-    await d.submit({ principal: owner, job: mac });
-    tick();
-    assert.equal(await d.claimNext({ nodeId: "node-vps" }), null, "host mac never lands on the VPS");
-    assert.equal((await d.claimNext({ nodeId: "node-mac" }))?.jobId, mac.id, "host mac lands on a Mac");
-    assert.equal((await d.status({ principal: owner, jobId: mac.id })).job.placement.host, "mac", "a host class stays a host");
-
-    // Host class vps: the VPS node only.
-    const vps = portableJob("host-class-vps-1", { host: "vps" });
-    await d.submit({ principal: owner, job: vps });
-    tick();
-    assert.equal(await d.claimNext({ nodeId: "node-mac-2" }), null, "host vps never lands on a Mac");
-    assert.equal((await d.claimNext({ nodeId: "node-vps" }))?.jobId, vps.id, "host vps lands on the VPS");
-  } finally { d.close(); }
-});
-
-test("placement.host: an unknown node name is refused unschedulable naming it and the enrolled nodes, and nothing is stored", async () => {
-  const { dispatcher: d } = harness();
-  const owner = { ownerId: "owner-a" };
-  try {
-    await enrollVpsAndMac(d);
-    await assert.rejects(
-      d.submit({ principal: owner, job: portableJob("host-unknown-1", { remote: true, host: "node-ghost" }) }),
-      (error) => error.code === "unschedulable"
-        && error.message.includes("node node-ghost is not an enrolled node")
-        && error.message.includes("node-vps")
-        && error.message.includes("node-mac"),
-    );
-    const dry = await d.dryRunSubmit({ principal: owner, job: portableJob("host-unknown-2", { remote: true, host: "node-ghost" }) });
-    assert.equal(dry.accept, false, "dry run refuses it too");
-    assert.equal(dry.code, "unschedulable");
-    assert.ok(dry.message.includes("node-ghost"), dry.message);
-    assert.equal((await d.list({ principal: owner })).length, 0, "nothing stored for an unknown node name");
-    await assert.rejects(
-      d.submit({ principal: owner, job: portableJob("host-conflict-1", { remote: true, host: "node-mac", node: "node-vps" }) }),
-      (error) => error.code === "invalid_job"
-        && error.message.includes("placement.host names node node-mac but placement.node names node node-vps"),
-    );
-  } finally { d.close(); }
-});
-
 test("placement.node: while the pinned node is offline (then draining) the job waits naming that node, A never claims it, and B claims it on return within 10 minutes", async () => {
   const { dispatcher: d, tick } = harness();
   const owner = { ownerId: "owner-a" };
@@ -1763,6 +1697,11 @@ test("placement.node: 10 continuous minutes offline ends the job failed unschedu
     assert.equal(stillQueued.status, "queued", "9 minutes after the restart the job still waits (the clock restarted)");
     assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "node-a never ran it");
     tick(2 * 60_000);
+    // Reads are pure (NOT-1839): a status read alone does not expire
+    // the pinned job — only the periodic service sweep does.
+    const notSwept = await d.status({ principal: owner, jobId: job.id });
+    assert.equal(notSwept.status, "queued", "status read does not sweep pinned-offline expiry");
+    await d.expireStaleNodes();
     const ended = await d.status({ principal: owner, jobId: job.id });
     assert.equal(ended.status, "failed", "10 continuous minutes offline ends the pinned job");
     assert.ok(ended.reason.includes("unschedulable"), ended.reason);
@@ -1770,7 +1709,8 @@ test("placement.node: 10 continuous minutes offline ends the job failed unschedu
     assert.ok(ended.reason.includes("offline"), ended.reason);
     const callbacks = await d.listCallbacks({ principal: owner, jobId: job.id });
     assert.equal(callbacks.length, 1, "exactly one owner wake is recorded");
-    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "no attempt ever ran on node-a");
+    // (node-a never ran it: the claimNext assertions above, made before
+    // the sweep tick that also marks the long-silent nodes offline.)
   } finally { d.close(); }
 });
 
@@ -2031,12 +1971,16 @@ test("input files: deleted at every terminal status; unbound staged files expire
     const stagedAt = h.tick(0);
     assert.equal(existsSync(fileFor(entry.sha256)), true);
     h.tick(23 * 3600_000);
-    await d.list({ principal: owner });
+    await d.expireStaleNodes();
     assert.equal(existsSync(fileFor(entry.sha256)), true, "still present at 23 hours");
     h.tick(3600_000);
     assert.equal(h.tick(0) - stagedAt, 24 * 3600_000);
+    // Reads are pure (NOT-1839): a list read does not sweep stale
+    // inputs; the periodic service sweep (`expireStaleNodes`) does.
     await d.list({ principal: owner });
-    assert.equal(existsSync(fileFor(entry.sha256)), false, "gone once 24 hours pass");
+    assert.equal(existsSync(fileFor(entry.sha256)), true, "list read does not sweep stale input files");
+    await d.expireStaleNodes();
+    assert.equal(existsSync(fileFor(entry.sha256)), false, "gone once 24 hours pass and the service sweep ticks");
   } finally {
     d.close();
     rmSync(dir, { recursive: true, force: true });

@@ -1,12 +1,8 @@
 # Fleet headroom admission (`runner.fleet.headroom.v1`)
 
-Runner admits work by live node headroom, not by job count, host, or
-poll order. Every node reports a headroom sample with its 15-second
-heartbeat; the dispatcher persists it, Runner checks it before a
-claim and again locally before launch, and the fleet snapshot
-publishes it for agent-box leader decisions. A versioned example for
-agent-box consumers lives in
-[`contract/runner.fleet.headroom.v1.json`](../contract/runner.fleet.headroom.v1.json).
+See [ARCHITECTURE.md](../ARCHITECTURE.md) for the current module boundaries.
+
+See the [heartbeat and fleet example](../contract/runner.fleet.headroom.v1.json).
 
 ## The sample
 

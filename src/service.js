@@ -44,6 +44,11 @@ import { BROWSER_EDIT_TOOLS, BROWSER_MCP_SERVER_NAME, BROWSER_TOOL_CAPABILITY, L
 import { OUTBOX_ARTIFACT_CHUNK_BYTES, OUTBOX_ARTIFACT_MAX_BYTES, PROTOCOL_VERSION } from "./protocol.js";
 import { DECK_TOKEN_TEMPLATE, claimDeckKey, createLocalDeckPreflightClient, ignoredDeckTokenFileNotice, normalizeDeckMcpUrl, resolveNodeDeckEndpoint } from "./private-features.js";
 import { createLocalAdmissionGate, createOsHeadroomSampler, resolveHeadroomConfig } from "./headroom.js";
+import {
+  NODE_PROFILE_CHECK_INTERVAL_MS,
+  createNodeProfileChecker,
+  formatNodeProfileLines,
+} from "./node-profile.js";
 import { createFencedOutbox, sha256Hex, stagedArtifactRef } from "./private-features.js";
 
 /**
@@ -280,6 +285,7 @@ export async function startDispatcherService({
   stateDir = defaultStateDir(),
   dbPath,
   wakeHook = process.env.RUNNER_WAKE_HOOK,
+  callbackSpawn,
   sweepIntervalMs = 5_000,
   log = (line) => process.stderr.write(`${line}\n`),
   now,
@@ -292,6 +298,7 @@ export async function startDispatcherService({
   headroomLimits,
   headroomProfile,
   headroomFreshAfterMs,
+  nodeProfile,
 } = {}) {
   ensurePrivateDir(stateDir);
   const path = dbPath ?? dispatcherDbPath(stateDir);
@@ -325,8 +332,10 @@ export async function startDispatcherService({
   });
   const dispatcher = createJobDispatcher({
     path, callbackHook, outbox: resolvedOutbox, outboxDestination,
+    ...(callbackSpawn !== undefined ? { callbackSpawn } : {}),
     headroomLimits: dispatcherHeadroom.limits,
     headroomFreshAfterMs: dispatcherHeadroom.freshAfterMs,
+    ...(nodeProfile !== undefined ? { nodeProfile } : {}),
     ...(dispatcherHost !== undefined ? { dispatcherHost } : {}),
     ...(typeof log === "function" ? { log } : {}),
     ...(typeof now === "function" ? { now } : {}),
@@ -342,18 +351,18 @@ export async function startDispatcherService({
     dispatcher.close();
     throw error;
   }
-  let sweeping = false;
-  const sweep = async () => {
-    if (sweeping) return;
-    sweeping = true;
-    try {
-      await dispatcher.expireStaleNodes();
-      if (callbackHook) await dispatcher.dispatchCallbacks({});
-    } catch (error) {
-      log(`agent-runner dispatcher: sweep failed: ${error?.message ?? error}`);
-    } finally {
-      sweeping = false;
-    }
+  let sweepInFlight = null;
+  const sweep = () => {
+    if (sweepInFlight) return sweepInFlight;
+    sweepInFlight = (async () => {
+      try {
+        await dispatcher.expireStaleNodes();
+        if (callbackHook) await dispatcher.dispatchCallbacks({});
+      } catch (error) {
+        log(`agent-runner dispatcher: sweep failed: ${error?.message ?? error}`);
+      }
+    })().finally(() => { sweepInFlight = null; });
+    return sweepInFlight;
   };
   if (callbackHook) {
     try { await dispatcher.recoverHeldCallbacks(); } catch { /* retried by sweeps */ }
@@ -369,6 +378,25 @@ export async function startDispatcherService({
       clearInterval(timer);
       await http.close();
       grants.close();
+      // NOT-1844: settle an in-flight sweep / callback delivery before
+      // the dispatcher closes its database, so a callback resolving
+      // during shutdown persists its acknowledgement instead of
+      // touching a closed database. Bounded: a hook still parked at
+      // the bound is abandoned by the dispatcher's `#closed` guards
+      // (its delivery stays pending for redelivery) and the daemon's
+      // own close bound + explicit exit still end the process promptly.
+      const pending = [sweepInFlight, dispatcher.callbacksSettled?.()].filter(Boolean);
+      if (pending.length > 0) {
+        let boundTimer;
+        try {
+          await Promise.race([
+            Promise.allSettled(pending),
+            new Promise((resolve) => { boundTimer = setTimeout(resolve, 2_000); }),
+          ]);
+        } finally {
+          clearTimeout(boundTimer);
+        }
+      }
       dispatcher.close();
     },
   };
@@ -1191,6 +1219,8 @@ export async function runNodeService({
   headroomProfile,
   headroomLimits,
   headroomFreshAfterMs,
+  nodeProfile = null,
+  nodeProfileIntervalMs = NODE_PROFILE_CHECK_INTERVAL_MS,
   log = (line) => process.stderr.write(`${line}\n`),
 } = {}) {
   if (runGrantCredentialFor !== undefined && runGrantCredentialFor !== null
@@ -1239,6 +1269,46 @@ export async function runNodeService({
   const localBin = join(env.HOME || homedir(), ".local", "bin");
   const pathParts = (env.PATH ?? "").split(":").filter(Boolean);
   if (!pathParts.includes(localBin)) env.PATH = [localBin, ...pathParts].join(":");
+  // Node-profile conformance (NOT-1835): fetch the dispatcher's one
+  // `node-profile/1` at startup and every five minutes and run the
+  // shared check under this node's job identity — the same env jobs
+  // launch with (PATH just augmented above, HOME, TMPDIR scratch).
+  // The report rides every heartbeat; nonconformance is report-only
+  // fleet state (one deduplicated incident), never a claim gate.
+  // Fetching needs the node credential, bound after enrolment below;
+  // the first refresh runs only after that binding. A fetch that
+  // throws or returns no profile (dispatcher not yet bound) reports
+  // nonconforming rather than conformance to an unchecked default.
+  // Created here — after the PATH augmentation
+  // and the worker-MCP snapshot — so the check sees exactly the
+  // environment and browser offer the worker runs with.
+  let profileDispatcher = null;
+  let profileCredential = null;
+  const browserProfileServer = startupWorkerMcpServers?.[BROWSER_MCP_SERVER_NAME];
+  const profileChecker = createNodeProfileChecker({
+    profile: nodeProfile ?? undefined,
+    intervalMs: nodeProfileIntervalMs,
+    fetchProfile: async () => {
+      if (!profileDispatcher || typeof profileDispatcher.getNodeProfile !== "function") return null;
+      return profileDispatcher.getNodeProfile({ nodeId: name, credential: profileCredential });
+    },
+    nodeId: name,
+    env,
+    optionalCapabilities: {
+      browser: {
+        offered: Boolean(browserProfileServer && isValidBrowserTools(browserProfileServer.tools)),
+        version: null,
+      },
+    },
+  });
+  const refreshNodeProfile = async () => {
+    const report = await profileChecker.refresh();
+    if (report && report.conforms === false) {
+      const lines = formatNodeProfileLines(report).filter((line) => line.includes(": no:"));
+      log(`agent-runner node ${name}: node profile nonconforming: ${lines.join("; ").slice(0, 500)}`);
+    }
+    return report;
+  };
   const isDarwin = process.platform === "darwin";
   let pressureTimer = null;
   if (!budget) {
@@ -1465,11 +1535,16 @@ export async function runNodeService({
   const liveSnapshot = () => {
     const runningJobIds = budget.runningJobIds();
     const headroom = sampleHeadroom(runningJobIds);
+    // Staleness is handled by the startup/interval refresh below, not
+    // here: heartbeat snapshots stay synchronous and carry the last
+    // completed check report.
+    const profile = profileChecker.report();
     return {
       ...snapshot(),
       runnerVersion: PROTOCOL_VERSION,
       ...(discoverCapabilities ? { runtimeCapabilities: discoverCapabilities() } : {}),
       ...(headroom ? { headroom } : {}),
+      ...(profile ? { nodeProfile: profile } : {}),
     };
   };
   const enrolFields = {
@@ -1486,6 +1561,8 @@ export async function runNodeService({
   const credential = await nodeCredential({ name, endpoint, stateDir, enrolFields, env, log, signal });
   const adminToken = env.AGENT_RUNNER_ADMIN_TOKEN || readSecret(join(stateDir, "admin-token"));
   const dispatcher = createHttpNodeDispatcher({ endpoint, adminToken });
+  profileDispatcher = dispatcher;
+  profileCredential = credential;
   const pull = createPullNode({
     dispatcher, nodeId: name, credential, snapshot: liveSnapshot,
     heartbeatIntervalMs: resolvedHeartbeatIntervalMs,
@@ -1660,6 +1737,19 @@ export async function runNodeService({
   });
   signal?.addEventListener?.("abort", () => wake(), { once: true });
 
+  // Startup profile check (NOT-1835), then every five minutes by
+  // default. A check failure is logged and reported, never fatal:
+  // the node keeps heartbeating and claiming (report-only).
+  try { await refreshNodeProfile(); } catch (error) {
+    log(`agent-runner node ${name}: node profile check failed: ${error?.message ?? error}`);
+  }
+  const profileTimer = setInterval(() => {
+    void refreshNodeProfile().catch((error) => {
+      log(`agent-runner node ${name}: node profile check failed: ${error?.message ?? error}`);
+    });
+  }, nodeProfileIntervalMs);
+  profileTimer.unref?.();
+
   for (;;) {
     if (signal?.aborted) break;
     try {
@@ -1725,6 +1815,7 @@ export async function runNodeService({
       }
     }
   } finally {
+    clearInterval(profileTimer);
     pull.stop();
     if (pressureTimer !== null) clearInterval(pressureTimer);
   }

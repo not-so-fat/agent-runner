@@ -1,5 +1,7 @@
 # Node report v2 and capability selection
 
+See [ARCHITECTURE.md](../ARCHITECTURE.md) for the current module boundaries.
+
 Specification for the node report a node sends about its own profile
 and capabilities, and how a job's `requires` and `placement.node`
 are checked against it. The schema is
@@ -23,6 +25,35 @@ enrolment capability string never proves a measured name; the legacy
 also offers `tool:browser`. Nothing here adds job secret support: a
 `secrets` field is not part of either contract and is rejected by name
 (see the `secrets` reject vector).
+
+## Runtime profile check (NOT-1835)
+
+The dispatcher serves one profile, `node-profile/1` (version
+`1.0.0`), with a standalone default when none is configured
+programmatically (`getNodeProfile()`; the node RPC of the same name).
+A node daemon fetches it at startup and every five minutes and runs
+the shared check (`src/node-profile.js`) under the job identity —
+its own process environment, exactly what a launched job sees:
+required tool and client binary versions (`tools.gh`,
+`tools.git`, `tools.node`, `clients.<runtime>`), a non-empty `PATH`,
+and writable home and scratch directories. `agent-runner node
+doctor` runs the same check, prints one line per check
+(`tools.gh: no: binary not found`), and exits nonzero when the node
+does not conform.
+
+The report rides the node's heartbeat snapshot (`nodeProfile`) and
+projects into the fleet snapshot as `nodes[].profile` with
+`conforms: false` and the check lines when a required check fails.
+Publishing uses only this document's fixed failure reasons:
+`unsupported-profile` (the served profile id/version is not
+understood), `probe-failed` (a version probe errored), and
+`version-unavailable` (a required binary/version or environment
+check is missing), mapped by `toNodeReportV2`. A failing episode
+emits exactly one deduplicated `node_nonconforming` fleet health
+event; recovery rearms it and a recurrence emits a new one.
+Optional capabilities (`os`, `arch`, `container`, `browser`,
+`xcode`) are reported separately in the check's `capabilities` and
+never affect conformance.
 
 ## Node report
 

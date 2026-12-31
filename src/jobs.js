@@ -131,14 +131,16 @@
 // inspectable in the outbox.
 //
 // Eligibility (src/eligibility.js) is the one rule for submit, claim and
-// status: `eligibility(job, node)` checks, in order, node compatibility
+// the sweep-maintained queued reason: `eligibility(job, node)` checks,
+// in order, node compatibility
 // (capability report + runnerVersion), host placement, remote opt-in,
 // runtime sign-in state, the Ember Meta key, resume affinity, node
 // online/draining state, and memory headroom. A submit every enrolled
 // node answers `never` is rejected `unschedulable` with per-node reasons
 // and stores nothing; a queued job no node can run yet shows
 // `waiting: <not_now reasons>`, one every node answers `never` for shows
-// `blocked: <never reasons>` (computed at read time) and ends
+// `blocked: <never reasons>` (the stored reason the periodic sweep
+// refreshes; pure `status`/`list` reads never compute verdicts) and ends
 // `failed: unschedulable` after BLOCKED_EXPIRY_MS blocked. The former
 // Placement engine and its separate placed claim path are gone.
 
@@ -181,6 +183,11 @@ import {
   fleetIncidentKey,
   parseFleetCursor,
 } from "./fleet.js";
+import {
+  DEFAULT_NODE_PROFILE,
+  normalizeNodeProfile,
+  sanitizeNodeProfileReport,
+} from "./node-profile.js";
 import { USAGE_LIMIT_DEFAULT_BACKOFF_MS, USAGE_LIMIT_FAILURE_CODE, normalizeFailure, normalizeFailureResultLink, parseUsageLimitReset } from "./failure.js";
 import {
   sanitizeRuntimeCapabilities,
@@ -456,7 +463,8 @@ CREATE TABLE IF NOT EXISTS nodes (
   mcp_endpoint TEXT,
   runtime_capabilities_json TEXT,
   runner_version TEXT,
-  headroom_json TEXT
+  headroom_json TEXT,
+  node_profile_json TEXT
 );
 CREATE TABLE IF NOT EXISTS enrolment_tokens (
   token_hash TEXT PRIMARY KEY,
@@ -543,6 +551,15 @@ export class JobDispatcher {
   #claimChain = Promise.resolve();
   #callbackChain = Promise.resolve();
   #waiters = new Map();
+  // Construction time on the injected clock (NOT-1844 restart grace):
+  // a lease whose current term began before this instant was live
+  // across a previous dispatcher process's downtime, when its node
+  // could not renew it. For one stale window after start that
+  // downtime does not count against such leases or their nodes (see
+  // `#restartGraceLease`); leases whose current term began at or
+  // after start — every lease of a fresh dispatcher — are never
+  // covered, so behaviour without a restart is unchanged.
+  #startedAt;
   #closed = false;
   #quotaRegistry = null;
   #headroomLimits = null;
@@ -558,7 +575,14 @@ export class JobDispatcher {
   #headroomRequiredOption = undefined;
   #dispatcherHost = DISPATCHER_DEFAULT_HOST;
   #minRunnerVersion = MIN_RUNNER_VERSION;
+  // The one node profile this dispatcher serves (NOT-1835): the
+  // standalone `node-profile/1` default unless one is configured.
+  // Nodes fetch it at startup and every five minutes and check
+  // themselves against it; the served value is configuration, never
+  // node input, so it is validated once at construction.
+  #nodeProfile = DEFAULT_NODE_PROFILE;
   #preTerminalHook = null;
+  #onPlacementEvaluation = null;
   #recoverDeferredPublication = null;
   // Deferred publications whose commit failed after the terminal
   // commit (callback held), retained in-process so the next dispatch
@@ -587,9 +611,11 @@ export class JobDispatcher {
     callbackMaxMs = 30_000,
     callbackTimeoutMs = 0,
     preTerminalHook = null,
+    onPlacementEvaluation = null,
     recoverDeferredPublication = null,
     dispatcherHost = DISPATCHER_DEFAULT_HOST,
     minRunnerVersion = MIN_RUNNER_VERSION,
+    nodeProfile = null,
     quotaRegistry = null,
     headroomLimits = null,
     headroomProfile = undefined,
@@ -621,6 +647,9 @@ export class JobDispatcher {
     if (preTerminalHook !== null && typeof preTerminalHook !== "function") {
       throw new TypeError("preTerminalHook must be a function or null (disabled)");
     }
+    if (onPlacementEvaluation !== null && typeof onPlacementEvaluation !== "function") {
+      throw new TypeError("onPlacementEvaluation must be a function or null (disabled)");
+    }
     if (recoverDeferredPublication !== null && typeof recoverDeferredPublication !== "function") {
       throw new TypeError("recoverDeferredPublication must be a function or null (disabled)");
     }
@@ -633,6 +662,7 @@ export class JobDispatcher {
       ? null
       : resolveTailnetConfig(tailnet);
     this.#now = now;
+    this.#startedAt = now();
     this.#idGenerator = idGenerator;
     this.#leaseMs = leaseMs;
     this.#callbackHook = callbackHook;
@@ -641,6 +671,7 @@ export class JobDispatcher {
     this.#callbackMaxMs = callbackMaxMs;
     this.#callbackTimeoutMs = callbackTimeoutMs;
     this.#preTerminalHook = preTerminalHook;
+    this.#onPlacementEvaluation = onPlacementEvaluation;
     this.#recoverDeferredPublication = recoverDeferredPublication;
     // Portable outbox return (private/outbox.js): passing `outbox` (a
     // FencedOutbox rooted on this VPS) enables the node staging RPC
@@ -758,6 +789,9 @@ export class JobDispatcher {
       throw new TypeError("dispatcherHost must be a non-empty string");
     }
     this.#dispatcherHost = dispatcherHost;
+    this.#nodeProfile = nodeProfile === null || nodeProfile === undefined
+      ? DEFAULT_NODE_PROFILE
+      : normalizeNodeProfile(nodeProfile);
     this.#minRunnerVersion = minRunnerVersion;
     if (log !== null && log !== undefined && typeof log !== "function") {
       throw new TypeError("log must be a function or null (disabled)");
@@ -914,8 +948,9 @@ export class JobDispatcher {
 
   // Delete staged-but-unbound input files once 24h have passed since
   // staging (virtual clock). A file bound to a live job is kept; its
-  // deletion rides the job's terminal transition. Lazy: run at the head
-  // of the operations that observe staging state.
+  // deletion rides the job's terminal transition. Runs from the
+  // periodic service sweep and the heads of the operations that
+  // observe staging state — never from `status`/`list` reads.
   #sweepStaleInputFiles() {
     try {
       const at = this.#now();
@@ -1140,6 +1175,7 @@ export class JobDispatcher {
       ["runtime_capabilities_json", "TEXT"],
       ["runner_version", "TEXT"],
       ["headroom_json", "TEXT"],
+      ["node_profile_json", "TEXT"],
     ];
     for (const [name, type] of additions) {
       if (!columns.has(name)) this.#db.exec(`ALTER TABLE nodes ADD COLUMN ${name} ${type}`);
@@ -1166,9 +1202,43 @@ export class JobDispatcher {
     }
   }
 
+  // NOT-1844 restart grace: a lease whose current term began before
+  // this dispatcher started (its term start, `expiresAt - #leaseMs`,
+  // is before `#startedAt` — for a lease claimed or last renewed by a
+  // previous dispatcher process) was live across the restart, so
+  // for one stale window after start the downtime does not count
+  // against it: the sweep does not mark its job lost — whether its
+  // expiry fell during the downtime or shortly after startup, before
+  // the node's next heartbeat — a heartbeat in the window renews it,
+  // and a fenced write in the window is current. At or after
+  // `#startedAt + STALE_AFTER_MS` the lease is treated exactly as
+  // before, so a node that stays silent after the restart still
+  // loses its job at that first sweep. Leases whose current term
+  // began at or after start (issued or renewed by this dispatcher)
+  // are never covered.
+  #restartGraceLease(expiresAt, at) {
+    return expiresAt != null
+      && expiresAt - this.#leaseMs < this.#startedAt
+      && at < this.#startedAt + STALE_AFTER_MS;
+  }
+
   close() {
     if (this.#closed) return;
     this.#closed = true;
+    // Wake every parked `wait` before closing the database: each wake
+    // clears its (deliberately ref'd) timer, and the wait loop observes
+    // `#closed` and settles from its last-read snapshot instead of
+    // touching the closed database, so shutdown leaves no timer holding
+    // the process alive and logs no closed-database error (NOT-1844).
+    // In-flight callback deliveries are guarded the same way: a hook
+    // resolving after this point finds `#closed` in `#dispatchDue` /
+    // `#recoverHeld` and abandons the attempt (the delivery stays
+    // pending for redelivery) instead of entering `#tx` on the closed
+    // database. The service close path additionally settles the
+    // callback chain (bounded) before calling `close()`, so a callback
+    // that resolves during an orderly shutdown still persists its
+    // acknowledgement — see `callbacksSettled`.
+    for (const jobId of [...this.#waiters.keys()]) this.#notify(jobId);
     this.#db.close();
     if (this.#inputFilesDirIsTemp && this.#inputFilesDir) {
       try { rmSync(this.#inputFilesDir, { recursive: true, force: true }); } catch { /* temp cleanup is best effort */ }
@@ -1260,6 +1330,15 @@ export class JobDispatcher {
     }
   }
 
+  #nodeProfileOf(row) {
+    if (!row?.node_profile_json) return null;
+    try {
+      return sanitizeNodeProfileReport(JSON.parse(row.node_profile_json));
+    } catch {
+      return null;
+    }
+  }
+
   #nodeRecord(row) {
     const labels = JSON.parse(row.labels_json ?? "{}");
     return {
@@ -1288,6 +1367,7 @@ export class JobDispatcher {
       peerBound: row.peer_id != null,
       mcpEndpoint: row.mcp_endpoint ?? null,
       runtimeCapabilities: this.#runtimeCapabilitiesOf(row),
+      nodeProfile: this.#nodeProfileOf(row),
       headroom: (() => {
         try {
           return row.headroom_json ? projectHeadroomSample(JSON.parse(row.headroom_json)) : null;
@@ -1337,6 +1417,13 @@ export class JobDispatcher {
     if (fields.headroom !== undefined && fields.headroom !== null) {
       const verdict = validateHeadroomSample(fields.headroom);
       if (!verdict.ok) errors.push(...verdict.errors);
+    }
+    // Node-profile report (NOT-1835): sanitized to the allowlisted
+    // check-report shape before storage; a malformed report is
+    // refused rather than stored as implied conformance evidence.
+    if (fields.nodeProfile !== undefined && fields.nodeProfile !== null
+      && sanitizeNodeProfileReport(fields.nodeProfile) === null) {
+      errors.push("nodeProfile must be a node-profile/1 check report when present");
     }
     if (errors.length > 0) fail("validation", errors.join("; "));
   }
@@ -1542,7 +1629,7 @@ export class JobDispatcher {
     return false;
   }
 
-  #record(row, extra = {}) {
+  #record(row, extra = {}, options = {}) {
     const lastSeq = row.next_seq - 1;
     const failure = this.#failureOf(row);
     return {
@@ -1552,7 +1639,12 @@ export class JobDispatcher {
       grantId: row.grant_id ?? null,
       accountId: row.account_id ?? null,
       status: row.status,
-      reason: row.status === "queued" ? this.#effectiveQueuedReason(row) : (row.status_reason ?? null),
+      // Pure read paths (`status`/`list`) pass `storedReason`: their
+      // queued reason is the stored, sweep-maintained `status_reason`,
+      // never a placement verdict computed during the read (NOT-1839).
+      reason: row.status === "queued"
+        ? (options.storedReason ? this.#storedQueuedReason(row) : this.#effectiveQueuedReason(row))
+        : (row.status_reason ?? null),
       originalNodeId: row.original_node_id ?? null,
       nodeId: row.current_node_id ?? null,
       currentNodeId: row.current_node_id ?? null,
@@ -1663,15 +1755,19 @@ export class JobDispatcher {
     };
   }
 
-  #statusSnapshot(row) {
+  #statusSnapshot(row, options = {}) {
     const failure = this.#failureOf(row);
     return {
       contractVersion: CONTRACT_VERSION,
       jobId: row.job_id,
       status: row.status,
-      // validateJobStatus requires a reason for queued: the eligibility
-      // verdict computed at read time (waiting:/blocked: ...).
-      reason: row.status === "queued" ? this.#effectiveQueuedReason(row) : (row.status_reason ?? null),
+      // validateJobStatus requires a reason for queued. Write paths use
+      // the eligibility verdict computed now; pure read paths
+      // (`status`/`list`, `storedReason`) use the stored reason the
+      // periodic sweep maintains, so a read computes no verdict.
+      reason: row.status === "queued"
+        ? (options.storedReason ? this.#storedQueuedReason(row) : this.#effectiveQueuedReason(row))
+        : (row.status_reason ?? null),
       // Dispatcher placement (jobs.current_node_id): null when unassigned,
       // never an invented node for a queued job.
       currentNodeId: row.current_node_id ?? null,
@@ -1896,7 +1992,7 @@ export class JobDispatcher {
     if (row.lease_id == null || row.lease_expires_at == null) {
       fail("stale_fence", `job ${row.job_id} is not held under a current lease; no worker write is current`);
     }
-    if (now >= row.lease_expires_at) {
+    if (now >= row.lease_expires_at && !this.#restartGraceLease(row.lease_expires_at, now)) {
       fail("stale_fence", `lease ${row.lease_id} for job ${row.job_id} expired at ${row.lease_expires_at} (now ${now}); the fence is no longer current`);
     }
   }
@@ -1944,6 +2040,18 @@ export class JobDispatcher {
   #verdictsForRow(row, job) {
     const parsed = job ?? JSON.parse(row.job_json);
     const nodes = this.#nodeRecords();
+    // Direct placement-evaluation instrumentation (NOT-1839): every
+    // verdict computation for a stored job row funnels through here —
+    // the periodic sweep, submit/claim support paths, and any live
+    // read-time reason. The pure `status`/`list` reads must never
+    // reach this line; tests count it to prove that directly rather
+    // than inferring evaluations from side effects.
+    if (this.#onPlacementEvaluation !== null) {
+      this.#onPlacementEvaluation({
+        jobId: row.job_id ?? parsed?.id ?? null,
+        nodeCount: nodes.length,
+      });
+    }
     return eligibilityAcrossNodes(
       { ...parsed, originalNodeId: row.original_node_id ?? parsed.originalNodeId ?? undefined },
       nodes,
@@ -1951,21 +2059,34 @@ export class JobDispatcher {
     );
   }
 
+  // A release-to-queued reason the dispatcher must display (and the
+  // sweep must not overwrite with a verdict): a memory/headroom/usage/
+  // sign-in wait, or a worker-deck block. A pinned job's wait reason
+  // names its one node (NOT-1806), even for a release-to-queued reason
+  // stored on the row. Returns null for any other stored reason.
+  // Pure stored-row work (one pin lookup in the job JSON): computing
+  // this is not a placement evaluation.
+  #awaitingQueuedReason(row) {
+    if (typeof row.status_reason !== "string" || !(row.status_reason.startsWith("awaiting memory") || row.status_reason.startsWith("awaiting headroom") || row.status_reason.startsWith("awaiting usage limit") || row.status_reason.startsWith("awaiting sign-in") || row.status_reason.startsWith("blocked: worker_deck_"))) {
+      return null;
+    }
+    let pinnedId = null;
+    try { pinnedId = pinnedNodeIdOf(JSON.parse(row.job_json)); } catch { pinnedId = null; }
+    if (pinnedId !== null && !row.status_reason.includes(pinnedId)) {
+      return `${row.status_reason} (pinned node ${pinnedId})`;
+    }
+    return row.status_reason;
+  }
+
   // Display reason for a queued job, computed at read time from the
   // current node records: `waiting: ...`, `blocked: ...`, or eligible.
   // A memory-released claim keeps its awaiting-memory reason (the node
-  // budget, not the dispatcher snapshot, owns that wait).
+  // budget, not the dispatcher snapshot, owns that wait). Write paths
+  // use this live form; the pure read paths (`status`/`list`) use
+  // `#storedQueuedReason` instead and never pay for verdicts.
   #effectiveQueuedReason(row) {
-    if (typeof row.status_reason === "string" && (row.status_reason.startsWith("awaiting memory") || row.status_reason.startsWith("awaiting headroom") || row.status_reason.startsWith("awaiting usage limit") || row.status_reason.startsWith("awaiting sign-in") || row.status_reason.startsWith("blocked: worker_deck_"))) {
-      // A pinned job's wait reason names its one node (NOT-1806), even
-      // for a release-to-queued reason stored on the row.
-      let pinnedId = null;
-      try { pinnedId = pinnedNodeIdOf(JSON.parse(row.job_json)); } catch { pinnedId = null; }
-      if (pinnedId !== null && !row.status_reason.includes(pinnedId)) {
-        return `${row.status_reason} (pinned node ${pinnedId})`;
-      }
-      return row.status_reason;
-    }
+    const awaiting = this.#awaitingQueuedReason(row);
+    if (awaiting !== null) return awaiting;
     try {
       return this.#verdictsForRow(row).reason;
     } catch {
@@ -1973,10 +2094,27 @@ export class JobDispatcher {
     }
   }
 
+  // Queued reason for the pure read paths: the stored `status_reason`
+  // alone — the verdict aggregate at submit/release, refreshed into the
+  // row by every sweep pass (`#sweepBlockedJobs`) — with no node
+  // records read and no placement verdict computed. A legacy queued
+  // row with no stored reason falls back to the generic waiting text
+  // the next sweep replaces with a real verdict.
+  #storedQueuedReason(row) {
+    const awaiting = this.#awaitingQueuedReason(row);
+    if (awaiting !== null) return awaiting;
+    return (typeof row.status_reason === "string" && row.status_reason.length > 0)
+      ? row.status_reason
+      : "waiting: queued for an eligible node";
+  }
+
   // The blocked-expiry timer: a queued job every enrolled node answers
   // `never` for, continuously for BLOCKED_EXPIRY_MS, ends
   // `failed: unschedulable` with the per-node reasons — the terminal
   // commit inserts the one outbox delivery that wakes the owner.
+  // The same pass refreshes each queued job's stored `status_reason`
+  // from its verdict aggregate (awaiting reasons preserved), which is
+  // what pure `status`/`list` reads display — reads never evaluate.
   // `blocked_since` starts null for every queued job (submit and
   // release-to-queued), is stamped by the first sweep that observes
   // the job blocked, and is cleared when a sweep observes the job
@@ -2005,6 +2143,19 @@ export class JobDispatcher {
       for (const candidate of queued) {
         let verdicts;
         try { verdicts = this.#verdictsForRow(candidate); } catch { continue; }
+        // Refresh the stored queued reason from this sweep's verdict
+        // aggregate, so pure reads (`status`/`list`) display a current
+        // `waiting:`/`blocked:` reason from the row alone (NOT-1839):
+        // reads compute no verdicts, the sweep that already evaluates
+        // every queued job maintains the display state. Awaiting-memory
+        // and worker-deck reasons are preserved (the node budget / deck
+        // gate owns those waits). Written only on change.
+        if (this.#awaitingQueuedReason(candidate) === null
+          && typeof verdicts.reason === "string" && verdicts.reason.length > 0
+          && verdicts.reason !== candidate.status_reason) {
+          this.#db.prepare("UPDATE jobs SET status_reason = ? WHERE job_id = ?").run(verdicts.reason, candidate.job_id);
+          candidate.status_reason = verdicts.reason;
+        }
         let pinnedId = null;
         try { pinnedId = pinnedNodeIdOf(JSON.parse(candidate.job_json)); } catch { pinnedId = null; }
         const pinnedVerdict = pinnedId !== null
@@ -2062,7 +2213,8 @@ export class JobDispatcher {
   }
 
   // Sweep blocked jobs, then notify their waiters. Safe to call after
-  // any node/job change and at the head of reads and the stale sweep.
+  // any node/job change and from the periodic service sweep; reads
+  // (`status`/`list`) deliberately never call it.
   #expireBlockedJobs() {
     let expired = [];
     try { expired = this.#sweepBlockedJobs(); } catch { return []; }
@@ -2217,6 +2369,24 @@ export class JobDispatcher {
         status: accountStatus,
       },
     };
+  }
+
+  // -- node profile (NOT-1835) ---------------------------------------------------
+
+  /**
+   * The one node profile this dispatcher serves: the configured
+   * profile, else the standalone `node-profile/1` default. A node
+   * fetching under its identity (`nodeId` + `credential`) is checked
+   * like every other node call; an unauthenticated fetch simply
+   * serves the same non-secret profile (doctor's standalone path).
+   * The returned copy is detached from the stored configuration.
+   */
+  async getNodeProfile({ nodeId, credential, peerId } = {}) {
+    if (nodeId !== undefined) {
+      const row = this.#requireNodeRow(nodeId);
+      this.#checkNodeCredential(row, credential, peerId);
+    }
+    return structuredClone(this.#nodeProfile);
   }
 
   // -- fleet snapshot / health events -------------------------------------------
@@ -2806,25 +2976,38 @@ export class JobDispatcher {
     };
   }
 
-  /** Job + status snapshot for the owner; a different owner fails `forbidden`. */
+  /**
+   * Job + status snapshot for the owner; a different owner fails `forbidden`.
+   * Pure read: no stale-input sweep, no blocked-expiry pass, and no
+   * placement verdict computation — the queued reason comes from the
+   * stored row the periodic sweep maintains (`expireStaleNodes`), so a
+   * chatty poller cannot make a read re-evaluate the queue (NOT-1839).
+   */
   async status({ principal, jobId } = {}) {
-    this.#sweepStaleInputFiles();
-    this.#expireBlockedJobs();
     const row = this.#requireJob(jobId);
     requireOwner(row, principal);
-    return { ...this.#record(row), snapshot: this.#statusSnapshot(row) };
+    return {
+      ...this.#record(row, {}, { storedReason: true }),
+      snapshot: this.#statusSnapshot(row, { storedReason: true }),
+    };
   }
 
-  /** Owner-scoped list, oldest first; other owners' jobs are never included. */
+  /**
+   * Owner-scoped list, oldest first; other owners' jobs are never included.
+   * Pure read, like `status`: no sweep, no expiry pass and no placement
+   * verdict computation; queued reasons are the stored sweep-maintained
+   * `status_reason` values (NOT-1839).
+   */
   async list({ principal, status } = {}) {
-    this.#sweepStaleInputFiles();
-    this.#expireBlockedJobs();
     const ownerId = requirePrincipal(principal);
     const sql = status
       ? "SELECT * FROM jobs WHERE owner_id = ? AND status = ? ORDER BY created_at ASC, job_id ASC"
       : "SELECT * FROM jobs WHERE owner_id = ? ORDER BY created_at ASC, job_id ASC";
     const rows = status ? this.#db.prepare(sql).all(ownerId, status) : this.#db.prepare(sql).all(ownerId);
-    return rows.map((row) => ({ ...this.#record(row), snapshot: this.#statusSnapshot(row) }));
+    return rows.map((row) => ({
+      ...this.#record(row, {}, { storedReason: true }),
+      snapshot: this.#statusSnapshot(row, { storedReason: true }),
+    }));
   }
 
   /** Non-blocking snapshot of events with seq > afterSeq (or cursor). */
@@ -2882,8 +3065,15 @@ export class JobDispatcher {
     // Timeout scheduling uses the real clock; the injected clock only stamps
     // events, so a frozen virtual clock cannot park a timed wait forever.
     const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : null;
+    let lastStatus = row0.status;
     for (;;) {
+      // Shutdown woke this wait (see `close`): settle from the last
+      // snapshot read instead of touching the closing database.
+      if (this.#closed) {
+        return { jobId, events: [], status: lastStatus, afterSeq: from, cursor: encodeCursor(createCursor({ jobId, afterSeq: from })) };
+      }
       const row = this.#requireJob(jobId);
+      lastStatus = row.status;
       // Re-check ownership on every iteration: an owner transfer landing
       // while this wait is parked wakes it (see transferOwnership), and
       // the former owner must fail here instead of reading the events or
@@ -3048,17 +3238,18 @@ export class JobDispatcher {
   async enrolNodeWithToken({
     enrolmentToken, nodeId, capabilities = [], labels = {}, os, kind,
     freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, peerId, mcpEndpoint,
-    runtimeCapabilities, runnerVersion, headroom,
+    runtimeCapabilities, runnerVersion, headroom, nodeProfile,
   } = {}) {
     if (typeof enrolmentToken !== "string" || enrolmentToken.length === 0) {
       fail("validation", "enrolmentToken must be a non-empty string");
     }
     if (typeof nodeId !== "string" || nodeId.length === 0) fail("validation", "nodeId must be a non-empty string");
-    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind, runtimeCapabilities, runnerVersion, headroom });
+    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind, runtimeCapabilities, runnerVersion, headroom, nodeProfile });
     this.#requireRemoteEnrolment(kind, peerId, mcpEndpoint);
     const boundPeerId = kind === TAILNET_NODE_KIND ? peerId : null;
     const boundMcpEndpoint = kind === TAILNET_NODE_KIND ? mcpEndpoint : null;
     const safeRuntimeCapabilities = sanitizeRuntimeCapabilities(runtimeCapabilities);
+    const safeNodeProfile = sanitizeNodeProfileReport(nodeProfile);
     const headroomJson = headroom ? JSON.stringify(projectHeadroomSample(headroom)) : null;
     const at = this.#now();
     const enrolCheck = validateNodeEnrol({
@@ -3103,25 +3294,27 @@ export class JobDispatcher {
           `UPDATE nodes SET capabilities_json = ?, labels_json = ?, kind = ?, os = ?,
              free_cpu = ?, free_ram_mb = ?, free_slots = ?, load = ?, cli_login = ?, cli_account = ?,
              credential_hash = ?, peer_id = ?, mcp_endpoint = ?, runtime_capabilities_json = ?, runner_version = ?,
-             headroom_json = ?,
+             headroom_json = ?, node_profile_json = ?,
              state = 'active', draining = 0, available = 1,
              enrolled_at = ?, heartbeat_at = ?
            WHERE node_id = ?`,
         ).run(JSON.stringify(capabilities), snap.labelsJson, snap.kind, snap.os,
           snap.freeCpu, snap.freeRamMb, snap.freeSlots, snap.load, snap.cliLogin, snap.cliAccount,
           credentialHash, boundPeerId, boundMcpEndpoint,
-          safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null, runnerVersion ?? null, headroomJson, at, at, nodeId);
+          safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null, runnerVersion ?? null, headroomJson,
+          safeNodeProfile ? JSON.stringify(safeNodeProfile) : null, at, at, nodeId);
       } else {
         this.#db.prepare(
           `INSERT INTO nodes (node_id, capabilities_json, available,
              enrolled_at, heartbeat_at, credential_hash, state, kind, labels_json, os,
              free_cpu, free_ram_mb, free_slots, load, cli_login, cli_account, peer_id, mcp_endpoint,
-             runtime_capabilities_json, runner_version, headroom_json)
-           VALUES (?, ?, 1, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             runtime_capabilities_json, runner_version, headroom_json, node_profile_json)
+           VALUES (?, ?, 1, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(nodeId, JSON.stringify(capabilities), at, at, credentialHash, snap.kind,
           snap.labelsJson, snap.os, snap.freeCpu, snap.freeRamMb, snap.freeSlots, snap.load,
           snap.cliLogin, snap.cliAccount, boundPeerId, boundMcpEndpoint,
-          safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null, runnerVersion ?? null, headroomJson);
+          safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null, runnerVersion ?? null, headroomJson,
+          safeNodeProfile ? JSON.stringify(safeNodeProfile) : null);
       }
       return { ...this.#nodeRecord(this.#requireNodeRow(nodeId)), credential };
     });
@@ -3137,11 +3330,12 @@ export class JobDispatcher {
    * single-use token (`unauthorized`). New pull nodes should use
    * `createEnrolmentToken` + `enrolNodeWithToken` instead.
    */
-  async enrollNode({ nodeId, capabilities = [], labels, os, kind, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, peerId, mcpEndpoint, runtimeCapabilities, runnerVersion, headroom } = {}) {
+  async enrollNode({ nodeId, capabilities = [], labels, os, kind, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, peerId, mcpEndpoint, runtimeCapabilities, runnerVersion, headroom, nodeProfile } = {}) {
     if (typeof nodeId !== "string" || nodeId.length === 0) fail("validation", "nodeId must be a non-empty string");
-    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind, runtimeCapabilities, runnerVersion, headroom });
+    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, kind, runtimeCapabilities, runnerVersion, headroom, nodeProfile });
     this.#requireRemoteEnrolment(kind, peerId, mcpEndpoint);
     const safeRuntimeCapabilities = sanitizeRuntimeCapabilities(runtimeCapabilities);
+    const safeNodeProfile = sanitizeNodeProfileReport(nodeProfile);
     const at = this.#now();
     this.#tx(() => {
       const existing = this.#nodeRow(nodeId);
@@ -3152,8 +3346,8 @@ export class JobDispatcher {
       const headroomJson = headroom ? JSON.stringify(projectHeadroomSample(headroom)) : null;
       this.#db.prepare(
         `INSERT INTO nodes (node_id, capabilities_json, available, enrolled_at, heartbeat_at,
-           state, kind, labels_json, os, free_cpu, free_ram_mb, free_slots, load, cli_login, cli_account, peer_id, mcp_endpoint, runtime_capabilities_json, runner_version, headroom_json)
-         VALUES (?, ?, 1, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           state, kind, labels_json, os, free_cpu, free_ram_mb, free_slots, load, cli_login, cli_account, peer_id, mcp_endpoint, runtime_capabilities_json, runner_version, headroom_json, node_profile_json)
+         VALUES (?, ?, 1, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(node_id) DO UPDATE SET capabilities_json = excluded.capabilities_json,
            available = 1, state = 'active', draining = 0,
            heartbeat_at = excluded.heartbeat_at,
@@ -3164,13 +3358,15 @@ export class JobDispatcher {
            peer_id = excluded.peer_id, mcp_endpoint = excluded.mcp_endpoint,
            runner_version = excluded.runner_version,
            headroom_json = excluded.headroom_json,
+           node_profile_json = excluded.node_profile_json,
            runtime_capabilities_json = excluded.runtime_capabilities_json`,
       ).run(nodeId, JSON.stringify(capabilities), at, at, snap.kind,
         snap.labelsJson ?? "{}", snap.os, snap.freeCpu, snap.freeRamMb, snap.freeSlots,
         snap.load, snap.cliLogin, snap.cliAccount,
         kind === TAILNET_NODE_KIND ? peerId : null,
         kind === TAILNET_NODE_KIND ? mcpEndpoint : null,
-        safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null, runnerVersion ?? null, headroomJson);
+        safeRuntimeCapabilities ? JSON.stringify(safeRuntimeCapabilities) : null, runnerVersion ?? null, headroomJson,
+        safeNodeProfile ? JSON.stringify(safeNodeProfile) : null);
       return this.#nodeRecord(this.#requireNodeRow(nodeId));
     });
     // Enrolment is a recovery observation for a returning node.
@@ -3414,19 +3610,20 @@ export class JobDispatcher {
    * CLI login/account when supplied (partial snapshots merge
    * into the stored record). Renews the lease (`now + leaseMs`) of each
    * reported running job still held unexpired by this node; an already
-   * expired lease is never resurrected. A heartbeat revives an offline
+   * expired lease is never resurrected (except a pre-restart lease in
+   * the restart-grace window after a dispatcher restart, NOT-1844). A heartbeat revives an offline
    * node to active (lost jobs stay lost) but never clears a drain: a
    * drained node that went offline heartbeats back to `draining`.
    */
   async heartbeatNode({
     nodeId, credential, peerId, runningJobIds = [], os, labels, freeCpu, freeRamMb,
-    freeSlots, load, cliLogin, cliAccount, ts, runtimeCapabilities, runnerVersion, headroom,
+    freeSlots, load, cliLogin, cliAccount, ts, runtimeCapabilities, runnerVersion, headroom, nodeProfile,
   } = {}) {
     if (ts !== undefined && !Number.isFinite(ts)) fail("validation", "ts must be a finite number when present");
     if (!Array.isArray(runningJobIds) || runningJobIds.some((v) => typeof v !== "string" || v.length === 0)) {
       fail("validation", "runningJobIds must be an array of non-empty strings");
     }
-    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, runtimeCapabilities, runnerVersion, headroom });
+    this.#validateSnapshotFields({ os, labels, freeCpu, freeRamMb, freeSlots, load, cliLogin, cliAccount, runtimeCapabilities, runnerVersion, headroom, nodeProfile });
     const at = this.#now();
     const record = this.#tx(() => {
       const row = this.#requireNodeRow(nodeId);
@@ -3465,6 +3662,11 @@ export class JobDispatcher {
           : sanitizeRuntimeCapabilities(runtimeCapabilities);
         params.push(safe ? JSON.stringify(safe) : null);
       }
+      if (nodeProfile !== undefined) {
+        sets.push("node_profile_json = ?");
+        const safe = nodeProfile === null ? null : sanitizeNodeProfileReport(nodeProfile);
+        params.push(safe ? JSON.stringify(safe) : null);
+      }
       params.push(nodeId);
       this.#db.prepare(`UPDATE nodes SET ${sets.join(", ")} WHERE node_id = ?`).run(...params);
       const renewedJobIds = [];
@@ -3473,7 +3675,11 @@ export class JobDispatcher {
         if (!job) continue;
         if (job.current_node_id !== nodeId || job.status !== "running") continue;
         if (job.lease_id == null || job.lease_expires_at == null) continue;
-        if (at >= job.lease_expires_at) continue;
+        // An expired lease is never resurrected — except a pre-restart
+        // lease inside the restart-grace window, whose current term
+        // began before this dispatcher started (NOT-1844; see
+        // `#restartGraceLease`).
+        if (at >= job.lease_expires_at && !this.#restartGraceLease(job.lease_expires_at, at)) continue;
         this.#db.prepare("UPDATE jobs SET lease_expires_at = ?, updated_at = ? WHERE job_id = ?")
           .run(at + this.#leaseMs, at, jobId);
         renewedJobIds.push(jobId);
@@ -3499,7 +3705,12 @@ export class JobDispatcher {
    * has lapsed on a still-live node — is marked `lost` exactly once:
    * the fence is bumped, one terminal record is committed, partial logs
    * are retained, and the job is never requeued or auto-retried. A
-   * repeat sweep appends nothing.
+   * repeat sweep appends nothing. For one stale window after this
+   * dispatcher starts, downtime before the start does not count
+   * (NOT-1844): no node is marked stale, and a lease whose current
+   * term began before the start does not lose its job — a silent
+   * node's jobs are lost by the first sweep at or after
+   * start + STALE_AFTER_MS.
    */
   async expireStaleNodes() {
     this.#sweepStaleInputFiles();
@@ -3512,9 +3723,16 @@ export class JobDispatcher {
         "SELECT * FROM nodes WHERE state IN ('active', 'draining') ORDER BY node_id ASC",
       ).all();
       const stale = new Set();
+      // Restart grace (NOT-1844): inside the first stale window after
+      // start, heartbeat age measured from before the start is
+      // dispatcher downtime, during which the node could not renew —
+      // no node goes stale yet. (A node first seen after start cannot
+      // be stale inside the window anyway, so this changes nothing
+      // for a dispatcher that was never restarted.)
+      const inRestartGrace = at < this.#startedAt + STALE_AFTER_MS;
       for (const node of nodes) {
         const lastSeen = node.heartbeat_at ?? node.enrolled_at;
-        if (lastSeen != null && at - lastSeen >= STALE_AFTER_MS) {
+        if (!inRestartGrace && lastSeen != null && at - lastSeen >= STALE_AFTER_MS) {
           stale.add(node.node_id);
           // Only the derived state goes offline; a draining node's flag
           // is left set so the drain survives the offline/online cycle.
@@ -3527,7 +3745,8 @@ export class JobDispatcher {
       ).all();
       for (const candidate of running) {
         const nodeStale = stale.has(candidate.current_node_id);
-        const leaseExpired = candidate.lease_expires_at != null && at >= candidate.lease_expires_at;
+        const leaseExpired = candidate.lease_expires_at != null && at >= candidate.lease_expires_at
+          && !this.#restartGraceLease(candidate.lease_expires_at, at);
         if (!nodeStale && !leaseExpired) continue;
         const row = { ...candidate };
         const reason = nodeStale ? "node heartbeat expired" : "lease expired";
@@ -4547,6 +4766,12 @@ export class JobDispatcher {
          ORDER BY created_at ASC, job_id ASC`,
       ).all(at);
       for (const candidate of expired) {
+        // Restart grace (NOT-1844): a lease whose current term began
+        // before this dispatcher's start lapsed (or lapses shortly
+        // after start, before the node's next heartbeat) across
+        // dispatcher downtime and is not swept inside the first
+        // stale window after start.
+        if (this.#restartGraceLease(candidate.lease_expires_at, at)) continue;
         const row = { ...candidate };
         row.fencing_token += 1;
         const event = this.#commitTerminal(row, { status: "lost", reason });
@@ -4656,6 +4881,20 @@ export class JobDispatcher {
   }
 
   /**
+   * Resolves once every queued callback delivery/recovery has settled.
+   * Never rejects: hook failures are outcomes and the chain swallows
+   * dispatch errors. Shutdown coordination (NOT-1844): the service
+   * close path awaits this — bounded — before `close()` closes the
+   * database, so a callback resolving during shutdown persists its
+   * acknowledgement instead of touching a closed database; a callback
+   * still parked at the bound is abandoned by the `#closed` guards in
+   * `#dispatchDue` / `#recoverHeld` and stays pending for redelivery.
+   */
+  callbacksSettled() {
+    return this.#callbackChain;
+  }
+
+  /**
    * Deliver due pending callbacks through the configured hook only.
    * Serialized per dispatcher. Each due row is invoked once per call with
    * its current wake target and run id as separate argv entries; exit 0
@@ -4706,6 +4945,9 @@ export class JobDispatcher {
   }
 
   async #recoverHeld() {
+    // Shutdown guard (NOT-1844): a queued recovery settling after
+    // `close()` must not read or write the closed database.
+    if (this.#closed) return [];
     const held = this.#db.prepare(
       "SELECT job_id FROM callback_outbox WHERE status = 'held' ORDER BY created_at ASC, job_id ASC",
     ).all();
@@ -4723,9 +4965,14 @@ export class JobDispatcher {
             // eslint-disable-next-line no-await-in-loop
             await entry.commit();
           }
+          // Shutdown landed while the commit ran: leave the row held
+          // (the idempotent commit is retried on the next recovery)
+          // rather than activating it through the closed database.
+          if (this.#closed) return results;
           this.#activateHeld(jobId);
           results.push({ jobId, recovered: true, error: null });
         } catch (error) {
+          if (this.#closed) return results;
           const message = error?.message ?? String(error);
           this.#recordHeldError(jobId, message);
           results.push({ jobId, recovered: false, error: message });
@@ -4760,6 +5007,10 @@ export class JobDispatcher {
           // eslint-disable-next-line no-await-in-loop
           if (!(await this.#recoverDeferredPublication(descriptor))) published = false;
         }
+        // Shutdown landed while the recoverer ran: leave the row
+        // held for the next dispatcher's recovery (recoverers are
+        // idempotent) instead of touching the closed database.
+        if (this.#closed) return results;
         if (!published) {
           const message = "deferred publication not yet durable at its destination";
           this.#recordHeldError(jobId, message);
@@ -4769,6 +5020,7 @@ export class JobDispatcher {
         this.#activateHeld(jobId);
         results.push({ jobId, recovered: true, error: null });
       } catch (error) {
+        if (this.#closed) return results;
         const message = error?.message ?? String(error);
         this.#recordHeldError(jobId, message);
         results.push({ jobId, recovered: false, error: message });
@@ -4778,13 +5030,18 @@ export class JobDispatcher {
   }
 
   async #dispatchDue(limit) {
+    // Shutdown guard (NOT-1844): a delivery queued behind `close()` —
+    // e.g. a sweep that started dispatching as shutdown began — must
+    // not read the closed database.
+    if (this.#closed) return [];
     // Held deliveries recover (or stay held) before anything is
     // selected: a callback can never dispatch ahead of its bundle.
     await this.#recoverHeld();
-    if (!this.#callbackHook) return [];
+    if (this.#closed || !this.#callbackHook) return [];
     const outcomes = [];
     const attempted = new Set();
     for (;;) {
+      if (this.#closed) break;
       if (limit !== undefined && outcomes.length >= limit) break;
       const attemptedIds = [...attempted];
       const exclusion = attemptedIds.length > 0
@@ -4808,6 +5065,14 @@ export class JobDispatcher {
         runId: delivery.runId,
         timeoutMs: this.#callbackTimeoutMs,
       });
+      // Shutdown landed while the hook ran and `close()` has closed
+      // the database (NOT-1844): abandon this attempt — neither
+      // acknowledge nor count it — instead of entering `#tx` on the
+      // closed database. The delivery stays pending and is
+      // redelivered after the next start; the service close path
+      // settles the chain before `close()` when it can, so this is
+      // only the bound-exceeded backstop.
+      if (this.#closed) break;
       const hookAcked = outcome.exitCode === 0;
       const attempts = delivery.attempts + 1;
       const settledAt = this.#now();
