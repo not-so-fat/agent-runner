@@ -285,6 +285,7 @@ export async function startDispatcherService({
   stateDir = defaultStateDir(),
   dbPath,
   wakeHook = process.env.RUNNER_WAKE_HOOK,
+  callbackSpawn,
   sweepIntervalMs = 5_000,
   log = (line) => process.stderr.write(`${line}\n`),
   now,
@@ -331,6 +332,7 @@ export async function startDispatcherService({
   });
   const dispatcher = createJobDispatcher({
     path, callbackHook, outbox: resolvedOutbox, outboxDestination,
+    ...(callbackSpawn !== undefined ? { callbackSpawn } : {}),
     headroomLimits: dispatcherHeadroom.limits,
     headroomFreshAfterMs: dispatcherHeadroom.freshAfterMs,
     ...(nodeProfile !== undefined ? { nodeProfile } : {}),
@@ -349,18 +351,18 @@ export async function startDispatcherService({
     dispatcher.close();
     throw error;
   }
-  let sweeping = false;
-  const sweep = async () => {
-    if (sweeping) return;
-    sweeping = true;
-    try {
-      await dispatcher.expireStaleNodes();
-      if (callbackHook) await dispatcher.dispatchCallbacks({});
-    } catch (error) {
-      log(`agent-runner dispatcher: sweep failed: ${error?.message ?? error}`);
-    } finally {
-      sweeping = false;
-    }
+  let sweepInFlight = null;
+  const sweep = () => {
+    if (sweepInFlight) return sweepInFlight;
+    sweepInFlight = (async () => {
+      try {
+        await dispatcher.expireStaleNodes();
+        if (callbackHook) await dispatcher.dispatchCallbacks({});
+      } catch (error) {
+        log(`agent-runner dispatcher: sweep failed: ${error?.message ?? error}`);
+      }
+    })().finally(() => { sweepInFlight = null; });
+    return sweepInFlight;
   };
   if (callbackHook) {
     try { await dispatcher.recoverHeldCallbacks(); } catch { /* retried by sweeps */ }
@@ -376,6 +378,25 @@ export async function startDispatcherService({
       clearInterval(timer);
       await http.close();
       grants.close();
+      // NOT-1844: settle an in-flight sweep / callback delivery before
+      // the dispatcher closes its database, so a callback resolving
+      // during shutdown persists its acknowledgement instead of
+      // touching a closed database. Bounded: a hook still parked at
+      // the bound is abandoned by the dispatcher's `#closed` guards
+      // (its delivery stays pending for redelivery) and the daemon's
+      // own close bound + explicit exit still end the process promptly.
+      const pending = [sweepInFlight, dispatcher.callbacksSettled?.()].filter(Boolean);
+      if (pending.length > 0) {
+        let boundTimer;
+        try {
+          await Promise.race([
+            Promise.allSettled(pending),
+            new Promise((resolve) => { boundTimer = setTimeout(resolve, 2_000); }),
+          ]);
+        } finally {
+          clearTimeout(boundTimer);
+        }
+      }
       dispatcher.close();
     },
   };

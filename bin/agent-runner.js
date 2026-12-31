@@ -474,8 +474,23 @@ async function runDispatcherDaemon(flags) {
   }
   const signal = untilSignal();
   await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
-  await service.close();
-  return 0;
+  // Exit promptly and explicitly (NOT-1844), mirroring `runNodeDaemon`:
+  // after SIGTERM the daemon must not stay alive (heartbeat-less and
+  // lease-blind) because some handle still holds the event loop — a
+  // parked 60s long-poll wait timer, an in-flight callback delivery, a
+  // sweep in progress, or anything not yet enumerated. Bound the
+  // graceful close, then exit outright: systemd's stop timeout must
+  // never be the thing that ends this process.
+  let closeTimer;
+  const closeTimedOut = new Promise((resolve) => {
+    closeTimer = setTimeout(() => resolve("timeout"), 3_000);
+  });
+  const closeResult = await Promise.race([
+    service.close().then(() => "closed", () => "error"),
+    closeTimedOut,
+  ]);
+  clearTimeout(closeTimer);
+  process.exit(closeResult === "error" ? 1 : 0);
 }
 
 async function runNodeDaemon(flags) {

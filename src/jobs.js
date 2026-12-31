@@ -537,6 +537,15 @@ export class JobDispatcher {
   #claimChain = Promise.resolve();
   #callbackChain = Promise.resolve();
   #waiters = new Map();
+  // Construction time on the injected clock (NOT-1844 restart grace):
+  // a lease whose current term began before this instant was live
+  // across a previous dispatcher process's downtime, when its node
+  // could not renew it. For one stale window after start that
+  // downtime does not count against such leases or their nodes (see
+  // `#restartGraceLease`); leases whose current term began at or
+  // after start — every lease of a fresh dispatcher — are never
+  // covered, so behaviour without a restart is unchanged.
+  #startedAt;
   #closed = false;
   #quotaRegistry = null;
   #headroomLimits = null;
@@ -639,6 +648,7 @@ export class JobDispatcher {
       ? null
       : resolveTailnetConfig(tailnet);
     this.#now = now;
+    this.#startedAt = now();
     this.#idGenerator = idGenerator;
     this.#leaseMs = leaseMs;
     this.#callbackHook = callbackHook;
@@ -1178,9 +1188,43 @@ export class JobDispatcher {
     }
   }
 
+  // NOT-1844 restart grace: a lease whose current term began before
+  // this dispatcher started (its term start, `expiresAt - #leaseMs`,
+  // is before `#startedAt` — for a lease claimed or last renewed by a
+  // previous dispatcher process) was live across the restart, so
+  // for one stale window after start the downtime does not count
+  // against it: the sweep does not mark its job lost — whether its
+  // expiry fell during the downtime or shortly after startup, before
+  // the node's next heartbeat — a heartbeat in the window renews it,
+  // and a fenced write in the window is current. At or after
+  // `#startedAt + STALE_AFTER_MS` the lease is treated exactly as
+  // before, so a node that stays silent after the restart still
+  // loses its job at that first sweep. Leases whose current term
+  // began at or after start (issued or renewed by this dispatcher)
+  // are never covered.
+  #restartGraceLease(expiresAt, at) {
+    return expiresAt != null
+      && expiresAt - this.#leaseMs < this.#startedAt
+      && at < this.#startedAt + STALE_AFTER_MS;
+  }
+
   close() {
     if (this.#closed) return;
     this.#closed = true;
+    // Wake every parked `wait` before closing the database: each wake
+    // clears its (deliberately ref'd) timer, and the wait loop observes
+    // `#closed` and settles from its last-read snapshot instead of
+    // touching the closed database, so shutdown leaves no timer holding
+    // the process alive and logs no closed-database error (NOT-1844).
+    // In-flight callback deliveries are guarded the same way: a hook
+    // resolving after this point finds `#closed` in `#dispatchDue` /
+    // `#recoverHeld` and abandons the attempt (the delivery stays
+    // pending for redelivery) instead of entering `#tx` on the closed
+    // database. The service close path additionally settles the
+    // callback chain (bounded) before calling `close()`, so a callback
+    // that resolves during an orderly shutdown still persists its
+    // acknowledgement — see `callbacksSettled`.
+    for (const jobId of [...this.#waiters.keys()]) this.#notify(jobId);
     this.#db.close();
     if (this.#inputFilesDirIsTemp && this.#inputFilesDir) {
       try { rmSync(this.#inputFilesDir, { recursive: true, force: true }); } catch { /* temp cleanup is best effort */ }
@@ -1909,7 +1953,7 @@ export class JobDispatcher {
     if (row.lease_id == null || row.lease_expires_at == null) {
       fail("stale_fence", `job ${row.job_id} is not held under a current lease; no worker write is current`);
     }
-    if (now >= row.lease_expires_at) {
+    if (now >= row.lease_expires_at && !this.#restartGraceLease(row.lease_expires_at, now)) {
       fail("stale_fence", `lease ${row.lease_id} for job ${row.job_id} expired at ${row.lease_expires_at} (now ${now}); the fence is no longer current`);
     }
   }
@@ -2982,8 +3026,15 @@ export class JobDispatcher {
     // Timeout scheduling uses the real clock; the injected clock only stamps
     // events, so a frozen virtual clock cannot park a timed wait forever.
     const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : null;
+    let lastStatus = row0.status;
     for (;;) {
+      // Shutdown woke this wait (see `close`): settle from the last
+      // snapshot read instead of touching the closing database.
+      if (this.#closed) {
+        return { jobId, events: [], status: lastStatus, afterSeq: from, cursor: encodeCursor(createCursor({ jobId, afterSeq: from })) };
+      }
       const row = this.#requireJob(jobId);
+      lastStatus = row.status;
       // Re-check ownership on every iteration: an owner transfer landing
       // while this wait is parked wakes it (see transferOwnership), and
       // the former owner must fail here instead of reading the events or
@@ -3520,7 +3571,8 @@ export class JobDispatcher {
    * CLI login/account when supplied (partial snapshots merge
    * into the stored record). Renews the lease (`now + leaseMs`) of each
    * reported running job still held unexpired by this node; an already
-   * expired lease is never resurrected. A heartbeat revives an offline
+   * expired lease is never resurrected (except a pre-restart lease in
+   * the restart-grace window after a dispatcher restart, NOT-1844). A heartbeat revives an offline
    * node to active (lost jobs stay lost) but never clears a drain: a
    * drained node that went offline heartbeats back to `draining`.
    */
@@ -3584,7 +3636,11 @@ export class JobDispatcher {
         if (!job) continue;
         if (job.current_node_id !== nodeId || job.status !== "running") continue;
         if (job.lease_id == null || job.lease_expires_at == null) continue;
-        if (at >= job.lease_expires_at) continue;
+        // An expired lease is never resurrected — except a pre-restart
+        // lease inside the restart-grace window, whose current term
+        // began before this dispatcher started (NOT-1844; see
+        // `#restartGraceLease`).
+        if (at >= job.lease_expires_at && !this.#restartGraceLease(job.lease_expires_at, at)) continue;
         this.#db.prepare("UPDATE jobs SET lease_expires_at = ?, updated_at = ? WHERE job_id = ?")
           .run(at + this.#leaseMs, at, jobId);
         renewedJobIds.push(jobId);
@@ -3610,7 +3666,12 @@ export class JobDispatcher {
    * has lapsed on a still-live node — is marked `lost` exactly once:
    * the fence is bumped, one terminal record is committed, partial logs
    * are retained, and the job is never requeued or auto-retried. A
-   * repeat sweep appends nothing.
+   * repeat sweep appends nothing. For one stale window after this
+   * dispatcher starts, downtime before the start does not count
+   * (NOT-1844): no node is marked stale, and a lease whose current
+   * term began before the start does not lose its job — a silent
+   * node's jobs are lost by the first sweep at or after
+   * start + STALE_AFTER_MS.
    */
   async expireStaleNodes() {
     this.#sweepStaleInputFiles();
@@ -3623,9 +3684,16 @@ export class JobDispatcher {
         "SELECT * FROM nodes WHERE state IN ('active', 'draining') ORDER BY node_id ASC",
       ).all();
       const stale = new Set();
+      // Restart grace (NOT-1844): inside the first stale window after
+      // start, heartbeat age measured from before the start is
+      // dispatcher downtime, during which the node could not renew —
+      // no node goes stale yet. (A node first seen after start cannot
+      // be stale inside the window anyway, so this changes nothing
+      // for a dispatcher that was never restarted.)
+      const inRestartGrace = at < this.#startedAt + STALE_AFTER_MS;
       for (const node of nodes) {
         const lastSeen = node.heartbeat_at ?? node.enrolled_at;
-        if (lastSeen != null && at - lastSeen >= STALE_AFTER_MS) {
+        if (!inRestartGrace && lastSeen != null && at - lastSeen >= STALE_AFTER_MS) {
           stale.add(node.node_id);
           // Only the derived state goes offline; a draining node's flag
           // is left set so the drain survives the offline/online cycle.
@@ -3638,7 +3706,8 @@ export class JobDispatcher {
       ).all();
       for (const candidate of running) {
         const nodeStale = stale.has(candidate.current_node_id);
-        const leaseExpired = candidate.lease_expires_at != null && at >= candidate.lease_expires_at;
+        const leaseExpired = candidate.lease_expires_at != null && at >= candidate.lease_expires_at
+          && !this.#restartGraceLease(candidate.lease_expires_at, at);
         if (!nodeStale && !leaseExpired) continue;
         const row = { ...candidate };
         const reason = nodeStale ? "node heartbeat expired" : "lease expired";
@@ -4658,6 +4727,12 @@ export class JobDispatcher {
          ORDER BY created_at ASC, job_id ASC`,
       ).all(at);
       for (const candidate of expired) {
+        // Restart grace (NOT-1844): a lease whose current term began
+        // before this dispatcher's start lapsed (or lapses shortly
+        // after start, before the node's next heartbeat) across
+        // dispatcher downtime and is not swept inside the first
+        // stale window after start.
+        if (this.#restartGraceLease(candidate.lease_expires_at, at)) continue;
         const row = { ...candidate };
         row.fencing_token += 1;
         const event = this.#commitTerminal(row, { status: "lost", reason });
@@ -4767,6 +4842,20 @@ export class JobDispatcher {
   }
 
   /**
+   * Resolves once every queued callback delivery/recovery has settled.
+   * Never rejects: hook failures are outcomes and the chain swallows
+   * dispatch errors. Shutdown coordination (NOT-1844): the service
+   * close path awaits this — bounded — before `close()` closes the
+   * database, so a callback resolving during shutdown persists its
+   * acknowledgement instead of touching a closed database; a callback
+   * still parked at the bound is abandoned by the `#closed` guards in
+   * `#dispatchDue` / `#recoverHeld` and stays pending for redelivery.
+   */
+  callbacksSettled() {
+    return this.#callbackChain;
+  }
+
+  /**
    * Deliver due pending callbacks through the configured hook only.
    * Serialized per dispatcher. Each due row is invoked once per call with
    * its current wake target and run id as separate argv entries; exit 0
@@ -4817,6 +4906,9 @@ export class JobDispatcher {
   }
 
   async #recoverHeld() {
+    // Shutdown guard (NOT-1844): a queued recovery settling after
+    // `close()` must not read or write the closed database.
+    if (this.#closed) return [];
     const held = this.#db.prepare(
       "SELECT job_id FROM callback_outbox WHERE status = 'held' ORDER BY created_at ASC, job_id ASC",
     ).all();
@@ -4834,9 +4926,14 @@ export class JobDispatcher {
             // eslint-disable-next-line no-await-in-loop
             await entry.commit();
           }
+          // Shutdown landed while the commit ran: leave the row held
+          // (the idempotent commit is retried on the next recovery)
+          // rather than activating it through the closed database.
+          if (this.#closed) return results;
           this.#activateHeld(jobId);
           results.push({ jobId, recovered: true, error: null });
         } catch (error) {
+          if (this.#closed) return results;
           const message = error?.message ?? String(error);
           this.#recordHeldError(jobId, message);
           results.push({ jobId, recovered: false, error: message });
@@ -4871,6 +4968,10 @@ export class JobDispatcher {
           // eslint-disable-next-line no-await-in-loop
           if (!(await this.#recoverDeferredPublication(descriptor))) published = false;
         }
+        // Shutdown landed while the recoverer ran: leave the row
+        // held for the next dispatcher's recovery (recoverers are
+        // idempotent) instead of touching the closed database.
+        if (this.#closed) return results;
         if (!published) {
           const message = "deferred publication not yet durable at its destination";
           this.#recordHeldError(jobId, message);
@@ -4880,6 +4981,7 @@ export class JobDispatcher {
         this.#activateHeld(jobId);
         results.push({ jobId, recovered: true, error: null });
       } catch (error) {
+        if (this.#closed) return results;
         const message = error?.message ?? String(error);
         this.#recordHeldError(jobId, message);
         results.push({ jobId, recovered: false, error: message });
@@ -4889,13 +4991,18 @@ export class JobDispatcher {
   }
 
   async #dispatchDue(limit) {
+    // Shutdown guard (NOT-1844): a delivery queued behind `close()` —
+    // e.g. a sweep that started dispatching as shutdown began — must
+    // not read the closed database.
+    if (this.#closed) return [];
     // Held deliveries recover (or stay held) before anything is
     // selected: a callback can never dispatch ahead of its bundle.
     await this.#recoverHeld();
-    if (!this.#callbackHook) return [];
+    if (this.#closed || !this.#callbackHook) return [];
     const outcomes = [];
     const attempted = new Set();
     for (;;) {
+      if (this.#closed) break;
       if (limit !== undefined && outcomes.length >= limit) break;
       const attemptedIds = [...attempted];
       const exclusion = attemptedIds.length > 0
@@ -4919,6 +5026,14 @@ export class JobDispatcher {
         runId: delivery.runId,
         timeoutMs: this.#callbackTimeoutMs,
       });
+      // Shutdown landed while the hook ran and `close()` has closed
+      // the database (NOT-1844): abandon this attempt — neither
+      // acknowledge nor count it — instead of entering `#tx` on the
+      // closed database. The delivery stays pending and is
+      // redelivered after the next start; the service close path
+      // settles the chain before `close()` when it can, so this is
+      // only the bound-exceeded backstop.
+      if (this.#closed) break;
       const hookAcked = outcome.exitCode === 0;
       const attempts = delivery.attempts + 1;
       const settledAt = this.#now();
