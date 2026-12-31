@@ -8,13 +8,18 @@ are checked against it. The schema is
 `contract/vectors/node-selection/` and are exercised by
 `test/contract.test.mjs`.
 
-This slice is specification only (NOT-1832): it changes no runtime
-behavior. The submit door still accepts only the pilot `tool:browser`
-requirement (NOT-1820) and refuses the other specified requirements
-by name; the conformance scheduling gate that enforces this document
-against live node reports is a later slice. Nothing here adds job
-secret support: a `secrets` field is not part of either contract and
-is rejected by name (see the `secrets` reject vector).
+This slice was specification only (NOT-1832, schema and fixtures): it
+changed no runtime behavior. The runtime gate landed in NOT-1834:
+eligibility (`src/eligibility.js` check 1c, shared by submit admission
+and claim) enforces `requires` against the measured facts a node
+reports — a conforming profile's capability entries, carried on the
+sanitized capability report — and fails closed (`never`) on a missing
+or failed profile, a missing entry, or a duplicated name. A bare
+enrolment capability string never proves a measured name; the legacy
+`tool:browser` path is retained, and a measured `browser` capability
+also offers `tool:browser`. Nothing here adds job secret support: a
+`secrets` field is not part of either contract and is rejected by name
+(see the `secrets` reject vector).
 
 ## Node report
 

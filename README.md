@@ -186,10 +186,10 @@ A v2 job carries only what the caller decides:
   field steers placement.
   `requires` names capability strings a claiming node must offer
   (the pilot is `tool:browser`, the node's browser MCP server — see
-  "Eligibility and runtime capabilities"); the specified v2 vocabulary
-  also covers the node-report capability names `os`, `arch`,
-  `container`, and `xcode`, checked contextually against enrolled
-  node reports — see docs/node-report.md (`contract/node-report.schema.json`).
+  "Eligibility and runtime capabilities"); the measured v2 names
+  `os`, `arch`, `container`, and `xcode` are enforced against a node's
+  conforming v2 report at submit and claim (fail closed on missing
+  facts) — see docs/node-report.md (`contract/node-report.schema.json`).
 
 Runner-known facts are **not** in a v2 job — and not on the stored job
 either: `owner` and `grantId` come from the authenticated grant onto

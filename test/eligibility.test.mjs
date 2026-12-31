@@ -1057,3 +1057,307 @@ test("submit with inputFiles and no capable node is refused unschedulable with t
     assert.equal(accepted.status, "queued");
   } finally { d.close(); }
 });
+
+// -- measured capabilities alongside named pins (NOT-1834) ---------------------
+//
+// Synthetic v2 reports (contract/node-report.schema.json) ride the node's
+// runtime capability report: a conforming profile plus capability entries
+// are the measured facts. Missing facts, a failed/missing profile, or a
+// capability the node simply does not offer must fail closed (`never`).
+
+function measuredRuntimeReport({
+  capabilities = [{ name: "container", version: "24.0.7" }],
+  profile = { version: "1.0.0", status: "conforms", reason: null },
+} = {}) {
+  return {
+    ...runtimeReport(),
+    ...(profile !== null ? { profile } : {}),
+    capabilities,
+  };
+}
+
+const REPO_WS = {
+  repository: "not-so-fat/agent-runner",
+  ref: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+};
+
+test("measured container: no measured support cannot claim, a conforming container node can", async () => {
+  const { eligibility } = await import("../src/eligibility.js");
+  const needsContainer = job({ requires: ["container"] });
+
+  const legacy = eligibility(needsContainer, node());
+  assert.equal(legacy.ok, false);
+  assert.equal(legacy.kind, "never");
+  assert.match(legacy.reason, /container/);
+
+  // A bare enrolment string is a claim, not a measured fact.
+  const claimedOnly = eligibility(needsContainer, node({ capabilities: ["read", "write", "container"] }));
+  assert.equal(claimedOnly.ok, false, "enrolment capabilities alone do not prove measured container support");
+  assert.match(claimedOnly.reason, /container/);
+
+  const capable = eligibility(needsContainer, node({ runtimeCapabilities: measuredRuntimeReport() }));
+  assert.deepEqual(capable, { ok: true });
+
+  // Conforming but offering a different capability is not enough.
+  const xcodeOnly = eligibility(
+    needsContainer,
+    node({ runtimeCapabilities: measuredRuntimeReport({ capabilities: [{ name: "xcode", version: "16.2" }] }) }),
+  );
+  assert.equal(xcodeOnly.ok, false);
+  assert.match(xcodeOnly.reason, /container/);
+
+  // A synthetic full v2 nodeReport on the node record counts the same way.
+  const viaNodeReport = node({
+    nodeReport: {
+      contractVersion: "2.0.0",
+      nodeId: "node-1",
+      profile: { version: "1.0.0", status: "conforms", reason: null },
+      capabilities: [{ name: "container", version: "24.0.7" }],
+    },
+  });
+  assert.deepEqual(eligibility(needsContainer, viaNodeReport), { ok: true });
+});
+
+test("measured capabilities fail closed on missing facts: failed/missing profile and duplicate entries offer nothing", async () => {
+  const { eligibility } = await import("../src/eligibility.js");
+  const needsContainer = job({ requires: ["container"] });
+
+  const failed = eligibility(needsContainer, node({
+    runtimeCapabilities: measuredRuntimeReport({
+      profile: { version: "0.9.0", status: "failed", reason: "unsupported-profile" },
+    }),
+  }));
+  assert.equal(failed.ok, false);
+  assert.equal(failed.kind, "never");
+  assert.match(failed.reason, /container/);
+
+  const noProfile = eligibility(needsContainer, node({
+    runtimeCapabilities: measuredRuntimeReport({ profile: null }),
+  }));
+  assert.equal(noProfile.ok, false, "capability entries without a conforming profile are missing facts");
+  assert.match(noProfile.reason, /container/);
+
+  const duplicate = eligibility(needsContainer, node({
+    runtimeCapabilities: measuredRuntimeReport({
+      capabilities: [
+        { name: "container", version: "24.0.7" },
+        { name: "container", version: "25.0.0" },
+      ],
+    }),
+  }));
+  assert.equal(duplicate.ok, false, "two conflicting versions for one capability prove nothing");
+  assert.match(duplicate.reason, /container/);
+});
+
+test("measured capabilities: every requirement must be offered by the one claiming node (no split)", async () => {
+  const { eligibility, eligibilityAcrossNodes } = await import("../src/eligibility.js");
+  const needsBoth = job({ requires: ["container", "xcode"] });
+  const containerNode = node({
+    nodeId: "node-a",
+    runtimeCapabilities: measuredRuntimeReport({ capabilities: [{ name: "container", version: "24.0.7" }] }),
+  });
+  const xcodeNode = node({
+    nodeId: "node-b",
+    runtimeCapabilities: measuredRuntimeReport({ capabilities: [{ name: "xcode", version: "16.2" }] }),
+  });
+  const bothNode = node({
+    nodeId: "node-c",
+    runtimeCapabilities: measuredRuntimeReport({
+      capabilities: [
+        { name: "container", version: "24.0.7" },
+        { name: "xcode", version: "16.2" },
+      ],
+    }),
+  });
+
+  const onA = eligibility(needsBoth, containerNode);
+  assert.equal(onA.ok, false);
+  assert.match(onA.reason, /xcode/);
+  assert.equal(eligibility(needsBoth, xcodeNode).ok, false);
+  assert.deepEqual(eligibility(needsBoth, bothNode), { ok: true });
+
+  const split = eligibilityAcrossNodes(needsBoth, [containerNode, xcodeNode]);
+  assert.equal(split.state, "blocked", "requirements split across nodes satisfy no node");
+});
+
+test("measured + pin: pinned to A never runs on B even if only B has container; a matching A can claim", async () => {
+  const { eligibility, eligibilityAcrossNodes } = await import("../src/eligibility.js");
+  const aWithout = node({ nodeId: "node-a" });
+  const bWith = node({
+    nodeId: "node-b",
+    runtimeCapabilities: measuredRuntimeReport(),
+  });
+  const pinnedToA = job({ requires: ["container"], placement: { node: "node-a" } });
+
+  const onB = eligibility(pinnedToA, bWith);
+  assert.equal(onB.ok, false);
+  assert.equal(onB.kind, "never");
+  assert.match(onB.reason, /node-a/);
+
+  const onAWithout = eligibility(pinnedToA, aWithout);
+  assert.equal(onAWithout.ok, false);
+  assert.match(onAWithout.reason, /container/);
+
+  const aggregate = eligibilityAcrossNodes(pinnedToA, [aWithout, bWith]);
+  assert.equal(aggregate.state, "blocked");
+  assert.ok(aggregate.reason.includes("node-a") && aggregate.reason.includes("container"), aggregate.reason);
+  assert.ok(!aggregate.reason.includes("node-b"), `aggregate names only the pinned node: ${aggregate.reason}`);
+
+  const aWith = node({ nodeId: "node-a", runtimeCapabilities: measuredRuntimeReport() });
+  assert.deepEqual(eligibility(pinnedToA, aWith), { ok: true }, "a matching pinned node can claim");
+  assert.equal(eligibilityAcrossNodes(pinnedToA, [aWith, bWith]).state, "eligible");
+});
+
+test("measured requirements retain tool:browser, unqualified jobs and resume constraints", async () => {
+  const { eligibility } = await import("../src/eligibility.js");
+
+  // Legacy tool:browser path is unchanged.
+  assert.deepEqual(
+    eligibility(job({ requires: ["tool:browser"] }), node({ runtimeCapabilities: { ...runtimeReport(), tools: ["browser"] } })),
+    { ok: true },
+  );
+  const noBrowser = eligibility(job({ requires: ["tool:browser"] }), node());
+  assert.equal(noBrowser.ok, false);
+  assert.match(noBrowser.reason, /tool:browser/);
+  // A measured browser capability offers tool:browser (NOT-1832 mapping).
+  assert.deepEqual(
+    eligibility(
+      job({ requires: ["tool:browser"] }),
+      node({ runtimeCapabilities: measuredRuntimeReport({ capabilities: [{ name: "browser", version: "2026.1" }] }) }),
+    ),
+    { ok: true },
+  );
+
+  // Unqualified jobs are unaffected on a node with no measured facts.
+  assert.deepEqual(eligibility(job(), node()), { ok: true });
+  assert.deepEqual(eligibility(job({ requires: undefined }), node()), { ok: true });
+
+  // Resume affinity still binds after the measured check passes.
+  const resume = eligibility(
+    job({ requires: ["container"], originalNodeId: "node-other" }),
+    node({ runtimeCapabilities: measuredRuntimeReport() }),
+  );
+  assert.equal(resume.ok, false);
+  assert.equal(resume.kind, "never");
+  assert.match(resume.reason, /resume.*only on node node-other/);
+});
+
+test("admission: container submit with no fit refuses immediately naming the missing capability or unknown node; nothing stored", async () => {
+  const d = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
+  seedDeckKey(d, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+  try {
+    await enroll(d, { nodeId: "node-a" }); // legacy node: no measured facts
+    const principal = { ownerId: "owner-1" };
+
+    await assert.rejects(
+      d.submit({
+        principal,
+        job: submitJob({ id: "job-1834-no-fit", requires: ["container"], workspace: { ...REPO_WS } }),
+      }),
+      (error) => {
+        assert.equal(error.code, "unschedulable");
+        assert.match(error.message, /container/);
+        return true;
+      },
+    );
+    assert.deepEqual(await d.list({ principal }), [], "nothing stored for the no-fit container job");
+
+    await assert.rejects(
+      d.submit({
+        principal,
+        job: submitJob({
+          id: "job-1834-ghost-pin",
+          requires: ["container"],
+          workspace: { ...REPO_WS },
+          placement: { node: "node-ghost" },
+        }),
+      }),
+      (error) => {
+        assert.equal(error.code, "unschedulable");
+        assert.match(error.message, /node-ghost/);
+        return true;
+      },
+    );
+    assert.deepEqual(await d.list({ principal }), [], "nothing stored for the unknown-node pin");
+
+    // Split requirements across two conforming nodes still refuse at submit.
+    await enroll(d, {
+      nodeId: "node-b",
+      runtimeCapabilities: measuredRuntimeReport({ capabilities: [{ name: "xcode", version: "16.2" }] }),
+    });
+    await d.heartbeatNode({
+      nodeId: "node-a",
+      runtimeCapabilities: measuredRuntimeReport({ capabilities: [{ name: "container", version: "24.0.7" }] }),
+      runnerVersion: PROTOCOL_VERSION,
+    });
+    await assert.rejects(
+      d.submit({
+        principal,
+        job: submitJob({ id: "job-1834-split", requires: ["container", "xcode"], workspace: { ...REPO_WS } }),
+      }),
+      (error) => {
+        assert.equal(error.code, "unschedulable");
+        assert.match(error.message, /xcode/);
+        assert.match(error.message, /container/);
+        return true;
+      },
+    );
+
+    // Existing behaviour retained: unqualified and (incapable) tool:browser.
+    const plain = submitJob({ id: "job-1834-plain" });
+    const accepted = await d.submit({ principal, job: plain });
+    assert.equal(accepted.status, "queued", "an unqualified job still queues on a legacy-capable node");
+    await assert.rejects(
+      d.submit({
+        principal,
+        job: submitJob({ id: "job-1834-browser", requires: ["tool:browser"], mode: "edit" }),
+      }),
+      (error) => error.code === "unschedulable" && /tool:browser/.test(error.message),
+    );
+  } finally { d.close(); }
+});
+
+test("admission + claim: pinned container job never claimed by the wrong node, claimed by the matching pinned node", async () => {
+  const d = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
+  seedDeckKey(d, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+  try {
+    await enroll(d, { nodeId: "node-a" }); // no container
+    await enroll(d, { nodeId: "node-b", runtimeCapabilities: measuredRuntimeReport() }); // container
+    const principal = { ownerId: "owner-1" };
+
+    // Pinned to node-a (no container) while only node-b has it: refused.
+    await assert.rejects(
+      d.submit({
+        principal,
+        job: submitJob({
+          id: "job-1834-pinned-a",
+          requires: ["container"],
+          workspace: { ...REPO_WS },
+          placement: { node: "node-a" },
+        }),
+      }),
+      (error) => error.code === "unschedulable" && /node-a/.test(error.message) && /container/.test(error.message),
+    );
+    assert.deepEqual(await d.list({ principal }), [], "nothing stored");
+
+    // Unpinned container job queues (node-b fits) but node-a cannot claim it.
+    const unpinned = submitJob({ id: "job-1834-unpinned", requires: ["container"], workspace: { ...REPO_WS } });
+    await d.submit({ principal, job: unpinned });
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "a node without measured container cannot claim");
+    const claimB = await d.claimNext({ nodeId: "node-b" });
+    assert.equal(claimB.jobId, unpinned.id);
+
+    // The matching pinned node can claim; the other container node cannot.
+    const pinned = submitJob({
+      id: "job-1834-pinned-b",
+      requires: ["container"],
+      workspace: { ...REPO_WS },
+      placement: { node: "node-b" },
+    });
+    await d.submit({ principal, job: pinned });
+    assert.equal(await d.claimNext({ nodeId: "node-a" }), null, "pinned job never runs on node-a");
+    const claimPinned = await d.claimNext({ nodeId: "node-b" });
+    assert.equal(claimPinned.jobId, pinned.id, "matching pinned node-b claims its container job");
+  } finally { d.close(); }
+});

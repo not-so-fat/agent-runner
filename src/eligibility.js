@@ -9,6 +9,10 @@
 // Checks run in a fixed order, each with its own reason text:
 //   1. node compatible (capability report present, runnerVersion not
 //      below the dispatcher's minimum)         -> never, incompatible
+//   1c. job requirements (`job.requires`): `tool:browser` via enrolment
+//      capabilities / advertised tools (NOT-1820), and the measured
+//      names os/arch/container/xcode only via a conforming v2 profile's
+//      capability entries (NOT-1834)              -> never, missing <name>
 //   2. node pin + host (`job.placement.node` when present: every other
 //      node answers `never`; `job.placement.host` when present; none
 //      when the job declares `remote: true` or a `node` without a host,
@@ -45,6 +49,7 @@ import {
   capabilityStringsForView,
   clientCapApplies,
   isMetaClaudeModel,
+  measuredCapabilityNames,
   missingCapabilities,
   requiredCapabilitiesForJob,
 } from "./adapters.js";
@@ -137,6 +142,38 @@ export function pinnedNodeIdOf(job) {
   return isNonEmptyString(node) ? node : null;
 }
 
+/**
+ * Measured requirement names (NOT-1834): satisfied only by a conforming
+ * v2 profile's capability entries, never by a bare enrolment string.
+ * `browser` is not a job name for these — jobs use `tool:browser`.
+ */
+export const MEASURED_REQUIREMENTS = Object.freeze(["os", "arch", "container", "xcode"]);
+const MEASURED_REQUIREMENT_SET = new Set(MEASURED_REQUIREMENTS);
+
+/**
+ * The measured capability names this node offers, unioned over every
+ * report-shaped source it carries: the capability report
+ * (`runtimeCapabilities.profile`/`capabilities`), a synthetic full v2
+ * report (`nodeReport` / `capabilityReport`), or profile + object-entry
+ * capabilities directly on the node record. Each source is gated by its
+ * own conforming profile (`measuredCapabilityNames`): a failed, missing
+ * or malformed profile contributes nothing, so missing facts fail closed.
+ */
+export function measuredOfferedForNode(node, report = isObject(node?.runtimeCapabilities) ? node.runtimeCapabilities : null) {
+  const offered = new Set();
+  const sources = [
+    report,
+    node?.nodeReport,
+    node?.capabilityReport,
+    isObject(node?.profile) ? { profile: node.profile, capabilities: node.capabilities } : null,
+  ];
+  for (const source of sources) {
+    if (!isObject(source)) continue;
+    for (const name of measuredCapabilityNames(source)) offered.add(name);
+  }
+  return offered;
+}
+
 function isRemoteOptIn(job) {
   return job?.placement?.remote === true
     || (typeof job?.placement?.node === "string" && job.placement.node.length > 0)
@@ -184,17 +221,28 @@ export function eligibility(job, node, {
     && report.inputFiles !== true && node?.inputFiles !== true) {
     return never("incompatible: node cannot deliver input files");
   }
-  // 1c. Job requirements (NOT-1820): every `requires` capability string
-  // (pilot: `tool:browser`) must be offered by this node — via its
-  // enrolment capabilities or its sanitized report's advertised tools —
-  // whatever its runtime sign-in state. An incapable node answers
-  // `never`, so claim skips the job and submit names the missing tool.
+  // 1c. Job requirements (NOT-1820 + NOT-1834): every `requires` entry
+  // must be offered by this one node. `tool:browser` is offered via the
+  // enrolment capabilities or the sanitized report's advertised tools —
+  // and by a measured `browser` capability. The measured names
+  // (`os`/`arch`/`container`/`xcode`) are offered only by a conforming
+  // v2 profile's entries on this node: a legacy node, a failed/missing
+  // profile, or a missing entry is missing measured support, whatever a
+  // bare enrolment string claims. This runs before the pin check and
+  // whatever the runtime sign-in state, so an incapable node answers
+  // `never`, claim skips the job, and submit names the missing capability.
   if (Array.isArray(job?.requires) && job.requires.length > 0) {
-    const offered = new Set([
-      ...(Array.isArray(node?.capabilities) ? node.capabilities : []),
+    const legacyOffered = new Set([
+      ...(Array.isArray(node?.capabilities) ? node.capabilities.filter((entry) => typeof entry === "string") : []),
       ...capabilityStringsForView(report),
     ]);
-    const missing = job.requires.filter((entry) => typeof entry !== "string" || !offered.has(entry));
+    const measured = measuredOfferedForNode(node, report);
+    const missing = job.requires.filter((entry) => {
+      if (typeof entry !== "string" || entry.length === 0) return true;
+      if (MEASURED_REQUIREMENT_SET.has(entry)) return !measured.has(entry);
+      if (entry === "tool:browser") return !(legacyOffered.has(entry) || measured.has("browser"));
+      return !(legacyOffered.has(entry) || measured.has(entry));
+    });
     if (missing.length > 0) {
       return never(`incompatible: node missing ${missing.join(", ")} (job requires ${missing.join(", ")})`);
     }
@@ -282,9 +330,12 @@ export function eligibility(job, node, {
       return never(`${runtime}: ${shown}`);
     }
     if (state !== "unknown") {
+      const measured = measuredOfferedForNode(node, report);
       const offered = new Set([
-        ...(Array.isArray(node?.capabilities) ? node.capabilities : []),
+        ...(Array.isArray(node?.capabilities) ? node.capabilities.filter((entry) => typeof entry === "string") : []),
         ...capabilityStringsForView(report, { now }),
+        ...measured,
+        ...(measured.has("browser") ? ["tool:browser"] : []),
       ]);
       const missing = missingCapabilities(offered, requiredRuntimeCaps);
       // Legacy tolerance: a hand-built/report view with `available`

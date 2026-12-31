@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "agent-runner/node-report.schema.json",
   "title": "agent-runner node report contract v2",
-  "description": "The closed v2 report a node sends about its own profile and capabilities. It specifies which profile version the node conforms to (or the fixed reason it failed), and the capabilities it offers with their versions, so job node selection (contract/job.schema.json `requires` and `placement.node`) can be checked contextually against an enrolled-node inventory. This is a specification contract (NOT-1832): no runtime behavior changes with it — the submit door and eligibility gate adopt it in a later slice.",
+  "description": "The closed v2 report a node sends about its own profile and capabilities. It specifies which profile version the node conforms to (or the fixed reason it failed), and the capabilities it offers with their versions, so job node selection (contract/job.schema.json `requires` and `placement.node`) can be checked contextually against an enrolled-node inventory. Eligibility enforces it at submit and claim (NOT-1834): only a conforming profile's entries satisfy a measured requirement.",
   "type": "object",
   "additionalProperties": false,
   "required": [
