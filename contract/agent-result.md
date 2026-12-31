@@ -53,7 +53,11 @@ from the worker's *final assistant message* only (Claude/Cursor
 `agent-result` block there, validates it through the rules above, and
 the Runner alone writes the declared path (the final message,
 verbatim) before the file is read, staged and published exactly as an
-edit-mode result. No block in the final message is `result_missing`
+edit-mode result — staging stages that declared `result.path` even
+when it differs from `outboxReturn.resultFileName`. The block must be
+in an assistant message: a result event carrying one does not count
+when no assistant message exists. No block in the final message is
+`result_missing`
 — even when an earlier message carried one — and an unreadable block
 is `result_invalid`; neither writes or publishes anything. Worker
 permissions are unchanged (readonly still has no write tool), and

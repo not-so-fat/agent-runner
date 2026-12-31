@@ -2177,14 +2177,6 @@ function assistantMessageText(runtime, obj) {
   return null;
 }
 
-/** The final-text a native result line carries (Claude/Cursor/Muse), else null. */
-function resultLineText(runtime, obj) {
-  if (obj === null || typeof obj !== "object" || Array.isArray(obj)) return null;
-  if (runtime === "codex" || obj.type !== "result") return null;
-  const raw = runtime === "muse" ? (obj.result ?? obj.text ?? obj.output) : obj.result;
-  return typeof raw === "string" ? raw : null;
-}
-
 /**
  * Extract the first fenced ```agent-result block (fences included, the
  * exact substring) from `text`, or null when the text carries none.
@@ -2200,21 +2192,20 @@ export function extractAgentResultBlock(text) {
 
 /**
  * The final assistant message text among normalized events: the last
- * `message` event's text, falling back to the last `result` event's
- * text only when no message event exists at all. Earlier messages are
- * never consulted — a block in an earlier message does not count when
- * the final message carries none.
+ * `message` event's text, or null when no message event exists at all.
+ * A `result` event's text never substitutes for an assistant message —
+ * readonly result publication (NOT-1830) reads the final assistant
+ * message only. Earlier messages are never consulted — a block in an
+ * earlier message does not count when the final message carries none.
  */
 export function finalAssistantTextFromEvents(events) {
   if (!Array.isArray(events)) return null;
   let lastAssistant = null;
-  let lastResult = null;
   for (const event of events) {
     if (typeof event?.text !== "string") continue;
     if (event.kind === "message") lastAssistant = event.text;
-    else if (event.kind === "result") lastResult = event.text;
   }
-  return lastAssistant ?? lastResult;
+  return lastAssistant;
 }
 
 /**
@@ -2228,11 +2219,11 @@ export function createEventParser(runtime, { redactValues = [] } = {}) {
   // the line level, before normalization can split one assistant
   // message into several text events or merge neighbors, and scrubbed
   // with the same redact values as every event text. An assistant line
-  // supersedes the previous one even with empty text; a result line's
-  // text is retained only as the fallback for streams with no
-  // assistant message at all.
+  // supersedes the previous one even with empty text. A result line's
+  // text is deliberately NOT retained as a fallback: readonly result
+  // publication reads the final assistant message only, so a stream
+  // with no assistant message yields no final assistant text at all.
   let lastAssistantText;
-  let lastResultText;
   const trackLine = (line, stream) => {
     if (stream !== "stdout") return;
     let obj;
@@ -2244,10 +2235,7 @@ export function createEventParser(runtime, { redactValues = [] } = {}) {
     const assistant = assistantMessageText(runtime, obj);
     if (assistant !== null) {
       lastAssistantText = redactSecrets(assistant, redactValues);
-      return;
     }
-    const result = resultLineText(runtime, obj);
-    if (result !== null) lastResultText = redactSecrets(result, redactValues);
   };
   const drain = (stream, flushAll) => {
     const buffered = buffers.get(stream) ?? "";
@@ -2268,9 +2256,9 @@ export function createEventParser(runtime, { redactValues = [] } = {}) {
     flush() {
       return [...buffers.keys()].flatMap((stream) => drain(stream, true));
     },
-    /** Text of the final native assistant message seen (or the last result text when none), else undefined. */
+    /** Text of the final native assistant message seen, else undefined (a result line never substitutes). */
     finalAssistantText() {
-      return lastAssistantText !== undefined ? lastAssistantText : lastResultText;
+      return lastAssistantText;
     },
   };
 }
@@ -3015,8 +3003,9 @@ async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv, signal, abo
   // The final native assistant message (scrubbed like event text), when
   // the stream carried one: the node's readonly result publication
   // reads its agent-result block from exactly this text and no earlier
-  // message. Absent entirely when the stream had no assistant/result
-  // text, so the result shape is otherwise unchanged.
+  // message. Absent entirely when the stream had no assistant text
+  // (a result line never substitutes), so the result shape is
+  // otherwise unchanged.
   const finalAssistantText = typeof parser.finalAssistantText === "function"
     ? parser.finalAssistantText()
     : undefined;

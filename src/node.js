@@ -1560,19 +1560,18 @@ export class LocalWorker {
       // adapters that report no raw stdout/stderr capture of their own.
       const eventStdout = [];
       const eventStderr = [];
-      // Last message/result event texts, tracked for adapters that do
+      // Last message event text, tracked for adapters that do
       // not report a native final assistant text of their own (the
       // launch adapters do, via `finalAssistantText` on their run
       // result): the readonly result publication below reads the
-      // final assistant message only, never an earlier one.
+      // final assistant message only, never an earlier one, and a
+      // result event's text never substitutes for an assistant message.
       let lastMessageEventText = null;
-      let lastResultEventText = null;
       const queueEvent = (event) => {
         seen += 1;
         if (!sessionId && event?.sessionId) sessionId = event.sessionId;
         if (typeof event?.text === "string" && event.text) {
           if (event.kind === "message") lastMessageEventText = event.text;
-          else if (event.kind === "result") lastResultEventText = event.text;
           (event.kind === "error" ? eventStderr : eventStdout).push(event.text);
         }
         const text = JSON.stringify(event);
@@ -1935,27 +1934,39 @@ export class LocalWorker {
       // outcome, and for a symlinked source (staging refuses to
       // follow it either way).
       let decidingResultBytes = null;
+      // True only when the Runner itself wrote the declared result
+      // path from a readonly final assistant message (below): staging
+      // must then stage that declared path even on success, where the
+      // usual `resultFileName` (outboxReturn or the worker default,
+      // e.g. result.json) may name a different file that was never
+      // written.
+      let runnerWrittenResult = false;
       if (status === "completed" && declaredResultPath !== null) {
         let workerResult = null;
         if ((job.mode ?? "readonly") === "readonly") {
           // Readonly-final-message publication (NOT-1830): a readonly
           // worker cannot write the declared result file, so the
           // Runner reads the block from the FINAL assistant message
-          // only (never an earlier message, never a file the worker
-          // somehow left behind), validates it through the existing
-          // result rules, and alone writes the declared path — after
-          // which the file is read and staged/published below exactly
-          // as an edit-mode result. An absent block in the final
-          // message is result_missing even when an earlier message
-          // carried one; a present-but-unreadable block is
+          // only (never an earlier message, never a result event,
+          // never a file the worker somehow left behind), validates
+          // it through the existing result rules, and alone writes
+          // the declared path — after which the file is read and
+          // staged/published below exactly as an edit-mode result.
+          // Every source consulted here is assistant-message text
+          // only: the adapter's native final assistant text, the
+          // final message among its normalized events, or the last
+          // message event streamed to this worker. No assistant
+          // message at all yields no final text — a result event
+          // carrying a block does not count. An absent block in the
+          // final message is result_missing even when an earlier
+          // message carried one; a present-but-unreadable block is
           // result_invalid. Neither writes nor publishes anything.
           // Edit mode never enters this branch: its worker-written
           // file keeps deciding the outcome as before.
           const finalText = typeof runResult?.finalAssistantText === "string"
             ? runResult.finalAssistantText
             : (finalAssistantTextFromEvents(runResult?.events)
-              ?? lastMessageEventText
-              ?? lastResultEventText);
+              ?? lastMessageEventText);
           const block = typeof finalText === "string" ? extractAgentResultBlock(finalText) : null;
           if (block === null) {
             removeResultCandidate(workspaceRoot, declaredResultPath);
@@ -1972,6 +1983,7 @@ export class LocalWorker {
             failureCode = "result_invalid";
             reason = `result_invalid: no readable agent-result outcome at ${declaredResultPath}`.slice(0, 500);
           } else {
+            runnerWrittenResult = true;
             workerResult = readWorkerResult(workspaceRoot, declaredResultPath);
           }
         } else {
@@ -2065,8 +2077,15 @@ export class LocalWorker {
         // failed run of a job declaring `result.path` stages that
         // file — the bytes already read above when the outcome was
         // read from it, the file itself otherwise.
+        //
+        // The same holds for a successful readonly run whose result
+        // the Runner itself wrote at `result.path` from the final
+        // assistant message (NOT-1830): that file may differ from
+        // `resultFileName`/`result.json` (e.g. worker-result.md), and
+        // staging the configured name instead would fail a valid
+        // completion whose result was in fact written.
         const workerResultFailure = status === "failed" && declaredResultPath !== null;
-        const stagedResultName = workerResultFailure
+        const stagedResultName = (workerResultFailure || runnerWrittenResult)
           ? declaredResultPath
           : resultFileName;
         const resultNameUnsafe = typeof stagedResultName !== "string"
@@ -2184,7 +2203,7 @@ export class LocalWorker {
           if (!stagedResult || !transcriptStaged) {
             status = "failed";
             reason = !stagedResult
-              ? `required result unavailable at ${resultFileName}: ${stagingError?.message ?? "missing"}`.slice(0, 500)
+              ? `required result unavailable at ${stagedResultName}: ${stagingError?.message ?? "missing"}`.slice(0, 500)
               : `required transcript unavailable: ${stagingError?.message ?? "missing"}`.slice(0, 500);
             exitCode = 1;
           }
@@ -2210,7 +2229,10 @@ export class LocalWorker {
         }
         outcome.artifactRefs = [...outcome.stagedArtifactRefs];
       } else if (status === "completed") {
-        const resultPath = join(workspaceRoot, this.#resultFileName);
+        // A Runner-written readonly result lives at the declared
+        // `result.path`, which may differ from the configured
+        // `resultFileName`; reference the file that was written.
+        const resultPath = join(workspaceRoot, runnerWrittenResult ? declaredResultPath : this.#resultFileName);
         if (existsSync(resultPath)) {
           try {
             const info = statSync(resultPath);
