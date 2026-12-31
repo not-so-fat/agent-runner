@@ -643,14 +643,46 @@ const TOOL_VERSION_PROBES = Object.freeze({
  * `v?N.N(.N)?` (with an optional `-`/`+` suffix) in the text, returned
  * without a leading `v`. Anything else in the output — banners, paths,
  * marker text — is discarded, so only a bounded version string can ever
- * leave a probe. Returns null when the output carries no version token.
+ * leave a probe. The bound is enforced by rejection, never truncation:
+ * numeric groups are at most 10 digits, a suffix has at most 4 segments
+ * of at most 10 characters each, and the whole token is at most 64
+ * characters. Marker text glued to a version (an overlong suffix segment
+ * or a token cut off mid-word) makes the token invalid rather than
+ * letting any slice of it reach a report. Returns null when the output
+ * carries no acceptable version token.
  */
 export function normalizeVersion(raw) {
   const text = Buffer.isBuffer(raw)
     ? raw.toString("utf8")
     : typeof raw === "string" ? raw : "";
-  const match = /v?(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?)/.exec(text);
-  return match ? match[1] : null;
+  const core = /(\d+)\.(\d+)(?:\.(\d+))?/.exec(text);
+  if (!core) return null;
+  if ([core[1], core[2], core[3]].some((group) => group !== undefined && group.length > 10)) return null;
+  const coreEnd = core.index + core[0].length;
+  let end = coreEnd;
+  let segments = 0;
+  if (text[end] === "-" || text[end] === "+") {
+    let pos = end + 1;
+    for (;;) {
+      const segment = /^[0-9A-Za-z]+/.exec(text.slice(pos));
+      if (!segment) break;
+      segments += 1;
+      if (segments > 4 || segment[0].length > 10) return null;
+      pos += segment[0].length;
+      end = pos;
+      if ((text[pos] === "." || text[pos] === "-") && /[0-9A-Za-z]/.test(text[pos + 1] ?? "")) {
+        pos += 1;
+        continue;
+      }
+      break;
+    }
+    if (segments === 0) end = coreEnd;
+  }
+  // A suffix cut off by a word character (`2.0.59-MARKER_SECRET`) was
+  // glued to more text than the token could carry: reject it whole.
+  if (segments > 0 && text[end] === "_") return null;
+  const token = text.slice(core.index, end);
+  return token.length <= 64 ? token : null;
 }
 
 // Run one version-shaped probe as the job user (the node's own env) and
@@ -697,12 +729,15 @@ export function probeToolVersion(name, {
 
 /**
  * Whether this node can actually run containers: the `docker` binary
- * must exist AND `docker version` must succeed against its daemon. An
- * absent binary or an unusable daemon both give `available: false` —
- * presence of the CLI alone never advertises the capability. On success
- * the version is the first version token of the answer; a daemon that
- * answers without one still counts as working, with its failure reason
- * recorded as `version-unavailable`.
+ * must exist AND must reach its daemon. An absent binary or an unusable
+ * daemon both give `available: false` — presence of the CLI alone never
+ * advertises the capability. The probe asks for the server (daemon)
+ * version specifically (`docker version --format '{{.Server.Version}}'`):
+ * plain `docker version` prints the client section first, so its first
+ * version token would describe the CLI, not the daemon whose
+ * availability is being measured. On success the version is that server
+ * token; a daemon that answers without one still counts as working,
+ * with its failure reason recorded as `version-unavailable`.
  */
 export function probeContainerCapability({
   env = process.env,
@@ -717,7 +752,7 @@ export function probeContainerCapability({
   try {
     // SIGKILL on timeout for the same hard-bound reason as
     // `runVersionProbe`: a hung docker CLI must never wedge discovery.
-    out = execFileSyncFn("docker", ["version"], {
+    out = execFileSyncFn("docker", ["version", "--format", "{{.Server.Version}}"], {
       env, timeout: probeTimeoutMs, killSignal: "SIGKILL", encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"], windowHide: true, maxBuffer: 64 * 1024,
     });
