@@ -2262,6 +2262,75 @@ export function parseRuntimeLine(runtime, line, { stream = "stdout", redactValue
   return events ?? [makeEvent(runtime, "log", { text }, redactValues)];
 }
 
+function textBlocksOf(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return null;
+  const parts = content
+    .filter((block) => block?.type === "text" && typeof block.text === "string")
+    .map((block) => block.text);
+  return parts.length ? parts.join("") : null;
+}
+
+/**
+ * The assistant-message text one native line carries, or null when the
+ * line is not an assistant message. Claude/Cursor: an `assistant`
+ * line's text blocks (joined exactly as normalization joins them, so
+ * one native message stays one message even across several blocks).
+ * Codex: an `agent_message` item's text. Muse: its message shapes.
+ * An assistant line with no text yields "" so it still supersedes an
+ * earlier message (which may carry a block the final message lacks).
+ */
+function assistantMessageText(runtime, obj) {
+  if (obj === null || typeof obj !== "object" || Array.isArray(obj)) return null;
+  if (runtime === "codex") {
+    if (obj.type === "item.completed" && obj.item?.type === "agent_message") {
+      return typeof obj.item.text === "string" ? obj.item.text : "";
+    }
+    return null;
+  }
+  if (runtime === "muse") {
+    if (["message", "assistant", "response", "assistant_message"].includes(obj.type)) {
+      const fromContent = textBlocksOf(obj.message?.content ?? obj.content);
+      if (fromContent !== null) return fromContent;
+      return typeof obj.text === "string" ? obj.text : "";
+    }
+    return null;
+  }
+  if (obj.type === "assistant") return textBlocksOf(obj.message?.content) ?? "";
+  return null;
+}
+
+/**
+ * Extract the first fenced ```agent-result block (fences included, the
+ * exact substring) from `text`, or null when the text carries none.
+ * This is only the extraction half of the worker-result rules in
+ * src/node.js (`parseAgentResult`): the block found here is validated
+ * there through the existing outcome rules before anything publishes.
+ */
+export function extractAgentResultBlock(text) {
+  if (typeof text !== "string") return null;
+  const match = /```agent-result[^\S\r\n]*\r?\n[\s\S]*?```/.exec(text);
+  return match ? match[0] : null;
+}
+
+/**
+ * The final assistant message text among normalized events: the last
+ * `message` event's text, or null when no message event exists at all.
+ * A `result` event's text never substitutes for an assistant message —
+ * readonly result publication (NOT-1830) reads the final assistant
+ * message only. Earlier messages are never consulted — a block in an
+ * earlier message does not count when the final message carries none.
+ */
+export function finalAssistantTextFromEvents(events) {
+  if (!Array.isArray(events)) return null;
+  let lastAssistant = null;
+  for (const event of events) {
+    if (typeof event?.text !== "string") continue;
+    if (event.kind === "message") lastAssistant = event.text;
+  }
+  return lastAssistant;
+}
+
 /**
  * Stateful parser for chunked streams: buffers partial lines per stream
  * so a line split across chunks still parses as one event.
@@ -2269,12 +2338,37 @@ export function parseRuntimeLine(runtime, line, { stream = "stdout", redactValue
 export function createEventParser(runtime, { redactValues = [] } = {}) {
   if (!RUNTIME_INFO[runtime]) fail([`unsupported runtime: ${JSON.stringify(runtime ?? null)}`]);
   const buffers = new Map();
+  // Native final-assistant tracking (see assistantMessageText): kept at
+  // the line level, before normalization can split one assistant
+  // message into several text events or merge neighbors, and scrubbed
+  // with the same redact values as every event text. An assistant line
+  // supersedes the previous one even with empty text. A result line's
+  // text is deliberately NOT retained as a fallback: readonly result
+  // publication reads the final assistant message only, so a stream
+  // with no assistant message yields no final assistant text at all.
+  let lastAssistantText;
+  const trackLine = (line, stream) => {
+    if (stream !== "stdout") return;
+    let obj;
+    try {
+      obj = JSON.parse(String(line).replace(/\r$/, ""));
+    } catch {
+      return;
+    }
+    const assistant = assistantMessageText(runtime, obj);
+    if (assistant !== null) {
+      lastAssistantText = redactSecrets(assistant, redactValues);
+    }
+  };
   const drain = (stream, flushAll) => {
     const buffered = buffers.get(stream) ?? "";
     const parts = buffered.split("\n");
     const complete = flushAll ? parts : parts.slice(0, -1);
     buffers.set(stream, flushAll ? "" : (parts.at(-1) ?? ""));
-    return complete.flatMap((line) => parseRuntimeLine(runtime, line, { stream, redactValues }));
+    return complete.flatMap((line) => {
+      trackLine(line, stream);
+      return parseRuntimeLine(runtime, line, { stream, redactValues });
+    });
   };
   return {
     runtime,
@@ -2284,6 +2378,10 @@ export function createEventParser(runtime, { redactValues = [] } = {}) {
     },
     flush() {
       return [...buffers.keys()].flatMap((stream) => drain(stream, true));
+    },
+    /** Text of the final native assistant message seen, else undefined (a result line never substitutes). */
+    finalAssistantText() {
+      return lastAssistantText;
     },
   };
 }
@@ -3025,12 +3123,22 @@ async function runWith(runtime, spec, { spawnFn, onEvent, parentEnv, signal, abo
   parser.flush().forEach(emit);
 
   const sessionEvent = events.find((event) => event.sessionId);
+  // The final native assistant message (scrubbed like event text), when
+  // the stream carried one: the node's readonly result publication
+  // reads its agent-result block from exactly this text and no earlier
+  // message. Absent entirely when the stream had no assistant text
+  // (a result line never substitutes), so the result shape is
+  // otherwise unchanged.
+  const finalAssistantText = typeof parser.finalAssistantText === "function"
+    ? parser.finalAssistantText()
+    : undefined;
   const result = {
     plan,
     events,
     exitCode,
     aborted: Boolean(signal?.aborted),
     ...(sessionEvent ? { sessionId: sessionEvent.sessionId } : {}),
+    ...(typeof finalAssistantText === "string" ? { finalAssistantText } : {}),
   };
   if (exitCode !== 0 || exitSignal !== null) {
     // Failed run: attach the structured failure (exit code/signal plus
