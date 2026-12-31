@@ -1,5 +1,5 @@
 // Focused checks for disposable GitHub workspaces with per-run
-// credentials (NOT-1291): fake git, doubles and virtual time only, no
+// credentials (NOT-1291): local Git repositories and doubles, no
 // live service calls.
 //
 // Three deterministic cases: (1) fake git checks out the requested
@@ -14,6 +14,7 @@
 // completion).
 
 import { test } from "node:test";
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,6 +26,8 @@ import {
   WORKSPACE_TOKEN_ENV,
   WorkspaceError,
   createFakeGit,
+  createSpawnGitRunner,
+  repositoryUrl,
   createWorkspacePreparer,
 } from "../src/workspace.js";
 
@@ -706,3 +709,81 @@ test("uncommitted-only, unchanged and readonly unsuccessful runs publish nothing
   }
 });
 
+
+test("final push rejection preserves published edits and their result, never unrelated work", async (t) => {
+  const root = tempRoot("final-push");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const remote = join(root, "remote.git");
+  const git = (cwd, ...args) => execFileSync("git", [
+    "-c", "user.name=Worker", "-c", "user.email=worker@example.invalid", ...args,
+  ], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  git(root, "init", "--bare", remote);
+  git(root, "init", "-b", "main", "seed");
+  const seed = join(root, "seed");
+  git(seed, "commit", "--allow-empty", "-m", "pin");
+  const bytes = '```agent-result\n{"schema":"agent-result/1","outcome":"done","summary":"fixed"}\n```\n';
+  const spawnGit = createSpawnGitRunner();
+  for (const scenario of ["ahead", "rebased", "unpublished"]) {
+    await t.test(scenario, async () => {
+      const branch = `runner/issue/${scenario}`;
+      git(seed, "push", remote, `HEAD:refs/heads/${branch}`);
+      let rejected = false;
+      let staged;
+      let tip;
+      const completions = [];
+      const worker = createLocalWorker({
+        pullNode: stubPull(completions),
+        scratchRoot: join(root, "worker"),
+        workspacePreparer: createWorkspacePreparer({
+          scratchRoot: join(root, "workspaces"), now: () => NOW,
+          credentialProvider: async (request) => credentialFor(request),
+          async runGit(argv, options) {
+            const result = await spawnGit(argv.map(a => a === repositoryUrl(REPO) ? remote : a), options);
+            if (argv.includes("push")) rejected = /non-fast-forward|fetch first/.test(result.stderr);
+            return result;
+          },
+        }),
+        adapter: {
+          runtime: "claude", buildLaunch() {},
+          async run({ workspaceRoot: cwd }) {
+            git(cwd, "commit", "--allow-empty", "-m", scenario);
+            git(cwd, "push", "origin", branch);
+            if (scenario === "ahead") {
+              git(seed, "fetch", remote, branch);
+              git(seed, "checkout", "--detach", "FETCH_HEAD");
+              git(seed, "commit", "--allow-empty", "-m", "later work");
+              git(seed, "push", remote, `HEAD:refs/heads/${branch}`);
+              git(seed, "checkout", "main");
+            } else {
+              git(cwd, "commit", "--amend", "--allow-empty", "-m", "rewritten " + scenario);
+              if (scenario === "rebased") git(cwd, "push", "origin", "HEAD:refs/pull/823/head");
+            }
+            tip = git(remote, "rev-parse", branch);
+            writeFileSync(join(cwd, "result.json"), bytes);
+            return { exitCode: 0 };
+          },
+        },
+        outbox: {
+          async stage({ kind, sourcePath, resultFileName }) {
+            if (resultFileName) staged = readFileSync(sourcePath, "utf8");
+            return { stagedRef: "outbox:" + kind };
+          },
+          inspect() { return { status: "staged" }; },
+          publish() {},
+        },
+      });
+      const job = githubJob({ workspace: { repository: REPO, ref: branch, sha: git(remote, "rev-parse", branch) }, result: { path: "result.json" } });
+      const outcome = await worker.runClaimed({ jobId: job.id, attemptId: "attempt-1", fencingToken: 7, job });
+      assert.equal(rejected, true, outcome.reason);
+      assert.equal(git(remote, "rev-parse", branch), tip);
+      assert.equal(staged, bytes);
+      assert.equal(completions[0].status, scenario === "unpublished" ? "failed" : "completed", outcome.reason);
+      if (scenario === "unpublished") assert.match(outcome.reason, /^workspace_push_failed/);
+      else {
+        assert.equal(outcome.published, true);
+        assert.equal(outcome.pushedSha, null);
+        assert.ok(completions[0].artifactRefs.includes("outbox:result"));
+      }
+    });
+  }
+});

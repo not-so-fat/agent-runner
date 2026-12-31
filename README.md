@@ -1615,6 +1615,13 @@ preparation failure completes the job with the named workspace error
 credential. `createFakeGit` is the deterministic git double behind
 the focused evidence.
 
+If Git rejects the final push to a `runner/` branch as non-fast-forward,
+a successful edit still completes and returns its result when the remote
+branch contains HEAD or a remote branch or pull request points directly
+to HEAD. Runner reports `published: true` with `head` set and `pushedSha`
+null in that case. It never force-pushes. If it cannot verify publication,
+the push failure stands.
+
 Committed progress is not lost when an edit run fails, times out, or
 is canceled. During node finalization — after the run's terminal
 status and reason are settled, before the checkout is disposed — an
