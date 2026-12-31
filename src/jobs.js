@@ -131,16 +131,14 @@
 // inspectable in the outbox.
 //
 // Eligibility (src/eligibility.js) is the one rule for submit, claim and
-// the sweep-maintained queued reason: `eligibility(job, node)` checks,
-// in order, node compatibility
+// status: `eligibility(job, node)` checks, in order, node compatibility
 // (capability report + runnerVersion), host placement, remote opt-in,
 // runtime sign-in state, the Ember Meta key, resume affinity, node
 // online/draining state, and memory headroom. A submit every enrolled
 // node answers `never` is rejected `unschedulable` with per-node reasons
 // and stores nothing; a queued job no node can run yet shows
 // `waiting: <not_now reasons>`, one every node answers `never` for shows
-// `blocked: <never reasons>` (the stored reason the periodic sweep
-// refreshes; pure `status`/`list` reads never compute verdicts) and ends
+// `blocked: <never reasons>` (computed at read time) and ends
 // `failed: unschedulable` after BLOCKED_EXPIRY_MS blocked. The former
 // Placement engine and its separate placed claim path are gone.
 
@@ -1531,7 +1529,7 @@ export class JobDispatcher {
     return false;
   }
 
-  #record(row, extra = {}, options = {}) {
+  #record(row, extra = {}) {
     const lastSeq = row.next_seq - 1;
     const failure = this.#failureOf(row);
     return {
@@ -1541,12 +1539,7 @@ export class JobDispatcher {
       grantId: row.grant_id ?? null,
       accountId: row.account_id ?? null,
       status: row.status,
-      // Pure read paths (`status`/`list`) pass `storedReason`: their
-      // queued reason is the stored, sweep-maintained `status_reason`,
-      // never a placement verdict computed during the read (NOT-1839).
-      reason: row.status === "queued"
-        ? (options.storedReason ? this.#storedQueuedReason(row) : this.#effectiveQueuedReason(row))
-        : (row.status_reason ?? null),
+      reason: row.status === "queued" ? this.#effectiveQueuedReason(row) : (row.status_reason ?? null),
       originalNodeId: row.original_node_id ?? null,
       nodeId: row.current_node_id ?? null,
       currentNodeId: row.current_node_id ?? null,
@@ -1657,19 +1650,15 @@ export class JobDispatcher {
     };
   }
 
-  #statusSnapshot(row, options = {}) {
+  #statusSnapshot(row) {
     const failure = this.#failureOf(row);
     return {
       contractVersion: CONTRACT_VERSION,
       jobId: row.job_id,
       status: row.status,
-      // validateJobStatus requires a reason for queued. Write paths use
-      // the eligibility verdict computed now; pure read paths
-      // (`status`/`list`, `storedReason`) use the stored reason the
-      // periodic sweep maintains, so a read computes no verdict.
-      reason: row.status === "queued"
-        ? (options.storedReason ? this.#storedQueuedReason(row) : this.#effectiveQueuedReason(row))
-        : (row.status_reason ?? null),
+      // validateJobStatus requires a reason for queued: the eligibility
+      // verdict computed at read time (waiting:/blocked: ...).
+      reason: row.status === "queued" ? this.#effectiveQueuedReason(row) : (row.status_reason ?? null),
       // Dispatcher placement (jobs.current_node_id): null when unassigned,
       // never an invented node for a queued job.
       currentNodeId: row.current_node_id ?? null,
@@ -1924,34 +1913,21 @@ export class JobDispatcher {
     );
   }
 
-  // A release-to-queued reason the dispatcher must display (and the
-  // sweep must not overwrite with a verdict): a memory/headroom/usage/
-  // sign-in wait, or a worker-deck block. A pinned job's wait reason
-  // names its one node (NOT-1806), even for a release-to-queued reason
-  // stored on the row. Returns null for any other stored reason.
-  // Pure stored-row work (one pin lookup in the job JSON): computing
-  // this is not a placement evaluation.
-  #awaitingQueuedReason(row) {
-    if (typeof row.status_reason !== "string" || !(row.status_reason.startsWith("awaiting memory") || row.status_reason.startsWith("awaiting headroom") || row.status_reason.startsWith("awaiting usage limit") || row.status_reason.startsWith("awaiting sign-in") || row.status_reason.startsWith("blocked: worker_deck_"))) {
-      return null;
-    }
-    let pinnedId = null;
-    try { pinnedId = pinnedNodeIdOf(JSON.parse(row.job_json)); } catch { pinnedId = null; }
-    if (pinnedId !== null && !row.status_reason.includes(pinnedId)) {
-      return `${row.status_reason} (pinned node ${pinnedId})`;
-    }
-    return row.status_reason;
-  }
-
   // Display reason for a queued job, computed at read time from the
   // current node records: `waiting: ...`, `blocked: ...`, or eligible.
   // A memory-released claim keeps its awaiting-memory reason (the node
-  // budget, not the dispatcher snapshot, owns that wait). Write paths
-  // use this live form; the pure read paths (`status`/`list`) use
-  // `#storedQueuedReason` instead and never pay for verdicts.
+  // budget, not the dispatcher snapshot, owns that wait).
   #effectiveQueuedReason(row) {
-    const awaiting = this.#awaitingQueuedReason(row);
-    if (awaiting !== null) return awaiting;
+    if (typeof row.status_reason === "string" && (row.status_reason.startsWith("awaiting memory") || row.status_reason.startsWith("awaiting headroom") || row.status_reason.startsWith("awaiting usage limit") || row.status_reason.startsWith("awaiting sign-in") || row.status_reason.startsWith("blocked: worker_deck_"))) {
+      // A pinned job's wait reason names its one node (NOT-1806), even
+      // for a release-to-queued reason stored on the row.
+      let pinnedId = null;
+      try { pinnedId = pinnedNodeIdOf(JSON.parse(row.job_json)); } catch { pinnedId = null; }
+      if (pinnedId !== null && !row.status_reason.includes(pinnedId)) {
+        return `${row.status_reason} (pinned node ${pinnedId})`;
+      }
+      return row.status_reason;
+    }
     try {
       return this.#verdictsForRow(row).reason;
     } catch {
@@ -1959,27 +1935,10 @@ export class JobDispatcher {
     }
   }
 
-  // Queued reason for the pure read paths: the stored `status_reason`
-  // alone — the verdict aggregate at submit/release, refreshed into the
-  // row by every sweep pass (`#sweepBlockedJobs`) — with no node
-  // records read and no placement verdict computed. A legacy queued
-  // row with no stored reason falls back to the generic waiting text
-  // the next sweep replaces with a real verdict.
-  #storedQueuedReason(row) {
-    const awaiting = this.#awaitingQueuedReason(row);
-    if (awaiting !== null) return awaiting;
-    return (typeof row.status_reason === "string" && row.status_reason.length > 0)
-      ? row.status_reason
-      : "waiting: queued for an eligible node";
-  }
-
   // The blocked-expiry timer: a queued job every enrolled node answers
   // `never` for, continuously for BLOCKED_EXPIRY_MS, ends
   // `failed: unschedulable` with the per-node reasons — the terminal
   // commit inserts the one outbox delivery that wakes the owner.
-  // The same pass refreshes each queued job's stored `status_reason`
-  // from its verdict aggregate (awaiting reasons preserved), which is
-  // what pure `status`/`list` reads display — reads never evaluate.
   // `blocked_since` starts null for every queued job (submit and
   // release-to-queued), is stamped by the first sweep that observes
   // the job blocked, and is cleared when a sweep observes the job
@@ -2008,19 +1967,6 @@ export class JobDispatcher {
       for (const candidate of queued) {
         let verdicts;
         try { verdicts = this.#verdictsForRow(candidate); } catch { continue; }
-        // Refresh the stored queued reason from this sweep's verdict
-        // aggregate, so pure reads (`status`/`list`) display a current
-        // `waiting:`/`blocked:` reason from the row alone (NOT-1839):
-        // reads compute no verdicts, the sweep that already evaluates
-        // every queued job maintains the display state. Awaiting-memory
-        // and worker-deck reasons are preserved (the node budget / deck
-        // gate owns those waits). Written only on change.
-        if (this.#awaitingQueuedReason(candidate) === null
-          && typeof verdicts.reason === "string" && verdicts.reason.length > 0
-          && verdicts.reason !== candidate.status_reason) {
-          this.#db.prepare("UPDATE jobs SET status_reason = ? WHERE job_id = ?").run(verdicts.reason, candidate.job_id);
-          candidate.status_reason = verdicts.reason;
-        }
         let pinnedId = null;
         try { pinnedId = pinnedNodeIdOf(JSON.parse(candidate.job_json)); } catch { pinnedId = null; }
         const pinnedVerdict = pinnedId !== null
@@ -2825,25 +2771,20 @@ export class JobDispatcher {
 
   /**
    * Job + status snapshot for the owner; a different owner fails `forbidden`.
-   * Pure read: no stale-input sweep, no blocked-expiry pass, and no
-   * placement verdict computation — the queued reason comes from the
-   * stored row the periodic sweep maintains (`expireStaleNodes`), so a
-   * chatty poller cannot make a read re-evaluate the queue (NOT-1839).
+   * Pure read: no stale-input sweep and no blocked-expiry pass — those run
+   * only on the dispatcher's periodic sweep (`expireStaleNodes`), so a
+   * chatty poller cannot make a read re-evaluate the whole queue.
    */
   async status({ principal, jobId } = {}) {
     const row = this.#requireJob(jobId);
     requireOwner(row, principal);
-    return {
-      ...this.#record(row, {}, { storedReason: true }),
-      snapshot: this.#statusSnapshot(row, { storedReason: true }),
-    };
+    return { ...this.#record(row), snapshot: this.#statusSnapshot(row) };
   }
 
   /**
    * Owner-scoped list, oldest first; other owners' jobs are never included.
-   * Pure read, like `status`: no sweep, no expiry pass and no placement
-   * verdict computation; queued reasons are the stored sweep-maintained
-   * `status_reason` values (NOT-1839).
+   * Pure read, like `status`: the stale-input sweep and blocked expiry run
+   * only on the dispatcher's periodic sweep (`expireStaleNodes`).
    */
   async list({ principal, status } = {}) {
     const ownerId = requirePrincipal(principal);
@@ -2851,10 +2792,7 @@ export class JobDispatcher {
       ? "SELECT * FROM jobs WHERE owner_id = ? AND status = ? ORDER BY created_at ASC, job_id ASC"
       : "SELECT * FROM jobs WHERE owner_id = ? ORDER BY created_at ASC, job_id ASC";
     const rows = status ? this.#db.prepare(sql).all(ownerId, status) : this.#db.prepare(sql).all(ownerId);
-    return rows.map((row) => ({
-      ...this.#record(row, {}, { storedReason: true }),
-      snapshot: this.#statusSnapshot(row, { storedReason: true }),
-    }));
+    return rows.map((row) => ({ ...this.#record(row), snapshot: this.#statusSnapshot(row) }));
   }
 
   /** Non-blocking snapshot of events with seq > afterSeq (or cursor). */

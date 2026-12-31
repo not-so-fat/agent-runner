@@ -519,35 +519,23 @@ test("blocked expiry is measured from the transition to blocked, not from submis
   } finally { d.close(); }
 });
 
-test("status/list reads are pure: 50 blocked queued jobs, 100 status + 10 list reads cause zero placement evaluations and zero sweep writes; one service sweep expires them", async () => {
+test("status/list reads are pure: 50 blocked queued jobs, 100 status + 10 list reads cause zero sweep writes or placement-expiry effects; one service sweep expires them", async () => {
   // NOT-1839: reads used to sweep stale inputs and re-evaluate every
-  // queued job's placement in a transaction before answering — and even
-  // with the sweep gone, `#record`/`#statusSnapshot` still computed a
-  // verdict per returned queued job for its reason. Reads now display
-  // the stored, sweep-maintained `status_reason` and evaluate nothing.
-  // Zero evaluations are witnessed two ways below: (1) every placement
-  // verdict for these jobs reaches eligibility check 4b, which calls
-  // the injected clock via `activeCappedUntil(client, now)` once per
-  // node — a counting clock therefore counts evaluations, and 110
-  // reads must not move it; (2) each read's reason must equal the
-  // stored row's `status_reason` exactly, which a read-time verdict
-  // (computed from live node records) cannot guarantee. The unchanged
-  // database additionally proves no sweep ran during the reads.
+  // queued job's placement in a transaction before answering. The sweep
+  // placement pass's only effects are its writes (blocked_since /
+  // pinned_wait_since stamps, terminal commits, callback rows), so an
+  // unchanged database over 110 reads proves no sweep ran during them.
   const { DatabaseSync } = await import("node:sqlite");
   const dir = mkdtempSync(join(tmpdir(), "agent-runner-read-sweep-"));
   const dbPath = join(dir, "jobs.sqlite");
   let now = 1_700_000_000_000;
-  let clockCalls = 0;
-  const d = createJobDispatcher({
-    path: dbPath,
-    now: () => { clockCalls += 1; return now; },
-  });
+  const d = createJobDispatcher({ path: dbPath, now: () => now });
   seedDeckKey(d, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
   const snapshotDb = () => {
     const db = new DatabaseSync(dbPath);
     try {
       const jobs = db.prepare(
-        "SELECT job_id, status, status_reason, blocked_since, pinned_wait_since, fencing_token, next_seq, updated_at FROM jobs ORDER BY job_id ASC",
+        "SELECT job_id, status, blocked_since, pinned_wait_since, fencing_token, next_seq, updated_at FROM jobs ORDER BY job_id ASC",
       ).all().map((r) => ({ ...r }));
       const events = db.prepare("SELECT COUNT(*) AS n FROM events").get().n;
       const callbacks = db.prepare("SELECT COUNT(*) AS n FROM callback_outbox").get().n;
@@ -579,11 +567,6 @@ test("status/list reads are pure: 50 blocked queued jobs, 100 status + 10 list r
     assert.equal(before.jobs.length, 50);
     assert.ok(before.jobs.every((r) => r.status === "queued" && r.blocked_since != null && r.pinned_wait_since == null),
       "the sweep stamped every blocked timer");
-    // The sweep that stamped the timers also refreshed each stored
-    // queued reason to the blocked aggregate; pure reads must display
-    // exactly this stored value, never a verdict computed at read time.
-    const storedReasonById = new Map(before.jobs.map((r) => [r.job_id, r.status_reason]));
-    const clockCallsBeforeReads = clockCalls;
 
     // Past the blocked-expiry deadline: a read-time sweep would expire
     // every job (a transaction over the whole queue) on the first read.
@@ -592,20 +575,12 @@ test("status/list reads are pure: 50 blocked queued jobs, 100 status + 10 list r
       const st = await d.status({ principal: { ownerId: "owner-1" }, jobId: ids[i % ids.length] });
       assert.equal(st.status, "queued");
       assert.match(st.snapshot.reason, /^blocked: /);
-      assert.equal(st.snapshot.reason, storedReasonById.get(ids[i % ids.length]),
-        "status reason is the stored sweep reason, not a read-time verdict");
-      assert.equal(st.reason, storedReasonById.get(ids[i % ids.length]),
-        "status record reason is the stored sweep reason, not a read-time verdict");
     }
     for (let i = 0; i < 10; i += 1) {
       const listed = await d.list({ principal: { ownerId: "owner-1" } });
       assert.equal(listed.length, 50);
       assert.ok(listed.every((r) => r.status === "queued"));
-      assert.ok(listed.every((r) => r.snapshot.reason === storedReasonById.get(r.jobId) && r.reason === storedReasonById.get(r.jobId)),
-        "list reasons are the stored sweep reasons, not read-time verdicts");
     }
-    assert.equal(clockCalls, clockCallsBeforeReads,
-      "zero placement evaluations during 110 reads: every verdict for these jobs calls the injected clock (eligibility check 4b), and the reads never touched it");
     assert.deepEqual(snapshotDb(), before,
       "110 reads wrote nothing: no placement-expiry stamps, no terminal commits, no callbacks");
 

@@ -1,12 +1,10 @@
 // The one eligibility rule (NOT-1410): `eligibility(job, node)` decides
-// submit, claim and the sweep-maintained queued reason alike. Submit
-// runs it against every enrolled
+// submit, claim and status alike. Submit runs it against every enrolled
 // node and rejects `unschedulable` when every node answers `never`;
 // claim takes the oldest queued job for which the claiming node answers
 // ok and no less busy eligible rival beats it (see CLAIM_YIELD_WINDOW_MS
-// in src/jobs.js); the periodic sweep refreshes the stored queued
-// reason (`waiting: <not_now reasons>` or `blocked: <never reasons>`)
-// that pure `status`/`list` reads display without evaluating.
+// in src/jobs.js); status shows `waiting: <not_now reasons>` or
+// `blocked: <never reasons>` computed at read time.
 //
 // Checks run in a fixed order, each with its own reason text:
 //   1. node compatible (capability report present, runnerVersion not

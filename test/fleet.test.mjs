@@ -857,13 +857,7 @@ test("headroom invalid/stale readings refuse and recovery restores eligibility",
     assert.match(projected.refusalReason, /headroom stale/);
     const queued = await d.status({ principal: OWNER_A, jobId: "job-headroom-2" });
     assert.equal(queued.status, "queued");
-    // The headroom sample went stale with the clock tick alone; the
-    // queued reason `status` displays is the stored reason the sweep
-    // maintains (pure reads evaluate nothing, NOT-1839), so one sweep
-    // tick refreshes it to the headroom refusal.
-    await d.expireStaleNodes();
-    const sweptQueued = await d.status({ principal: OWNER_A, jobId: "job-headroom-2" });
-    assert.match(sweptQueued.snapshot.reason ?? sweptQueued.reason ?? "", /headroom/);
+    assert.match(queued.snapshot.reason ?? queued.reason ?? "", /headroom/);
 
     // Recovery: a fresh sample restores eligibility and the claim lands once.
     const recovered = parseLinuxHeadroomSample({
