@@ -547,6 +547,7 @@ export class JobDispatcher {
   #dispatcherHost = DISPATCHER_DEFAULT_HOST;
   #minRunnerVersion = MIN_RUNNER_VERSION;
   #preTerminalHook = null;
+  #onPlacementEvaluation = null;
   #recoverDeferredPublication = null;
   // Deferred publications whose commit failed after the terminal
   // commit (callback held), retained in-process so the next dispatch
@@ -575,6 +576,7 @@ export class JobDispatcher {
     callbackMaxMs = 30_000,
     callbackTimeoutMs = 0,
     preTerminalHook = null,
+    onPlacementEvaluation = null,
     recoverDeferredPublication = null,
     dispatcherHost = DISPATCHER_DEFAULT_HOST,
     minRunnerVersion = MIN_RUNNER_VERSION,
@@ -609,6 +611,9 @@ export class JobDispatcher {
     if (preTerminalHook !== null && typeof preTerminalHook !== "function") {
       throw new TypeError("preTerminalHook must be a function or null (disabled)");
     }
+    if (onPlacementEvaluation !== null && typeof onPlacementEvaluation !== "function") {
+      throw new TypeError("onPlacementEvaluation must be a function or null (disabled)");
+    }
     if (recoverDeferredPublication !== null && typeof recoverDeferredPublication !== "function") {
       throw new TypeError("recoverDeferredPublication must be a function or null (disabled)");
     }
@@ -629,6 +634,7 @@ export class JobDispatcher {
     this.#callbackMaxMs = callbackMaxMs;
     this.#callbackTimeoutMs = callbackTimeoutMs;
     this.#preTerminalHook = preTerminalHook;
+    this.#onPlacementEvaluation = onPlacementEvaluation;
     this.#recoverDeferredPublication = recoverDeferredPublication;
     // Portable outbox return (private/outbox.js): passing `outbox` (a
     // FencedOutbox rooted on this VPS) enables the node staging RPC
@@ -1917,6 +1923,18 @@ export class JobDispatcher {
   #verdictsForRow(row, job) {
     const parsed = job ?? JSON.parse(row.job_json);
     const nodes = this.#nodeRecords();
+    // Direct placement-evaluation instrumentation (NOT-1839): every
+    // verdict computation for a stored job row funnels through here —
+    // the periodic sweep, submit/claim support paths, and any live
+    // read-time reason. The pure `status`/`list` reads must never
+    // reach this line; tests count it to prove that directly rather
+    // than inferring evaluations from side effects.
+    if (this.#onPlacementEvaluation !== null) {
+      this.#onPlacementEvaluation({
+        jobId: row.job_id ?? parsed?.id ?? null,
+        nodeCount: nodes.length,
+      });
+    }
     return eligibilityAcrossNodes(
       { ...parsed, originalNodeId: row.original_node_id ?? parsed.originalNodeId ?? undefined },
       nodes,

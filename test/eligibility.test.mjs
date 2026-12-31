@@ -519,23 +519,66 @@ test("blocked expiry is measured from the transition to blocked, not from submis
   } finally { d.close(); }
 });
 
-test("status/list reads are pure: 50 blocked queued jobs, 100 status + 10 list reads cause zero sweep writes or placement-expiry effects; one service sweep expires them", async () => {
+test("status/list reads are pure: 50 blocked queued jobs, 100 status + 10 list reads cause zero placement evaluations and zero writes; one service sweep expires them", async () => {
   // NOT-1839: reads used to sweep stale inputs and re-evaluate every
-  // queued job's placement in a transaction before answering. The sweep
-  // placement pass's only effects are its writes (blocked_since /
-  // pinned_wait_since stamps, terminal commits, callback rows), so an
-  // unchanged database over 110 reads proves no sweep ran during them.
+  // queued job's placement in a transaction before answering — and even
+  // with the sweep calls gone, building the record/snapshot computed a
+  // live verdict per returned queued job (`#effectiveQueuedReason`).
+  // Both effects are now measured DIRECTLY, not inferred:
+  //  - evaluations: the dispatcher's `onPlacementEvaluation` hook fires
+  //    at the single funnel every stored-row verdict computation goes
+  //    through (`#verdictsForRow`, which wraps `eligibilityAcrossNodes`);
+  //    a counting clock would NOT prove this (a verdict whose client
+  //    carries no `cappedUntil` never calls the injected clock), so no
+  //    clock claim is made here — the hook count is the measurement,
+  //    with the heartbeat's own sweep as positive control (it must move
+  //    the counter before the reads are judged).
+  //  - writes: SQLite AFTER INSERT/UPDATE/DELETE triggers on every
+  //    dispatcher table increment a probe counter, so even a write that
+  //    stores the same value it read (invisible to a value snapshot)
+  //    is counted. The closing sweep is its positive control.
+  // The stored-reason equality and database snapshot assertions below
+  // are secondary witnesses, not the measurement.
   const { DatabaseSync } = await import("node:sqlite");
   const dir = mkdtempSync(join(tmpdir(), "agent-runner-read-sweep-"));
   const dbPath = join(dir, "jobs.sqlite");
   let now = 1_700_000_000_000;
-  const d = createJobDispatcher({ path: dbPath, now: () => now });
+  let placementEvaluations = 0;
+  const d = createJobDispatcher({
+    path: dbPath,
+    now: () => now,
+    onPlacementEvaluation: () => { placementEvaluations += 1; },
+  });
   seedDeckKey(d, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+  let probeDb = null;
+  const installWriteProbe = () => {
+    probeDb = new DatabaseSync(dbPath);
+    probeDb.exec("PRAGMA busy_timeout = 5000");
+    probeDb.exec("CREATE TABLE IF NOT EXISTS not1839_write_probe (n INTEGER NOT NULL)");
+    probeDb.exec("DELETE FROM not1839_write_probe");
+    probeDb.exec("INSERT INTO not1839_write_probe (n) VALUES (0)");
+    const tables = probeDb.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table'",
+    ).all().map((r) => r.name)
+      .filter((name) => name !== "not1839_write_probe" && !name.startsWith("sqlite_"));
+    assert.ok(tables.includes("jobs") && tables.includes("events") && tables.includes("callback_outbox"),
+      "write probe covers the dispatcher tables");
+    for (const table of tables) {
+      const safe = table.replace(/[^A-Za-z0-9_]/g, "_");
+      const quoted = `"${table.replace(/"/g, '""')}"`;
+      for (const op of ["INSERT", "UPDATE", "DELETE"]) {
+        probeDb.exec(
+          `CREATE TRIGGER IF NOT EXISTS "not1839_probe_${safe}_${op.toLowerCase()}" AFTER ${op} ON ${quoted} BEGIN UPDATE not1839_write_probe SET n = n + 1; END`,
+        );
+      }
+    }
+    return () => probeDb.prepare("SELECT n FROM not1839_write_probe").get().n;
+  };
   const snapshotDb = () => {
     const db = new DatabaseSync(dbPath);
     try {
       const jobs = db.prepare(
-        "SELECT job_id, status, blocked_since, pinned_wait_since, fencing_token, next_seq, updated_at FROM jobs ORDER BY job_id ASC",
+        "SELECT job_id, status, status_reason, blocked_since, pinned_wait_since, fencing_token, next_seq, updated_at FROM jobs ORDER BY job_id ASC",
       ).all().map((r) => ({ ...r }));
       const events = db.prepare("SELECT COUNT(*) AS n FROM events").get().n;
       const callbacks = db.prepare("SELECT COUNT(*) AS n FROM callback_outbox").get().n;
@@ -557,43 +600,67 @@ test("status/list reads are pure: 50 blocked queued jobs, 100 status + 10 list r
       ids.push(job.id);
     }
     // The heartbeat that flips the jobs to blocked also stamps each
-    // blocked timer (its own expiry pass); from here the clock runs
-    // past the expiry deadline with no sweep in between.
+    // blocked timer (its own expiry pass, evaluating every queued job)
+    // and refreshes each stored queued reason; from here the clock
+    // runs past the expiry deadline with no sweep in between.
     await d.heartbeatNode({
       nodeId: "node-1", runtimeCapabilities: runtimeReport({ claude: "no" }),
       runnerVersion: PROTOCOL_VERSION,
     });
+    assert.ok(placementEvaluations >= 50,
+      "positive control: the heartbeat sweep's verdicts moved the evaluation counter");
+    // Direct write instrumentation over every dispatcher table.
+    const writeCount = installWriteProbe();
     const before = snapshotDb();
     assert.equal(before.jobs.length, 50);
-    assert.ok(before.jobs.every((r) => r.status === "queued" && r.blocked_since != null && r.pinned_wait_since == null),
-      "the sweep stamped every blocked timer");
+    assert.ok(before.jobs.every((r) => r.status === "queued" && r.blocked_since != null && r.pinned_wait_since == null && /^blocked: /.test(r.status_reason ?? "")),
+      "the sweep stamped every blocked timer and refreshed every stored reason");
+    const storedReasonById = new Map(before.jobs.map((r) => [r.job_id, r.status_reason]));
+    const evaluationsBeforeReads = placementEvaluations;
+    const writesBeforeReads = writeCount();
 
     // Past the blocked-expiry deadline: a read-time sweep would expire
-    // every job (a transaction over the whole queue) on the first read.
+    // every job (a transaction over the whole queue) on the first read,
+    // and a read-time verdict would move the evaluation counter.
     now += 11 * 60_000;
     for (let i = 0; i < 100; i += 1) {
       const st = await d.status({ principal: { ownerId: "owner-1" }, jobId: ids[i % ids.length] });
       assert.equal(st.status, "queued");
-      assert.match(st.snapshot.reason, /^blocked: /);
+      assert.equal(st.snapshot.reason, storedReasonById.get(ids[i % ids.length]),
+        "status reason is the stored sweep reason, not a read-time verdict");
+      assert.equal(st.reason, storedReasonById.get(ids[i % ids.length]),
+        "status record reason is the stored sweep reason, not a read-time verdict");
     }
     for (let i = 0; i < 10; i += 1) {
       const listed = await d.list({ principal: { ownerId: "owner-1" } });
       assert.equal(listed.length, 50);
       assert.ok(listed.every((r) => r.status === "queued"));
+      assert.ok(listed.every((r) => r.snapshot.reason === storedReasonById.get(r.jobId) && r.reason === storedReasonById.get(r.jobId)),
+        "list reasons are the stored sweep reasons, not read-time verdicts");
     }
+    assert.equal(placementEvaluations, evaluationsBeforeReads,
+      "zero placement evaluations during 110 reads (direct #verdictsForRow hook count)");
+    assert.equal(writeCount(), writesBeforeReads,
+      "zero writes during 110 reads (direct per-table trigger count, incl. same-value writes)");
     assert.deepEqual(snapshotDb(), before,
-      "110 reads wrote nothing: no placement-expiry stamps, no terminal commits, no callbacks");
+      "110 reads changed no stored values: no stamps, no terminal commits, no callbacks");
 
     // One service-sweep tick (the 5 s timer calls expireStaleNodes,
     // which runs both the stale-input sweep and blocked expiry)
-    // expires every blocked job with no read in between.
+    // expires every blocked job with no read in between. Both direct
+    // counters must move now — their positive controls.
     const swept = await d.expireStaleNodes();
     assert.equal(swept.blockedExpiredJobIds.length, 50);
+    assert.ok(placementEvaluations > evaluationsBeforeReads,
+      "positive control: the sweep evaluated placements (counter moved)");
+    assert.ok(writeCount() > writesBeforeReads,
+      "positive control: the sweep wrote (trigger counter moved)");
     const after = snapshotDb();
     assert.ok(after.jobs.every((r) => r.status === "failed"));
     assert.equal(after.callbacks, 50, "one owner wake per expired job");
     assert.ok(after.events > before.events, "terminal events were committed by the sweep");
   } finally {
+    probeDb?.close();
     d.close();
     rmSync(dir, { recursive: true, force: true });
   }
