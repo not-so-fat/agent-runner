@@ -916,6 +916,116 @@ function sanitizeReason(state, rawReason, binary) {
   return binary ? "no: not signed in" : "no: binary not found";
 }
 
+// -- measured node capabilities (node report v2, NOT-1832/NOT-1834) ----------
+//
+// A v2 report carries `{ profile, capabilities }`: the profile states the
+// version the node conforms to (or a fixed failure reason), and each
+// capability entry `{name, version}` (version may be null) is a measured
+// fact. Presence of an entry means offered — but only under a conforming
+// profile: a failed profile, a missing/malformed profile, or no report at
+// all offers nothing (fail closed on missing facts). The closed name set
+// is `os`, `arch`, `container`, `browser`, `xcode`; at most one entry per
+// name is meaningful, so a duplicated name (conflicting versions) proves
+// nothing and is dropped.
+
+/** Capability names a v2 node report may offer. */
+export const MEASURED_CAPABILITY_NAMES = Object.freeze(["os", "arch", "container", "browser", "xcode"]);
+const MEASURED_CAPABILITY_NAME_SET = new Set(MEASURED_CAPABILITY_NAMES);
+/** Fixed failure reasons a failed v2 profile may carry. */
+export const NODE_PROFILE_FAILURE_REASONS = Object.freeze([
+  "unsupported-profile", "probe-failed", "version-unavailable",
+]);
+const NODE_PROFILE_VERSION_RE = /^\d+\.\d+\.\d+$/;
+const MEASURED_VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
+
+/**
+ * A schema-valid measured capability entry: an object carrying both a
+ * closed-vocabulary `name` and a present `version` key whose value is
+ * either `null` (offered, version unread — the schema's explicit form)
+ * or a safe-shaped version string. A bare string, a missing/non-string/
+ * malformed version, or any other shape proves nothing (fail closed).
+ * Returns `{ name, version }` or null.
+ */
+function validMeasuredEntry(entry) {
+  if (!isObject(entry) || typeof entry.name !== "string" || !MEASURED_CAPABILITY_NAME_SET.has(entry.name)) return null;
+  if (!Object.hasOwn(entry, "version")) return null;
+  if (entry.version !== null && (typeof entry.version !== "string" || !MEASURED_VERSION_RE.test(entry.version))) return null;
+  return { name: entry.name, version: entry.version };
+}
+
+/** The capability name an entry purports to offer, or null if none. */
+function measuredEntryName(entry) {
+  const name = typeof entry === "string" ? entry : isObject(entry) ? entry.name : null;
+  return typeof name === "string" && MEASURED_CAPABILITY_NAME_SET.has(name) ? name : null;
+}
+
+/**
+ * The sanitized v2 facts (`profile` / `capabilities`) of an arbitrary
+ * report-shaped input, or `{}` when it carries neither. Only the closed
+ * vocabulary, a well-formed profile (conforming with `reason: null`, or
+ * failed with one fixed reason), and version strings of a safe shape
+ * survive, never an echoed unsafe string. A duplicated or malformed
+ * capability name drops that name. An entry that is not an object with
+ * a name and a present, valid (or explicitly null) version never becomes
+ * an offered capability: a bare string such as "container" is a claim,
+ * not a measured fact.
+ */
+export function sanitizeMeasuredReportFacts(view) {
+  if (!isObject(view)) return {};
+  const facts = {};
+  const profile = view.profile;
+  if (isObject(profile) && typeof profile.version === "string" && NODE_PROFILE_VERSION_RE.test(profile.version)) {
+    if (profile.status === "conforms" && profile.reason === null) {
+      facts.profile = { version: profile.version, status: "conforms", reason: null };
+    } else if (profile.status === "failed" && NODE_PROFILE_FAILURE_REASONS.includes(profile.reason)) {
+      facts.profile = { version: profile.version, status: "failed", reason: profile.reason };
+    }
+  }
+  if (Array.isArray(view.capabilities)) {
+    const byName = new Map();
+    const tainted = new Set();
+    for (const entry of view.capabilities) {
+      const name = measuredEntryName(entry);
+      if (name === null) continue;
+      if (tainted.has(name)) continue;
+      const valid = validMeasuredEntry(entry);
+      if (valid === null) { tainted.add(name); byName.delete(name); continue; }
+      if (byName.has(name)) { tainted.add(name); byName.delete(name); continue; }
+      byName.set(name, valid);
+    }
+    if (byName.size > 0) facts.capabilities = [...byName.values()];
+  }
+  return facts;
+}
+
+/**
+ * The measured capability names a report-shaped view offers: the entries
+ * of a conforming v2 profile only. A failed, missing or malformed profile
+ * offers nothing, as does a duplicated (tainted) name — missing facts
+ * never imply support. Returns a Set of names (`container`, …).
+ */
+export function measuredCapabilityNames(view) {
+  const offered = new Set();
+  if (!isObject(view)) return offered;
+  const profile = view.profile;
+  if (!isObject(profile) || profile.status !== "conforms" || profile.reason !== null
+    || typeof profile.version !== "string" || !NODE_PROFILE_VERSION_RE.test(profile.version)) {
+    return offered;
+  }
+  const seen = new Set();
+  const tainted = new Set();
+  for (const entry of Array.isArray(view.capabilities) ? view.capabilities : []) {
+    const name = measuredEntryName(entry);
+    if (name === null) continue;
+    if (tainted.has(name)) continue;
+    if (validMeasuredEntry(entry) === null) { tainted.add(name); seen.delete(name); continue; }
+    if (seen.has(name)) { tainted.add(name); continue; }
+    seen.add(name);
+  }
+  for (const name of seen) if (!tainted.has(name)) offered.add(name);
+  return offered;
+}
+
 /**
  * Re-derive the safe published capability view from arbitrary input:
  * only booleans, known provider names, allowlisted sign-in states with
@@ -995,6 +1105,11 @@ export function sanitizeRuntimeCapabilities(view) {
     ...(Array.isArray(view.tools) && view.tools.some((name) => KNOWN_TOOL_NAME_SET.has(name))
       ? { tools: [...new Set(view.tools.filter((name) => KNOWN_TOOL_NAME_SET.has(name)))] }
       : {}),
+    // Measured v2 facts (NOT-1834): a well-formed profile and the closed
+    // capability entries survive sanitization (duplicated names dropped);
+    // anything else is dropped, so a stored report can be judged at claim
+    // time without trusting echoed strings.
+    ...sanitizeMeasuredReportFacts(view),
   };
 }
 
@@ -1117,6 +1232,14 @@ export function capabilityStringsForView(view, { now = Date.now } = {}) {
     if (!isNonEmptyString(tool)) continue;
     if (tool.startsWith("tool:")) offered.add(tool);
     else if (KNOWN_TOOL_NAME_SET.has(tool)) offered.add(`tool:${tool}`);
+  }
+  // Measured v2 capabilities (NOT-1834): a conforming profile's entries
+  // are offered under their plain names; the measured `browser` capability
+  // also offers the preserved `tool:browser` requirement string. A failed
+  // or missing profile offers nothing here (fail closed).
+  for (const name of measuredCapabilityNames(view)) {
+    offered.add(name);
+    if (name === "browser") offered.add(BROWSER_TOOL_CAPABILITY);
   }
   const claude = view.clients?.claude;
   if (view.ember === true || (claude?.binary === true && metaAvailable)) {

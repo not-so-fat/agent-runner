@@ -542,8 +542,17 @@ export function inputFilesErrors(inputFiles, { localWorkspace = false } = {}) {
 
 /** Capability string a job declares to require the node's browser MCP server. */
 export const JOB_REQUIREMENT_BROWSER = "tool:browser";
+/**
+ * Measured capability strings a job may require (NOT-1834): the node-report
+ * v2 capability names except `browser`, which jobs name by its preserved
+ * NOT-1820 string `tool:browser`. A node satisfies one only with a measured
+ * fact (a conforming v2 profile offering the capability) — see
+ * `measuredCapabilityNames` in src/adapters.js and check 1c in
+ * src/eligibility.js.
+ */
+export const JOB_REQUIREMENT_MEASURED = Object.freeze(["os", "arch", "container", "xcode"]);
 /** Every requirement string a job may declare. */
-export const JOB_REQUIREMENTS = Object.freeze([JOB_REQUIREMENT_BROWSER]);
+export const JOB_REQUIREMENTS = Object.freeze([JOB_REQUIREMENT_BROWSER, ...JOB_REQUIREMENT_MEASURED]);
 const KNOWN_JOB_REQUIREMENTS = new Set(JOB_REQUIREMENTS);
 
 /**
