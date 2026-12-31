@@ -1,5 +1,7 @@
 # Node report v2 and capability selection
 
+See [ARCHITECTURE.md](../ARCHITECTURE.md) for the current module boundaries.
+
 Specification for the node report a node sends about its own profile
 and capabilities, and how a job's `requires` and `placement.node`
 are checked against it. The schema is
@@ -49,8 +51,6 @@ understood), `probe-failed` (a version probe errored), and
 check is missing), mapped by `toNodeReportV2`. A failing episode
 emits exactly one deduplicated `node_nonconforming` fleet health
 event; recovery rearms it and a recurrence emits a new one.
-Conformance is report-only — no scheduling gate reads it, so
-otherwise eligible jobs still flow to a nonconforming node.
 Optional capabilities (`os`, `arch`, `container`, `browser`,
 `xcode`) are reported separately in the check's `capabilities` and
 never affect conformance.

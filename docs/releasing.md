@@ -1,9 +1,9 @@
 # Public npm releases
 
-The package is published publicly to npm under MIT as
-`@not-so-fat/agent-runner` (see the redacted
-[security review](SECURITY-REVIEW.md) for the reviewed-payload
-invariants). Use Linux with Node 22, npm 10, Git, authenticated gh and
+See [ARCHITECTURE.md](../ARCHITECTURE.md) for the current module boundaries.
+
+See the [security review](SECURITY-REVIEW.md) for reviewed payload invariants.
+Use Linux with Node 22, npm 10, Git, authenticated gh and
 actionlint. Start in a clean worktree at current origin/main. Fetch all
 tags. Use the approved exact version and a public one-line summary.
 
