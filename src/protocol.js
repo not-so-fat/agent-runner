@@ -1159,6 +1159,12 @@ function checkNodeSnapshotFields(obj, errors) {
           if (client.reason !== undefined && !(typeof client.reason === "string" && client.reason.length > 0)) {
             errors.push(`runtimeCapabilities.clients.${runtime}.reason must be a non-empty string when present`);
           }
+          // Normalized tool version (NOT-1833): a version token or null;
+          // the allowlist sanitizer re-derives the token before storage.
+          if (client.version !== undefined && client.version !== null
+            && !(typeof client.version === "string" && client.version.length > 0)) {
+            errors.push(`runtimeCapabilities.clients.${runtime}.version must be a non-empty string or null when present`);
+          }
           if (client.provider !== undefined && client.provider !== null && !isNonEmptyString(client.provider)) {
             errors.push(`runtimeCapabilities.clients.${runtime}.provider must be a non-empty string or null when present`);
           }
@@ -1190,6 +1196,39 @@ function checkNodeSnapshotFields(obj, errors) {
       if (view.tools !== undefined
         && (!Array.isArray(view.tools) || view.tools.some((t) => !isNonEmptyString(t)))) {
         errors.push("runtimeCapabilities.tools must be an array of tool names when present");
+      }
+      // Measured node facts (NOT-1833): shape-only here, like the rest of
+      // the view — the sanitizer re-derives normalized versions, the
+      // closed v2 capability list, the working-container boolean and the
+      // fixed failure reasons before anything is stored.
+      if (view.versions !== undefined && view.versions !== null) {
+        if (!isObject(view.versions)) {
+          errors.push("runtimeCapabilities.versions must be an object when present");
+        } else if (Object.values(view.versions).some((v) => v !== null && !isNonEmptyString(v))) {
+          errors.push("runtimeCapabilities.versions values must be version strings or null when present");
+        }
+      }
+      if (view.container !== undefined && typeof view.container !== "boolean") {
+        errors.push("runtimeCapabilities.container must be a boolean when present");
+      }
+      if (view.nodeReport !== undefined && view.nodeReport !== null) {
+        if (!isObject(view.nodeReport)) {
+          errors.push("runtimeCapabilities.nodeReport must be an object when present");
+        } else {
+          if (view.nodeReport.profile !== undefined && !isObject(view.nodeReport.profile)) {
+            errors.push("runtimeCapabilities.nodeReport.profile must be an object when present");
+          }
+          if (view.nodeReport.capabilities !== undefined && !Array.isArray(view.nodeReport.capabilities)) {
+            errors.push("runtimeCapabilities.nodeReport.capabilities must be an array when present");
+          }
+        }
+      }
+      if (view.failures !== undefined && view.failures !== null) {
+        if (!isObject(view.failures)) {
+          errors.push("runtimeCapabilities.failures must be an object when present");
+        } else if (Object.values(view.failures).some((v) => !isNonEmptyString(v))) {
+          errors.push("runtimeCapabilities.failures values must be fixed reason strings when present");
+        }
       }
     }
   }

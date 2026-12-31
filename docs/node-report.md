@@ -8,13 +8,18 @@ are checked against it. The schema is
 `contract/vectors/node-selection/` and are exercised by
 `test/contract.test.mjs`.
 
-This slice is specification only (NOT-1832): it changes no runtime
-behavior. The submit door still accepts only the pilot `tool:browser`
-requirement (NOT-1820) and refuses the other specified requirements
-by name; the conformance scheduling gate that enforces this document
-against live node reports is a later slice. Nothing here adds job
-secret support: a `secrets` field is not part of either contract and
-is rejected by name (see the `secrets` reject vector).
+This document was specified in NOT-1832 (specification only at that
+point); NOT-1833 adds the measured reporting: a node now probes these
+facts at startup and on the five-minute capability cadence and carries
+them in its enrolment/heartbeat capability report, and the fleet read
+shows them per node. The submit door still accepts only the pilot
+`tool:browser` requirement (NOT-1820) and refuses the other specified
+requirements by name; the conformance scheduling gate that enforces
+this document against live node reports is a later slice, so the
+measured facts below are reported and shown, not yet scheduled on.
+Nothing here adds job secret support: a `secrets` field is not part of
+either contract and is rejected by name (see the `secrets` reject
+vector).
 
 ## Node report
 
@@ -62,6 +67,44 @@ schema, and so is a repeated name: the schema caps each name at one
 entry (`contains` with `maxContains: 1`), so a valid report never
 carries two conflicting versions for one capability
 (`reject/capability-duplicate-name.json`).
+
+## Measured reports (NOT-1833)
+
+The measured facts ride the existing sanitized capability report
+(`runtimeCapabilities`) that enrolment and every heartbeat already
+carry, so no new transport field is needed and legacy reports without
+them keep their exact shape. A measured report adds:
+
+- `nodeReport` -- `{ contractVersion: "2.0.0", profile, capabilities }`
+  in the shape above (the fleet read completes it with the node's
+  `nodeId`). `os` is `<platform>-<os release>` and `arch` is the
+  process architecture. `container` is offered only when `docker
+  version` actually answers against its daemon: an absent binary or an
+  unusable daemon reports `container: false` and offers nothing.
+  `browser` is offered when a valid node-local browser MCP tool is
+  configured (version `null`: an MCP server is not probed as a version
+  command). `xcode` is offered only on macOS when `xcodebuild -version`
+  answers.
+- `container` -- the same working-daemon verdict as a boolean.
+- `versions` -- normalized versions of `claude`, `codex`, `gh`, `git`
+  and `node` (each a version token or `null`); the probed runtimes also
+  carry their token as `clients.<runtime>.version`. Existing client
+  sign-in state/reasons and the `tools` list are preserved unchanged.
+- `failures` -- per-probe fixed reasons only (`binary-not-found`,
+  `daemon-unavailable`, `probe-failed`, `version-unavailable`,
+  `unsupported-profile`).
+
+Probes run as the job user with the node's own environment, and their
+output never crosses the wire: a version probe keeps only the first
+version-shaped token in the output, and a failed probe's
+stdout/stderr/error text is never read -- only the outcome branch
+becomes a fixed reason. The sanitizer re-derives every field above
+from any input report (closed capability names, per-name version
+shapes, fixed reasons only), and the fleet projection re-sanitizes
+before showing a node, so raw probe output cannot reach a stored
+report or `fleet --json` output. `fleet --json` shows each node its
+`nodeReport`, `versions` and `container` alongside the existing
+capability view.
 
 ## Job requirements (`requires`)
 
