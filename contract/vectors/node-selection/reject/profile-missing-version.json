@@ -1,0 +1,10 @@
+{
+  "report": {
+    "contractVersion": "2.0.0",
+    "nodeId": "node-bad-3",
+    "profile": { "status": "conforms", "reason": null },
+    "capabilities": [
+      { "name": "os", "version": "darwin-27.3.0" }
+    ]
+  }
+}

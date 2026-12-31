@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agent-runner/node-report.schema.json",
+  "title": "agent-runner node report contract v2",
+  "description": "The closed v2 report a node sends about its own profile and capabilities. It specifies which profile version the node conforms to (or the fixed reason it failed), and the capabilities it offers with their versions, so job node selection (contract/job.schema.json `requires` and `placement.node`) can be checked contextually against an enrolled-node inventory. This is a specification contract (NOT-1832): no runtime behavior changes with it — the submit door and eligibility gate adopt it in a later slice.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contractVersion",
+    "nodeId",
+    "profile",
+    "capabilities"
+  ],
+  "properties": {
+    "contractVersion": { "const": "2.0.0" },
+    "nodeId": { "type": "string", "minLength": 1 },
+    "profile": {
+      "type": "object",
+      "description": "The node's conformance profile. `version` is the profile version the node reports against. `status` is `conforms` when the node meets that profile, or `failed` when it does not. A conforming profile carries `reason: null`; a failed profile carries exactly one fixed failure reason (see the `failed` branch). No other reason strings are defined.",
+      "additionalProperties": false,
+      "required": ["version", "status", "reason"],
+      "properties": {
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+        },
+        "status": { "enum": ["conforms", "failed"] },
+        "reason": {
+          "anyOf": [
+            { "const": null },
+            { "type": "string", "minLength": 1 }
+          ]
+        }
+      },
+      "anyOf": [
+        {
+          "type": "object",
+          "required": ["version", "status", "reason"],
+          "properties": {
+            "status": { "const": "conforms" },
+            "reason": { "const": null }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Fixed failure reasons: unsupported-profile (the reported profile version is not understood by the reader), probe-failed (a capability probe errored), version-unavailable (a capability's version could not be read).",
+          "required": ["version", "status", "reason"],
+          "properties": {
+            "status": { "const": "failed" },
+            "reason": {
+              "enum": ["unsupported-profile", "probe-failed", "version-unavailable"]
+            }
+          }
+        }
+      ]
+    },
+    "capabilities": {
+      "type": "array",
+      "description": "Capabilities the node offers, one entry per capability name. Presence of an entry means the capability is offered; `version` is the probed version string, or null when the capability is offered but its version could not be read. The browser capability (name `browser`) is the node-local browser MCP server: it satisfies a job requirement of `tool:browser` (NOT-1820) as well as the plain `browser` name.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "version"],
+        "properties": {
+          "name": { "enum": ["os", "arch", "container", "browser", "xcode"] },
+          "version": {
+            "anyOf": [
+              { "type": "string", "minLength": 1 },
+              { "const": null }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

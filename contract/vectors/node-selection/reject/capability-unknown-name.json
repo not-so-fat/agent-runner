@@ -1,0 +1,10 @@
+{
+  "report": {
+    "contractVersion": "2.0.0",
+    "nodeId": "node-bad-4",
+    "profile": { "version": "1.0.0", "status": "conforms", "reason": null },
+    "capabilities": [
+      { "name": "gpu", "version": "1.0.0" }
+    ]
+  }
+}
