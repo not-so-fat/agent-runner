@@ -292,6 +292,17 @@ const TERMINAL = new Set(TERMINAL_JOB_STATUSES);
 export { BLOCKED_EXPIRY_MS, MIN_RUNNER_VERSION };
 const UNASSIGNED_NODE = "unassigned";
 
+// Bound on one events read (NOT-1843): a seq-0 read on a job with thousands
+// of events used to materialise and JSON.parse every event after the cursor
+// on every call (~3.4 MB of live objects per read at VPS volume). At
+// ~2.6 reads/s that churn ballooned the V8 heap pages the allocator retained
+// (RSS 1.2 GB within ~20 minutes of a restart). A read now returns at most
+// this many events (and at most EVENT_PAGE_MAX_JSON_BYTES of event_json,
+// always at least one event); the returned cursor/afterSeq point at the last
+// event returned, so callers page forward exactly as before.
+const EVENT_PAGE_SIZE = 200;
+const EVENT_PAGE_MAX_JSON_BYTES = 512 * 1024;
+
 function fail(code, message) {
   throw new JobError(code, message);
 }
@@ -1827,11 +1838,24 @@ export class JobDispatcher {
     } catch { /* bookkeeping never masks the publication failure */ }
   }
 
+  // One bounded page of events after the cursor, oldest first. The SQL
+  // LIMIT caps how many rows SQLite hands over; the byte bound then stops
+  // the page early when individual events are large (a page always carries
+  // at least one event, so a single oversized event still makes progress).
+  // Callers advance by the returned afterSeq/cursor, which points at the
+  // last event of the page.
   #eventsAfter(jobId, afterSeq) {
     const rows = this.#db.prepare(
-      "SELECT event_json FROM events WHERE job_id = ? AND seq > ? ORDER BY seq ASC",
-    ).all(jobId, afterSeq);
-    return rows.map((r) => JSON.parse(r.event_json));
+      "SELECT event_json FROM events WHERE job_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+    ).all(jobId, afterSeq, EVENT_PAGE_SIZE);
+    const events = [];
+    let jsonBytes = 0;
+    for (const row of rows) {
+      if (events.length > 0 && jsonBytes + row.event_json.length > EVENT_PAGE_MAX_JSON_BYTES) break;
+      jsonBytes += row.event_json.length;
+      events.push(JSON.parse(row.event_json));
+    }
+    return events;
   }
 
   // The full worker fence is required: fencing token, holding node and
