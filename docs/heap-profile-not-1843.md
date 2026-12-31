@@ -63,6 +63,16 @@ RSS < 300 MB and < 20 MB heapUsed growth between first and last quarter —
 it fails on the pre-fix tree). Max events materialised by one seq-0 read:
 2,002 before, 200 after.
 
+Round-4 re-measurement (2026-12-30, same driver/analyzer, identical prepared
+DB copied per run) reproduces the retained columns above within rounding —
+peak, after: `string` retained 3.73 MB, `object:Object` retained 2.31 MB
+(self 0.19 MB), `object:Array` retained 1.83 MB (self 0.01 MB); peak, before:
+`string` retained 17.99 MB, `object:Object` retained 18.05 MB (self
+1.43 MB), `object:Array` retained 17.57 MB (self 0.01 MB). The PR body's
+"Heap profile" section must carry these retained (dominator) sizes, not
+self sizes alone: self size understates what each retainer dominates
+(`object:Object` before: 1.43 MB self vs 18.05 MB retained).
+
 ## Reproduce
 
 ```sh
