@@ -530,9 +530,12 @@ test("status/list reads are pure: 50 blocked queued jobs, 100 status + 10 list r
   //    through (`#verdictsForRow`, which wraps `eligibilityAcrossNodes`);
   //    a counting clock would NOT prove this (a verdict whose client
   //    carries no `cappedUntil` never calls the injected clock), so no
-  //    clock claim is made here — the hook count is the measurement,
-  //    with the heartbeat's own sweep as positive control (it must move
-  //    the counter before the reads are judged).
+  //    clock claim is made here — the hook count is the measurement.
+  //    Its positive control (the heartbeat sweep moved the counter) is
+  //    asserted only AFTER the reads below, never before them: the
+  //    pre-fix dispatcher has no such hook, so gating the reads on it
+  //    would fail the red-first run on the missing hook instead of
+  //    reaching the reads and showing their prohibited writes.
   //  - writes: SQLite AFTER INSERT/UPDATE/DELETE triggers on every
   //    dispatcher table increment a probe counter, so even a write that
   //    stores the same value it read (invisible to a value snapshot)
@@ -607,14 +610,20 @@ test("status/list reads are pure: 50 blocked queued jobs, 100 status + 10 list r
       nodeId: "node-1", runtimeCapabilities: runtimeReport({ claude: "no" }),
       runnerVersion: PROTOCOL_VERSION,
     });
-    assert.ok(placementEvaluations >= 50,
-      "positive control: the heartbeat sweep's verdicts moved the evaluation counter");
-    // Direct write instrumentation over every dispatcher table.
+    // Direct write instrumentation over every dispatcher table. The
+    // triggers are plain SQLite, so this measurement also works on the
+    // pre-fix dispatcher (no new hook needed) — it is the primary
+    // red-first witness. No hook-based positive control gates the
+    // reads that follow.
     const writeCount = installWriteProbe();
     const before = snapshotDb();
     assert.equal(before.jobs.length, 50);
-    assert.ok(before.jobs.every((r) => r.status === "queued" && r.blocked_since != null && r.pinned_wait_since == null && /^blocked: /.test(r.status_reason ?? "")),
-      "the sweep stamped every blocked timer and refreshed every stored reason");
+    // Only the blocked-timer stamp is asserted here: it exists on the
+    // pre-fix sweep too. The refreshed stored `blocked:` reason is
+    // asserted after the reads (below), so the pre-fix run reaches the
+    // reads instead of failing on this newer setup state.
+    assert.ok(before.jobs.every((r) => r.status === "queued" && r.blocked_since != null && r.pinned_wait_since == null),
+      "the heartbeat sweep stamped every blocked timer");
     const storedReasonById = new Map(before.jobs.map((r) => [r.job_id, r.status_reason]));
     const evaluationsBeforeReads = placementEvaluations;
     const writesBeforeReads = writeCount();
@@ -622,28 +631,50 @@ test("status/list reads are pure: 50 blocked queued jobs, 100 status + 10 list r
     // Past the blocked-expiry deadline: a read-time sweep would expire
     // every job (a transaction over the whole queue) on the first read,
     // and a read-time verdict would move the evaluation counter.
+    // Collect every result first and judge afterwards, writes first:
+    // on the pre-fix dispatcher the first read already expires the
+    // queue, so asserting inside the loop would stop at that read's
+    // status instead of completing all 110 reads and showing the
+    // write count they caused.
     now += 11 * 60_000;
+    const statusReads = [];
     for (let i = 0; i < 100; i += 1) {
-      const st = await d.status({ principal: { ownerId: "owner-1" }, jobId: ids[i % ids.length] });
+      statusReads.push(await d.status({ principal: { ownerId: "owner-1" }, jobId: ids[i % ids.length] }));
+    }
+    const listReads = [];
+    for (let i = 0; i < 10; i += 1) {
+      listReads.push(await d.list({ principal: { ownerId: "owner-1" } }));
+    }
+    // Primary evidence first (works pre-fix via the DB triggers):
+    // the reads above must have written nothing and evaluated nothing.
+    assert.equal(writeCount(), writesBeforeReads,
+      "zero writes during 110 reads (direct per-table trigger count, incl. same-value writes)");
+    assert.equal(placementEvaluations, evaluationsBeforeReads,
+      "zero placement evaluations during 110 reads (direct #verdictsForRow hook count)");
+    for (let i = 0; i < statusReads.length; i += 1) {
+      const st = statusReads[i];
+      const jobId = ids[i % ids.length];
       assert.equal(st.status, "queued");
-      assert.equal(st.snapshot.reason, storedReasonById.get(ids[i % ids.length]),
+      assert.equal(st.snapshot.reason, storedReasonById.get(jobId),
         "status reason is the stored sweep reason, not a read-time verdict");
-      assert.equal(st.reason, storedReasonById.get(ids[i % ids.length]),
+      assert.equal(st.reason, storedReasonById.get(jobId),
         "status record reason is the stored sweep reason, not a read-time verdict");
     }
-    for (let i = 0; i < 10; i += 1) {
-      const listed = await d.list({ principal: { ownerId: "owner-1" } });
+    for (const listed of listReads) {
       assert.equal(listed.length, 50);
       assert.ok(listed.every((r) => r.status === "queued"));
       assert.ok(listed.every((r) => r.snapshot.reason === storedReasonById.get(r.jobId) && r.reason === storedReasonById.get(r.jobId)),
         "list reasons are the stored sweep reasons, not read-time verdicts");
     }
-    assert.equal(placementEvaluations, evaluationsBeforeReads,
-      "zero placement evaluations during 110 reads (direct #verdictsForRow hook count)");
-    assert.equal(writeCount(), writesBeforeReads,
-      "zero writes during 110 reads (direct per-table trigger count, incl. same-value writes)");
     assert.deepEqual(snapshotDb(), before,
       "110 reads changed no stored values: no stamps, no terminal commits, no callbacks");
+    // Deferred positive controls / setup state, checked only now that
+    // the reads have been judged: the hook did count the heartbeat
+    // sweep's verdicts, and that sweep refreshed every stored reason.
+    assert.ok(evaluationsBeforeReads >= 50,
+      "positive control: the heartbeat sweep's verdicts moved the evaluation counter");
+    assert.ok(before.jobs.every((r) => /^blocked: /.test(r.status_reason ?? "")),
+      "the sweep refreshed every stored reason to its blocked verdict");
 
     // One service-sweep tick (the 5 s timer calls expireStaleNodes,
     // which runs both the stale-input sweep and blocked expiry)
