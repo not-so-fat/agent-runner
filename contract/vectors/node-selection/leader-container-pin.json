@@ -1,0 +1,21 @@
+{
+  "job": {
+    "contractVersion": "2.0.0",
+    "id": "leader-container-pin-1",
+    "clientId": "claude",
+    "mode": "edit",
+    "deckId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    "workspace": {
+      "repository": "not-so-fat/agent-runner",
+      "ref": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "prompt": "Run the check inside a container on the pinned node.",
+    "model": "claude-opus-5-5",
+    "requires": ["container"],
+    "placement": {
+      "node": "node-b",
+      "remote": true
+    }
+  }
+}

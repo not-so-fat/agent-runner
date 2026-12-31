@@ -152,7 +152,7 @@ test("submit accepts requires:[tool:browser] (schema, validator, stored job) and
   const root = join(new URL("..", import.meta.url).pathname);
   const schema = JSON.parse(readFileSync(join(root, "contract/job.schema.json"), "utf8"));
   assert.ok(schema.properties?.requires?.items, "the schema carries a requires property");
-  assert.deepEqual(schema.properties.requires.items.enum, ["tool:browser"], "the published schema closes requires to the browser vector");
+  assert.deepEqual(schema.properties.requires.items.enum, ["tool:browser", "os", "arch", "container", "xcode"], "the published schema closes requires to the browser pilot plus the node-report capability names (NOT-1832)");
 
   const { dir, file } = workerMcpDir(validFile());
   void file;

@@ -1,0 +1,8 @@
+{
+  "report": {
+    "contractVersion": "2.0.0",
+    "nodeId": "node-bad-2",
+    "profile": { "version": "1.0.0", "status": "failed", "reason": "mystery" },
+    "capabilities": []
+  }
+}

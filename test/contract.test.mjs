@@ -54,6 +54,18 @@ function schemaErrors(value, node, path = "job") {
   if (node.allOf !== undefined) {
     for (const branch of node.allOf) errors.push(...schemaErrors(value, branch, path));
   }
+  // `contains` applies to array instances regardless of any sibling
+  // `type` (node-report capabilities: each name at most once, so no
+  // conflicting versions; minContains 0 makes the name optional).
+  if (node.contains !== undefined && Array.isArray(value)) {
+    const matches = value.filter((item) => schemaErrors(item, node.contains, path).length === 0).length;
+    const min = node.minContains ?? 1;
+    if (matches < min) errors.push(`${path} must contain at least ${min} matching item(s), found ${matches}`);
+    if (node.maxContains !== undefined && matches > node.maxContains) {
+      const name = node.contains?.properties?.name?.const;
+      errors.push(`${path} must contain at most ${node.maxContains} matching item(s)${name !== undefined ? ` for ${name}` : ""}, found ${matches} (duplicate capability name)`);
+    }
+  }
   if (node.not !== undefined && schemaErrors(value, node.not, path).length === 0) {
     errors.push(`${path}: matches forbidden form`);
   }
@@ -109,7 +121,7 @@ function schemaErrors(value, node, path = "job") {
         if (node.properties[field] !== undefined) {
           errors.push(...schemaErrors(child, node.properties[field], `${path}.${field}`));
         } else if (node.additionalProperties === false) {
-          errors.push(`unknown top-level job field: ${field}`);
+          errors.push(`${path}: unknown field: ${field}`);
         }
       }
     }
@@ -674,6 +686,255 @@ test("CLI submit --dry-run applies the grant deck check from the local grant reg
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// -- node report v2 / capability selection (NOT-1832, spec only) -------------
+//
+// These fixtures specify node-report v2 and contextual node selection
+// against an enrolled-node fixture inventory. They are contract-level:
+// no runtime behavior changes in this slice (the submit door still
+// accepts only the pilot `tool:browser` requirement; the conformance
+// scheduling gate is a later slice), so the selection fixtures live
+// under contract/vectors/node-selection/ rather than the runtime
+// golden set above. Legacy vectors stay valid unchanged.
+
+// NOT-1832 fixtures are loaded lazily/guarded: a tree without the
+// node-report schema or selection fixtures (e.g. the pre-NOT-1832
+// base) must still load this file so the preservation tests above
+// (legacy vectors, and the `secrets` exclusion below) actually run
+// and report their own verdict instead of being masked by a
+// load-time ENOENT. Tests that need these fixtures assert the load
+// error is null first, so they fail by name, not by crash.
+let nodeReportSchema = null;
+let nodeReportLoadError = null;
+try {
+  nodeReportSchema = JSON.parse(readFileSync(join(root, "contract/node-report.schema.json"), "utf8"));
+} catch (error) {
+  nodeReportLoadError = error;
+}
+const selectionDir = join(root, "contract/vectors/node-selection");
+const readSelection = (name) =>
+  JSON.parse(readFileSync(join(selectionDir, name), "utf8"));
+let enrolledFixture = null;
+let enrolledLoadError = null;
+try {
+  enrolledFixture = readSelection("enrolled-nodes.json");
+} catch (error) {
+  enrolledLoadError = error;
+}
+const enrolledNodes = enrolledFixture?.nodes ?? [];
+const enrolledNodeIds = enrolledNodes.map((node) => node.nodeId);
+const KNOWN_REQUIREMENTS = schema.properties.requires.items.enum;
+const PROFILE_FAILURE_REASONS = nodeReportSchema?.properties?.profile?.anyOf?.[1]?.properties?.reason?.enum ?? [];
+
+// Requirement strings a node report satisfies: its capability names,
+// plus the preserved NOT-1820 mapping — a `browser` capability offers
+// the legacy `tool:browser` requirement string.
+function offeredRequirements(report) {
+  const offered = new Set((report.capabilities ?? []).map((entry) => entry.name));
+  if (offered.has("browser")) offered.add("tool:browser");
+  return offered;
+}
+
+// Contextual selection validation against the enrolled fixture
+// inventory: every error names the offending capability or node.
+function selectionErrors(job) {
+  const errors = [];
+  for (const entry of job.requires ?? []) {
+    if (!KNOWN_REQUIREMENTS.includes(entry)) {
+      errors.push(
+        `unknown capability ${JSON.stringify(entry)}: not in the known requirements (${KNOWN_REQUIREMENTS.join(", ")}) or the fixture inventory`,
+      );
+    }
+  }
+  const pinned = job.placement?.node;
+  if (pinned !== undefined && !enrolledNodeIds.includes(pinned)) {
+    errors.push(
+      `placement.node ${JSON.stringify(pinned)} is not an enrolled node (enrolled: ${enrolledNodeIds.join(", ")})`,
+    );
+    return errors;
+  }
+  const candidates = pinned !== undefined
+    ? enrolledNodes.filter((node) => node.nodeId === pinned)
+    : enrolledNodes;
+  const conforming = candidates.filter((node) => node.report.profile.status === "conforms");
+  const knownRequires = (job.requires ?? []).filter((entry) => KNOWN_REQUIREMENTS.includes(entry));
+  if (conforming.length === 0) {
+    if (pinned !== undefined) {
+      const node = candidates[0];
+      errors.push(
+        `placement.node ${JSON.stringify(pinned)} does not conform (${node.report.profile.reason})`,
+      );
+    } else if (knownRequires.length > 0) {
+      errors.push(
+        `no enrolled conforming node offers ${knownRequires.map((entry) => JSON.stringify(entry)).join(", ")}`,
+      );
+    }
+  } else if (knownRequires.length > 0
+    // One single conforming candidate must offer EVERY requirement:
+    // checking each requirement against a different node would claim
+    // a job no node can actually run.
+    && !conforming.some((node) => {
+      const offered = offeredRequirements(node.report);
+      return knownRequires.every((entry) => offered.has(entry));
+    })) {
+    errors.push(
+      `no single enrolled conforming node offers every required capability ${knownRequires.map((entry) => JSON.stringify(entry)).join(", ")}${pinned !== undefined ? ` for pinned node ${JSON.stringify(pinned)}` : " (the requirements are split across nodes)"}`,
+    );
+  }
+  return errors;
+}
+
+test("node report v2 schema accepts the enrolled fixture inventory (profile, capabilities, versions)", () => {
+  assert.equal(nodeReportLoadError, null, `node-report.schema.json loads (${nodeReportLoadError})`);
+  assert.equal(enrolledLoadError, null, `enrolled-nodes fixture loads (${enrolledLoadError})`);
+  assert.equal(nodeReportSchema.additionalProperties, false);
+  assert.equal(nodeReportSchema.properties.contractVersion.const, "2.0.0");
+  assert.deepEqual(
+    nodeReportSchema.properties.capabilities.items.properties.name.enum,
+    ["os", "arch", "container", "browser", "xcode"],
+  );
+  // One unambiguous version per capability: the schema caps each
+  // capability name at a single entry (contains + maxContains 1).
+  const nameClauses = nodeReportSchema.properties.capabilities.allOf ?? [];
+  assert.deepEqual(
+    nameClauses.map((clause) => clause.contains?.properties?.name?.const).sort(),
+    ["arch", "browser", "container", "os", "xcode"],
+  );
+  for (const clause of nameClauses) {
+    assert.equal(clause.minContains, 0, `${clause.contains.properties.name.const} is optional`);
+    assert.equal(clause.maxContains, 1, `${clause.contains.properties.name.const} appears at most once`);
+  }
+  assert.ok(enrolledNodeIds.includes("node-b"), "the pinned node from leader-node-pin is enrolled");
+  for (const node of enrolledNodes) {
+    assert.equal(node.report.nodeId, node.nodeId, `${node.nodeId}: report names its node`);
+    assert.deepEqual(
+      schemaErrors(node.report, nodeReportSchema),
+      [],
+      `${node.nodeId}: report validates against node-report.schema.json`,
+    );
+  }
+  const byId = Object.fromEntries(enrolledNodes.map((node) => [node.nodeId, node.report]));
+  assert.equal(byId["node-b"].profile.status, "conforms");
+  assert.ok(offeredRequirements(byId["node-b"]).has("container"), "node-b offers container");
+  assert.ok(offeredRequirements(byId["node-b"]).has("tool:browser"), "node-b's browser capability offers tool:browser");
+  const failed = enrolledNodes.filter((node) => node.report.profile.status === "failed");
+  assert.ok(failed.length > 0, "the fixture inventory carries a failed-profile node");
+  for (const node of failed) {
+    assert.ok(
+      PROFILE_FAILURE_REASONS.includes(node.report.profile.reason),
+      `${node.nodeId}: failed profile carries a fixed reason (${node.report.profile.reason})`,
+    );
+  }
+});
+
+test("the v2 job schema closes requires to tool:browser plus the node-report capability names", () => {
+  assert.deepEqual(KNOWN_REQUIREMENTS, ["tool:browser", "os", "arch", "container", "xcode"]);
+  assert.equal(schema.properties.secrets, undefined, "the unapproved secrets field is excluded entirely");
+});
+
+test("contract fixtures accept v2 and requires [\"container\"] with a known pin against the enrolled fixture", () => {
+  const { job } = readSelection("leader-container-pin.json");
+  assert.equal(job.contractVersion, "2.0.0");
+  assert.deepEqual(job.requires, ["container"]);
+  assert.equal(job.placement.node, "node-b", "the pin names an enrolled node");
+  assert.ok(enrolledNodeIds.includes(job.placement.node));
+  assert.deepEqual(schemaErrors(job, schema), [], "the job validates against job.schema.json");
+  assert.deepEqual(selectionErrors(job), [], "contextual selection against the fixture inventory accepts it");
+});
+
+test("the preserved tool:browser requirement is satisfied by an enrolled browser capability", () => {
+  const { job } = readVector("leader-browser-edit.json");
+  assert.deepEqual(job.requires, ["tool:browser"]);
+  assert.deepEqual(selectionErrors(job), [], "an enrolled conforming node offers browser (tool:browser)");
+});
+
+test("unknown capability and unenrolled node examples each identify the offending name against the fixture inventory", () => {
+  const unknownCapability = readSelection("reject/requires-unknown-capability.json");
+  const capabilityErrors = selectionErrors(unknownCapability.input);
+  assert.equal(capabilityErrors.length, 1, capabilityErrors.join("; "));
+  assert.ok(capabilityErrors[0].includes(unknownCapability.offendingName), capabilityErrors[0]);
+  assert.ok(capabilityErrors[0].includes("unknown capability"), capabilityErrors[0]);
+  assert.ok(schemaErrors(unknownCapability.input, schema).length > 0, "also fails the published schema enum");
+
+  const unenrolled = readSelection("reject/placement-unenrolled-node.json");
+  const nodeErrors = selectionErrors(unenrolled.input);
+  assert.equal(nodeErrors.length, 1, nodeErrors.join("; "));
+  assert.ok(nodeErrors[0].includes(unenrolled.offendingName), nodeErrors[0]);
+  assert.ok(nodeErrors[0].includes("not an enrolled node"), nodeErrors[0]);
+  assert.ok(nodeErrors[0].includes("node-b"), "names the enrolled inventory it was checked against");
+});
+
+test("node report v2 rejects malformed profile status/reason pairs and unknown capability names by path", () => {
+  assert.equal(nodeReportLoadError, null, `node-report.schema.json loads (${nodeReportLoadError})`);
+  const cases = [
+    ["reject/profile-conforms-with-reason.json", "profile"],
+    ["reject/profile-failed-unknown-reason.json", "profile"],
+    ["reject/profile-missing-version.json", "profile.version"],
+    ["reject/capability-unknown-name.json", "capabilities"],
+    ["reject/capability-duplicate-name.json", "capabilities"],
+  ];
+  for (const [file, pathPart] of cases) {
+    const { report } = readSelection(file);
+    const errors = schemaErrors(report, nodeReportSchema);
+    assert.ok(errors.length > 0, `${file} is rejected by node-report.schema.json`);
+    assert.ok(errors.join("; ").includes(pathPart), `${file} error names ${pathPart}; got ${errors.join("; ")}`);
+  }
+});
+
+test("a node report cannot give one capability two conflicting versions", () => {
+  assert.equal(nodeReportLoadError, null, `node-report.schema.json loads (${nodeReportLoadError})`);
+  const { report } = readSelection("reject/capability-duplicate-name.json");
+  const [first, second] = report.capabilities;
+  assert.equal(first.name, second.name, "both entries name the same capability");
+  assert.notEqual(first.version, second.version, "with conflicting versions");
+  const errors = schemaErrors(report, nodeReportSchema);
+  assert.ok(errors.length > 0, `duplicate ${first.name} entries are rejected; got ${errors.join("; ")}`);
+  assert.ok(errors.join("; ").includes("capabilities"), errors.join("; "));
+  assert.ok(errors.join("; ").includes(first.name), errors.join("; "));
+});
+
+test("an unpinned job is not satisfied by splitting its requirements across different nodes", () => {
+  assert.equal(enrolledLoadError, null, `enrolled-nodes fixture loads (${enrolledLoadError})`);
+  // The fixture split this vector relies on: container and xcode are
+  // each offered, but by different conforming nodes.
+  const byId = Object.fromEntries(enrolledNodes.map((node) => [node.nodeId, node.report]));
+  assert.ok(offeredRequirements(byId["node-b"]).has("container"), "node-b offers container");
+  assert.ok(!offeredRequirements(byId["node-b"]).has("xcode"), "node-b does not offer xcode");
+  assert.ok(offeredRequirements(byId["node-mac-1"]).has("xcode"), "node-mac-1 offers xcode");
+  assert.ok(!offeredRequirements(byId["node-mac-1"]).has("container"), "node-mac-1 does not offer container");
+
+  const split = readSelection("reject/requires-split-across-nodes.json");
+  assert.equal(split.input.placement, undefined, "the split job is unpinned");
+  assert.deepEqual(schemaErrors(split.input, schema), [], "the job itself is schema-valid");
+  const errors = selectionErrors(split.input);
+  assert.equal(errors.length, 1, errors.join("; "));
+  assert.ok(errors[0].includes("no single"), errors[0]);
+  for (const name of split.offendingNames) {
+    assert.ok(errors[0].includes(name), `${errors[0]} names ${name}`);
+  }
+  // Each requirement alone is satisfiable by one node; together they
+  // are not — the failure is the split, not either capability.
+  assert.deepEqual(selectionErrors({ ...structuredClone(split.input), id: "split-container-only", requires: ["container"] }), []);
+  assert.deepEqual(selectionErrors({ ...structuredClone(split.input), id: "split-xcode-only", requires: ["xcode"] }), []);
+});
+
+test("the unapproved secrets field is excluded: job schema has none and validateJobV2 rejects it by name", () => {
+  assert.equal(schema.properties.secrets, undefined);
+  // Built inline from a legacy golden job (present since before
+  // NOT-1832) so this test exercises the secrets criterion on its own
+  // — including on a tree without the node-report fixtures — instead
+  // of being masked by an unrelated fixture load. The published
+  // secrets.json reject vector is covered by the reject-vector loop
+  // above when that fixture is present.
+  const input = structuredClone(readVector("leader-edit.json").job);
+  input.id = "leader-edit-secrets-1";
+  input.secrets = { value: "redacted-placeholder" };
+  const verdict = validateJobV2(input);
+  assert.equal(verdict.ok, false, verdict.errors.join("; "));
+  assert.equal(verdict.code, "invalid_job");
+  assert.ok(verdict.errors.join("; ").includes("secrets"), verdict.errors.join("; "));
+  assert.ok(schemaErrors(input, schema).length > 0, "also fails the published schema");
 });
 
 test("inputFiles over the per-file and total size limits are refused invalid_job naming inputFiles", () => {
