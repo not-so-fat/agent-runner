@@ -37,15 +37,24 @@ import { createLinuxBudget, createLinuxUnitLauncher, createSpawnRunner, unitName
 import { createDarwinBudget, createDarwinLauncher, createDarwinSpawnChild } from "../src/darwin.js";
 import { FAILURE_TAIL_MAX_BYTES, buildFailure, capFailureTail, scrubFailureSecrets } from "../src/failure.js";
 import { startDispatcherService } from "../src/service.js";
-import {
+// Guarded dynamic import (NOT-1835 repair): against the pre-feature
+// base this module does not exist, and an unguarded static import
+// would fail the whole file at load time (ERR_MODULE_NOT_FOUND)
+// before any assertion runs. With the guard the profile tests reach
+// their first behavioural assertions and fail on the defect itself
+// (doctor output / heartbeat acceptance), which is the red-first
+// evidence the verdict contract requires.
+const nodeProfileModule = await import("../src/node-profile.js").catch(() => ({}));
+const {
   DEFAULT_NODE_PROFILE,
   NODE_PROFILE_CHECK_INTERVAL_MS,
   NODE_PROFILE_FAILURE_REASONS,
   NODE_PROFILE_ID,
   createNodeProfileChecker,
   runNodeProfileCheck,
+  sanitizeNodeProfileReport,
   toNodeReportV2,
-} from "../src/node-profile.js";
+} = nodeProfileModule;
 import { createFakeGit, createWorkspacePreparer } from "../src/workspace.js";
 
 const NOW = 1_700_000_000_000;
@@ -2865,8 +2874,11 @@ test("node doctor prints the tools.gh line and exits nonzero; restoring gh exits
     const bin = profileBinDir(root, { gh: false });
     const env = { PATH: bin, HOME: home, TMPDIR: scratch };
     const missing = spawnSync(process.execPath, [BIN, "node", "doctor"], { encoding: "utf8", env });
-    assert.equal(missing.status, 1, missing.stdout + missing.stderr);
+    // The printed line is asserted first so a build without the
+    // profile check fails on the missing line itself, not on an
+    // import or a status coincidence.
     assert.ok(missing.stdout.includes("tools.gh: no: binary not found"), missing.stdout);
+    assert.equal(missing.status, 1, missing.stdout + missing.stderr);
     assert.ok(missing.stdout.includes("conforms: false"), missing.stdout);
 
     fakeBinary(bin, "gh", "gh version 2.62.0 (2024-11-14)");
@@ -2920,10 +2932,20 @@ test("repeated profile failures emit one node_nonconforming per incident; recove
   mkdirSync(home, { recursive: true });
   mkdirSync(scratch, { recursive: true });
   const bin = profileBinDir(root, { gh: false });
-  const deps = { nodeId: "node-profile-1", env: { PATH: bin }, homeDir: home, scratchDir: scratch, now: () => NOW };
-  const failing = runNodeProfileCheck(DEFAULT_NODE_PROFILE, deps);
+  // Reports come from the real doctor surface (`node doctor --json`
+  // under the job identity), asserted on its printed tools.gh line
+  // first — on a build without the profile check this fails on that
+  // assertion, not on a module import.
+  const doctorJson = () => spawnSync(
+    process.execPath,
+    [BIN, "node", "doctor", "--json"],
+    { encoding: "utf8", env: { PATH: bin, HOME: home, TMPDIR: scratch } },
+  );
+  const missingRun = doctorJson();
+  assert.ok(missingRun.stdout.includes("tools.gh: no: binary not found"), missingRun.stdout);
+  const failing = { ...JSON.parse(missingRun.stdout), nodeId: "node-profile-1" };
   fakeBinary(bin, "gh", "gh version 2.62.0 (2024-11-14)");
-  const passing = runNodeProfileCheck(DEFAULT_NODE_PROFILE, deps);
+  const passing = { ...JSON.parse(doctorJson().stdout), nodeId: "node-profile-1" };
   assert.equal(failing.conforms, false);
   assert.equal(passing.conforms, true);
 
@@ -2983,6 +3005,122 @@ test("repeated profile failures emit one node_nonconforming per incident; recove
     reported = failing;
     await pull.heartbeatNow();
     snapshot = await d.fleetSnapshot({});
+    assert.equal((await nonconformingEvents()).length, 2);
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("unsupported served profile id normalizes to a storable failed report; heartbeat publishes one incident and jobs still flow", async () => {
+  const root = tempRoot("node-profile-unsupported-id");
+  const workspace = join(root, "ws");
+  mkdirSync(workspace, { recursive: true });
+  const home = join(root, "home");
+  const scratch = join(root, "scratch");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(scratch, { recursive: true });
+  const bin = profileBinDir(root, { gh: true });
+  const deps = { nodeId: "node-profile-2", env: { PATH: bin }, homeDir: home, scratchDir: scratch, now: () => NOW };
+
+  // A served profile whose id this build does not know (a dispatcher
+  // configured with a future/other profile id): the check fails
+  // closed as `unsupported-profile`, but the report must be one the
+  // dispatcher can store — the raw served id must not leak into the
+  // published report, where the sanitizer would reject it and the
+  // whole heartbeat along with it.
+  const unknownId = runNodeProfileCheck(
+    { ...structuredClone(DEFAULT_NODE_PROFILE), id: "node-profile/2", version: "2.0.0" },
+    deps,
+  );
+  assert.equal(unknownId.conforms, false);
+  assert.equal(unknownId.reason, "unsupported-profile");
+  assert.equal(unknownId.id, NODE_PROFILE_ID);
+  assert.notEqual(sanitizeNodeProfileReport(unknownId), null);
+  assert.equal(toNodeReportV2(unknownId).profile.reason, "unsupported-profile");
+
+  // Same for an unknown id carrying a supported-looking version.
+  const unknownIdSupportedVersion = runNodeProfileCheck(
+    { ...structuredClone(DEFAULT_NODE_PROFILE), id: "fleet-profile/9" },
+    deps,
+  );
+  assert.equal(unknownIdSupportedVersion.conforms, false);
+  assert.equal(unknownIdSupportedVersion.reason, "unsupported-profile");
+  assert.equal(unknownIdSupportedVersion.id, NODE_PROFILE_ID);
+  assert.notEqual(sanitizeNodeProfileReport(unknownIdSupportedVersion), null);
+
+  // The sanitizer likewise tolerates the pre-fix shape (unknown id,
+  // failed unsupported-profile) by normalizing the id — it can only
+  // ever produce a failed report — while a conforming claim under an
+  // unknown id stays rejected.
+  const legacy = sanitizeNodeProfileReport({ ...unknownId, id: "node-profile/2" });
+  assert.notEqual(legacy, null);
+  assert.equal(legacy.id, NODE_PROFILE_ID);
+  assert.equal(legacy.conforms, false);
+  assert.equal(legacy.reason, "unsupported-profile");
+  assert.equal(
+    sanitizeNodeProfileReport({ ...unknownId, id: "node-profile/2", conforms: true, status: "conforms", reason: null }),
+    null,
+  );
+
+  // End to end: a dispatcher configured to serve the unknown profile
+  // still accepts the node's heartbeat, publishes exactly one
+  // node_nonconforming incident, and eligible jobs still flow
+  // (report-only), with recovery + recurrence emitting a new one.
+  const passing = runNodeProfileCheck(DEFAULT_NODE_PROFILE, deps);
+  assert.equal(passing.conforms, true);
+  const d = createJobDispatcher({
+    now: () => NOW,
+    idGenerator: (() => { let n = 0; return () => `id-${++n}`; })(),
+    nodeProfile: { ...structuredClone(DEFAULT_NODE_PROFILE), id: "node-profile/2", version: "2.0.0" },
+  });
+  seedDeckKey(d, GOLDEN_VECTORS.deckEditJob.deckId);
+  const intervals = intervalCapture();
+  let reported = unknownId;
+  try {
+    assert.equal((await d.getNodeProfile()).id, "node-profile/2");
+    const token = await d.createEnrolmentToken({ nodeId: "node-profile-2" });
+    const pull = createPullNode({
+      dispatcher: d,
+      nodeId: "node-profile-2",
+      enrolmentToken: token.enrolmentToken,
+      enrol: {
+        capabilities: ["read", "write"],
+        labels: { host: "vps" },
+        os: "linux/x64",
+        runnerVersion: PROTOCOL_VERSION,
+        runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+        nodeProfile: reported,
+      },
+      snapshot: () => ({ runtimeCapabilities: ALL_RUNTIME_CAPABILITIES, nodeProfile: reported }),
+      setIntervalFn: intervals.setIntervalFn,
+      clearIntervalFn: intervals.clearIntervalFn,
+    });
+    await pull.enrol();
+    const nonconformingEvents = async () =>
+      (await d.readFleetHealthEvents({})).events.filter((e) => e.type === "node_nonconforming");
+
+    let snapshot = await d.fleetSnapshot({});
+    const fleetNode = snapshot.nodes.find((n) => n.nodeId === "node-profile-2");
+    assert.equal(fleetNode.profile.conforms, false);
+    assert.equal(fleetNode.profile.reason, "unsupported-profile");
+    assert.equal((await nonconformingEvents()).length, 1);
+
+    // Repeating the same failing observation emits nothing further.
+    await pull.heartbeatNow();
+    assert.equal((await nonconformingEvents()).length, 1);
+
+    // Report only: an otherwise eligible job still flows.
+    await d.submit({ principal: OWNER, grant: structuredClone(GOLDEN_VECTORS.deckEditGrant), job: makeJob("job-profile-2", "idem-profile-2", workspace) });
+    const claim = await pull.claimNext();
+    assert.equal(claim?.jobId, "job-profile-2");
+
+    // Recovery rearms; recurrence is a new incident.
+    reported = passing;
+    await pull.heartbeatNow();
+    assert.equal((await nonconformingEvents()).length, 1);
+    reported = unknownId;
+    await pull.heartbeatNow();
     assert.equal((await nonconformingEvents()).length, 2);
   } finally {
     d.close();
