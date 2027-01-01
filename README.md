@@ -1564,9 +1564,10 @@ wildcard. Store (or replace) one from stdin, never argv — the same
 shape as `deck-key set`:
 
 ```sh
-printf '%s' "$REPO_TOKEN" | agent-runner repository-credential set --pattern <owner/repo|owner/*>
+printf '%s' "$REPO_TOKEN" | agent-runner repository-credential set --pattern 'owner/repo'
+printf '%s' "$REPO_TOKEN" | agent-runner repository-credential set --pattern 'owner/*'
 agent-runner repository-credential list   # patterns only, never a token
-agent-runner repository-credential remove --pattern <owner/repo|owner/*>
+agent-runner repository-credential remove --pattern 'owner/repo'
 ```
 
 At claim time the dispatcher reads the store fresh and attaches only

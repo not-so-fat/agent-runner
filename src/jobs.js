@@ -884,7 +884,7 @@ export class JobDispatcher {
     return this.#repositoryCredentialStore.set({ pattern, repository, token, credential, canPush });
   }
 
-  /** True when an operator repository credential matches `repository` (exact, then owner wildcard). Presence only; no token leaves here. */
+  /** True when an operator repository credential matches `repository` (exact, then owner wildcard). Presence only; no token leaves here. A failed lookup throws `repository_credential_lookup_failed` (sanitized, owner named) rather than reporting false. */
   hasRepositoryCredential(repository) {
     return this.#repositoryCredentialForRepository(repository) !== null;
   }
@@ -982,10 +982,14 @@ export class JobDispatcher {
   // fresh on every claim (so a `repository-credential set`
   // replacement applies to the next job), or null when nothing
   // matches (the node then keeps its own login). Only the one match
-  // is ever returned. A lookup failure yields null — the claim
-  // carries no repository credential — but leaves one sanitized log
-  // line (error code only; never the repository, pattern or token,
-  // which an injected store could have polluted).
+  // is ever returned. A lookup failure is NOT "no match": it throws
+  // a sanitized `repository_credential_lookup_failed` naming only
+  // the repository owner and the store error's code (never its
+  // message, which an injected store could have polluted with a
+  // token), so the claim fails loudly inside its transaction —
+  // rolled back, no attempt burned, no repository credential
+  // omitted — instead of silently sending the node to its own
+  // login as if the operator had matched nothing.
   #repositoryCredentialForRepository(repository) {
     if (typeof repository !== "string" || repository.length === 0) return null;
     try {
@@ -1006,9 +1010,14 @@ export class JobDispatcher {
     } catch (error) {
       const code = typeof error?.code === "string" && /^[a-z_]+$/.test(error.code) ? error.code : "error";
       try {
-        this.#log?.(`agent-runner dispatcher: repository credential lookup failed (${code}); claim carries no repository credential`);
-      } catch { /* logging must never fail a claim */ }
-      return null;
+        this.#log?.(`agent-runner dispatcher: repository credential lookup failed (${code}); failing the claim`);
+      } catch { /* logging must never mask the claim failure */ }
+      const rawOwner = typeof repository === "string" ? repository.split("/")[0].trim().toLowerCase() : "";
+      const owner = /^[a-z0-9_.-]+$/.test(rawOwner) ? rawOwner : "unknown";
+      fail(
+        "repository_credential_lookup_failed",
+        `repository credential lookup for owner ${owner} failed (${code}); refusing to fall back to the node login`,
+      );
     }
   }
 

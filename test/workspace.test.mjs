@@ -30,8 +30,27 @@ import {
   repositoryUrl,
   createWorkspacePreparer,
 } from "../src/workspace.js";
-import { createRepositoryCredentialStore } from "../src/repository-credentials.js";
-import { nodeWorkspacePreparer } from "../src/service.js";
+// NOT-1936 modules are loaded guarded: a tree without
+// src/repository-credentials.js (e.g. the pre-NOT-1936 base) must
+// still load this file so every test runs and reports its own
+// verdict instead of being masked by a load-time
+// ERR_MODULE_NOT_FOUND. The claim tests assert the load first
+// (after a base-API claim-plumbing check that fails behaviorally
+// on the old tree), so they fail by name, not by crash.
+let createRepositoryCredentialStore;
+let nodeWorkspacePreparer;
+let claimModuleLoadError = null;
+try {
+  ({ createRepositoryCredentialStore } = await import("../src/repository-credentials.js"));
+  ({ nodeWorkspacePreparer } = await import("../src/service.js"));
+} catch (error) {
+  claimModuleLoadError = error;
+}
+const assertClaimModulesLoaded = () => {
+  assert.equal(claimModuleLoadError, null, `NOT-1936 claim modules must load (${claimModuleLoadError?.code ?? claimModuleLoadError})`);
+  assert.equal(typeof createRepositoryCredentialStore, "function", "src/repository-credentials.js must export createRepositoryCredentialStore");
+  assert.equal(typeof nodeWorkspacePreparer, "function", "src/service.js must export nodeWorkspacePreparer");
+};
 
 const NOW = 1_700_000_000_000;
 const REPO = "not-so-fat/agent-runner";
@@ -823,6 +842,42 @@ test("claim repository credential: exact beats wildcard, another owner gets its 
     remotes.set(repositoryUrl(repository), remote);
   }
 
+  // Claim plumbing through the base WorkspacePreparer API (present
+  // before NOT-1936): prepare(job, { claim }) must deliver the
+  // claim's repository credential to the credential provider. On a
+  // tree without the fix the claim is dropped, the provider sees no
+  // token, and this clone fails by name — the behavioral defect,
+  // not a module-load error.
+  {
+    const plumbingFake = createFakeGit({
+      refs: { [REPO]: { [BRANCH]: seedSha } },
+      credentials: { [EXACT_TOKEN]: { repository: REPO, branches: [BRANCH], canPush: true } },
+    });
+    const plumbingPreparer = createWorkspacePreparer({
+      scratchRoot: root,
+      now: () => NOW,
+      runGit: plumbingFake.runGit,
+      credentialProvider: async (request) => {
+        const token = request.claim?.repositoryCredential?.token;
+        if (!token) {
+          throw new WorkspaceError("workspace_auth_failed", `no claim repository credential delivered for ${request.repository}`);
+        }
+        return { token, repository: request.repository, ref: request.ref, sha: request.sha, canPush: true, expiresAt: NOW + 60_000 };
+      },
+    });
+    const plumbingJob = githubJob({
+      id: "job-claim-plumbing",
+      workspace: { repository: REPO, ref: BRANCH, sha: seedSha },
+    });
+    const plumbingPrepared = await plumbingPreparer.prepare(plumbingJob, {
+      claim: { repositoryCredential: { pattern: REPO, token: EXACT_TOKEN } },
+    });
+    assert.equal(plumbingPrepared.sha, seedSha, "claim credential cloned the requested ref");
+    await plumbingPrepared.dispose();
+  }
+
+  assertClaimModulesLoaded();
+
   // Operator credentials, stored separately from any job (NOT-1936).
   const store = createRepositoryCredentialStore();
   t.after(() => store.close());
@@ -896,4 +951,68 @@ test("claim repository credential: exact beats wildcard, another owner gets its 
   const unmatched = await cloneCommitPush(UNMATCHED_REPO, {});
   assert.ok(unmatched.presented.every((token) => token === NODE_LOGIN_TOKEN), `unmatched repository must use the node login, got ${JSON.stringify(unmatched.presented)}`);
   assert.equal(ghCalls, 1, "node login is read once, only for the unmatched repository");
+});
+
+// NOT-1936: a credential refused by git during PUSH (not clone) is a
+// refused matching credential — workspace_auth_failed naming the
+// owner — with no second attempt. The fake remote grants this token
+// a clone of the branch but denies the push (its branches list omits
+// the branch), answering with the permission-denied shape real git
+// gives for a refused push. Base-API only (WorkspacePreparer +
+// fake git), so a tree without the fix fails here behaviorally with
+// workspace_push_denied instead of the required code.
+test("push refused by git fails as workspace_auth_failed naming the owner, once, with no token leak", async () => {
+  const scratchRoot = tempRoot("push-refused");
+  const REFUSED_PUSH_TOKEN = "github_pat_synthetic_push_refused_999";
+  const BRANCH = "runner/issue/session";
+  const fake = createFakeGit({
+    refs: { [REPO]: { [BRANCH]: SHA_A } },
+    // Clone is granted for the repository; push to BRANCH is not.
+    credentials: { [REFUSED_PUSH_TOKEN]: { repository: REPO, branches: ["main"], canPush: true } },
+  });
+  let providerCalls = 0;
+  const preparer = createWorkspacePreparer({
+    scratchRoot,
+    now: () => NOW,
+    runGit: fake.runGit,
+    credentialProvider: async (request) => {
+      providerCalls += 1;
+      return {
+        token: REFUSED_PUSH_TOKEN,
+        repository: request.repository,
+        ref: request.ref,
+        sha: request.sha,
+        canPush: true,
+        expiresAt: NOW + 60_000,
+      };
+    },
+  });
+  try {
+    const job = githubJob({
+      id: "job-push-refused",
+      workspace: { repository: REPO, ref: BRANCH, sha: SHA_A },
+    });
+    const prepared = await preparer.prepare(job);
+    assert.equal(prepared.sha, SHA_A, "clone with the credential succeeded");
+    const pushesBefore = fake.calls.filter((c) => c.argv.includes("push")).length;
+    await assert.rejects(
+      prepared.push(),
+      (error) => {
+        assert.ok(error instanceof WorkspaceError);
+        assert.equal(error.code, "workspace_auth_failed");
+        assert.match(error.message, /not-so-fat/, "the refusal names the repository owner");
+        assert.match(error.message, /not-so-fat\/agent-runner/);
+        assert.ok(!error.message.includes(REFUSED_PUSH_TOKEN), "error never echoes the token");
+        return true;
+      },
+    );
+    const pushAttempts = fake.calls.filter((c) => c.argv.includes("push")).length - pushesBefore;
+    assert.equal(pushAttempts, 1, "exactly one refused push attempt, no retry");
+    assert.equal(providerCalls, 1, "exactly one credential request, no fallback request");
+    assert.equal(fake.remoteRefs()[REPO][BRANCH], SHA_A, "the refused push published nothing");
+    assertNoTokenInCalls(fake, REFUSED_PUSH_TOKEN);
+    await prepared.dispose();
+  } finally {
+    rmSync(scratchRoot, { recursive: true, force: true });
+  }
 });

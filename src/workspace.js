@@ -611,7 +611,13 @@ export class WorkspacePreparer {
               }
             }
           }
-          throw gitFailure(result, { fallbackCode: "workspace_push_failed", authCode: "workspace_push_denied", token: tokenRef.value, action: "branch push", repository: request.repository });
+          // An authentication/authorization refusal by git at push is
+          // a refused credential (NOT-1936): workspace_auth_failed
+          // naming the repository (hence its owner), never
+          // workspace_push_denied — that code is reserved for the
+          // local scope checks above (disposed, read-only, wrong
+          // branch) that never reach git.
+          throw gitFailure(result, { fallbackCode: "workspace_push_failed", authCode: "workspace_auth_failed", token: tokenRef.value, action: "branch push", repository: request.repository });
         },
         dispose: async () => {
           if (disposed) return;
