@@ -1,3 +1,9 @@
+## v0.16.0
+
+An operator can supply a repository credential that the Runner sends with its claim
+
+- NOT-1936: Send the operator’s repository credential with the Runner claim (#156)
+
 ## v0.15.0
 
 Report measured node capabilities and a fleet profile, keep status reads and dispatcher memory bounded, and keep running jobs across a quick dispatcher restart
