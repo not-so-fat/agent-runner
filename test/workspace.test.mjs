@@ -42,9 +42,13 @@ let nodeWorkspacePreparer;
 let claimModuleLoadError = null;
 try {
   ({ createRepositoryCredentialStore } = await import("../src/repository-credentials.js"));
-  ({ nodeWorkspacePreparer } = await import("../src/service.js"));
 } catch (error) {
   claimModuleLoadError = error;
+}
+try {
+  ({ nodeWorkspacePreparer } = await import("../src/service.js"));
+} catch (error) {
+  claimModuleLoadError ??= error;
 }
 const assertClaimModulesLoaded = () => {
   assert.equal(claimModuleLoadError, null, `NOT-1936 claim modules must load (${claimModuleLoadError?.code ?? claimModuleLoadError})`);
@@ -844,24 +848,29 @@ test("claim repository credential: exact beats wildcard, another owner gets its 
 
   // Claim plumbing through the base WorkspacePreparer API (present
   // before NOT-1936): prepare(job, { claim }) must deliver the
-  // claim's repository credential to the credential provider. On a
-  // tree without the fix the claim is dropped, the provider sees no
-  // token, and this clone fails by name — the behavioral defect,
-  // not a module-load error.
+  // claim's repository credential to the credential provider. The
+  // provider records what it was delivered and falls back to a
+  // second granted token so the clone itself can succeed on any
+  // tree; the assertion below is then purely behavioral: on a tree
+  // without the fix the delivered token is null (the claim is
+  // dropped), on the fixed tree it is the exact claim token.
   {
+    const PLUMBING_FALLBACK_TOKEN = "github_pat_synthetic_plumbing_fallback_000";
     const plumbingFake = createFakeGit({
       refs: { [REPO]: { [BRANCH]: seedSha } },
-      credentials: { [EXACT_TOKEN]: { repository: REPO, branches: [BRANCH], canPush: true } },
+      credentials: {
+        [EXACT_TOKEN]: { repository: REPO, branches: [BRANCH], canPush: true },
+        [PLUMBING_FALLBACK_TOKEN]: { repository: REPO, branches: [BRANCH], canPush: true },
+      },
     });
+    let deliveredToken = null;
     const plumbingPreparer = createWorkspacePreparer({
       scratchRoot: root,
       now: () => NOW,
       runGit: plumbingFake.runGit,
       credentialProvider: async (request) => {
-        const token = request.claim?.repositoryCredential?.token;
-        if (!token) {
-          throw new WorkspaceError("workspace_auth_failed", `no claim repository credential delivered for ${request.repository}`);
-        }
+        deliveredToken = request.claim?.repositoryCredential?.token ?? null;
+        const token = deliveredToken ?? PLUMBING_FALLBACK_TOKEN;
         return { token, repository: request.repository, ref: request.ref, sha: request.sha, canPush: true, expiresAt: NOW + 60_000 };
       },
     });
@@ -872,6 +881,11 @@ test("claim repository credential: exact beats wildcard, another owner gets its 
     const plumbingPrepared = await plumbingPreparer.prepare(plumbingJob, {
       claim: { repositoryCredential: { pattern: REPO, token: EXACT_TOKEN } },
     });
+    assert.equal(
+      deliveredToken,
+      EXACT_TOKEN,
+      "prepare(job, {claim}) must deliver claim.repositoryCredential.token to the credential provider",
+    );
     assert.equal(plumbingPrepared.sha, seedSha, "claim credential cloned the requested ref");
     await plumbingPrepared.dispose();
   }
