@@ -36,6 +36,7 @@
     "./worker-decks": "./src/worker-decks.js",
     "./deck-mcp": "./src/deck-mcp.js",
     "./deck-keys": "./src/deck-keys.js",
+    "./repository-credentials": "./src/repository-credentials.js",
     "./service": "./src/service.js",
     "./package.json": "./package.json",
     "./eligibility": "./src/eligibility.js",

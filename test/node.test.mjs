@@ -37,7 +37,7 @@ import { createSubmitClient } from "../src/client.js";
 import { createLinuxBudget, createLinuxUnitLauncher, createSpawnRunner, unitNameForJobId } from "../src/linux-budget.js";
 import { createDarwinBudget, createDarwinLauncher, createDarwinSpawnChild } from "../src/darwin.js";
 import { FAILURE_TAIL_MAX_BYTES, buildFailure, capFailureTail, scrubFailureSecrets } from "../src/failure.js";
-import { startDispatcherService } from "../src/service.js";
+import { startDispatcherService, nodeWorkspacePreparer } from "../src/service.js";
 // NOT-1835 node-profile module is loaded guarded: a tree without
 // src/node-profile.js (e.g. the pre-NOT-1835 base) must still load
 // this file so the profile tests below actually run and report
@@ -3548,4 +3548,199 @@ test("measured node report: a version probe that ignores SIGTERM is hard-killed 
   assert.ok(elapsedMs < 10_000, `discovery returned promptly (${elapsedMs}ms) despite a SIGTERM-ignoring probe`);
   assert.equal(report.versions.claude, null);
   assert.equal(report.failures.claude, "probe-failed");
+});
+
+// -- claim repository credentials (NOT-1936, A-2) -----------------------------
+
+const CLAIM_REPO = "example-owner/example-repo";
+const CLAIM_SHA = "c".repeat(40);
+const CLAIM_EXACT_TOKEN = "github_pat_synthetic_exact_999";
+const CLAIM_WILDCARD_TOKEN = "github_pat_synthetic_wildcard_888";
+const REFUSED_TOKEN = "github_pat_synthetic_refused_777";
+const CLASSIC_TOKEN = "ghp_synthetic_classic_666";
+const CLAIM_NODE_LOGIN_TOKEN = "github_pat_synthetic_node_login_555";
+
+function claimRepoJob(id) {
+  const job = structuredClone(GOLDEN_VECTORS.deckEditJob);
+  job.id = id;
+  job.mode = "readonly";
+  job.workspace = { repository: CLAIM_REPO, ref: "main", sha: CLAIM_SHA };
+  delete job.result;
+  return job;
+}
+
+function claimStubPull(completions, logs) {
+  return {
+    nodeId: "node-claim-1",
+    async heartbeatNow() { return {}; },
+    async claimNext() { return null; },
+    async appendLog(record) { logs.push(record); return {}; },
+    async appendArtifact() { return {}; },
+    async complete(record) { completions.push(record); return { status: record.status }; },
+    forgetRunning() {},
+    start() {},
+    stop() {},
+  };
+}
+
+test("claim repository credential: missing, classic and refused matches each fail once naming the owner, with zero retries or node-login fallback", async (t) => {
+  const root = tempRoot("claim-credential-refusals");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cases = [
+    {
+      name: "missing token",
+      repositoryCredential: { pattern: "example-owner/*", token: null, refused: true },
+      scanToken: null,
+      expectGitCalls: 0,
+      match: /owner example-owner is missing/,
+    },
+    {
+      name: "classic token",
+      repositoryCredential: { pattern: CLAIM_REPO, token: CLASSIC_TOKEN },
+      scanToken: CLASSIC_TOKEN,
+      expectGitCalls: 0,
+      match: /owner example-owner is a classic/,
+    },
+    {
+      name: "refused by git",
+      repositoryCredential: { pattern: CLAIM_REPO, token: REFUSED_TOKEN },
+      scanToken: REFUSED_TOKEN,
+      expectGitCalls: 1,
+      match: /example-owner\/example-repo/,
+    },
+  ];
+  for (const [index, scenario] of cases.entries()) {
+    await t.test(scenario.name, async () => {
+      const workerScratch = join(root, `worker-${index}`);
+      // The refused token is deliberately not a granted credential in
+      // the fake remote, so git itself refuses it (401 shape).
+      const fake = createFakeGit({
+        refs: { [CLAIM_REPO]: { main: CLAIM_SHA } },
+        credentials: {
+          [CLAIM_NODE_LOGIN_TOKEN]: { repository: CLAIM_REPO, branches: ["main"], canPush: true },
+        },
+      });
+      let ghCalls = 0;
+      let adapterRuns = 0;
+      const preparer = nodeWorkspacePreparer({ PATH: process.env.PATH }, {
+        runGit: fake.runGit,
+        ghTokenFor: async () => { ghCalls += 1; return CLAIM_NODE_LOGIN_TOKEN; },
+      });
+      // The node's run scratch lives under the fixture root; the
+      // preparer's own scratch is cleaned by the preparer itself.
+      const completions = [];
+      const logs = [];
+      const { adapter } = capturingAdapter(async () => { adapterRuns += 1; });
+      const worker = createLocalWorker({
+        pullNode: claimStubPull(completions, logs),
+        adapter,
+        workspacePreparer: preparer,
+        scratchRoot: workerScratch,
+      });
+      const job = claimRepoJob(`job-claim-refused-${index}`);
+      const outcome = await worker.runClaimed({
+        jobId: job.id,
+        attemptId: `attempt-claim-${index}`,
+        fencingToken: 3,
+        job,
+        repositoryCredential: scenario.repositoryCredential,
+      });
+      // One named failure, exactly one completion, no launch.
+      assert.equal(outcome.status, "failed", outcome.reason);
+      assert.equal(outcome.workspaceError.code, "workspace_auth_failed");
+      assert.match(outcome.reason, scenario.match);
+      assert.match(outcome.reason, /example-owner/, "the failure names the repository owner");
+      assert.equal(completions.length, 1, "exactly one completion");
+      assert.equal(completions[0].status, "failed");
+      assert.equal(completions[0].reason, outcome.reason);
+      assert.equal(adapterRuns, 0, "the client never launches");
+      // Zero retries and zero fallback: the node login is never read,
+      // git sees at most the single refused attempt presenting only
+      // the claim token, and missing/classic matches never reach git.
+      assert.equal(ghCalls, 0, "no fallback to the node login");
+      assert.equal(fake.calls.length, scenario.expectGitCalls, `expected ${scenario.expectGitCalls} git call(s), got ${fake.calls.length}`);
+      if (scenario.scanToken) {
+        const presented = fake.calls.map((c) => c.env?.AGENT_RUNNER_JOB_GIT_TOKEN);
+        assert.ok(presented.every((token) => token === scenario.scanToken), `only the claim token may be presented, got ${JSON.stringify(presented)}`);
+        // The synthetic token is absent from the job outcome, the
+        // completion handed to the dispatcher, the streamed logs and
+        // the transcript (the outcome has no transcript of its own
+        // for a pre-launch failure; the log stream is it).
+        const surfaces = JSON.stringify({ outcome, completions, logs });
+        assert.ok(!surfaces.includes(scenario.scanToken), "the claim token must not appear in outcome, completion or logs");
+      }
+    });
+  }
+});
+
+test("dispatcher claim carries only the matched repository credential, absent from the job row, events and transcript", async () => {
+  const root = tempRoot("claim-credential-dispatcher");
+  const workerScratch = join(root, "worker-scratch");
+  const { dispatcher: d, tick } = harness();
+  const intervals = intervalCapture();
+  const BRANCH = "runner/issue/session";
+  const fake = createFakeGit({
+    refs: { [CLAIM_REPO]: { [BRANCH]: CLAIM_SHA } },
+    credentials: {
+      [CLAIM_EXACT_TOKEN]: { repository: CLAIM_REPO, branches: [BRANCH], canPush: true },
+    },
+  });
+  const presentedTokens = [];
+  let ghCalls = 0;
+  const preparer = nodeWorkspacePreparer({ PATH: process.env.PATH }, {
+    ghTokenFor: async () => { ghCalls += 1; return CLAIM_NODE_LOGIN_TOKEN; },
+    async runGit(argv, options) {
+      presentedTokens.push(options?.env?.AGENT_RUNNER_JOB_GIT_TOKEN ?? null);
+      return fake.runGit(argv, options);
+    },
+  });
+  const { adapter, state } = capturingAdapter(async () => {});
+  try {
+    d.setRepositoryCredential({ pattern: "example-owner/*", token: CLAIM_WILDCARD_TOKEN });
+    d.setRepositoryCredential({ pattern: CLAIM_REPO, token: CLAIM_EXACT_TOKEN });
+    const { pull, worker } = await setupWorker({
+      dispatcher: d, intervals, adapter, workspacePreparer: preparer,
+      workspaces: [root], scratchRoot: workerScratch,
+    });
+    const job = makeJob("job-claim-dispatch-1", "idem-claim-dispatch-1", join(root, "ws"));
+    delete job.resumeSessionId;
+    job.workspace = { repository: CLAIM_REPO, ref: BRANCH, sha: CLAIM_SHA };
+    const submitted = await d.submit({
+      principal: OWNER,
+      grant: structuredClone(GOLDEN_VECTORS.deckEditGrant),
+      job,
+    });
+    assert.ok(!JSON.stringify(submitted).includes(CLAIM_EXACT_TOKEN), "submit/record carries no repository token");
+    tick(5_000);
+
+    const claim = await pull.claimNext();
+    assert.ok(claim, "the node claims the repository job");
+    // Deliver only the match: the exact grant, not the wildcard.
+    assert.equal(claim.repositoryCredential?.pattern, CLAIM_REPO);
+    assert.equal(claim.repositoryCredential?.token, CLAIM_EXACT_TOKEN);
+    // The token is absent from the carried job, the claim snapshot,
+    // and every stored-job surface read back through the dispatcher.
+    assert.ok(!JSON.stringify(claim.job).includes(CLAIM_EXACT_TOKEN), "claim job carries no token");
+    assert.ok(!JSON.stringify(claim.snapshot).includes(CLAIM_EXACT_TOKEN), "claim snapshot carries no token");
+    const stored = await d.status({ principal: OWNER, jobId: job.id });
+    assert.ok(!JSON.stringify(stored).includes(CLAIM_EXACT_TOKEN), "stored job row carries no token");
+    assert.ok(!JSON.stringify(stored).includes(CLAIM_WILDCARD_TOKEN), "stored job row carries no other grant");
+
+    const outcome = await worker.runClaimed(claim);
+    assert.equal(outcome.status, "completed", outcome.reason);
+    assert.equal(state.runs, 1, "adapter ran once in the prepared checkout");
+    assert.equal(ghCalls, 0, "matched claim never reads the node login");
+    assert.ok(presentedTokens.length >= 1);
+    assert.ok(presentedTokens.every((token) => token === CLAIM_EXACT_TOKEN), `only the exact grant presented to git, got ${JSON.stringify(presentedTokens)}`);
+
+    // Events and the streamed transcript carry no token.
+    const read = await d.readEvents({ principal: OWNER, jobId: job.id, afterSeq: 0 });
+    assert.ok(!JSON.stringify(read).includes(CLAIM_EXACT_TOKEN), "events carry no token");
+    assert.ok(!JSON.stringify(outcome).includes(CLAIM_EXACT_TOKEN), "outcome carries no token");
+    const finalStatus = await d.status({ principal: OWNER, jobId: job.id });
+    assert.ok(!JSON.stringify(finalStatus).includes(CLAIM_EXACT_TOKEN), "final status carries no token");
+  } finally {
+    d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });

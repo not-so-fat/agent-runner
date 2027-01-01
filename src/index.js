@@ -414,3 +414,11 @@ export {
   workspaceNeedsGit,
   validateRepositoryCredential,
 } from "./workspace.js";
+export {
+  RepositoryCredentialError,
+  RepositoryCredentialStore,
+  createRepositoryCredentialStore,
+  normalizeRepositoryPattern,
+  repositoryOwner,
+  claimRepositoryCredential,
+} from "./repository-credentials.js";

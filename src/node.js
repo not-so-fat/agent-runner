@@ -26,6 +26,7 @@ import { extractAgentResultBlock, finalAssistantTextFromEvents, sanitizeRuntimeC
 import { RESULT_KIND, TRANSCRIPT_KIND } from "./private-features.js";
 import { USAGE_LIMIT_DEFAULT_BACKOFF_MS, USAGE_LIMIT_FAILURE_CODE, buildFailure, lastFailureLine, lastStructuredErrorText, parseUsageLimitReset, runtimeAuthFailureLine, usageLimitFromStructuredText, usageLimitFromText } from "./failure.js";
 import { WorkspaceError } from "./workspace.js";
+import { claimRepositoryCredential } from "./repository-credentials.js";
 import { claimDeckKey } from "./private-features.js";
 import { shortLoginFingerprint } from "./usage-caps.js";
 import {
@@ -1238,6 +1239,14 @@ export class LocalWorker {
         prepared = await this.#workspacePreparer.prepare(job, {
           signal: controller.signal,
           grantId: claim?.grantId ?? null,
+          // The authenticated claim carries this run's matched
+          // operator repository credential (when the dispatcher
+          // attached one); the preparer's provider may use it, in
+          // memory only, for this run's clone and push. A claim with
+          // no repository credential leaves the node's own login in
+          // place; a present-but-unusable one fails by name in the
+          // provider, never by falling back.
+          claim,
           onEvent: (event) => earlyEvents.push(event),
         });
         if (!prepared?.path) {
@@ -1430,6 +1439,7 @@ export class LocalWorker {
         failureSecrets = [
           grantRef,
           resolvedRunToken,
+          claimRepositoryCredential(claim)?.token,
           this.#deck?.runToken,
           ...Object.values(this.#grantReferences ?? {}),
           ...Object.entries(spec.env ?? {})
