@@ -224,6 +224,7 @@ import {
 } from "./private-features.js";
 import { prepareJobSubmission } from "./contract.js";
 import { DECK_UUID_PATTERN } from "./grants.js";
+import { RepositoryCredentialStore } from "./repository-credentials.js";
 import {
   WORKER_DECK_SCHEMA,
   WorkerDeckStore,
@@ -594,6 +595,7 @@ export class JobDispatcher {
   #outbox = null;
   #outboxDestination = "briefs";
   #deckKeyStore = null;
+  #repositoryCredentialStore = null;
   #workerDecks = null;
   #log = null;
   #inputFilesDir = null;
@@ -625,6 +627,7 @@ export class JobDispatcher {
     outbox = null,
     outboxDestination = "briefs",
     deckKeyStore = null,
+    repositoryCredentialStore = null,
     log = null,
   } = {}) {
     if (typeof now !== "function") throw new TypeError("now must be a function");
@@ -757,6 +760,26 @@ export class JobDispatcher {
     } else {
       this.#deckKeyStore = new DeckKeyStore({ db: this.#db, now });
     }
+    // Operator-supplied repository credentials (NOT-1936), stored
+    // separately from job data in this dispatcher's own database (the
+    // `repository_credentials` table, see repository-credentials.js).
+    // By default the store is that table — the same database
+    // `agent-runner repository-credential set --db <file>` writes — so
+    // a `repository-credential set` replacement applies to the next
+    // claim with no restart. A caller may supply its own store (same
+    // `resolveForRepository(repository)` shape), which is then the
+    // store consulted at claim. Unlike Deck keys, absence is not a
+    // submit refusal: a job whose repository matches nothing simply
+    // claims without a repository credential and the node keeps its
+    // own login.
+    if (repositoryCredentialStore !== null && repositoryCredentialStore !== undefined) {
+      if (typeof repositoryCredentialStore.resolveForRepository !== "function") {
+        throw new TypeError("repositoryCredentialStore must provide resolveForRepository(repository) (see RepositoryCredentialStore)");
+      }
+      this.#repositoryCredentialStore = repositoryCredentialStore;
+    } else {
+      this.#repositoryCredentialStore = new RepositoryCredentialStore({ db: this.#db, now });
+    }
 
     // Centralized live quota (src/quota.js) is optional: when supplied
     // it feeds the fleet snapshot's per-account status. Eligibility
@@ -848,6 +871,24 @@ export class JobDispatcher {
     return this.#deckKeyStore.set({ deckId, key });
   }
 
+  /**
+   * Store `token` as the operator repository credential for `pattern`
+   * (exact `owner/repo` or wildcard `owner/*`; see
+   * RepositoryCredentialStore.set). The token is stored separately
+   * from job data and reaches a node only on that repository's claim.
+   */
+  setRepositoryCredential({ pattern, repository, token, credential, canPush } = {}) {
+    if (typeof this.#repositoryCredentialStore.set !== "function") {
+      throw new TypeError("the configured repositoryCredentialStore does not support set({ pattern, token })");
+    }
+    return this.#repositoryCredentialStore.set({ pattern, repository, token, credential, canPush });
+  }
+
+  /** True when an operator repository credential matches `repository` (exact, then owner wildcard). Presence only; no token leaves here. A failed lookup throws `repository_credential_lookup_failed` (sanitized, owner named) rather than reporting false. */
+  hasRepositoryCredential(repository) {
+    return this.#repositoryCredentialForRepository(repository) !== null;
+  }
+
   // Refuse (throw) when no standing Deck key is stored for `deckId`.
   // Callers invoke this only after the submit door's grant/deck
   // authorization has passed, so a submitter whose grant does not list
@@ -935,6 +976,53 @@ export class JobDispatcher {
       } catch { /* logging must never fail a claim */ }
       return null;
     }
+  }
+
+  // The operator repository credential matching `repository`, read
+  // fresh on every claim (so a `repository-credential set`
+  // replacement applies to the next job), or null when nothing
+  // matches (the node then keeps its own login). Only the one match
+  // is ever returned. A lookup failure is NOT "no match": it throws
+  // a sanitized `repository_credential_lookup_failed` naming only
+  // the repository owner and the store error's code (never its
+  // message, which an injected store could have polluted with a
+  // token), so the claim fails loudly inside its transaction —
+  // rolled back, no attempt burned, no repository credential
+  // omitted — instead of silently sending the node to its own
+  // login as if the operator had matched nothing.
+  #repositoryCredentialForRepository(repository) {
+    if (typeof repository !== "string" || repository.length === 0) return null;
+    try {
+      const match = this.#repositoryCredentialStore.resolveForRepository(repository);
+      if (!match || typeof match !== "object") return null;
+      const token = match.token;
+      return {
+        pattern: typeof match.pattern === "string" && match.pattern.length > 0 ? match.pattern : null,
+        token: typeof token === "string" && token.length > 0 ? token : null,
+        // A present match with no usable token still rides the claim
+        // as a refusal marker (token: null): the node must fail once
+        // naming the owner, never fall back to its login. The
+        // default store never produces one (it stores only usable
+        // tokens); an injected store may.
+        ...(typeof token === "string" && token.length > 0 ? {} : { refused: true }),
+        ...(match.canPush === false ? { canPush: false } : {}),
+      };
+    } catch (error) {
+      const code = typeof error?.code === "string" && /^[a-z_]+$/.test(error.code) ? error.code : "error";
+      try {
+        this.#log?.(`agent-runner dispatcher: repository credential lookup failed (${code}); failing the claim`);
+      } catch { /* logging must never mask the claim failure */ }
+      const rawOwner = typeof repository === "string" ? repository.split("/")[0].trim().toLowerCase() : "";
+      const owner = /^[a-z0-9_.-]+$/.test(rawOwner) ? rawOwner : "unknown";
+      fail(
+        "repository_credential_lookup_failed",
+        `repository credential lookup for owner ${owner} failed (${code}); refusing to fall back to the node login`,
+      );
+    }
+  }
+
+  #repositoryCredentialFor(job) {
+    return this.#repositoryCredentialForRepository(job?.workspace?.repository);
   }
 
   #inputFinalPath(sha256) {
@@ -3821,6 +3909,7 @@ export class JobDispatcher {
     let appended = null;
     let claimOut = null;
     let deckKey = null;
+    let repositoryCredential = null;
     const record = this.#tx(() => {
       const node = this.#requireClaimableNode(nodeId, credential, peerId);
       const capabilities = new Set(JSON.parse(node.capabilities_json));
@@ -3951,6 +4040,15 @@ export class JobDispatcher {
         // which carry no key), and it is read fresh here so a
         // `deck-key set` replacement applies to the next claim.
         deckKey = this.#deckKeyFor(job?.deckId);
+        // The one operator repository credential matching this job's
+        // repository (exact `owner/repo` before `owner/*`) rides the
+        // claim the same way, to this authenticated node only: it is
+        // never added to the stored job, events, status/list/wait
+        // snapshots or the admin job-status answer, and it is read
+        // fresh here so a `repository-credential set` replacement
+        // applies to the next claim. No match means no field at all,
+        // and the node keeps its own login for the clone.
+        repositoryCredential = this.#repositoryCredentialFor(job);
         return this.#record(row);
       }
       return null;
@@ -3963,6 +4061,7 @@ export class JobDispatcher {
       lease: claimOut.lease,
       snapshot: this.#statusSnapshot(this.#requireJob(record.jobId)),
       ...(deckKey ? { deckKey } : {}),
+      ...(repositoryCredential ? { repositoryCredential } : {}),
     };
   }
 

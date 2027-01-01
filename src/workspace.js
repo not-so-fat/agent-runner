@@ -270,10 +270,11 @@ export function createSpawnGitRunner({ binary = "git" } = {}) {
 
 const AUTH_FAILURE_RE = /authentication failed|authorization|401|403|permission denied|invalid username|access denied/i;
 
-function gitFailure(result, { authCode = "workspace_auth_failed", fallbackCode, token, action }) {
+function gitFailure(result, { authCode = "workspace_auth_failed", fallbackCode, token, action, repository }) {
   const detail = redact(result?.stderr || result?.stdout, token);
   const code = AUTH_FAILURE_RE.test(detail) ? authCode : fallbackCode;
-  return new WorkspaceError(code, `${action} failed: ${detail || `git exited ${result?.exitCode}`}`);
+  const where = isNonEmptyString(repository) ? ` for ${repository}` : "";
+  return new WorkspaceError(code, `${action}${where} failed: ${detail || `git exited ${result?.exitCode}`}`);
 }
 
 function abortError(signal) {
@@ -399,7 +400,7 @@ export class WorkspacePreparer {
    * property). Any failure cleans the scratch tree and throws a
    * named `WorkspaceError`; there is no fallback retry.
    */
-  async prepare(job, { signal, onEvent, grantId } = {}) {
+  async prepare(job, { signal, onEvent, grantId, claim } = {}) {
     const request = resolveWorkspaceRequest(job, { grantId });
     if (request === null) {
       let disposed = false;
@@ -435,7 +436,12 @@ export class WorkspacePreparer {
       const aborted = abortError(signal);
       if (aborted) throw aborted;
       const credential = validateRepositoryCredential(
-        await this.#requestCredential(request, signal),
+        // The claim rides the provider request (node-local, trusted
+        // in-process code only) so a claim-carried credential — the
+        // dispatcher's matched repository credential — can be used
+        // for this run's clone/push. It is never part of the stored
+        // job or the validated credential scope below.
+        await this.#requestCredential({ ...request, claim: claim ?? null }, signal),
         request,
         { now: this.#now },
       );
@@ -469,7 +475,7 @@ export class WorkspacePreparer {
       const abortedAfterClone = abortError(signal);
       if (abortedAfterClone) throw abortedAfterClone;
       if (clone.exitCode !== 0) {
-        throw gitFailure(clone, { fallbackCode: "workspace_clone_failed", token: liveToken, action: "repository clone" });
+        throw gitFailure(clone, { fallbackCode: "workspace_clone_failed", token: liveToken, action: "repository clone", repository: request.repository });
       }
 
       // A SHA ref has no branch to clone: detach HEAD at exactly that
@@ -480,7 +486,7 @@ export class WorkspacePreparer {
         const abortedAfterCheckout = abortError(signal);
         if (abortedAfterCheckout) throw abortedAfterCheckout;
         if (checkout.exitCode !== 0) {
-          throw gitFailure(checkout, { fallbackCode: "workspace_clone_failed", token: liveToken, action: "ref checkout" });
+          throw gitFailure(checkout, { fallbackCode: "workspace_clone_failed", token: liveToken, action: "ref checkout", repository: request.repository });
         }
       }
 
@@ -605,7 +611,13 @@ export class WorkspacePreparer {
               }
             }
           }
-          throw gitFailure(result, { fallbackCode: "workspace_push_failed", authCode: "workspace_push_denied", token: tokenRef.value, action: "branch push" });
+          // An authentication/authorization refusal by git at push is
+          // a refused credential (NOT-1936): workspace_auth_failed
+          // naming the repository (hence its owner), never
+          // workspace_push_denied — that code is reserved for the
+          // local scope checks above (disposed, read-only, wrong
+          // branch) that never reach git.
+          throw gitFailure(result, { fallbackCode: "workspace_push_failed", authCode: "workspace_auth_failed", token: tokenRef.value, action: "branch push", repository: request.repository });
         },
         dispose: async () => {
           if (disposed) return;

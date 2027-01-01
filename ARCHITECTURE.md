@@ -27,6 +27,12 @@ A dispatcher schedules the job and a pull node runs it.
   profile every five minutes and claims jobs. It checks local capacity,
   prepares disposable workspaces, launches and stops agent processes,
   collects their results and cleans up.
+- The dispatcher stores repository credentials the operator supplies and sends the matching one to the claiming node
+  on its authenticated claim (exact `owner/repo` before `owner/*`, one
+  match only). The node holds it in memory only, for that run's clone
+  and push; no match keeps the node's own login, and a missing,
+  classic or refused match fails once naming the owner, with no
+  fallback.
 - The optional outbox publisher checks staged artifacts against the active
   attempt before publishing results and transcripts.
 
@@ -35,8 +41,11 @@ A dispatcher schedules the job and a pull node runs it.
 - No caller workflow or decision about what work to submit next. A wake
   target is opaque to Runner.
 - No deck catalog or authority to create decks. Approvals refer to UUIDs.
-- No repository access provisioning. A workspace uses the supplied grant
-  for the requested repository and ref.
+- No repository access provisioning beyond storing the operator-supplied
+  credentials above and delivering the one match on claim. No Deck
+  lookup, service-to-service credential lookup or additional owner
+  list. A workspace uses the supplied grant for the requested
+  repository and ref.
 
 ## Contracts
 
@@ -67,6 +76,13 @@ Uses
 - `dispatcher.db` stores hashes of grant references. By contrast, its
   `deck_keys` table stores raw standing keys so an authenticated node
   can receive the selected key on claim. Keys stay out of job records and events.
+- Its `repository_credentials` table likewise stores raw operator
+  repository credentials, separately from every job row, keyed by an
+  exact `owner/repo` pattern or the `owner/*` wildcard. Only the one
+  match for a claimed job's repository rides that job's claim.
+  Repository tokens stay out of job records, events, status/list
+  snapshots, logs and transcripts, and the node never writes its
+  claim token to workspace files.
 - `admin-token` and `nodes/<name>.credential` are local secrets (0600).
   Provider logins stay on the node. Disposable Git workspaces use per-run
   credentials and do not inherit the operator's Git credentials.

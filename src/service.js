@@ -32,6 +32,9 @@ import { randomBytes } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createWorkspacePreparer, WorkspaceError } from "./workspace.js";
+import { claimRepositoryCredential, repositoryOwner } from "./repository-credentials.js";
+
+export { claimRepositoryCredential } from "./repository-credentials.js";
 
 import { createJobDispatcher } from "./jobs.js";
 import { createGrantStore } from "./grants.js";
@@ -299,6 +302,8 @@ export async function startDispatcherService({
   headroomProfile,
   headroomFreshAfterMs,
   nodeProfile,
+  repositoryCredentialStore,
+  repositoryCredentials,
 } = {}) {
   ensurePrivateDir(stateDir);
   const path = dbPath ?? dispatcherDbPath(stateDir);
@@ -339,7 +344,28 @@ export async function startDispatcherService({
     ...(dispatcherHost !== undefined ? { dispatcherHost } : {}),
     ...(typeof log === "function" ? { log } : {}),
     ...(typeof now === "function" ? { now } : {}),
+    ...(repositoryCredentialStore !== undefined ? { repositoryCredentialStore } : {}),
   });
+  // Operator-supplied repository credentials seeded at service start
+  // (`repositoryCredentials`: a pattern -> token map, a pattern ->
+  // `{ token, canPush? }` map, or `[{ pattern, token, canPush? }]`;
+  // the neutral settings agent-box resolves at deploy land here).
+  // Seeding writes only through the dispatcher's separate credential
+  // store — never job data — and a malformed entry fails startup
+  // sanitized, naming no token.
+  if (repositoryCredentials !== undefined && repositoryCredentials !== null) {
+    const entries = Array.isArray(repositoryCredentials)
+      ? repositoryCredentials.map((e) => [e?.pattern ?? e?.repository, e])
+      : Object.entries(repositoryCredentials);
+    for (const [pattern, value] of entries) {
+      const token = typeof value === "string" ? value : value?.token;
+      dispatcher.setRepositoryCredential({
+        pattern,
+        token,
+        ...(value && typeof value === "object" && value.canPush === false ? { canPush: false } : {}),
+      });
+    }
+  }
   const grants = createGrantStore({ path });
   const adminToken = ensureAdminToken(stateDir);
   const http = createRunnerHttpServer({ dispatcher, grants, adminToken, log });
@@ -1102,21 +1128,54 @@ const execFileAsync = promisify(execFile);
 // runner-signin stores the node's fine-grained login in gh. Read it per
 // checkout so rotations apply immediately. Never inherit GH_TOKEN,
 // GITHUB_TOKEN, debug flags or the run's skill credential.
-function nodeWorkspacePreparer(env) {
+//
+// An authenticated claim may carry the dispatcher's one matched
+// operator repository credential (`repositoryCredential` on the
+// claim, exact `owner/repo` before `owner/*` — see
+// repository-credentials.js). When it does, that credential — held
+// only in memory for this run's clone and push — replaces the node
+// login entirely: a present-but-missing, classic (non-fine-grained)
+// or refused match fails once naming the repository owner, with no
+// gh call and no fallback. Only when the claim carries no repository
+// credential at all (no match) does the node fall back to its gh
+// login, exactly as before.
+export function nodeWorkspacePreparer(env, { runGit, ghTokenFor } = {}) {
   const ghEnv = { GH_PROMPT_DISABLED: "1" };
   for (const key of ["PATH", "HOME", "GH_CONFIG_DIR", "XDG_CONFIG_HOME"]) {
     if (env[key]) ghEnv[key] = env[key];
   }
+  const readGhToken = ghTokenFor ?? (async ({ signal } = {}) => {
+    const { stdout } = await execFileAsync("gh", ["auth", "token", "--hostname", "github.com"], {
+      env: ghEnv, signal,
+    }).catch(() => ({ stdout: "" }));
+    return stdout.trim();
+  });
   return createWorkspacePreparer({
-    async credentialProvider({ repository, ref, sha, mode, signal }) {
+    ...(runGit !== undefined ? { runGit } : {}),
+    async credentialProvider({ repository, ref, sha, mode, signal, claim }) {
       const canPush = mode === "edit";
       if (canPush && !/^runner\/[^/]+\/[^/]+$/.test(ref)) {
         throw new WorkspaceError("workspace_push_denied", "edit jobs require a runner/<issue>/<session> branch");
       }
-      const { stdout } = await execFileAsync("gh", ["auth", "token", "--hostname", "github.com"], {
-        env: ghEnv, signal,
-      }).catch(() => ({ stdout: "" }));
-      const token = stdout.trim();
+      const owner = repositoryOwner(repository) ?? "unknown";
+      const carried = claimRepositoryCredential(claim);
+      if (carried !== null && carried !== undefined) {
+        const token = typeof carried === "string" ? carried : (carried.token ?? carried.accessToken ?? carried.credential);
+        const refused = typeof carried === "object"
+          && (carried.refused === true || carried.status === "refused" || typeof carried.error === "string" && carried.error.length > 0);
+        if (typeof token !== "string" || token.length === 0) {
+          throw new WorkspaceError("workspace_auth_failed", `repository credential for owner ${owner} is missing its token; refusing to fall back to the node login`);
+        }
+        if (refused) {
+          throw new WorkspaceError("workspace_auth_failed", `repository credential for owner ${owner} was refused; refusing to fall back to the node login`);
+        }
+        if (!/^github_pat_[a-zA-Z0-9_]+$/.test(token)) {
+          throw new WorkspaceError("workspace_auth_failed", `repository credential for owner ${owner} is a classic or otherwise non-fine-grained token; configure a fine-grained GitHub token for owner ${owner}`);
+        }
+        const claimCanPush = typeof carried === "object" && carried.canPush === false ? false : canPush;
+        return { repository, ref, sha, canPush: claimCanPush, token };
+      }
+      const token = (await readGhToken({ signal }))?.trim() ?? "";
       if (!/^github_pat_[a-zA-Z0-9_]+$/.test(token)) {
         throw new WorkspaceError("workspace_auth_failed", "configure a fine-grained GitHub token in the Runner node's gh login");
       }

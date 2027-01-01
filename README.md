@@ -1534,7 +1534,9 @@ git runs: a cross-repository credential fails
 
 The node daemon reads `gh auth token --hostname github.com` for each
 repository job using the node account's `GH_CONFIG_DIR` or default gh
-configuration. Sign in with a fine-grained GitHub token scoped to the
+configuration — unless the job's authenticated claim carries the one
+operator-supplied repository credential matching its repository
+(exact `owner/repo` before `owner/*`; see below). Sign in with a fine-grained GitHub token scoped to the
 intended repositories. Edit jobs need Contents write permission and an
 attempt branch named `runner/<issue>/<session>` already pointing at the
 submitted SHA. The agent commits its edits before exit. Claude edit sessions
@@ -1554,6 +1556,33 @@ configured permissions across jobs. Ambient `GH_TOKEN` and `GITHUB_TOKEN`
 are ignored. A missing login or classic token fails before launch with
 `workspace_auth_failed`. Jobs without a repository keep their authorized
 local path or scratch directory.
+
+Operator repository credentials (NOT-1936): the dispatcher stores
+operator-supplied, fine-grained repository tokens separately from job
+data, keyed by an exact `owner/repo` pattern or the `owner/*`
+wildcard. Store (or replace) one from stdin, never argv — the same
+shape as `deck-key set`:
+
+```sh
+printf '%s' "$REPO_TOKEN" | agent-runner repository-credential set --pattern 'owner/repo'
+printf '%s' "$REPO_TOKEN" | agent-runner repository-credential set --pattern 'owner/*'
+agent-runner repository-credential list   # patterns only, never a token
+agent-runner repository-credential remove --pattern 'owner/repo'
+```
+
+At claim time the dispatcher reads the store fresh and attaches only
+the one match for the claimed job's repository to that job's
+authenticated claim, alongside the standing Deck key. The claiming
+node uses it in memory for that run's clone and push and never writes
+it to job records, events, logs, transcripts, argv or workspace
+files. Exact `owner/repo` beats `owner/*`; another owner gets only
+its own match. No match keeps the node login above exactly as
+before. A match that is missing its token, is a classic (or otherwise
+non-fine-grained) token, or is refused by GitHub fails the job once
+with `workspace_auth_failed` naming the repository owner — the node
+never falls back to its login and never retries. Roll this version
+out to every node before any caller raises its minimum Runner
+version to require claim-carried repository credentials.
 
 The clone runs in an isolated per-run scratch directory with an
 isolated `HOME`/gitconfig, system git config disabled, and credential

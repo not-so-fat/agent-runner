@@ -48,6 +48,7 @@ import {
   resolveDeckToken,
 } from "../src/worker-decks.js";
 import { createDeckKeyStore } from "../src/private-features.js";
+import { createRepositoryCredentialStore, normalizeRepositoryPattern } from "../src/repository-credentials.js";
 import { prepareJobSubmission } from "../src/contract.js";
 import {
   DEFAULT_NODE_PROFILE,
@@ -166,6 +167,18 @@ Commands:
                     was set (never a key)
   deck-key remove --deck <uuid>
                     Remove the stored Deck key for a deck UUID
+  repository-credential set --pattern <owner/repo|owner/*>
+                    Store the operator repository credential for one
+                    repository pattern on the dispatcher database; the
+                    token is read from stdin (never argv) and replaces
+                    any credential already stored for that pattern.
+                    The matching credential rides the claiming node's
+                    claim only; no match keeps the node login
+  repository-credential list
+                    List the stored repository patterns and the time
+                    each was set (never a token)
+  repository-credential remove --pattern <owner/repo|owner/*>
+                    Remove the stored repository credential for a pattern
   admin drain <node-id>
                     Drain a named node from the dispatcher host (admin
                     token only; the node's credential stays on the node)
@@ -243,7 +256,7 @@ class CliError extends Error {
 function parseArgs(argv) {
   const positionals = [];
   const flags = {};
-  const valueFlags = new Set(["--cursor", "--job", "--wake-target", "--owner", "--node", "--to", "--expected-owner", "--db", "--runtime", "--workspace", "--credential", "--systemd-runner", "--bind", "--name", "--dispatcher", "--out", "--caller", "--caller-name", "--expected-revision", "--catalog", "--import"]);
+  const valueFlags = new Set(["--cursor", "--job", "--wake-target", "--owner", "--node", "--to", "--expected-owner", "--db", "--runtime", "--workspace", "--credential", "--systemd-runner", "--bind", "--name", "--dispatcher", "--out", "--caller", "--caller-name", "--expected-revision", "--catalog", "--import", "--pattern"]);
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--deck") {
@@ -786,6 +799,55 @@ function runDeckKeyCommand(rest, flags) {
       }
       default:
         throw new CliError("deck-key requires one of: set, list, remove");
+    }
+  } finally {
+    store.close();
+  }
+}
+
+// Operator repository credentials on the dispatcher database: one
+// token per pattern (exact `owner/repo` or wildcard `owner/*`),
+// stored separately from job data. The token is read from stdin only
+// (never argv) and is never printed; the matching credential rides
+// the claiming node's claim only.
+function runRepositoryCredentialCommand(rest, flags) {
+  const [sub] = rest;
+  const onePattern = (verb) => {
+    if (typeof flags.pattern !== "string" || flags.pattern.length === 0) {
+      throw new CliError(`repository-credential ${verb} requires --pattern <owner/repo|owner/*>`);
+    }
+    try {
+      return normalizeRepositoryPattern(flags.pattern);
+    } catch (error) {
+      throw new CliError(error.message);
+    }
+  };
+  const store = createRepositoryCredentialStore({ path: flags.db ?? dispatcherDbPath(stateDir()) });
+  try {
+    switch (sub) {
+      case "set": {
+        const pattern = onePattern("set");
+        const token = readFileSync(0, "utf8").trim();
+        let stored;
+        try {
+          stored = store.set({ pattern, token });
+        } catch (error) {
+          if (error?.code === "validation") throw new CliError(error.message);
+          throw error;
+        }
+        print(stored);
+        return 0;
+      }
+      case "list":
+        print({ repositoryCredentials: store.list() });
+        return 0;
+      case "remove": {
+        const pattern = onePattern("remove");
+        print({ pattern, removed: store.remove({ pattern }) });
+        return 0;
+      }
+      default:
+        throw new CliError("repository-credential requires one of: set, list, remove");
     }
   } finally {
     store.close();
@@ -1344,6 +1406,7 @@ async function main() {
   if (command === "grant") return runGrantCommand(rest, flags);
   if (command === "worker-decks") return runWorkerDecksCommand(rest, flags);
   if (command === "deck-key") return runDeckKeyCommand(rest, flags);
+  if (command === "repository-credential") return runRepositoryCredentialCommand(rest, flags);
   if (command === "admin") return runAdminCommand(rest, flags);
   if (command === "submit" && flags.dryRun) {
     try {
