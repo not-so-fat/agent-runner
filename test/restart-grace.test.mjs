@@ -114,6 +114,40 @@ async function runningJobFixture(root, jobId, downtimeMs = DOWNTIME_MS) {
   };
 }
 
+// NOT-1973: like `runningJobFixture`, but the dispatcher never
+// restarts — it stays the same object and simply does not sweep
+// while the clock jumps (a stall). A baseline sweep at claim time
+// establishes the last-sweep time the stall gap is measured from.
+async function runningJobStallFixture(root, jobId) {
+  let t = NOW;
+  let n = 0;
+  const now = () => t;
+  const idGenerator = () => `id-${++n}`;
+  const dbPath = join(root, "dispatcher.db");
+  const d = createJobDispatcher({ path: dbPath, now, idGenerator });
+  seedDeckKey(d, GOLDEN_VECTORS.deckEditJob.deckId);
+  const enrolled = await enrolBoundNode(d, "node-vps-1");
+  await d.submit({ principal: OWNER, job: makeJob(jobId) });
+  const claimed = await d.claimNext({ nodeId: "node-vps-1", credential: enrolled.credential });
+  assert.equal(claimed.jobId, jobId);
+  const baseline = await d.expireStaleNodes();
+  assert.deepEqual(baseline.lostJobIds, []);
+  return {
+    d,
+    now,
+    credential: enrolled.credential,
+    fence: {
+      jobId,
+      nodeId: "node-vps-1",
+      credential: enrolled.credential,
+      attemptId: claimed.attemptId,
+      fencingToken: claimed.fencingToken,
+    },
+    leaseExpiresAt: claimed.lease?.expiresAt,
+    tick(ms) { t += ms; return t; },
+  };
+}
+
 test("restart grace: a job running across a 90s dispatcher restart completes after the node's next heartbeat", async () => {
   const root = mkdtempSync(join(tmpdir(), "agent-runner-restart-grace-"));
   let second;
@@ -222,6 +256,88 @@ test("restart grace: a node that never heartbeats again is lost at the first swe
     assert.equal((await second.status({ principal: OWNER, jobId: "job-restart-2" })).status, "lost");
   } finally {
     second?.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("dispatcher stall grace: a healthy node heartbeating within one fresh window after a long sweep gap keeps its job", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-stall-grace-"));
+  let fx;
+  try {
+    fx = await runningJobStallFixture(root, "job-stall-1");
+    const { d } = fx;
+
+    // The dispatcher stalls: no sweep runs for 90s, past both the
+    // lease and the stale window. No restart — same dispatcher.
+    fx.tick(DOWNTIME_MS);
+    assert.ok(fx.leaseExpiresAt <= fx.now(), "lease expired while the dispatcher was stalled");
+
+    // The first sweep after the gap must not lose the job (neither
+    // for a stale node nor for the expired lease), nor mark the
+    // healthy node offline: the stall does not count as node silence.
+    const swept = await d.expireStaleNodes();
+    assert.deepEqual(swept.lostJobIds, []);
+    assert.deepEqual(swept.offlineNodeIds, []);
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-stall-1" })).status, "running");
+    assert.equal((await d.getNode({ nodeId: "node-vps-1" })).state, "active");
+
+    // The node's next heartbeat (within the one fresh window) renews
+    // the expired lease, and the fenced completion lands normally.
+    fx.tick(15_000);
+    const heartbeat = await d.heartbeatNode({
+      nodeId: "node-vps-1", credential: fx.credential, runningJobIds: ["job-stall-1"],
+    });
+    assert.deepEqual(heartbeat.renewedJobIds, ["job-stall-1"]);
+    const completed = await d.complete({ ...fx.fence, status: "completed", exitCode: 0 });
+    assert.equal(completed.status, "completed");
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-stall-1" })).status, "completed");
+
+    const { events } = await d.readEvents({ principal: OWNER, jobId: "job-stall-1", afterSeq: 0 });
+    const terminals = events.filter((e) => e.kind === "terminal");
+    assert.equal(terminals.length, 1);
+    assert.equal(terminals[0].payload.status, "completed");
+    assert.notEqual(terminals[0].payload.status, "lost");
+  } finally {
+    fx?.d.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("dispatcher stall grace: a node that stays silent after a long sweep gap is lost at the first sweep after the fresh window, not earlier", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-stall-grace-silent-"));
+  let fx;
+  try {
+    fx = await runningJobStallFixture(root, "job-stall-2");
+    const { d } = fx;
+
+    // Stall past the stale window, then the first resumed sweep:
+    // inside the fresh window the silent node/job are untouched.
+    fx.tick(DOWNTIME_MS);
+    const resumedAt = fx.now();
+    const first = await d.expireStaleNodes();
+    assert.deepEqual(first.lostJobIds, []);
+    assert.deepEqual(first.offlineNodeIds, []);
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-stall-2" })).status, "running");
+
+    // Still inside the fresh window: untouched.
+    fx.tick(STALE_AFTER_MS - 1_000);
+    const early = await d.expireStaleNodes();
+    assert.deepEqual(early.lostJobIds, []);
+    assert.deepEqual(early.offlineNodeIds, []);
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-stall-2" })).status, "running");
+    assert.equal((await d.getNode({ nodeId: "node-vps-1" })).state, "active");
+
+    // At exactly one stale window after the resumed sweep, the
+    // first sweep marks the node offline and the job lost.
+    fx.tick(1_000);
+    assert.equal(fx.now() - resumedAt, STALE_AFTER_MS);
+    const swept = await d.expireStaleNodes();
+    assert.deepEqual(swept.offlineNodeIds, ["node-vps-1"]);
+    assert.deepEqual(swept.lostJobIds, ["job-stall-2"]);
+    assert.equal((await d.getNode({ nodeId: "node-vps-1" })).state, "offline");
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-stall-2" })).status, "lost");
+  } finally {
+    fx?.d.close();
     rmSync(root, { recursive: true, force: true });
   }
 });
