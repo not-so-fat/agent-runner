@@ -1,3 +1,11 @@
+## v0.16.2
+
+A busy node or a slow dispatcher no longer loses running jobs, finished jobs are deleted after 8 days, and the minimum node version stays 0.16.0.
+
+- Keep the minimum Runner version stable across dispatcher releases (#163)
+- NOT-2007: agent-runner: A busy node or a slow dispatcher no longer loses running jobs (#162)
+- NOT-1995: agent-runner: The daemon deletes finished jobs after 8 days, so dispatcher.db stays bounded (#161)
+
 ## v0.16.1
 
 A dispatcher stall no longer loses healthy nodes' jobs, and fleet health and snapshots read only the job data they need
