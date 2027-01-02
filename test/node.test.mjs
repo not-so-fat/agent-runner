@@ -38,7 +38,7 @@ import { createSubmitClient } from "../src/client.js";
 import { createLinuxBudget, createLinuxUnitLauncher, createSpawnRunner, unitNameForJobId } from "../src/linux-budget.js";
 import { createDarwinBudget, createDarwinLauncher, createDarwinSpawnChild } from "../src/darwin.js";
 import { FAILURE_TAIL_MAX_BYTES, buildFailure, capFailureTail, scrubFailureSecrets } from "../src/failure.js";
-import { startDispatcherService } from "../src/service.js";
+import { runNodeService, startDispatcherService } from "../src/service.js";
 // NOT-1936 nodeWorkspacePreparer is loaded guarded (same pattern as
 // node-profile below): a tree without the export must still load
 // this file so the claim-credential tests run and fail behaviorally
@@ -4009,4 +4009,141 @@ test("claim repository credential refused during push fails once as workspace_au
   assert.equal(pushAttempts, 1, "exactly one refused push attempt, no retry");
   const surfaces = JSON.stringify({ outcome, completions, logs });
   assert.ok(!surfaces.includes(CLAIM_EXACT_TOKEN), "the claim token appears in no outcome, completion or log");
+});
+
+test("NOT-2007: heartbeats keep leaving every 100ms while a really-blocking capability check runs (scaled 50s/15s)", { timeout: 120_000 }, async () => {
+  // Real node service, real discovery probes against fake CLI commands
+  // that really sleep (0.7s per invocation, ~5.6s per discovery round:
+  // the 50s check scaled against the 100ms heartbeat scaled from 15s).
+  // On the pre-fix tree the discovery round runs synchronously inside
+  // the heartbeat snapshot, so heartbeats gap by the whole round; with
+  // the check in a worker they keep leaving on cadence carrying the
+  // last finished report.
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-slow-check-"));
+  const binDir = join(root, "bin");
+  const homeDir = join(root, "home");
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(homeDir, { recursive: true });
+  const countFile = join(root, "checks.count");
+  const script = [
+    "#!/bin/sh",
+    'printf x >> "$FAKE_CHECK_COUNT"',
+    'sleep "$FAKE_CHECK_SLEEP"',
+    'if [ "$1" = "--version" ]; then echo "9.9.9"; exit 0; fi',
+    'case "$*" in',
+    '  *"auth status --json"*) echo \'{"account_id":"acct-1","planType":"max"}\'; exit 0 ;;',
+    '  *"status --format json"*) echo \'{"hasAccessToken":true,"user":{"id":"u1"}}\'; exit 0 ;;',
+    "esac",
+    "exit 0",
+    "",
+  ].join("\n");
+  for (const name of ["claude", "codex", "cursor-agent", "gh", "git", "node", "muse"]) {
+    const path = join(binDir, name);
+    writeFileSync(path, script);
+    chmodSync(path, 0o755);
+  }
+  const countNow = () => {
+    try { return readFileSync(countFile, "utf8").length; } catch { return 0; }
+  };
+  const until = async (check, label, timeoutMs = 60_000) => {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const value = await check();
+      if (value) return value;
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  };
+  const dispatcherState = join(root, "dispatcher-state");
+  const service = await startDispatcherService({
+    bind: "127.0.0.1:0",
+    stateDir: dispatcherState,
+    log: () => {},
+    wakeHook: null,
+    sweepIntervalMs: 300_000,
+    dispatcherHost: process.platform === "darwin" ? "mac" : "vps",
+  });
+  const d = service.dispatcher;
+  const beats = [];
+  const originalHeartbeat = d.heartbeatNode.bind(d);
+  d.heartbeatNode = async (args) => {
+    beats.push({ at: Date.now(), caps: args.runtimeCapabilities ?? null });
+    return originalHeartbeat(args);
+  };
+  const controller = new AbortController();
+  let nodePromise = null;
+  try {
+    const budget = createLinuxBudget();
+    const launcher = {
+      async launch() { throw new Error("no jobs in this test"); },
+    };
+    nodePromise = runNodeService({
+      name: "node-slow-check",
+      endpoint: `127.0.0.1:${service.address.port}`,
+      stateDir: join(root, "node-state"),
+      workspaces: [root],
+      pollMs: 25,
+      heartbeatIntervalMs: 100,
+      budget,
+      launcher,
+      capabilityProbeIntervalMs: 800,
+      env: {
+        PATH: `${binDir}:/usr/bin:/bin`,
+        HOME: homeDir,
+        FAKE_CHECK_SLEEP: "0.7",
+        FAKE_CHECK_COUNT: countFile,
+        AGENT_RUNNER_ADMIN_TOKEN: readFileSync(join(dispatcherState, "admin-token"), "utf8").trim(),
+      },
+      signal: controller.signal,
+      log: () => {},
+    });
+    nodePromise.catch(() => {});
+    await until(async () => {
+      const node = await d.getNode({ nodeId: "node-slow-check" }).catch(() => null);
+      return node?.runtimeCapabilities?.clients?.claude?.state === "yes" ? node : null;
+    }, "node to enrol reporting claude yes");
+    // Enrolment precedes the startup profile check; wait until the
+    // pull loop is actually heartbeating before measuring cadence.
+    await until(() => beats.length >= 20, "heartbeats flowing");
+
+    // Wait for a fresh background discovery round to be under way
+    // (several probe invocations after the reset), then observe
+    // heartbeats for 3s of that round: cadence 100ms, round ~5.6s.
+    beats.length = 0;
+    const countAtReset = countNow();
+    await until(() => countNow() > countAtReset + 4, "background discovery round to start");
+    const windowStart = Date.now();
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    const windowBeats = beats.filter((beat) => beat.at >= windowStart);
+    assert.ok(windowBeats.length >= 15, `expected many heartbeats during the blocking check, got ${windowBeats.length}`);
+    let maxGap = 0;
+    for (let i = 1; i < windowBeats.length; i += 1) {
+      maxGap = Math.max(maxGap, windowBeats[i].at - windowBeats[i - 1].at);
+    }
+    assert.ok(maxGap < 1_500, `heartbeat gap during the blocking check was ${maxGap}ms (cadence 100ms)`);
+    assert.ok(
+      windowBeats.every((beat) => beat.caps?.clients?.claude?.state === "yes"),
+      "heartbeats during the check carry the last finished capability report",
+    );
+  } finally {
+    controller.abort();
+    if (nodePromise !== null) {
+      await Promise.race([
+        nodePromise.catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 15_000)),
+      ]);
+    }
+    // Let any in-flight worker check finish so no thread outlives the test.
+    const deadline = Date.now() + 20_000;
+    let lastCount = countNow();
+    let stableSince = Date.now();
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      const current = countNow();
+      if (current !== lastCount) { lastCount = current; stableSince = Date.now(); }
+      else if (Date.now() - stableSince > 1_500) break;
+    }
+    await service.close().catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+  }
 });
