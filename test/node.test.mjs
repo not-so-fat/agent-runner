@@ -4013,8 +4013,12 @@ test("claim repository credential refused during push fails once as workspace_au
 
 test("NOT-2007: heartbeats keep leaving every 100ms while a really-blocking capability check runs (scaled 50s/15s)", { timeout: 120_000 }, async () => {
   // Real node service, real discovery probes against fake CLI commands
-  // that really sleep (0.7s per invocation, ~5.6s per discovery round:
-  // the 50s check scaled against the 100ms heartbeat scaled from 15s).
+  // that really sleep (0.2s per invocation, ~8s per discovery round of
+  // ~40 probes: the 50s check scaled against the 100ms heartbeat scaled
+  // from 15s). Scaled small enough that on the pre-fix tree the setup
+  // gates and the 3s observation window still complete well inside the
+  // test timeout, so the pre-fix failure surfaces as the heartbeat
+  // count/gap assertions below — not as a test timeout in setup.
   // On the pre-fix tree the discovery round runs synchronously inside
   // the heartbeat snapshot, so heartbeats gap by the whole round; with
   // the check in a worker they keep leaving on cadence carrying the
@@ -4090,7 +4094,7 @@ test("NOT-2007: heartbeats keep leaving every 100ms while a really-blocking capa
       env: {
         PATH: `${binDir}:/usr/bin:/bin`,
         HOME: homeDir,
-        FAKE_CHECK_SLEEP: "0.7",
+        FAKE_CHECK_SLEEP: "0.2",
         FAKE_CHECK_COUNT: countFile,
         AGENT_RUNNER_ADMIN_TOKEN: readFileSync(join(dispatcherState, "admin-token"), "utf8").trim(),
       },

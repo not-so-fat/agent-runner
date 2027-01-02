@@ -1524,7 +1524,11 @@ export async function runNodeService({
           at: Date.now(),
         });
       } catch {
-        // Keep the last finished reading; the next stale read retries.
+        // Keep the last finished reading, but stamp the attempt so the
+        // next retry waits for the 5s cache to go stale again instead
+        // of re-running the check on every read.
+        const hit = loginCache.get(runtime);
+        loginCache.set(runtime, { value: hit?.value ?? null, at: Date.now() });
       }
     })().finally(() => { loginRefreshInflight.delete(runtime); });
     loginRefreshInflight.set(runtime, task);
