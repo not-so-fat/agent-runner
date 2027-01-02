@@ -4,9 +4,10 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
 
@@ -165,9 +166,9 @@ test("eligibility table: one case per ordered reason, plus missing report and un
     ["capability report missing blocks generic work too", genericJob(), node({ runtimeCapabilities: null }),
       { ok: false, kind: "never", match: /incompatible: capability report missing/ }],
     ["runnerVersion below minimum blocks generic work too", genericJob(), node({ runnerVersion: "0.1.0" }),
-      { ok: false, kind: "never", match: /incompatible: runnerVersion 0\.1\.0 below/ }],
+      { ok: false, kind: "never", match: /incompatible: runnerVersion 0\.1\.0 below minimum 0\.16\.0$/ }],
     ["runnerVersion below minimum", job(), node({ runnerVersion: "0.1.0" }),
-      { ok: false, kind: "never", match: /incompatible: runnerVersion 0\.1\.0 below/ }],
+      { ok: false, kind: "never", match: /incompatible: runnerVersion 0\.1\.0 below minimum 0\.16\.0$/ }],
     ["host mismatch", job({ placement: { host: "mac" } }), node(),
       { ok: false, kind: "never", match: /host mismatch: job requires host mac/ }],
     ["remote opt-in for non-dispatcher host",
@@ -296,7 +297,7 @@ test("an Ember job with placement {remote:true} is never claimed by a node repor
 test("nodeCompatibility: no report or old version is incompatible", async () => {
   const { nodeCompatibility } = await import("../src/eligibility.js");
   assert.match(nodeCompatibility(node({ runtimeCapabilities: null })), /^incompatible: capability report missing/);
-  assert.match(nodeCompatibility(node({ runnerVersion: "0.0.1" })), /^incompatible: runnerVersion/);
+  assert.match(nodeCompatibility(node({ runnerVersion: "0.1.0" })), /^incompatible: runnerVersion 0\.1\.0 below minimum 0\.16\.0$/);
   assert.equal(nodeCompatibility(node()), "compatible");
 });
 
@@ -361,6 +362,34 @@ function submitJob(overrides = {}) {
   }
   return job;
 }
+
+test("a node at the minimum claims a job from a newer dispatcher patch", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-patch-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  cpSync(new URL("../src", import.meta.url), join(root, "src"), { recursive: true });
+  const [major, minor, patch] = PROTOCOL_VERSION.split(".");
+  const next = `${major}.${minor}.${Number(patch) + 1}`;
+  for (const file of ["package.json", "src/protocol.js"]) {
+    const source = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+    writeFileSync(join(root, file), source.replaceAll(PROTOCOL_VERSION, next));
+  }
+
+  const src = pathToFileURL(join(root, "src") + "/");
+  const protocol = await import(new URL("protocol.js", src));
+  assert.equal(protocol.PROTOCOL_VERSION, next);
+  const dispatcher = await import(new URL("jobs.js", src));
+  const d = dispatcher.createJobDispatcher({ path: ":memory:" });
+  try {
+    seedDeckKey(d, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+    await enroll(d, { runnerVersion: "0.16.0" });
+    const job = submitJob();
+    await d.submit({ principal: { ownerId: "owner-1" }, job });
+    const claim = await d.claimNext({ nodeId: "node-1" });
+    assert.equal(claim.jobId, job.id);
+    const { MIN_RUNNER_VERSION } = await import(new URL("eligibility.js", src));
+    assert.equal(MIN_RUNNER_VERSION, "0.16.0");
+  } finally { d.close(); }
+});
 
 test("submit rejected unschedulable when every node answers never; nothing stored; awaiting-capacity never returned", async () => {
   const d = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
@@ -714,7 +743,7 @@ test("heartbeat carries runnerVersion and capability report; no-report/old node 
     const fleet = await d.fleetSnapshot({ principal: { ownerId: "owner-1" } });
     const byId = Object.fromEntries(fleet.nodes.map((n) => [n.nodeId, n]));
     assert.match(byId["node-legacy"].compatibility, /^incompatible: capability report missing/);
-    assert.match(byId["node-old"].compatibility, /^incompatible: runnerVersion 0\.1\.0/);
+    assert.match(byId["node-old"].compatibility, /^incompatible: runnerVersion 0\.1\.0 below minimum 0\.16\.0$/);
     assert.equal(byId["node-1"].compatibility, "compatible");
     assert.equal(byId["node-1"].runnerVersion, PROTOCOL_VERSION);
     assert.equal(byId["node-1"].host, "vps");
