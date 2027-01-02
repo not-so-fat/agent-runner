@@ -10,6 +10,9 @@ tags. Use the approved exact version and a public one-line summary.
 1. Run `npm run release:prepare -- X.Y.Z "Summary"`. This creates the
    branch, updates versions and changelog, checks the committed artifact
    and opens one ready PR. Review the generated notes before merging.
+   A release does not change the minimum node version. Raise
+   `MIN_RUNNER_VERSION` in `src/eligibility.js` by hand only when
+   older nodes can no longer do the work.
 2. Run `npm run release:finish` on that branch. It waits for PR CI,
    squash-merges, checks the landed tree, waits for main CI, rebuilds
    and pushes the annotated tag. Watch release.yml through completion.

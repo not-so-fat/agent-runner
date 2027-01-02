@@ -56,13 +56,13 @@ import {
   requiredCapabilitiesForJob,
 } from "./adapters.js";
 import { DEFAULT_HOST } from "./contract.js";
-import { PROTOCOL_VERSION, TAILNET_NODE_KIND } from "./protocol.js";
+import { TAILNET_NODE_KIND } from "./protocol.js";
 import { evaluateHeadroom } from "./headroom.js";
 
 /** The dispatcher's own host — the only default host (was placement's). */
 export const DISPATCHER_DEFAULT_HOST = DEFAULT_HOST;
-/** Minimum runnerVersion a dispatcher accepts for runtime work. */
-export const MIN_RUNNER_VERSION = PROTOCOL_VERSION;
+/** Minimum node version. Raise by hand only as described in docs/releasing.md. */
+export const MIN_RUNNER_VERSION = "0.16.0";
 /** How long a job may stay blocked on every node before it fails. */
 export const BLOCKED_EXPIRY_MS = 10 * 60_000;
 
