@@ -288,6 +288,8 @@ export {
   LEASE_MS,
   ENROLMENT_TOKEN_TTL_MS,
   CLAIM_YIELD_WINDOW_MS,
+  DEFAULT_RETENTION_DAYS,
+  RETENTION_BATCH_SIZE,
 } from "./jobs.js";
 export { PullNode, createPullNode } from "./leases.js";
 export {

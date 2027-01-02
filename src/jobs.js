@@ -41,6 +41,12 @@
 // expected current owner must still match, and a wake target supplied with
 // the transfer retargets still-pending deliveries to the new target.
 //
+// Finished-job retention (NOT-1995): `pruneFinishedJobs` deletes terminal
+// jobs that finished longer ago than the retention limit (default 8 days,
+// `0` off) with their events and per-job rows in small batches that yield
+// to the event loop, skipping jobs with a pending/held callback or an
+// outstanding deferred publication — so `dispatcher.db` stays bounded.
+//
 // Pull-node registration and leases (see also src/leases.js): enrolment is
 // single-use — an operator-issued enrolment token is consumed exactly once
 // and exchanged for an identity-bound node credential (only its SHA-256
@@ -250,6 +256,17 @@ export const HEARTBEAT_INTERVAL_MS = 15_000;
 export const STALE_AFTER_MS = 180_000;
 /** Default fenced lease duration in milliseconds (180s). */
 export const LEASE_MS = 180_000;
+/**
+ * Default finished-job retention in days (NOT-1995): the dispatcher
+ * daemon deletes terminal jobs that finished longer ago than this
+ * (8 days — a weekly client usage cap plus a day to pick the work up),
+ * with their events and per-job rows, so `dispatcher.db` stays bounded.
+ * `0` turns deletion off.
+ */
+export const DEFAULT_RETENTION_DAYS = 8;
+/** Jobs deleted per retention batch; batches yield to the event loop. */
+export const RETENTION_BATCH_SIZE = 100;
+const RETENTION_DAY_MS = 86_400_000;
 /** Default single-use enrolment token lifetime in milliseconds (10m). */
 export const ENROLMENT_TOKEN_TTL_MS = 600_000;
 /**
@@ -578,6 +595,7 @@ export class JobDispatcher {
   #stallGraceAt = null;
   #closed = false;
   #quotaRegistry = null;
+  #retentionDays = DEFAULT_RETENTION_DAYS;
   #headroomLimits = null;
   #headroomFreshAfterMs = null;
   // Headroom admission is *required* (a node with no sample waits)
@@ -638,6 +656,7 @@ export class JobDispatcher {
     headroomProfile = undefined,
     headroomFreshAfterMs = undefined,
     headroomRequired = undefined,
+    retentionDays = DEFAULT_RETENTION_DAYS,
     tailnet = null,
     outbox = null,
     outboxDestination = "briefs",
@@ -662,6 +681,10 @@ export class JobDispatcher {
     if (!Number.isFinite(callbackTimeoutMs) || callbackTimeoutMs < 0) {
       throw new TypeError("callbackTimeoutMs must be a finite number >= 0");
     }
+    if (!Number.isFinite(retentionDays) || retentionDays < 0) {
+      throw new TypeError("retentionDays must be a finite number >= 0 (0 disables finished-job deletion)");
+    }
+    this.#retentionDays = retentionDays;
     if (preTerminalHook !== null && typeof preTerminalHook !== "function") {
       throw new TypeError("preTerminalHook must be a function or null (disabled)");
     }
@@ -845,6 +868,9 @@ export class JobDispatcher {
 
   /** The centralized quota registry feeding the fleet snapshot, or null. */
   get quotaRegistry() { return this.#quotaRegistry; }
+
+  /** Finished-job retention in days (`0` disables deletion). */
+  get retentionDays() { return this.#retentionDays; }
 
   /** Dispatcher-default headroom limits for samples without their own. */
   get headroomLimits() { return this.#headroomLimits; }
@@ -4966,6 +4992,88 @@ export class JobDispatcher {
     if (lost.length > 0) this.#publishFleetHealth();
     for (const jobId of lost) this.#notify(jobId);
     return swept;
+  }
+
+  /**
+   * Delete terminal jobs that finished longer ago than the retention
+   * limit (NOT-1995), with their events and per-job rows, so
+   * `dispatcher.db` stays bounded. The finished time is the terminal
+   * commit time: `#insertEvent` stamps `updated_at` with the terminal
+   * event's timestamp and it is never bumped afterwards for a terminal
+   * job. A job is kept while its callback is `pending` or `held`, while
+   * a deferred publication is outstanding, or while a deferred commit
+   * is retained in-process; queued and running jobs are never touched.
+   * Each job's rows — job, events, callback outbox, deferred
+   * publications, input-file bindings — are deleted in the same
+   * transaction, so reopening the database never backfills a fresh
+   * pending delivery for a deleted terminal job. Deletion runs in
+   * batches of `batchSize` and yields to the event loop between
+   * batches (the store is synchronous `node:sqlite`, so one long
+   * delete would stall heartbeats). `retentionDays` defaults to the
+   * configured value (default 8); `0` deletes nothing. System
+   * operation (no owner principal), driven by the daemon sweep.
+   * Returns `{ retentionDays, cutoff, deleted, batches, deletedJobIds }`
+   * with job ids oldest-finished first.
+   */
+  async pruneFinishedJobs({ retentionDays, batchSize = RETENTION_BATCH_SIZE } = {}) {
+    const days = retentionDays ?? this.#retentionDays;
+    if (!Number.isFinite(days) || days < 0) {
+      fail("validation", "retentionDays must be a finite number >= 0 (0 disables finished-job deletion)");
+    }
+    if (!Number.isInteger(batchSize) || batchSize < 1) {
+      fail("validation", "batchSize must be a positive integer");
+    }
+    const deletedJobIds = [];
+    if (days === 0 || this.#closed) {
+      return { retentionDays: days, cutoff: null, deleted: 0, batches: 0, deletedJobIds };
+    }
+    const cutoff = this.#now() - days * RETENTION_DAY_MS;
+    const terminalPlaceholders = TERMINAL_JOB_STATUSES.map(() => "?").join(", ");
+    let batches = 0;
+    for (;;) {
+      if (this.#closed) break;
+      const { fetched, ids } = this.#tx(() => {
+        const rows = this.#db.prepare(
+          `SELECT job_id FROM jobs
+           WHERE status IN (${terminalPlaceholders}) AND updated_at < ?
+             AND NOT EXISTS (
+               SELECT 1 FROM callback_outbox o
+               WHERE o.job_id = jobs.job_id AND o.status IN ('pending', 'held'))
+             AND NOT EXISTS (
+               SELECT 1 FROM deferred_publications d
+               WHERE d.job_id = jobs.job_id)
+           ORDER BY updated_at ASC, job_id ASC
+           LIMIT ?`,
+        ).all(...TERMINAL_JOB_STATUSES, cutoff, batchSize);
+        const selected = rows.map((row) => row.job_id).filter((jobId) => !this.#heldDeferred.has(jobId));
+        if (selected.length === 0) return { fetched: rows.length, ids: selected };
+        const deleteEvents = this.#db.prepare("DELETE FROM events WHERE job_id = ?");
+        const deleteInputs = this.#db.prepare("DELETE FROM job_input_files WHERE job_id = ?");
+        const deleteDeferred = this.#db.prepare("DELETE FROM deferred_publications WHERE job_id = ?");
+        const deleteOutbox = this.#db.prepare("DELETE FROM callback_outbox WHERE job_id = ?");
+        const deleteJob = this.#db.prepare("DELETE FROM jobs WHERE job_id = ?");
+        for (const jobId of selected) {
+          deleteEvents.run(jobId);
+          deleteInputs.run(jobId);
+          deleteDeferred.run(jobId);
+          deleteOutbox.run(jobId);
+          deleteJob.run(jobId);
+        }
+        return { fetched: rows.length, ids: selected };
+      });
+      if (ids.length === 0) break;
+      batches += 1;
+      deletedJobIds.push(...ids);
+      for (const jobId of ids) this.#inputCleanupJobs.add(jobId);
+      // Drop any staged upload leftovers for the deleted jobs (their
+      // input-file bindings are already gone with the job rows).
+      this.#flushInputCleanup();
+      if (fetched < batchSize) break;
+      // Yield so heartbeats and other I/O are served between batches.
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    return { retentionDays: days, cutoff, deleted: deletedJobIds.length, batches, deletedJobIds };
   }
 
   /**
