@@ -696,7 +696,7 @@ test("admin routes drain and undrain an enrolled HTTP node with the admin token 
     const redrained = await adminProxy.adminDrainNode({ nodeId });
     assert.equal(redrained.state, "draining");
     assert.equal(redrained.draining, true);
-    nowMs += 61_000;
+    nowMs += 181_000;
     await service.dispatcher.expireStaleNodes();
     const offline = await service.dispatcher.getNode({ nodeId });
     assert.equal(offline.state, "offline");
@@ -920,7 +920,7 @@ test("CLI admin retire removes an offline node with the admin token only, idempo
     const busyCred = (await enrol(busyId)).credential;
 
     // Offline fixture: silence past the stale horizon raises node_lost.
-    nowMs += 61_000;
+    nowMs += 181_000;
     await service.dispatcher.expireStaleNodes();
     assert.equal((await service.dispatcher.getNode({ nodeId: offlineId })).state, "offline");
 
