@@ -1,3 +1,10 @@
+## v0.16.1
+
+A dispatcher stall no longer loses healthy nodes' jobs, and fleet health and snapshots read only the job data they need
+
+- NOT-1972: agent-runner: Fleet health and snapshots read only the job columns and rows they need (#159)
+- NOT-1973: agent-runner: A dispatcher that stalls while running does not lose healthy nodes' jobs (#158)
+
 ## v0.16.0
 
 An operator can supply a repository credential that the Runner sends with its claim
