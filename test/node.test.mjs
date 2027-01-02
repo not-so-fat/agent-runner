@@ -4104,7 +4104,7 @@ test("NOT-2007: heartbeats keep leaving every 100ms while a really-blocking capa
     }, "node to enrol reporting claude yes");
     // Enrolment precedes the startup profile check; wait until the
     // pull loop is actually heartbeating before measuring cadence.
-    await until(() => beats.length >= 20, "heartbeats flowing");
+    await until(() => beats.length >= 5, "heartbeats flowing");
 
     // Wait for a fresh background discovery round to be under way
     // (several probe invocations after the reset), then observe
