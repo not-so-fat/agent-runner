@@ -1496,47 +1496,46 @@ export async function runNodeService({
     ? (typeof loginFingerprintFor === "function" ? loginFingerprintFor : null)
     : (spawnFn || typeof capabilityDiscovery === "function" ? null : "worker");
   const loginCache = new Map();
-  let loginRefreshInflight = null;
-  const refreshLogins = () => {
+  // Per-runtime refreshes (NOT-2007 repair): each runtime refreshes on
+  // its own — kicked only when that runtime's reading is stale, and
+  // (for the worker reader) in its own one-runtime check — so a slow
+  // earlier runtime's check can never delay a later runtime's fresher
+  // login reading being published, as a single serial batch did.
+  const loginRefreshInflight = new Map();
+  const refreshLogin = (runtime) => {
     if (loginSource === null) return Promise.resolve();
-    if (loginRefreshInflight !== null) return loginRefreshInflight;
-    loginRefreshInflight = (async () => {
+    const existing = loginRefreshInflight.get(runtime);
+    if (existing) return existing;
+    const task = (async () => {
       try {
+        let value = null;
         if (typeof loginSource === "function") {
-          for (const runtime of LAUNCH_RUNTIMES) {
-            try {
-              const value = loginSource(runtime);
-              loginCache.set(runtime, {
-                value: typeof value === "string" && value.length > 0 ? value : null,
-                at: Date.now(),
-              });
-            } catch {
-              loginCache.set(runtime, { value: null, at: Date.now() });
-            }
-          }
+          value = await loginSource(runtime);
         } else {
           const fingerprints = await runNodeCheck({
             kind: "login",
             env: { ...env },
-            runtimes: [...LAUNCH_RUNTIMES],
+            runtimes: [runtime],
           });
-          for (const runtime of LAUNCH_RUNTIMES) {
-            const value = fingerprints?.[runtime];
-            loginCache.set(runtime, {
-              value: typeof value === "string" && value.length > 0 ? value : null,
-              at: Date.now(),
-            });
-          }
+          value = fingerprints?.[runtime];
         }
+        loginCache.set(runtime, {
+          value: typeof value === "string" && value.length > 0 ? value : null,
+          at: Date.now(),
+        });
       } catch {
-        // Keep the last finished readings; the next stale read retries.
+        // Keep the last finished reading; the next stale read retries.
       }
-    })().finally(() => { loginRefreshInflight = null; });
-    return loginRefreshInflight;
+    })().finally(() => { loginRefreshInflight.delete(runtime); });
+    loginRefreshInflight.set(runtime, task);
+    return task;
   };
+  // Startup only: refresh every runtime (in parallel) before the
+  // first heartbeat exists to stall.
+  const refreshLogins = () => Promise.all(LAUNCH_RUNTIMES.map((runtime) => refreshLogin(runtime)));
   const resolvedLoginFor = loginSource === null ? null : (runtime) => {
     const hit = loginCache.get(runtime);
-    if (!hit || Date.now() - hit.at >= 5_000) void refreshLogins();
+    if (!hit || Date.now() - hit.at >= 5_000) void refreshLogin(runtime);
     return hit?.value ?? null;
   };
   // Capability discovery presence only: the real check runs in the
@@ -1941,10 +1940,12 @@ export async function runNodeService({
   for (;;) {
     if (signal?.aborted) break;
     try {
+      // heartbeatNow already logs the one detailed heartbeat-failed
+      // line for this attempt (the node logger is passed to the pull
+      // node above); logging again here would duplicate it.
       await pull.heartbeatNow();
       break;
-    } catch (error) {
-      log(`agent-runner node ${name}: first heartbeat failed: ${error?.message ?? error}`);
+    } catch {
       await sleep(5_000, signal);
     }
   }

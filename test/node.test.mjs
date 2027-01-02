@@ -4102,9 +4102,13 @@ test("NOT-2007: heartbeats keep leaving every 100ms while a really-blocking capa
       const node = await d.getNode({ nodeId: "node-slow-check" }).catch(() => null);
       return node?.runtimeCapabilities?.clients?.claude?.state === "yes" ? node : null;
     }, "node to enrol reporting claude yes");
-    // Enrolment precedes the startup profile check; wait until the
-    // pull loop is actually heartbeating before measuring cadence.
-    await until(() => beats.length >= 5, "heartbeats flowing");
+    // Enrolment precedes the startup profile check and the first
+    // heartbeat; wait for that first beat so the measurement window
+    // starts once the pull loop is heartbeating. (A single beat, not
+    // several: on a tree where the check blocks the heartbeat thread
+    // a multi-beat gate would time out in setup and hide the defect
+    // this test measures — the count/gap assertions below fail first.)
+    await until(() => beats.length >= 1, "first heartbeat flowing");
 
     // Wait for a fresh background discovery round to be under way
     // (several probe invocations after the reset), then observe
@@ -4146,6 +4150,101 @@ test("NOT-2007: heartbeats keep leaving every 100ms while a really-blocking capa
       const current = countNow();
       if (current !== lastCount) { lastCount = current; stableSince = Date.now(); }
       else if (Date.now() - stableSince > 1_500) break;
+    }
+    await service.close().catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// NOT-2007 repair: a failed startup heartbeat through the real node
+// service logs exactly one heartbeat-failed line (with time,
+// duration, blocked time and error). The startup retry loop in
+// runNodeService must not add a second, shorter line for the same
+// heartbeat — heartbeatNow already logged the detailed one.
+test("NOT-2007: a failed startup heartbeat logs exactly one heartbeat-failed line through runNodeService", { timeout: 120_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-startup-heartbeat-"));
+  const binDir = join(root, "bin");
+  const homeDir = join(root, "home");
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(homeDir, { recursive: true });
+  const script = [
+    "#!/bin/sh",
+    'if [ "$1" = "--version" ]; then echo "9.9.9"; exit 0; fi',
+    'case "$*" in',
+    '  *"auth status --json"*) echo \'{"account_id":"acct-1","planType":"max"}\'; exit 0 ;;',
+    '  *"status --format json"*) echo \'{"hasAccessToken":true,"user":{"id":"u1"}}\'; exit 0 ;;',
+    "esac",
+    "exit 0",
+    "",
+  ].join("\n");
+  for (const name of ["claude", "codex", "cursor-agent", "gh", "git", "node", "muse"]) {
+    const path = join(binDir, name);
+    writeFileSync(path, script);
+    chmodSync(path, 0o755);
+  }
+  const dispatcherState = join(root, "dispatcher-state");
+  const service = await startDispatcherService({
+    bind: "127.0.0.1:0",
+    stateDir: dispatcherState,
+    log: () => {},
+    wakeHook: null,
+    sweepIntervalMs: 300_000,
+    dispatcherHost: process.platform === "darwin" ? "mac" : "vps",
+  });
+  const d = service.dispatcher;
+  let heartbeatCalls = 0;
+  const originalHeartbeat = d.heartbeatNode.bind(d);
+  d.heartbeatNode = async (args) => {
+    heartbeatCalls += 1;
+    if (heartbeatCalls === 1) throw new Error("startup-boom");
+    return originalHeartbeat(args);
+  };
+  const lines = [];
+  const controller = new AbortController();
+  let nodePromise = null;
+  try {
+    nodePromise = runNodeService({
+      name: "node-startup-heartbeat",
+      endpoint: `127.0.0.1:${service.address.port}`,
+      stateDir: join(root, "node-state"),
+      workspaces: [root],
+      pollMs: 25,
+      heartbeatIntervalMs: 100,
+      budget: createLinuxBudget(),
+      launcher: {
+        async launch() { throw new Error("no jobs in this test"); },
+      },
+      env: {
+        PATH: `${binDir}:/usr/bin:/bin`,
+        HOME: homeDir,
+        AGENT_RUNNER_ADMIN_TOKEN: readFileSync(join(dispatcherState, "admin-token"), "utf8").trim(),
+      },
+      signal: controller.signal,
+      log: (line) => lines.push(String(line)),
+    });
+    nodePromise.catch(() => {});
+    // The startup loop retries after 5s; the retry succeeds and the
+    // node logs that it is pulling. Wait for that, then stop.
+    const deadline = Date.now() + 60_000;
+    while (!lines.some((line) => line.includes("pulling from"))) {
+      if (Date.now() > deadline) throw new Error(`timed out waiting for startup retry to succeed; lines: ${lines.join(" | ")}`);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    const failed = lines.filter((line) => line.includes("heartbeat failed"));
+    assert.equal(failed.length, 1, `exactly one heartbeat-failed line for the failed startup heartbeat, got: ${lines.join(" | ")}`);
+    assert.match(failed[0], /heartbeat failed at \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z durationMs=\d+ blockedMs=\d+ error=startup-boom/);
+    assert.equal(
+      lines.filter((line) => line.includes("first heartbeat failed")).length,
+      0,
+      `no second startup heartbeat line, got: ${lines.join(" | ")}`,
+    );
+  } finally {
+    controller.abort();
+    if (nodePromise !== null) {
+      await Promise.race([
+        nodePromise.catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 15_000)),
+      ]);
     }
     await service.close().catch(() => {});
     rmSync(root, { recursive: true, force: true });

@@ -1055,6 +1055,161 @@ test("node service: launch auth failure stays no through a timed-out probe refre
   }
 });
 
+// NOT-2007 repair: login refreshes are per-runtime. A slow claude
+// login check must not delay (or even be invoked by) a codex login
+// refresh: when the codex login changes, the codex launch-auth mark
+// lifts on codex's own refreshed reading, without reading claude's
+// login again. The pre-repair reader refreshed every runtime in one
+// serial batch, so a codex-triggered refresh always invoked the
+// (here slow) claude check first and published codex's new login
+// only after the whole batch finished.
+test("node service: a codex login change lifts its auth mark without a claude login check (per-runtime refresh)", { timeout: 300_000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-runner-login-per-runtime-"));
+  const binDir = join(root, "bin");
+  const homeDir = join(root, "home");
+  const wsDir = join(root, "ws");
+  const stateDir = join(root, "node-state");
+  const dispatcherState = join(root, "dispatcher-state");
+  for (const dir of [binDir, homeDir, wsDir]) mkdirSync(dir, { recursive: true });
+  // Fake `claude`/`codex`: the status probes pass (exit 0); a real
+  // launch exits 1 reporting it is not logged in. The launch itself
+  // is stubbed through the launcher below, as in the auth-refresh
+  // test above.
+  for (const [name, probe] of [["claude", "auth status"], ["codex", "login status"]]) {
+    const path = join(binDir, name);
+    writeFileSync(path, [
+      "#!/bin/sh",
+      `case "$*" in *"${probe}"*) exit 0 ;; esac`,
+      'echo "Not logged in. Please run /login" >&2',
+      "exit 1",
+      "",
+    ].join("\n"));
+    chmodSync(path, 0o755);
+  }
+  const until = async (check, label, timeoutMs = 30_000) => {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const value = await check();
+      if (value) return value;
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  };
+
+  const service = await startDispatcherService({
+    bind: "127.0.0.1:0",
+    stateDir: dispatcherState,
+    log: () => {},
+    wakeHook: null,
+    sweepIntervalMs: 300_000,
+    dispatcherHost: process.platform === "darwin" ? "mac" : "vps",
+  });
+  const d = service.dispatcher;
+  seedDeckKey(d, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+  const controller = new AbortController();
+  let nodePromise = null;
+  try {
+    const budget = createLinuxBudget();
+    let codexLogin = "codex:1111111111111111";
+    let slowClaudeLogin = false;
+    let claudeLoginCalls = 0;
+    const launcher = {
+      async launch({ jobId, weight }) {
+        const reservation = budget.reserve({ jobId, weight });
+        const handle = {
+          jobId, weight, reservation, unitName: unitNameForJobId(jobId),
+          stopped: false,
+          async stop() {
+            this.stopped = true;
+            budget.release(jobId);
+            return true;
+          },
+        };
+        handle.done = Promise.resolve({ exitCode: 1, stderrTail: "Not logged in. Please run /login\n" });
+        handle.done.catch(() => {});
+        return handle;
+      },
+    };
+    nodePromise = runNodeService({
+      name: "node-login-per-runtime",
+      endpoint: `127.0.0.1:${service.address.port}`,
+      stateDir,
+      workspaces: [root],
+      pollMs: 25,
+      heartbeatIntervalMs: 100,
+      budget,
+      launcher,
+      capabilityProbeIntervalMs: 100,
+      capabilityProbeTimeoutMs: 150,
+      loginFingerprintFor: (runtime) => {
+        if (runtime === "claude") {
+          claudeLoginCalls += 1;
+          if (slowClaudeLogin) {
+            const end = Date.now() + 1_200;
+            while (Date.now() < end) { /* slow check */ }
+          }
+          return "claude:1111111111111111";
+        }
+        return runtime === "codex" ? codexLogin : null;
+      },
+      env: {
+        PATH: `${binDir}:/usr/bin:/bin`,
+        HOME: homeDir,
+        AGENT_RUNNER_ADMIN_TOKEN: readFileSync(join(dispatcherState, "admin-token"), "utf8").trim(),
+      },
+      signal: controller.signal,
+      log: () => {},
+    });
+    nodePromise.catch(() => {});
+    const nodeReport = async () => (await d.getNode({ nodeId: "node-login-per-runtime" })).runtimeCapabilities;
+    await until(async () => {
+      const report = await nodeReport().catch(() => null);
+      return report?.clients?.codex?.state === "yes" ? report : null;
+    }, "node to enrol reporting codex yes");
+
+    const job = submitJob({
+      id: "job-login-per-runtime",
+      idempotencyKey: "idem-login-per-runtime",
+      clientId: "codex",
+      workspace: { path: wsDir, ref: "local" },
+    });
+    await d.submit({ principal: { ownerId: "owner-1" }, job });
+    await until(async () => {
+      const status = await d.status({ principal: { ownerId: "owner-1" }, jobId: job.id }).catch(() => null);
+      return (status?.status === "queued" && /awaiting sign-in: runtime_auth_failed on node-login-per-runtime/.test(status.reason ?? ""))
+        || status?.status === "failed" ? status : null;
+    }, "codex launch-auth job to finish");
+    const settled = await d.status({ principal: { ownerId: "owner-1" }, jobId: job.id });
+    if (settled.status === "queued") {
+      await d.cancel({ principal: { ownerId: "owner-1" }, jobId: job.id });
+    }
+    const marked = await nodeReport();
+    assert.equal(marked.clients.codex.state, "no", "codex launch-auth mark is reported");
+    assert.match(marked.clients.codex.reason, /auth failed at launch/);
+
+    // The codex login changes while the claude login check is slow.
+    // Codex's mark must lift from codex's own refreshed reading, and
+    // refreshing codex must not invoke the claude check at all.
+    slowClaudeLogin = true;
+    const claudeCallsAtChange = claudeLoginCalls;
+    codexLogin = "codex:2222222222222222";
+    await until(async () => {
+      const report = await nodeReport().catch(() => null);
+      return report?.clients?.codex?.state === "yes" ? report : null;
+    }, "codex yes after its login changed", 30_000);
+    assert.equal(
+      claudeLoginCalls,
+      claudeCallsAtChange,
+      `refreshing codex's login invoked the claude login check ${claudeLoginCalls - claudeCallsAtChange} time(s); login refreshes must be per-runtime`,
+    );
+  } finally {
+    controller.abort();
+    if (nodePromise) await nodePromise.catch(() => {});
+    await service.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("fleet output carries no sentinel secret smuggled into a capability report or reason", async () => {
   const d = createJobDispatcher({ path: ":memory:", now: () => 1_700_000_000_000 });
   seedDeckKey(d, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
