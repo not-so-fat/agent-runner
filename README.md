@@ -650,6 +650,7 @@ sqlite3 <state dir>/dispatcher.db 'VACUUM;'
 ```
 
 The state dir is `$AGENT_RUNNER_STATE_DIR`, else
+`$XDG_STATE_HOME/agent-runner` when `XDG_STATE_HOME` is set, else
 `~/.local/state/agent-runner`. The daemon never runs `VACUUM` itself:
 on the synchronous store that would stall heartbeats.
 
