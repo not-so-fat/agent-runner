@@ -312,6 +312,7 @@ test("fleet heartbeat and sweep parse no finished job JSON at VPS volume", async
   let n = 0;
   const SENTINEL = "FINISHED-JOB-JSON-SENTINEL";
   const FINISHED = 7_000;
+  const LIVE = 10;
   const owner = { ownerId: "owner-a", sessionId: "s1" };
   const g = GOLDEN_VECTORS.deckEditJob;
   function makeDispatcher() {
@@ -330,7 +331,10 @@ test("fleet heartbeat and sweep parse no finished job JSON at VPS volume", async
       runnerVersion: PROTOCOL_VERSION,
       runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
     });
-    const liveIds = ["job-live-1", "job-live-2", "job-live-3"];
+    // The frozen NOT-1972 scenario: 7,000 finished jobs (seeded below)
+    // plus exactly 10 live jobs. Zero-padded ids keep lexical order
+    // (created_at is constant here) equal to submission order.
+    const liveIds = Array.from({ length: LIVE }, (_, i) => `job-live-${String(i + 1).padStart(2, "0")}`);
     for (const id of liveIds) {
       await dispatcher.submit({
         principal: owner,
@@ -347,9 +351,9 @@ test("fleet heartbeat and sweep parse no finished job JSON at VPS volume", async
         grant: structuredClone(GOLDEN_VECTORS.deckEditGrant),
       });
     }
-    // Two live jobs run on the node; the third stays queued.
-    assert.equal((await dispatcher.claimNext({ nodeId: "node-1" })).jobId, "job-live-1");
-    assert.equal((await dispatcher.claimNext({ nodeId: "node-1" })).jobId, "job-live-2");
+    // Two of the ten live jobs run on the node; the other eight stay queued.
+    assert.equal((await dispatcher.claimNext({ nodeId: "node-1" })).jobId, "job-live-01");
+    assert.equal((await dispatcher.claimNext({ nodeId: "node-1" })).jobId, "job-live-02");
     dispatcher.close();
 
     // Seed the finished history directly: 7,000 completed rows whose
@@ -408,13 +412,22 @@ test("fleet heartbeat and sweep parse no finished job JSON at VPS volume", async
       totalParses <= 500,
       `heartbeat+sweep+snapshot made ${totalParses} JSON.parse calls (bound 500); rows parsed per heartbeat must stay bounded by the live fleet, not the stored history`,
     );
-    // Fleet consumers see the same output: the live jobs, and the
-    // account named only by finished jobs.
+    // Fleet consumers see the same output: all ten live jobs (two
+    // running, eight queued), and the account named only by finished jobs.
+    assert.equal(liveIds.length, 10, "scenario must exercise exactly ten live jobs");
     assert.deepEqual(
       snapshot.runningJobs.map((j) => j.jobId).sort(),
-      ["job-live-1", "job-live-2"],
+      ["job-live-01", "job-live-02"],
     );
-    assert.deepEqual(snapshot.queuedJobs.map((j) => j.jobId), ["job-live-3"]);
+    assert.deepEqual(
+      snapshot.queuedJobs.map((j) => j.jobId),
+      ["job-live-03", "job-live-04", "job-live-05", "job-live-06",
+        "job-live-07", "job-live-08", "job-live-09", "job-live-10"],
+    );
+    assert.equal(
+      snapshot.runningJobs.length + snapshot.queuedJobs.length, 10,
+      "snapshot must surface all ten live jobs",
+    );
     assert.ok(
       snapshot.accounts.some((a) => a.clientId === "claude" && a.accountId === "acct-finished-only"
         && a.runningJobCount === 0 && a.queuedJobCount === 0),
