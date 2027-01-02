@@ -4115,12 +4115,16 @@ test("NOT-2007: heartbeats keep leaving every 100ms while a really-blocking capa
     const windowStart = Date.now();
     await new Promise((resolve) => setTimeout(resolve, 3_000));
     const windowBeats = beats.filter((beat) => beat.at >= windowStart);
-    assert.ok(windowBeats.length >= 15, `expected many heartbeats during the blocking check, got ${windowBeats.length}`);
+    // 100ms cadence over a 3s window is ~30 beats: require at least 25
+    // (at most a few missed) and no gap over 400ms (at most ~3 missed
+    // in a row), so the assertion cannot pass on a cadence that has
+    // slipped to a fraction of the scheduled rate.
+    assert.ok(windowBeats.length >= 25, `expected ~30 heartbeats during the blocking check, got ${windowBeats.length}`);
     let maxGap = 0;
     for (let i = 1; i < windowBeats.length; i += 1) {
       maxGap = Math.max(maxGap, windowBeats[i].at - windowBeats[i - 1].at);
     }
-    assert.ok(maxGap < 1_500, `heartbeat gap during the blocking check was ${maxGap}ms (cadence 100ms)`);
+    assert.ok(maxGap < 400, `heartbeat gap during the blocking check was ${maxGap}ms (cadence 100ms)`);
     assert.ok(
       windowBeats.every((beat) => beat.caps?.clients?.claude?.state === "yes"),
       "heartbeats during the check carry the last finished capability report",

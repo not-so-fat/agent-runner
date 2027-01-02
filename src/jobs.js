@@ -5340,7 +5340,7 @@ export class JobDispatcher {
    *   POST /nodes/:id/drain         drain (body: { credential? })
    *   POST /nodes/:id/undrain       clear drain (body: { credential? })
    *   POST /nodes/:id/remove        remove (body: { credential? })
-   *   POST /leases/expire           expire stale nodes/leases (60s without heartbeat)
+   *   POST /leases/expire           expire stale nodes/leases (180s without heartbeat)
    *   GET  /fleet                   fleet snapshot (nodes, running/queued jobs, account quota)
    *   GET  /fleet/health-events     deduplicated fleet health events (query: cursor? | afterSeq?)
    * Returns `{ status, body }`; JobError codes map to HTTP-ish statuses and

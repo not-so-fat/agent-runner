@@ -510,7 +510,14 @@ test("heartbeat log line: failed and over-5s heartbeats log time, duration, bloc
     heartbeatIntervalMs: 15_000,
     setIntervalFn: (fn) => { tickFn = fn; return { unref() {} }; },
     clearIntervalFn: () => {},
-    snapshot: () => ({}),
+    snapshot: () => {
+      if (mode === "prep-fail") { nowT += 20; return { runningJobIds: 42 }; }
+      if (mode === "getter-fail") {
+        nowT += 30;
+        return { get os() { throw new Error("snapshot-boom"); } };
+      }
+      return {};
+    },
     log: (line) => lines.push(line),
     now: () => nowT,
   });
@@ -521,6 +528,8 @@ test("heartbeat log line: failed and over-5s heartbeats log time, duration, bloc
     const due2 = due1 + 15_000;
     const due3 = due2 + 15_000;
     const due4 = due3 + 15_000;
+    const due5 = due4 + 15_000;
+    const due6 = due5 + 15_000;
 
     // Normal heartbeat: no log line.
     nowT = due1; mode = "ok"; tickFn(); await flush(); await flush();
@@ -542,6 +551,18 @@ test("heartbeat log line: failed and over-5s heartbeats log time, duration, bloc
     nowT = due4 + 7_000; mode = "ok"; tickFn(); await flush(); await flush();
     assert.equal(lines.length, 3);
     assert.match(lines[2], new RegExp(`heartbeat slow at ${iso(due4)} durationMs=7000 blockedMs=7000`));
+
+    // Failure while preparing the snapshot (runningJobIds spread of a
+    // non-iterable): the failure line is still logged, with the error.
+    nowT = due5; mode = "prep-fail"; tickFn(); await flush(); await flush();
+    assert.equal(lines.length, 4);
+    assert.match(lines[3], new RegExp(`heartbeat failed at ${iso(due5)} durationMs=20 blockedMs=20 error=.*not iterable`));
+
+    // Failure inside pickSnapshot (a throwing snapshot getter): also
+    // logged as a failed heartbeat, never a bare rejection.
+    nowT = due6; mode = "getter-fail"; tickFn(); await flush(); await flush();
+    assert.equal(lines.length, 5);
+    assert.match(lines[4], new RegExp(`heartbeat failed at ${iso(due6)} durationMs=30 blockedMs=30 error=snapshot-boom`));
   } finally {
     pull.stop();
   }

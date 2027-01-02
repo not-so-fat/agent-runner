@@ -214,24 +214,19 @@ export class PullNode {
     const startedAt = this.#now();
     const due = Number.isFinite(dueAt) ? dueAt : startedAt;
     const snapshotStartedAt = this.#now();
-    let raw;
-    try {
-      raw = typeof this.#snapshot === "function" ? this.#snapshot() : this.#snapshot;
-    } catch (error) {
-      this.#logHeartbeat(due, startedAt, this.#now() - snapshotStartedAt, error);
-      throw error;
-    }
-    const snap = pickSnapshot(raw);
-    // Cursor and Muse can wait for a workspace lock before the launcher
-    // reserves a unit. Renew those claims alongside the budget snapshot.
-    const runningJobIds = [...new Set([...this.#running, ...(raw?.runningJobIds ?? [])])];
-    if (snap.headroom === undefined) {
-      const sampled = this.#sampleHeadroom(runningJobIds);
-      if (sampled !== null) snap.headroom = sampled;
-    }
-    const snapshotBlockedMs = this.#now() - snapshotStartedAt;
+    let snapshotBlockedMs;
     let record;
     try {
+      const raw = typeof this.#snapshot === "function" ? this.#snapshot() : this.#snapshot;
+      const snap = pickSnapshot(raw);
+      // Cursor and Muse can wait for a workspace lock before the launcher
+      // reserves a unit. Renew those claims alongside the budget snapshot.
+      const runningJobIds = [...new Set([...this.#running, ...(raw?.runningJobIds ?? [])])];
+      if (snap.headroom === undefined) {
+        const sampled = this.#sampleHeadroom(runningJobIds);
+        if (sampled !== null) snap.headroom = sampled;
+      }
+      snapshotBlockedMs = this.#now() - snapshotStartedAt;
       record = await this.#dispatcher.heartbeatNode({
         nodeId: this.#nodeId,
         credential: this.#credential,
@@ -240,7 +235,10 @@ export class PullNode {
         runningJobIds,
       });
     } catch (error) {
-      this.#logHeartbeat(due, startedAt, snapshotBlockedMs, error);
+      // One catch around snapshot preparation (snapshot callback,
+      // pickSnapshot, runningJobIds) and the dispatcher call, so every
+      // failure path logs the heartbeat-failed line before rejecting.
+      this.#logHeartbeat(due, startedAt, snapshotBlockedMs ?? this.#now() - snapshotStartedAt, error);
       throw error;
     }
     this.lastHeartbeatError = null;
