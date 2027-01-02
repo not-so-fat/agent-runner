@@ -2249,7 +2249,7 @@ test("retention deletes old acked terminal jobs with events and callback rows, k
     await completeJob("job-old-acked", ackedClaim);
     const ackedOutcomes = await d.dispatchCallbacks({});
     assert.equal(ackedOutcomes.length, 1);
-    assert.equal(ackedOutcomes[0].status, "acked");
+    assert.equal(ackedOutcomes[0].acked, true);
     tick(7 * DAY_MS);
     const newerClaim = await finishJob("job-newer-acked");
     await completeJob("job-newer-acked", newerClaim);
@@ -2392,7 +2392,15 @@ test("dispatcher daemon sweep deletes finished jobs past the retention default",
     const d = service.dispatcher;
     assert.equal(d.retentionDays, 8, "daemon defaults to 8-day retention");
     seedDeckKey(d, GOLDEN_VECTORS.deckEditJob.deckId);
-    await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"], runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES });
+    await d.enrollNode({
+      nodeId: "node-1", capabilities: ["read", "write"], runnerVersion: PROTOCOL_VERSION,
+      runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+      headroom: {
+        contract: "runner.fleet.headroom.v1", observedAt: t, load1: 0.8, cpuCount: 4,
+        availableMemoryMiB: 4096, swapUsedMiB: 0, runningJobIds: [],
+        accounts: [{ clientId: "claude", accountId: null, status: "active", resetAt: null }],
+      },
+    });
     await d.submit({ principal: owner, job: makeJob("job-daemon-old") });
     const claimed = await d.claimNext({ nodeId: "node-1" });
     t += 1_000;
