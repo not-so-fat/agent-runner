@@ -390,6 +390,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   idempotency_key TEXT NOT NULL,
   grant_id TEXT,
   account_id TEXT,
+  client_id TEXT,
   job_json TEXT NOT NULL,
   status TEXT NOT NULL,
   status_reason TEXT,
@@ -1187,6 +1188,25 @@ export class JobDispatcher {
     );
     if (!columns.has("grant_id")) this.#db.exec("ALTER TABLE jobs ADD COLUMN grant_id TEXT");
     if (!columns.has("account_id")) this.#db.exec("ALTER TABLE jobs ADD COLUMN account_id TEXT");
+    // The job's client, as a column (NOT-1972): the fleet snapshot pairs
+    // every stored job's (client, account) for its account list, and
+    // reading that pair out of `job_json` forced a full-history scan and
+    // JSON.parse of every job on each heartbeat/sweep. The column is set
+    // at submit and backfilled once here for rows stored before it
+    // existed; the pair index below lets the snapshot resolve the
+    // distinct pairs from the index alone, touching no `job_json`.
+    if (!columns.has("client_id")) this.#db.exec("ALTER TABLE jobs ADD COLUMN client_id TEXT");
+    // Backfill any row still missing the column (stored before it
+    // existed): only null-client rows are touched, so steady-state
+    // startups pay nothing once every row carries its client.
+    this.#db.exec(
+      `UPDATE jobs SET client_id = json_extract(job_json, '$.clientId')
+       WHERE client_id IS NULL AND json_valid(job_json)
+         AND json_extract(job_json, '$.clientId') IS NOT NULL`,
+    );
+    this.#db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_jobs_client_account ON jobs (client_id, account_id)",
+    );
     // The caller deck whose shared worker-deck policy governed admission
     // (NOT-1485); null for legacy/standalone admissions. The claim path
     // rechecks current policy for jobs admitted under a caller.
@@ -2484,6 +2504,15 @@ export class JobDispatcher {
   // client/account before it reaches the builder, so prompts,
   // wake targets and grant references never enter a snapshot. Accounts
   // are resolved once per (client, account) through the quota registry.
+  //
+  // Only live rows are read (NOT-1972): the snapshot projects running
+  // and queued jobs, so finished rows contribute nothing but their
+  // (client, account) pair — read from the pair index over the
+  // `client_id`/`account_id` columns, never from `job_json`. Queued
+  // rows still carry `job_json` because their displayed reason is a
+  // live placement verdict over the stored job; running rows do not
+  // (their reason is the stored one), so a heartbeat or sweep parses
+  // no finished job's JSON and transfers no finished row at all.
 
   #buildFleetSnapshot() {
     const at = this.#now();
@@ -2492,27 +2521,35 @@ export class JobDispatcher {
     // `summary.removed`, with no node_lost incident.
     const nodes = this.#allNodeRecords();
     const jobRows = this.#db.prepare(
-      "SELECT * FROM jobs ORDER BY created_at ASC, job_id ASC",
+      `SELECT job_id, status, status_reason, current_node_id, original_node_id,
+              account_id, client_id,
+              CASE WHEN status = 'queued' THEN job_json END AS job_json
+         FROM jobs WHERE status IN ('queued', 'running')
+        ORDER BY created_at ASC, job_id ASC`,
     ).all();
-    const jobs = jobRows.map((row) => {
-      const job = JSON.parse(row.job_json);
-      return {
-        jobId: row.job_id,
-        status: row.status,
-        // Queued reasons are the eligibility verdict computed now.
-        reason: row.status === "queued" ? this.#effectiveQueuedReason(row) : (row.status_reason ?? null),
-        nodeId: row.current_node_id ?? null,
-        originalNodeId: row.original_node_id ?? null,
-        clientId: job.clientId ?? null,
-        accountId: row.account_id ?? null,
-      };
-    });
+    const jobs = jobRows.map((row) => ({
+      jobId: row.job_id,
+      status: row.status,
+      // Queued reasons are the eligibility verdict computed now.
+      reason: row.status === "queued" ? this.#effectiveQueuedReason(row) : (row.status_reason ?? null),
+      nodeId: row.current_node_id ?? null,
+      originalNodeId: row.original_node_id ?? null,
+      clientId: row.client_id ?? null,
+      accountId: row.account_id ?? null,
+    }));
     const pairs = new Map();
     const addPair = (clientId, accountId) => {
       if (!clientId && !accountId) return;
       pairs.set(JSON.stringify([clientId ?? null, accountId ?? null]), [clientId ?? null, accountId ?? null]);
     };
     for (const entry of jobs) addPair(entry.clientId, entry.accountId);
+    // Pairs named only by finished jobs keep their account in the
+    // snapshot (as before), resolved from the pair index alone.
+    for (const row of this.#db.prepare(
+      "SELECT DISTINCT client_id, account_id FROM jobs WHERE client_id IS NOT NULL OR account_id IS NOT NULL",
+    ).all()) {
+      addPair(row.client_id ?? null, row.account_id ?? null);
+    }
     // Accounts known only to the quota registry (probed/observed, with
     // no job naming them yet) still project once.
     if (this.#quotaRegistry) {
@@ -2932,6 +2969,7 @@ export class JobDispatcher {
         idempotency_key: job.id,
         grant_id: grantId,
         account_id: accountId,
+        client_id: typeof job.clientId === "string" ? job.clientId : null,
         caller_deck_id: admittedCallerId,
         job_json: JSON.stringify(job),
         status: "queued",
@@ -2956,11 +2994,11 @@ export class JobDispatcher {
         updated_at: at,
       };
       this.#db.prepare(
-        `INSERT INTO jobs (job_id, owner_id, idempotency_key, grant_id, account_id, caller_deck_id, job_json, status, status_reason,
+        `INSERT INTO jobs (job_id, owner_id, idempotency_key, grant_id, account_id, client_id, caller_deck_id, job_json, status, status_reason,
            original_node_id, current_node_id, attempt_id, lease_id, lease_acquired_at, lease_expires_at,
            fencing_token, next_seq, wake_target_json, created_at, updated_at, blocked_since, pinned_wait_since)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(row.job_id, row.owner_id, row.idempotency_key, row.grant_id, row.account_id, row.caller_deck_id, row.job_json, row.status, row.status_reason,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(row.job_id, row.owner_id, row.idempotency_key, row.grant_id, row.account_id, row.client_id, row.caller_deck_id, row.job_json, row.status, row.status_reason,
         null, null, row.attempt_id, null, null, null, row.fencing_token, 1, row.wake_target_json,
         row.created_at, row.updated_at, row.blocked_since, row.pinned_wait_since);
       createdEvent = this.#insertEvent(row, {

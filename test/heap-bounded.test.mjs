@@ -296,3 +296,132 @@ test("oversized events are bounded by encoded bytes in the query, before materia
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// NOT-1972: the fleet snapshot used to run `SELECT * FROM jobs` and
+// JSON.parse every stored job on each heartbeat and sweep (6,999 rows /
+// 124 MB of JSON / 1.0-1.2 CPU-s per call measured on the VPS). Fleet
+// health only needs the live (queued/running) rows plus the distinct
+// (client, account) pairs, so a heartbeat, a sweep and a snapshot read
+// must parse no finished job's JSON — while fleet consumers still see
+// the same live jobs and the same account list, including an account
+// named only by finished jobs.
+test("fleet heartbeat and sweep parse no finished job JSON at VPS volume", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-heap-fleet-"));
+  const dbPath = join(dir, "dispatcher.db");
+  let t = 1_700_000_000_000;
+  let n = 0;
+  const SENTINEL = "FINISHED-JOB-JSON-SENTINEL";
+  const FINISHED = 7_000;
+  const owner = { ownerId: "owner-a", sessionId: "s1" };
+  const g = GOLDEN_VECTORS.deckEditJob;
+  function makeDispatcher() {
+    return createJobDispatcher({
+      path: dbPath,
+      now: () => t,
+      idGenerator: () => `id-${++n}`,
+    });
+  }
+  let dispatcher = makeDispatcher();
+  try {
+    seedDeckKey(dispatcher, GOLDEN_VECTORS.deckEditJob.deckId);
+    await dispatcher.enrollNode({
+      nodeId: "node-1",
+      capabilities: ["read", "write"],
+      runnerVersion: PROTOCOL_VERSION,
+      runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+    });
+    const liveIds = ["job-live-1", "job-live-2", "job-live-3"];
+    for (const id of liveIds) {
+      await dispatcher.submit({
+        principal: owner,
+        job: {
+          contractVersion: "2.0.0",
+          id,
+          clientId: "claude",
+          mode: g.mode,
+          deckId: g.deckId.replace(/^deck-/, ""),
+          workspace: { path: g.workspace.path },
+          prompt: "live prompt",
+          wakeTarget: g.wakeTarget,
+        },
+        grant: structuredClone(GOLDEN_VECTORS.deckEditGrant),
+      });
+    }
+    // Two live jobs run on the node; the third stays queued.
+    assert.equal((await dispatcher.claimNext({ nodeId: "node-1" })).jobId, "job-live-1");
+    assert.equal((await dispatcher.claimNext({ nodeId: "node-1" })).jobId, "job-live-2");
+    dispatcher.close();
+
+    // Seed the finished history directly: 7,000 completed rows whose
+    // job_json carries a sentinel (and a VPS-shaped prompt body). Only
+    // columns every schema version has are written, so this also stands
+    // in for rows stored by an older dispatcher.
+    const { DatabaseSync } = await import("node:sqlite");
+    const raw = new DatabaseSync(dbPath);
+    try {
+      const insert = raw.prepare(
+        `INSERT INTO jobs (job_id, owner_id, idempotency_key, account_id, job_json, status,
+           fencing_token, next_seq, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'completed', 1, 2, ?, ?)`,
+      );
+      raw.exec("BEGIN");
+      for (let i = 0; i < FINISHED; i += 1) {
+        const id = `job-finished-${i}`;
+        insert.run(
+          id, owner.ownerId, id, "acct-finished-only",
+          JSON.stringify({
+            contractVersion: "2.0.0", id, clientId: "claude", mode: "edit",
+            prompt: `${SENTINEL}:${"x".repeat(4_096)}`,
+          }),
+          t + i, t + i,
+        );
+      }
+      raw.exec("COMMIT");
+    } finally {
+      raw.close();
+    }
+
+    dispatcher = makeDispatcher();
+    const realParse = JSON.parse;
+    let finishedParses = 0;
+    let totalParses = 0;
+    JSON.parse = (text, ...rest) => {
+      if (typeof text === "string") {
+        totalParses += 1;
+        if (text.includes(SENTINEL)) finishedParses += 1;
+      }
+      return realParse(text, ...rest);
+    };
+    let snapshot;
+    try {
+      await dispatcher.heartbeatNode({ nodeId: "node-1" });
+      await dispatcher.expireStaleNodes();
+      snapshot = await dispatcher.fleetSnapshot({ principal: owner });
+    } finally {
+      JSON.parse = realParse;
+    }
+    assert.equal(
+      finishedParses, 0,
+      `heartbeat/sweep/snapshot parsed ${finishedParses} finished jobs' JSON out of ${FINISHED} stored (sentinel-bearing parse count must be 0)`,
+    );
+    assert.ok(
+      totalParses <= 500,
+      `heartbeat+sweep+snapshot made ${totalParses} JSON.parse calls (bound 500); rows parsed per heartbeat must stay bounded by the live fleet, not the stored history`,
+    );
+    // Fleet consumers see the same output: the live jobs, and the
+    // account named only by finished jobs.
+    assert.deepEqual(
+      snapshot.runningJobs.map((j) => j.jobId).sort(),
+      ["job-live-1", "job-live-2"],
+    );
+    assert.deepEqual(snapshot.queuedJobs.map((j) => j.jobId), ["job-live-3"]);
+    assert.ok(
+      snapshot.accounts.some((a) => a.clientId === "claude" && a.accountId === "acct-finished-only"
+        && a.runningJobCount === 0 && a.queuedJobCount === 0),
+      `snapshot accounts lost the finished-only account: ${JSON.stringify(snapshot.accounts)}`,
+    );
+  } finally {
+    dispatcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
