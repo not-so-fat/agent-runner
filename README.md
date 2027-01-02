@@ -1,7 +1,7 @@
 # agent-runner
 
 Use the Node.js scheduler and worker runtime to submit a job and follow it to completion.
-Install the CLI (currently `0.16.1`) with Node.js 22.5 or later.
+Install the CLI (currently `0.16.2`) with Node.js 22.5 or later.
 
 ```sh
 npm install -g @not-so-fat/agent-runner
@@ -43,8 +43,8 @@ state and deployment options.
 The package also installs an `agent-runner` binary:
 
 ```sh
-agent-runner --version   # prints 0.16.1
-agent-runner protocol    # prints agent-runner/0.16.1
+agent-runner --version   # prints 0.16.2
+agent-runner protocol    # prints agent-runner/0.16.2
 agent-runner --help
 ```
 
@@ -52,7 +52,7 @@ Consumers negotiate on the protocol version:
 
 ```js
 import { PROTOCOL_VERSION } from "@not-so-fat/agent-runner/protocol";
-// PROTOCOL_VERSION === "0.16.1"
+// PROTOCOL_VERSION === "0.16.2"
 ```
 
 ## v1 contracts
@@ -1784,14 +1784,14 @@ node --test test/workspace.test.mjs     # disposable GitHub workspace / per-run 
 # Inspect exactly what would ship:
 npm pack --dry-run --json
 
-# Build the tarball (not-so-fat-agent-runner-0.16.1.tgz):
+# Build the tarball (not-so-fat-agent-runner-0.16.2.tgz):
 npm pack
 
 # Install the tarball offline into a consumer project:
 mkdir -p /tmp/consumer && cd /tmp/consumer
 npm init -y
-npm install --offline --ignore-scripts /path/to/not-so-fat-agent-runner-0.16.1.tgz
-./node_modules/.bin/agent-runner --version   # 0.16.1
+npm install --offline --ignore-scripts /path/to/not-so-fat-agent-runner-0.16.2.tgz
+./node_modules/.bin/agent-runner --version   # 0.16.2
 ```
 
 Consumers on a machine without registry access keep working because the
