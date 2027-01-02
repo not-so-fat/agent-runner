@@ -438,3 +438,103 @@ test("fleet heartbeat and sweep parse no finished job JSON at VPS volume", async
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// NOT-1995: retention deletion must run in small batches that yield to
+// the event loop, so a node heartbeat is served between batches instead
+// of waiting for one long synchronous delete (node:sqlite runs on the
+// dispatcher's event loop). The assertion is structural, not wall-clock:
+// with a batch bound of 2 over 5 expired jobs the prune must take 3
+// batches, and a heartbeat issued while it runs must complete after the
+// first batch but before the last job is deleted.
+test("retention deletes in bounded batches and serves a heartbeat between batches", async () => {
+  const { EventEmitter } = await import("node:events");
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-retention-batches-"));
+  let t = 1_700_000_000_000;
+  let n = 0;
+  const dispatcher = createJobDispatcher({
+    path: join(dir, "dispatcher.db"),
+    now: () => t,
+    idGenerator: () => `id-${++n}`,
+    callbackHook: "/hooks/wake",
+    callbackSpawn: () => {
+      const child = new EventEmitter();
+      child.kill = () => queueMicrotask(() => child.emit("close", null, "SIGKILL"));
+      queueMicrotask(() => child.emit("close", 0, null));
+      return child;
+    },
+  });
+  try {
+    seedDeckKey(dispatcher, GOLDEN_VECTORS.deckEditJob.deckId);
+    await dispatcher.enrollNode({
+      nodeId: "node-1",
+      capabilities: ["read", "write"],
+      runnerVersion: PROTOCOL_VERSION,
+      runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+    });
+    const owner = { ownerId: "owner-a", sessionId: "s1" };
+    const g = GOLDEN_VECTORS.deckEditJob;
+    const jobIds = [];
+    for (let j = 0; j < 5; j += 1) {
+      const id = `job-batch-${j}`;
+      jobIds.push(id);
+      await dispatcher.submit({
+        principal: owner,
+        job: {
+          contractVersion: "2.0.0",
+          id,
+          clientId: "claude",
+          mode: g.mode,
+          deckId: g.deckId.replace(/^deck-/, ""),
+          workspace: { path: g.workspace.path },
+          prompt: "batch prompt",
+          wakeTarget: g.wakeTarget,
+        },
+        grant: structuredClone(GOLDEN_VECTORS.deckEditGrant),
+      });
+      const claim = await dispatcher.claimNext({ nodeId: "node-1" });
+      assert.equal(claim.jobId, id);
+      t += 1_000;
+      await dispatcher.complete({
+        jobId: id, nodeId: "node-1", attemptId: claim.attemptId,
+        fencingToken: claim.fencingToken, status: "completed", exitCode: 0,
+      });
+      await dispatcher.dispatchCallbacks({});
+    }
+    assert.equal((await dispatcher.listCallbacks({ principal: owner, jobId: jobIds[0] }))[0].status, "acked");
+
+    // Nine days later every job is past the 8-day default retention.
+    t += 9 * 86_400_000;
+    const order = [];
+    let remainingAtHeartbeat = null;
+    const prunePromise = dispatcher.pruneFinishedJobs({ batchSize: 2 });
+    const heartbeatPromise = (async () => {
+      await new Promise((resolve) => setImmediate(resolve));
+      const listed = await dispatcher.list({ principal: owner });
+      remainingAtHeartbeat = listed.filter((job) => jobIds.includes(job.jobId)).length;
+      const heartbeat = await dispatcher.heartbeatNode({ nodeId: "node-1" });
+      order.push("heartbeat");
+      return heartbeat;
+    })();
+    const result = await prunePromise;
+    order.push("prune-done");
+    const heartbeat = await heartbeatPromise;
+
+    assert.equal(heartbeat.nodeId, "node-1", "heartbeat was served while pruning");
+    assert.deepEqual(
+      order,
+      ["heartbeat", "prune-done"],
+      "heartbeat completed before the prune finished",
+    );
+    assert.ok(
+      remainingAtHeartbeat > 0 && remainingAtHeartbeat < jobIds.length,
+      `heartbeat ran between batches (remaining jobs at heartbeat: ${remainingAtHeartbeat} of ${jobIds.length})`,
+    );
+    assert.equal(result.deleted, jobIds.length);
+    assert.deepEqual(result.deletedJobIds, jobIds, "batches delete oldest finished jobs first");
+    assert.equal(result.batches, 3, "5 jobs at a batch bound of 2 take 3 batches");
+    assert.deepEqual(await dispatcher.list({ principal: owner }), [], "all expired jobs are gone");
+  } finally {
+    dispatcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -24,7 +24,10 @@ import {
   validateEventSequence,
   validateJobStatus,
 } from "../src/protocol.js";
+import { EventEmitter } from "node:events";
+
 import { createJobDispatcher, JobError } from "../src/jobs.js";
+import { resolveRetentionDays, startDispatcherService } from "../src/service.js";
 import { seedDeckKey } from "./seed-deck-key.mjs";
 import { discoverLocalCapabilities } from "../src/adapters.js";
 
@@ -2189,6 +2192,232 @@ test("admin retire: genuinely peer-bound (tailnet-mac) fixture is peer-bound bef
       );
     } finally { d2.close(); }
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// --- Retention (NOT-1995): finished jobs are deleted after the limit ---
+
+const DAY_MS = 86_400_000;
+
+// A callback spawn double that always acknowledges (exit 0).
+function ackSpawn() {
+  return (cmd, argv) => {
+    const child = new EventEmitter();
+    child.kill = () => queueMicrotask(() => child.emit("close", null, "SIGKILL"));
+    queueMicrotask(() => child.emit("close", 0, null));
+    return child;
+  };
+}
+
+test("retention deletes old acked terminal jobs with events and callback rows, keeps pending/held/deferred/newer/active jobs", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-retention-"));
+  const dbPath = join(dir, "dispatcher.db");
+  const owner = { ownerId: "owner-a", sessionId: "s1" };
+  const { dispatcher: d, tick } = harness(dbPath, {
+    callbackHook: "/hooks/wake",
+    callbackSpawn: ackSpawn(),
+    preTerminalHook: async (ctx) => {
+      if (ctx.jobId !== "job-old-held") return;
+      ctx.deferPublication({
+        descriptor: { jobId: ctx.jobId },
+        commit: async () => { throw new Error("publication destination unavailable"); },
+        abort: async () => {},
+      });
+    },
+  });
+  try {
+    assert.equal(d.retentionDays, 8, "the default retention is 8 days");
+    await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"], runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES });
+    async function finishJob(id) {
+      await d.submit({ principal: owner, job: makeJob(id) });
+      const claimed = await d.claimNext({ nodeId: "node-1" });
+      assert.equal(claimed.jobId, id);
+      tick();
+      return claimed;
+    }
+    async function completeJob(id, claimed) {
+      return d.complete({
+        jobId: id, nodeId: "node-1", attemptId: claimed.attemptId,
+        fencingToken: claimed.fencingToken, status: "completed", exitCode: 0,
+      });
+    }
+    const deferredClaim = await finishJob("job-old-deferred");
+    await completeJob("job-old-deferred", deferredClaim);
+    await d.dispatchCallbacks({});
+    const ackedClaim = await finishJob("job-old-acked");
+    await completeJob("job-old-acked", ackedClaim);
+    const ackedOutcomes = await d.dispatchCallbacks({});
+    assert.equal(ackedOutcomes.length, 1);
+    assert.equal(ackedOutcomes[0].status, "acked");
+    tick(7 * DAY_MS);
+    const newerClaim = await finishJob("job-newer-acked");
+    await completeJob("job-newer-acked", newerClaim);
+    await d.dispatchCallbacks({});
+    tick(-7 * DAY_MS);
+    const pendingClaim = await finishJob("job-old-pending");
+    await completeJob("job-old-pending", pendingClaim);
+    const heldClaim = await finishJob("job-old-held");
+    await assert.rejects(completeJob("job-old-held", heldClaim), /publication destination unavailable/);
+    await d.submit({ principal: owner, job: makeJob("job-old-running") });
+    assert.equal((await d.claimNext({ nodeId: "node-1" })).jobId, "job-old-running");
+    await d.submit({ principal: owner, job: makeJob("job-old-queued") });
+    const { DatabaseSync } = await import("node:sqlite");
+    const raw = new DatabaseSync(dbPath);
+    try {
+      raw.prepare(
+        "INSERT INTO deferred_publications (job_id, descriptors_json, created_at, updated_at) VALUES (?, ?, ?, ?)",
+      ).run("job-old-deferred", JSON.stringify([{ jobId: "job-old-deferred" }]), NOW, NOW);
+    } finally {
+      raw.close();
+    }
+    assert.equal((await d.listCallbacks({ principal: owner, jobId: "job-old-pending" }))[0].status, "pending");
+    assert.equal((await d.listCallbacks({ principal: owner, jobId: "job-old-held" }))[0].status, "held");
+    assert.equal((await d.listCallbacks({ principal: owner, jobId: "job-old-acked" }))[0].status, "acked");
+    const keptSeqs = {};
+    for (const id of ["job-old-deferred", "job-old-pending", "job-old-held", "job-newer-acked", "job-old-running", "job-old-queued"]) {
+      keptSeqs[id] = (await d.readEvents({ principal: owner, jobId: id, afterSeq: 0 })).events.length;
+      assert.ok(keptSeqs[id] > 0, `${id} has events before prune`);
+    }
+    tick(9 * DAY_MS);
+    const result = await d.pruneFinishedJobs();
+    assert.deepEqual(result.deletedJobIds, ["job-old-acked"]);
+    assert.equal(result.deleted, 1);
+    assert.equal(result.batches, 1);
+    await assert.rejects(d.status({ principal: owner, jobId: "job-old-acked" }), isCode("not_found"));
+    await assert.rejects(d.readEvents({ principal: owner, jobId: "job-old-acked", afterSeq: 0 }), isCode("not_found"));
+    const rawAfter = new DatabaseSync(dbPath);
+    try {
+      for (const [table, column] of [["jobs", "job_id"], ["events", "job_id"], ["callback_outbox", "job_id"], ["deferred_publications", "job_id"], ["job_input_files", "job_id"]]) {
+        const row = rawAfter.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE ${column} = ?`).get("job-old-acked");
+        assert.equal(row.n, 0, `no ${table} rows remain for the deleted job`);
+      }
+      for (const id of ["job-old-deferred", "job-old-pending", "job-old-held"]) {
+        const row = rawAfter.prepare("SELECT COUNT(*) AS n FROM events WHERE job_id = ?").get(id);
+        assert.equal(row.n, keptSeqs[id], `${id} keeps its events (raw rows)`);
+      }
+    } finally {
+      rawAfter.close();
+    }
+    assert.equal((await d.status({ principal: owner, jobId: "job-old-deferred" })).status, "completed");
+    assert.equal((await d.status({ principal: owner, jobId: "job-old-pending" })).status, "completed");
+    assert.equal((await d.status({ principal: owner, jobId: "job-old-held" })).status, "completed");
+    assert.equal((await d.status({ principal: owner, jobId: "job-newer-acked" })).status, "completed");
+    assert.equal((await d.status({ principal: owner, jobId: "job-old-running" })).status, "running");
+    assert.equal((await d.status({ principal: owner, jobId: "job-old-queued" })).status, "queued");
+    for (const id of Object.keys(keptSeqs)) {
+      assert.equal(
+        (await d.readEvents({ principal: owner, jobId: id, afterSeq: 0 })).events.length,
+        keptSeqs[id],
+        `${id} keeps its events after prune`,
+      );
+    }
+    assert.equal((await d.listCallbacks({ principal: owner, jobId: "job-old-pending" }))[0].status, "pending");
+    assert.equal((await d.listCallbacks({ principal: owner, jobId: "job-old-held" }))[0].status, "held");
+    assert.deepEqual((await d.list({ principal: owner })).map((j) => j.jobId).sort(), Object.keys(keptSeqs).sort());
+    d.close();
+    const reopened = harness(dbPath);
+    try {
+      await assert.rejects(
+        reopened.dispatcher.status({ principal: owner, jobId: "job-old-acked" }),
+        isCode("not_found"),
+      );
+      assert.deepEqual(await reopened.dispatcher.listCallbacks({ principal: owner, jobId: "job-old-acked" }), []);
+      assert.equal((await reopened.dispatcher.listCallbacks({ principal: owner, jobId: "job-old-pending" }))[0].status, "pending");
+    } finally {
+      reopened.dispatcher.close();
+    }
+  } finally {
+    try { d.close(); } catch { /* already closed for the reopen check */ }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("retention of 0 deletes nothing; an explicit retentionDays override prunes", async () => {
+  const { dispatcher: d, tick } = harness(":memory:", {
+    retentionDays: 0,
+    callbackHook: "/hooks/wake",
+    callbackSpawn: ackSpawn(),
+  });
+  try {
+    const owner = { ownerId: "owner-a", sessionId: "s1" };
+    await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"], runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES });
+    await d.submit({ principal: owner, job: makeJob("job-retention-zero") });
+    const claimed = await d.claimNext({ nodeId: "node-1" });
+    tick();
+    await d.complete({
+      jobId: "job-retention-zero", nodeId: "node-1", attemptId: claimed.attemptId,
+      fencingToken: claimed.fencingToken, status: "completed", exitCode: 0,
+    });
+    await d.dispatchCallbacks({});
+    tick(30 * DAY_MS);
+    const off = await d.pruneFinishedJobs();
+    assert.equal(off.deleted, 0);
+    assert.equal(off.batches, 0);
+    assert.equal((await d.status({ principal: owner, jobId: "job-retention-zero" })).status, "completed");
+    const on = await d.pruneFinishedJobs({ retentionDays: 8 });
+    assert.deepEqual(on.deletedJobIds, ["job-retention-zero"]);
+    await assert.rejects(d.status({ principal: owner, jobId: "job-retention-zero" }), isCode("not_found"));
+  } finally {
+    d.close();
+  }
+});
+
+test("retention env resolves to the daemon setting: default 8, 0 off, invalid fails", () => {
+  assert.equal(resolveRetentionDays({ env: {} }), 8);
+  assert.equal(resolveRetentionDays({ env: { AGENT_RUNNER_RETENTION_DAYS: "0" } }), 0);
+  assert.equal(resolveRetentionDays({ env: { AGENT_RUNNER_RETENTION_DAYS: "3" } }), 3);
+  assert.equal(resolveRetentionDays({ env: { AGENT_RUNNER_RETENTION_DAYS: "3" }, retentionDays: 5 }), 5);
+  assert.throws(() => resolveRetentionDays({ env: { AGENT_RUNNER_RETENTION_DAYS: "soon" } }), /AGENT_RUNNER_RETENTION_DAYS/);
+  assert.throws(() => resolveRetentionDays({ env: { AGENT_RUNNER_RETENTION_DAYS: "-1" } }), /AGENT_RUNNER_RETENTION_DAYS/);
+});
+
+test("dispatcher daemon sweep deletes finished jobs past the retention default", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-retention-daemon-"));
+  const stateDir = join(dir, "state");
+  let t = NOW;
+  const owner = { ownerId: "owner-a", sessionId: "s1" };
+  let service = null;
+  try {
+    delete process.env.AGENT_RUNNER_RETENTION_DAYS;
+    service = await startDispatcherService({
+      bind: "127.0.0.1:0",
+      stateDir,
+      log: () => {},
+      now: () => t,
+      sweepIntervalMs: 10,
+      wakeHook: "/hooks/wake",
+      callbackSpawn: ackSpawn(),
+    });
+    const d = service.dispatcher;
+    assert.equal(d.retentionDays, 8, "daemon defaults to 8-day retention");
+    seedDeckKey(d, GOLDEN_VECTORS.deckEditJob.deckId);
+    await d.enrollNode({ nodeId: "node-1", capabilities: ["read", "write"], runnerVersion: PROTOCOL_VERSION, runtimeCapabilities: ALL_RUNTIME_CAPABILITIES });
+    await d.submit({ principal: owner, job: makeJob("job-daemon-old") });
+    const claimed = await d.claimNext({ nodeId: "node-1" });
+    t += 1_000;
+    await d.complete({
+      jobId: "job-daemon-old", nodeId: "node-1", attemptId: claimed.attemptId,
+      fencingToken: claimed.fencingToken, status: "completed", exitCode: 0,
+    });
+    await d.dispatchCallbacks({});
+    assert.equal((await d.listCallbacks({ principal: owner, jobId: "job-daemon-old" }))[0].status, "acked");
+    t += 9 * DAY_MS;
+    const deadline = Date.now() + 10_000;
+    let gone = false;
+    while (Date.now() < deadline) {
+      try {
+        await d.status({ principal: owner, jobId: "job-daemon-old" });
+      } catch (error) {
+        if (isCode("not_found")(error)) { gone = true; break; }
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.ok(gone, "daemon sweep deleted the job finished more than 8 days ago");
+    assert.deepEqual(await d.listCallbacks({ principal: owner, jobId: "job-daemon-old" }), []);
+  } finally {
+    if (service) await service.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
