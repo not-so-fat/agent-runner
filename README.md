@@ -614,6 +614,54 @@ delivery retargets the retry, the old owner loses status/cancel and a
 conflicting transfer fails; completed/canceled/lost each commit exactly
 one delivery.
 
+## Finished-job retention: keeping `dispatcher.db` bounded
+
+The dispatcher daemon's sweep deletes terminal jobs (`completed`,
+`failed`, `canceled`, `lost`) that finished longer ago than
+`AGENT_RUNNER_RETENTION_DAYS` days ago, together with their events and
+other per-job rows (callback outbox, deferred publications, input-file
+bindings), so the database file stops growing without bound. The
+setting is read by the dispatcher daemon at startup: the default is
+`8`, and `0` turns deletion off; an invalid value fails startup naming
+the setting. Eight days is a weekly client usage cap plus a day to
+pick the work up: when a client is usage-capped, a job that already
+succeeded may be read back by ID after the cap resets.
+
+Deletion runs in small batches that yield to the event loop, so node
+heartbeats are served between batches. A job is kept, however old,
+while its callback is still `pending` or `held`, while a deferred
+publication is outstanding, and of course while it is queued or
+running. Newer terminal jobs are kept until they pass the limit.
+
+Once a job is deleted it is gone: resubmitting the same job ID starts
+a new job (the per-owner dedupe row was deleted with it), and status,
+event reads and callbacks for the old job no longer exist. Fetch a
+job's result within the retention window if you need it later.
+
+Deleting rows frees pages inside the file but does not shrink it: on
+an existing large `dispatcher.db` the file reuses its freed space and
+stops growing, but it does not get smaller on its own. To compact an
+existing file, take the daemon offline for one step — stop the
+dispatcher daemon, run SQLite `VACUUM` on the file, then start the
+daemon again:
+
+```sh
+sqlite3 <state dir>/dispatcher.db 'VACUUM;'
+```
+
+The state dir is `$AGENT_RUNNER_STATE_DIR`, else
+`$XDG_STATE_HOME/agent-runner` when `XDG_STATE_HOME` is set, else
+`~/.local/state/agent-runner`. The daemon never runs `VACUUM` itself:
+on the synchronous store that would stall heartbeats.
+
+Focused evidence: `node --test test/jobs.test.mjs` — an old
+acknowledged terminal job is deleted with its events and callback rows
+while older pending/held/deferred jobs, a newer terminal job and
+queued/running jobs keep theirs, a reopened database does not
+resurrect the deleted job's callback, `0` deletes nothing, and the
+daemon sweep applies the default; `node --test test/heap-bounded.test.mjs`
+— deletion takes bounded batches with a heartbeat served between them.
+
 ## Launch adapters
 
 One adapter interface covers all four agent CLIs. `createLaunchAdapter(runtime)`
@@ -1080,7 +1128,9 @@ agent-runner admin retire mac-node-1
   Authorized workspaces: `RUNNER_NODE_WORKSPACES` (colon-separated), else
   `$HOME`. `~/.local/bin` is put first on `PATH` for the CLIs.
 - Terminal callbacks run `RUNNER_WAKE_HOOK <wakeTarget> <runId>` from the
-  dispatcher's sweep every 5 s, which also marks silent nodes' jobs `lost`.
+  dispatcher's sweep every 5 s, which also marks silent nodes' jobs `lost`
+  and deletes finished jobs past `AGENT_RUNNER_RETENTION_DAYS` (default
+  8; see "Finished-job retention" above).
 
 ### The node's Deck MCP endpoint (loopback, or remote over Tailscale)
 

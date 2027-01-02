@@ -36,7 +36,7 @@ import { claimRepositoryCredential, repositoryOwner } from "./repository-credent
 
 export { claimRepositoryCredential } from "./repository-credentials.js";
 
-import { createJobDispatcher } from "./jobs.js";
+import { DEFAULT_RETENTION_DAYS, createJobDispatcher } from "./jobs.js";
 import { createGrantStore } from "./grants.js";
 import { DEFAULT_DISPATCHER_ENDPOINT, createHttpNodeDispatcher, createRunnerHttpServer } from "./http.js";
 import { HEARTBEAT_INTERVAL_MS, createPullNode } from "./leases.js";
@@ -64,6 +64,33 @@ import { createFencedOutbox, sha256Hex, stagedArtifactRef } from "./private-feat
 export function resolveLocalDeckMcpUrl(env = process.env) {
   const url = env?.AGENT_RUNNER_DECK_MCP_URL || env?.AGENT_RUNNER_CLAUDE_MCP_URL;
   return typeof url === "string" && url.length > 0 ? url : null;
+}
+
+/**
+ * Finished-job retention in days for the dispatcher daemon (NOT-1995):
+ * the `retentionDays` option when present, else
+ * `AGENT_RUNNER_RETENTION_DAYS`, else the default of 8. `0` turns
+ * deletion off. An invalid value fails startup naming the setting —
+ * never silently falls back to a different retention.
+ */
+export function resolveRetentionDays({ env = process.env, retentionDays } = {}) {
+  if (retentionDays !== undefined && retentionDays !== null) {
+    if (!Number.isFinite(retentionDays) || retentionDays < 0) {
+      const error = new Error("retentionDays must be a finite number >= 0 (0 disables finished-job deletion)");
+      error.code = "validation";
+      throw error;
+    }
+    return retentionDays;
+  }
+  const raw = env?.AGENT_RUNNER_RETENTION_DAYS;
+  if (raw === undefined || raw === "") return DEFAULT_RETENTION_DAYS;
+  const days = Number(raw);
+  if (!Number.isFinite(days) || days < 0) {
+    const error = new Error("AGENT_RUNNER_RETENTION_DAYS must be a non-negative number of days (0 disables finished-job deletion)");
+    error.code = "validation";
+    throw error;
+  }
+  return days;
 }
 
 // Every runtime launches against the node's one Deck endpoint (loopback,
@@ -304,6 +331,7 @@ export async function startDispatcherService({
   nodeProfile,
   repositoryCredentialStore,
   repositoryCredentials,
+  retentionDays,
 } = {}) {
   ensurePrivateDir(stateDir);
   const path = dbPath ?? dispatcherDbPath(stateDir);
@@ -335,8 +363,16 @@ export async function startDispatcherService({
     ...(headroomLimits !== undefined ? { limits: headroomLimits } : {}),
     ...(headroomFreshAfterMs !== undefined ? { freshAfterMs: headroomFreshAfterMs } : {}),
   });
+  // Finished-job retention (NOT-1995): `retentionDays` option, else
+  // AGENT_RUNNER_RETENTION_DAYS, else 8 days; 0 disables deletion.
+  // Resolved (and validated) before the database opens so an invalid
+  // setting fails startup instead of silently changing retention.
+  const resolvedRetentionDays = resolveRetentionDays({
+    env: process.env,
+    ...(retentionDays !== undefined ? { retentionDays } : {}),
+  });
   const dispatcher = createJobDispatcher({
-    path, callbackHook, outbox: resolvedOutbox, outboxDestination,
+    path, callbackHook, outbox: resolvedOutbox, outboxDestination, retentionDays: resolvedRetentionDays,
     ...(callbackSpawn !== undefined ? { callbackSpawn } : {}),
     headroomLimits: dispatcherHeadroom.limits,
     headroomFreshAfterMs: dispatcherHeadroom.freshAfterMs,
@@ -384,6 +420,12 @@ export async function startDispatcherService({
       try {
         await dispatcher.expireStaleNodes();
         if (callbackHook) await dispatcher.dispatchCallbacks({});
+        // Retention (NOT-1995): delete finished jobs past the limit in
+        // small batches that yield to the event loop (see
+        // JobDispatcher.pruneFinishedJobs). Runs after callback
+        // dispatch so a delivery acked in this sweep is judged on the
+        // next one; a failure is logged by the catch below, loudly.
+        await dispatcher.pruneFinishedJobs();
       } catch (error) {
         log(`agent-runner dispatcher: sweep failed: ${error?.message ?? error}`);
       }
@@ -394,7 +436,8 @@ export async function startDispatcherService({
     try { await dispatcher.recoverHeldCallbacks(); } catch { /* retried by sweeps */ }
   }
   const timer = setInterval(() => { void sweep(); }, sweepIntervalMs);
-  log(`agent-runner dispatcher: listening on ${address.host}:${address.port} (state ${stateDir})`);
+  const retentionLabel = resolvedRetentionDays === 0 ? "off" : `${resolvedRetentionDays}d`;
+  log(`agent-runner dispatcher: listening on ${address.host}:${address.port} (state ${stateDir}, finished-job retention ${retentionLabel})`);
   return {
     address,
     dispatcher,

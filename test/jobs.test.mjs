@@ -24,7 +24,10 @@ import {
   validateEventSequence,
   validateJobStatus,
 } from "../src/protocol.js";
+import { EventEmitter } from "node:events";
+
 import { createJobDispatcher, JobError } from "../src/jobs.js";
+import { startDispatcherService } from "../src/service.js";
 import { seedDeckKey } from "./seed-deck-key.mjs";
 import { discoverLocalCapabilities } from "../src/adapters.js";
 
@@ -2189,6 +2192,358 @@ test("admin retire: genuinely peer-bound (tailnet-mac) fixture is peer-bound bef
       );
     } finally { d2.close(); }
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// --- Retention (NOT-1995): finished jobs are deleted after the limit ---
+//
+// These tests drive only entry points that already existed before the
+// retention change (the dispatcher daemon service and its sweep, plus
+// the dispatcher's submit/claim/complete/status/list/readEvents/
+// listCallbacks/heartbeatNode methods), so that on a tree without the
+// retention change they fail on their assertions — the daemon sweep
+// simply never deletes the old job — instead of failing to import or
+// call a new symbol.
+
+const DAY_MS = 86_400_000;
+
+// A callback spawn double that always acknowledges (exit 0).
+function ackSpawn() {
+  return (cmd, argv) => {
+    const child = new EventEmitter();
+    child.kill = () => queueMicrotask(() => child.emit("close", null, "SIGKILL"));
+    queueMicrotask(() => child.emit("close", 0, null));
+    return child;
+  };
+}
+
+// Acknowledge every delivery except job-old-pending, whose hook always
+// fails (exit 1) so its callback stays pending across sweeps.
+function selectiveAckSpawn() {
+  return (cmd, argv) => {
+    const child = new EventEmitter();
+    const code = String(argv?.join(" ")).includes("job-old-pending") ? 1 : 0;
+    child.kill = () => queueMicrotask(() => child.emit("close", null, "SIGKILL"));
+    queueMicrotask(() => child.emit("close", code, null));
+    return child;
+  };
+}
+
+function retentionHeadroom(t) {
+  return {
+    contract: "runner.fleet.headroom.v1", observedAt: t, load1: 0.8, cpuCount: 4,
+    availableMemoryMiB: 4096, swapUsedMiB: 0, runningJobIds: [],
+    accounts: [{ clientId: "claude", accountId: null, status: "active", resetAt: null }],
+  };
+}
+
+async function waitUntilGone(d, owner, jobId, timeoutMs = 3_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      await d.status({ principal: owner, jobId });
+    } catch (error) {
+      if (isCode("not_found")(error)) return true;
+      throw error;
+    }
+    // eslint-disable-next-line no-await-in-loop
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return false;
+}
+
+test("daemon sweep deletes acked terminal jobs past 8 days with their rows and events, keeps pending/held/deferred/newer/active jobs", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-retention-"));
+  const stateDir = join(dir, "state");
+  const dbPath = join(stateDir, "dispatcher.db");
+  const owner = { ownerId: "owner-a", sessionId: "s1" };
+  const PRUNE_AT = NOW + 9 * DAY_MS;
+  let t = NOW;
+  let service = null;
+  const savedRetentionEnv = process.env.AGENT_RUNNER_RETENTION_DAYS;
+  try {
+    delete process.env.AGENT_RUNNER_RETENTION_DAYS;
+    // Phase 1: seed the jobs with the daemon sweep effectively off, so
+    // nothing prunes (or expires) them while they are being built.
+    service = await startDispatcherService({
+      bind: "127.0.0.1:0",
+      stateDir,
+      log: () => {},
+      now: () => t,
+      sweepIntervalMs: 3_600_000,
+      wakeHook: "/hooks/wake",
+      callbackSpawn: selectiveAckSpawn(),
+    });
+    let d = service.dispatcher;
+    seedDeckKey(d, GOLDEN_VECTORS.deckEditJob.deckId);
+    await d.enrollNode({
+      nodeId: "node-1", capabilities: ["read", "write"], runnerVersion: PROTOCOL_VERSION,
+      runtimeCapabilities: ALL_RUNTIME_CAPABILITIES, headroom: retentionHeadroom(t),
+    });
+    async function finishJob(id) {
+      await d.submit({ principal: owner, job: makeJob(id) });
+      const claimed = await d.claimNext({ nodeId: "node-1" });
+      assert.equal(claimed.jobId, id);
+      return claimed;
+    }
+    async function completeJob(id, claimed) {
+      t += 1_000;
+      return d.complete({
+        jobId: id, nodeId: "node-1", attemptId: claimed.attemptId,
+        fencingToken: claimed.fencingToken, status: "completed", exitCode: 0,
+      });
+    }
+    async function freshHeadroom() {
+      await d.heartbeatNode({ nodeId: "node-1", headroom: retentionHeadroom(t) });
+    }
+    const ackedClaim = await finishJob("job-old-acked");
+    await completeJob("job-old-acked", ackedClaim);
+    const pendingClaim = await finishJob("job-old-pending");
+    await completeJob("job-old-pending", pendingClaim);
+    const heldClaim = await finishJob("job-old-held");
+    await completeJob("job-old-held", heldClaim);
+    // Seed the held callback directly: a held row with no durable
+    // deferred-publication descriptor is never dispatched or recovered.
+    const rawHeld = new DatabaseSync(dbPath);
+    try {
+      rawHeld.prepare("UPDATE callback_outbox SET status = 'held' WHERE job_id = ?").run("job-old-held");
+    } finally {
+      rawHeld.close();
+    }
+    const deferredClaim = await finishJob("job-old-deferred");
+    await completeJob("job-old-deferred", deferredClaim);
+    await d.dispatchCallbacks({});
+    assert.equal((await d.listCallbacks({ principal: owner, jobId: "job-old-acked" }))[0].status, "acked");
+    assert.equal((await d.listCallbacks({ principal: owner, jobId: "job-old-deferred" }))[0].status, "acked");
+    assert.equal((await d.listCallbacks({ principal: owner, jobId: "job-old-pending" }))[0].status, "pending");
+    assert.equal((await d.listCallbacks({ principal: owner, jobId: "job-old-held" }))[0].status, "held");
+    // An outstanding deferred publication keeps its (acked) job alive.
+    const rawDeferred = new DatabaseSync(dbPath);
+    try {
+      rawDeferred.prepare(
+        "INSERT INTO deferred_publications (job_id, descriptors_json, created_at, updated_at) VALUES (?, ?, ?, ?)",
+      ).run("job-old-deferred", JSON.stringify([{ jobId: "job-old-deferred" }]), NOW, NOW);
+    } finally {
+      rawDeferred.close();
+    }
+    await d.submit({ principal: owner, job: makeJob("job-old-running") });
+    assert.equal((await d.claimNext({ nodeId: "node-1" })).jobId, "job-old-running");
+    // Boundary jobs around the default limit at PRUNE_AT: one finished
+    // just over 8 days before it, one just under.
+    t = PRUNE_AT - 8 * DAY_MS - 3_000;
+    await freshHeadroom();
+    const outsideClaim = await finishJob("job-just-outside");
+    await completeJob("job-just-outside", outsideClaim);
+    await d.dispatchCallbacks({});
+    assert.equal((await d.listCallbacks({ principal: owner, jobId: "job-just-outside" }))[0].status, "acked");
+    t = PRUNE_AT - 8 * DAY_MS + 1_000;
+    await freshHeadroom();
+    const insideClaim = await finishJob("job-just-inside");
+    await completeJob("job-just-inside", insideClaim);
+    await d.dispatchCallbacks({});
+    assert.equal((await d.listCallbacks({ principal: owner, jobId: "job-just-inside" }))[0].status, "acked");
+    await d.submit({ principal: owner, job: makeJob("job-old-queued") });
+    // Make the active jobs genuinely old: claim/submit stamps carry the
+    // boundary-seeding time, so age their rows to the old cohort.
+    const rawAge = new DatabaseSync(dbPath);
+    try {
+      rawAge.prepare(
+        "UPDATE jobs SET updated_at = ?, lease_expires_at = ? WHERE job_id IN (?, ?)",
+      ).run(NOW, NOW + 60_000, "job-old-running", "job-old-queued");
+    } finally {
+      rawAge.close();
+    }
+    const keptIds = ["job-old-deferred", "job-old-pending", "job-old-held", "job-just-inside", "job-old-running", "job-old-queued"];
+    const keptSeqs = {};
+    for (const id of keptIds) {
+      keptSeqs[id] = (await d.readEvents({ principal: owner, jobId: id, afterSeq: 0 })).events.length;
+      assert.ok(keptSeqs[id] > 0, `${id} has events before the sweep`);
+    }
+    assert.ok((await d.readEvents({ principal: owner, jobId: "job-old-acked", afterSeq: 0 })).events.length > 0);
+
+    // Phase 2: restart the daemon at PRUNE_AT with a fast sweep and let
+    // the sweep itself do the retention work.
+    t = PRUNE_AT;
+    await service.close();
+    service = await startDispatcherService({
+      bind: "127.0.0.1:0",
+      stateDir,
+      log: () => {},
+      now: () => t,
+      sweepIntervalMs: 10,
+      wakeHook: "/hooks/wake",
+      callbackSpawn: selectiveAckSpawn(),
+    });
+    d = service.dispatcher;
+
+    // The kept kinds are verified first: they must survive the sweep.
+    assert.equal((await d.status({ principal: owner, jobId: "job-old-deferred" })).status, "completed");
+    assert.equal((await d.status({ principal: owner, jobId: "job-old-pending" })).status, "completed");
+    assert.equal((await d.status({ principal: owner, jobId: "job-old-held" })).status, "completed");
+    assert.equal((await d.status({ principal: owner, jobId: "job-just-inside" })).status, "completed");
+    assert.equal((await d.status({ principal: owner, jobId: "job-old-running" })).status, "running");
+    assert.equal((await d.status({ principal: owner, jobId: "job-old-queued" })).status, "queued");
+    assert.equal((await d.listCallbacks({ principal: owner, jobId: "job-old-pending" }))[0].status, "pending");
+    assert.equal((await d.listCallbacks({ principal: owner, jobId: "job-old-held" }))[0].status, "held");
+
+    // Now the deletion itself: the acked old job and the job finished
+    // just over 8 days ago are gone, within the default 8-day limit.
+    assert.ok(
+      await waitUntilGone(d, owner, "job-old-acked"),
+      "daemon sweep deleted the acked terminal job finished more than 8 days ago",
+    );
+    assert.ok(
+      await waitUntilGone(d, owner, "job-just-outside"),
+      "daemon sweep deleted the terminal job finished just over 8 days ago",
+    );
+    await assert.rejects(d.status({ principal: owner, jobId: "job-old-acked" }), isCode("not_found"));
+    await assert.rejects(d.readEvents({ principal: owner, jobId: "job-old-acked", afterSeq: 0 }), isCode("not_found"));
+    const rawAfter = new DatabaseSync(dbPath);
+    try {
+      for (const goneId of ["job-old-acked", "job-just-outside"]) {
+        for (const [table, column] of [["jobs", "job_id"], ["events", "job_id"], ["callback_outbox", "job_id"], ["deferred_publications", "job_id"], ["job_input_files", "job_id"]]) {
+          const row = rawAfter.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE ${column} = ?`).get(goneId);
+          assert.equal(row.n, 0, `no ${table} rows remain for the deleted job ${goneId}`);
+        }
+      }
+      for (const id of keptIds) {
+        const row = rawAfter.prepare("SELECT COUNT(*) AS n FROM events WHERE job_id = ?").get(id);
+        assert.equal(row.n, keptSeqs[id], `${id} keeps its events (raw rows)`);
+      }
+      const deferredRow = rawAfter.prepare("SELECT COUNT(*) AS n FROM deferred_publications WHERE job_id = ?").get("job-old-deferred");
+      assert.equal(deferredRow.n, 1, "the deferred publication row remains");
+    } finally {
+      rawAfter.close();
+    }
+    for (const id of keptIds) {
+      assert.equal(
+        (await d.readEvents({ principal: owner, jobId: id, afterSeq: 0 })).events.length,
+        keptSeqs[id],
+        `${id} keeps its events after the sweep`,
+      );
+    }
+    assert.deepEqual((await d.list({ principal: owner })).map((j) => j.jobId).sort(), [...keptIds].sort());
+
+    // Phase 3: a reopened database does not resurrect the deleted
+    // job's callback (its outbox row was deleted with the job).
+    await service.close();
+    service = await startDispatcherService({
+      bind: "127.0.0.1:0",
+      stateDir,
+      log: () => {},
+      now: () => t,
+      sweepIntervalMs: 3_600_000,
+      wakeHook: "/hooks/wake",
+      callbackSpawn: selectiveAckSpawn(),
+    });
+    d = service.dispatcher;
+    await assert.rejects(d.status({ principal: owner, jobId: "job-old-acked" }), isCode("not_found"));
+    assert.deepEqual(await d.listCallbacks({ principal: owner, jobId: "job-old-acked" }), []);
+    assert.equal((await d.listCallbacks({ principal: owner, jobId: "job-old-pending" }))[0].status, "pending");
+    assert.equal((await d.listCallbacks({ principal: owner, jobId: "job-old-held" }))[0].status, "held");
+  } finally {
+    if (savedRetentionEnv === undefined) delete process.env.AGENT_RUNNER_RETENTION_DAYS;
+    else process.env.AGENT_RUNNER_RETENTION_DAYS = savedRetentionEnv;
+    if (service) await service.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AGENT_RUNNER_RETENTION_DAYS=0 deletes nothing; the default daemon then deletes the same job", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-retention-zero-"));
+  const stateDir = join(dir, "state");
+  const owner = { ownerId: "owner-a", sessionId: "s1" };
+  let t = NOW;
+  let service = null;
+  const savedRetentionEnv = process.env.AGENT_RUNNER_RETENTION_DAYS;
+  try {
+    process.env.AGENT_RUNNER_RETENTION_DAYS = "0";
+    service = await startDispatcherService({
+      bind: "127.0.0.1:0",
+      stateDir,
+      log: () => {},
+      now: () => t,
+      sweepIntervalMs: 10,
+      wakeHook: "/hooks/wake",
+      callbackSpawn: ackSpawn(),
+    });
+    let d = service.dispatcher;
+    seedDeckKey(d, GOLDEN_VECTORS.deckEditJob.deckId);
+    await d.enrollNode({
+      nodeId: "node-1", capabilities: ["read", "write"], runnerVersion: PROTOCOL_VERSION,
+      runtimeCapabilities: ALL_RUNTIME_CAPABILITIES, headroom: retentionHeadroom(t),
+    });
+    await d.submit({ principal: owner, job: makeJob("job-retention-zero") });
+    const claimed = await d.claimNext({ nodeId: "node-1" });
+    t += 1_000;
+    await d.complete({
+      jobId: "job-retention-zero", nodeId: "node-1", attemptId: claimed.attemptId,
+      fencingToken: claimed.fencingToken, status: "completed", exitCode: 0,
+    });
+    await d.dispatchCallbacks({});
+    assert.equal((await d.listCallbacks({ principal: owner, jobId: "job-retention-zero" }))[0].status, "acked");
+    // Thirty days pass and several sweeps run: with retention off the
+    // finished job must still be there.
+    t += 30 * DAY_MS;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(
+      (await d.status({ principal: owner, jobId: "job-retention-zero" })).status,
+      "completed",
+      "AGENT_RUNNER_RETENTION_DAYS=0 keeps a finished job 30 days old",
+    );
+    await service.close();
+    delete process.env.AGENT_RUNNER_RETENTION_DAYS;
+    service = await startDispatcherService({
+      bind: "127.0.0.1:0",
+      stateDir,
+      log: () => {},
+      now: () => t,
+      sweepIntervalMs: 10,
+      wakeHook: "/hooks/wake",
+      callbackSpawn: ackSpawn(),
+    });
+    d = service.dispatcher;
+    assert.ok(
+      await waitUntilGone(d, owner, "job-retention-zero"),
+      "with the default setting the daemon sweep deleted a job finished more than 8 days ago",
+    );
+  } finally {
+    if (savedRetentionEnv === undefined) delete process.env.AGENT_RUNNER_RETENTION_DAYS;
+    else process.env.AGENT_RUNNER_RETENTION_DAYS = savedRetentionEnv;
+    if (service) await service.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("invalid AGENT_RUNNER_RETENTION_DAYS fails daemon startup naming the setting", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-retention-invalid-"));
+  const stateDir = join(dir, "state");
+  let service = null;
+  const savedRetentionEnv = process.env.AGENT_RUNNER_RETENTION_DAYS;
+  try {
+    process.env.AGENT_RUNNER_RETENTION_DAYS = "soon";
+    await assert.rejects(
+      async () => {
+        service = await startDispatcherService({
+          bind: "127.0.0.1:0",
+          stateDir,
+          log: () => {},
+          now: () => NOW,
+          sweepIntervalMs: 10,
+          wakeHook: "/hooks/wake",
+          callbackSpawn: ackSpawn(),
+        });
+      },
+      /AGENT_RUNNER_RETENTION_DAYS/,
+      "daemon startup fails naming AGENT_RUNNER_RETENTION_DAYS",
+    );
+  } finally {
+    if (savedRetentionEnv === undefined) delete process.env.AGENT_RUNNER_RETENTION_DAYS;
+    else process.env.AGENT_RUNNER_RETENTION_DAYS = savedRetentionEnv;
+    if (service) await service.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

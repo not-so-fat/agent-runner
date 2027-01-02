@@ -20,6 +20,7 @@ import { join } from "node:path";
 
 import { GOLDEN_VECTORS, PROTOCOL_VERSION } from "../src/protocol.js";
 import { createJobDispatcher } from "../src/jobs.js";
+import { startDispatcherService } from "../src/service.js";
 import { seedDeckKey } from "./seed-deck-key.mjs";
 import { discoverLocalCapabilities } from "../src/adapters.js";
 
@@ -435,6 +436,161 @@ test("fleet heartbeat and sweep parse no finished job JSON at VPS volume", async
     );
   } finally {
     dispatcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// NOT-1995: retention deletion must run in small batches that yield to
+// the event loop, so a node heartbeat is served between batches instead
+// of waiting for one long synchronous delete (node:sqlite runs on the
+// dispatcher's event loop). This test drives only the pre-existing
+// daemon entry point and dispatcher methods: it seeds 250 expired
+// acked jobs, restarts the daemon at a time past the default 8-day
+// retention, and polls the job list from setImmediate turns while the
+// daemon sweep deletes them. The assertions are structural, not
+// wall-clock: the observed remaining count must step down in drops of
+// at most the 100-job batch bound, and a heartbeat issued at the first
+// intermediate count must complete while jobs still remain and before
+// deletion finishes.
+test("retention deletes in bounded batches and serves a heartbeat between batches", async () => {
+  const { EventEmitter } = await import("node:events");
+  const dir = mkdtempSync(join(tmpdir(), "agent-runner-retention-batches-"));
+  const stateDir = join(dir, "state");
+  let t = 1_700_000_000_000;
+  const owner = { ownerId: "owner-a", sessionId: "s1" };
+  const savedRetentionEnv = process.env.AGENT_RUNNER_RETENTION_DAYS;
+  let service = null;
+  const ackSpawn = () => {
+    const child = new EventEmitter();
+    child.kill = () => queueMicrotask(() => child.emit("close", null, "SIGKILL"));
+    queueMicrotask(() => child.emit("close", 0, null));
+    return child;
+  };
+  const headroomAt = (at) => ({
+    contract: "runner.fleet.headroom.v1", observedAt: at, load1: 0.8, cpuCount: 4,
+    availableMemoryMiB: 4096, swapUsedMiB: 0, runningJobIds: [],
+    accounts: [{ clientId: "claude", accountId: null, status: "active", resetAt: null }],
+  });
+  try {
+    delete process.env.AGENT_RUNNER_RETENTION_DAYS;
+    // Seed with the daemon sweep effectively off.
+    service = await startDispatcherService({
+      bind: "127.0.0.1:0",
+      stateDir,
+      log: () => {},
+      now: () => t,
+      sweepIntervalMs: 3_600_000,
+      wakeHook: "/hooks/wake",
+      callbackSpawn: ackSpawn,
+    });
+    const d = service.dispatcher;
+    seedDeckKey(d, GOLDEN_VECTORS.deckEditJob.deckId);
+    await d.enrollNode({
+      nodeId: "node-1",
+      capabilities: ["read", "write"],
+      runnerVersion: PROTOCOL_VERSION,
+      runtimeCapabilities: ALL_RUNTIME_CAPABILITIES,
+      headroom: headroomAt(t),
+    });
+    const g = GOLDEN_VECTORS.deckEditJob;
+    const total = 250;
+    const jobIds = [];
+    for (let j = 0; j < total; j += 1) {
+      const id = `job-batch-${j}`;
+      jobIds.push(id);
+      // eslint-disable-next-line no-await-in-loop
+      await d.submit({
+        principal: owner,
+        job: {
+          contractVersion: "2.0.0",
+          id,
+          clientId: "claude",
+          mode: g.mode,
+          deckId: g.deckId.replace(/^deck-/, ""),
+          workspace: { path: g.workspace.path },
+          prompt: "batch prompt",
+          wakeTarget: g.wakeTarget,
+        },
+        grant: structuredClone(GOLDEN_VECTORS.deckEditGrant),
+      });
+      // Fresh headroom before each claim: the sample enrolled above
+      // goes stale as virtual time advances one second per job.
+      // eslint-disable-next-line no-await-in-loop
+      await d.heartbeatNode({ nodeId: "node-1", headroom: headroomAt(t) });
+      // eslint-disable-next-line no-await-in-loop
+      const claim = await d.claimNext({ nodeId: "node-1" });
+      assert.equal(claim.jobId, id);
+      t += 1_000;
+      // eslint-disable-next-line no-await-in-loop
+      await d.complete({
+        jobId: id, nodeId: "node-1", attemptId: claim.attemptId,
+        fencingToken: claim.fencingToken, status: "completed", exitCode: 0,
+      });
+      // eslint-disable-next-line no-await-in-loop
+      await d.dispatchCallbacks({});
+    }
+    assert.equal((await d.listCallbacks({ principal: owner, jobId: jobIds[0] }))[0].status, "acked");
+
+    // Nine days later every job is past the 8-day default retention.
+    // Restart the daemon with a fast sweep and watch the deletion from
+    // setImmediate turns, heartbeat included.
+    t += 9 * 86_400_000;
+    await service.close();
+    service = await startDispatcherService({
+      bind: "127.0.0.1:0",
+      stateDir,
+      log: () => {},
+      now: () => t,
+      sweepIntervalMs: 5,
+      wakeHook: "/hooks/wake",
+      callbackSpawn: ackSpawn,
+    });
+    const daemon = service.dispatcher;
+    const idSet = new Set(jobIds);
+    const observed = [];
+    const order = [];
+    let heartbeat = null;
+    let remainingAtHeartbeat = null;
+    const deadline = Date.now() + 2_500;
+    while (Date.now() < deadline) {
+      // eslint-disable-next-line no-await-in-loop
+      const listed = await daemon.list({ principal: owner });
+      const remaining = listed.filter((job) => idSet.has(job.jobId)).length;
+      if (observed[observed.length - 1] !== remaining) observed.push(remaining);
+      if (remaining === 0) break;
+      if (remaining < total && remaining > 0 && remainingAtHeartbeat === null) {
+        // eslint-disable-next-line no-await-in-loop
+        heartbeat = await daemon.heartbeatNode({ nodeId: "node-1" });
+        remainingAtHeartbeat = remaining;
+        order.push("heartbeat");
+      }
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    if (observed[observed.length - 1] === 0) order.push("prune-done");
+
+    assert.equal(heartbeat?.nodeId, "node-1", "heartbeat was served while the daemon was pruning");
+    assert.deepEqual(
+      order,
+      ["heartbeat", "prune-done"],
+      "heartbeat completed before the prune finished",
+    );
+    assert.ok(
+      remainingAtHeartbeat > 0 && remainingAtHeartbeat < total,
+      `heartbeat ran between batches (remaining jobs at heartbeat: ${remainingAtHeartbeat} of ${total})`,
+    );
+    const drops = [];
+    for (let i = 1; i < observed.length; i += 1) drops.push(observed[i - 1] - observed[i]);
+    assert.ok(
+      drops.length >= 2 && Math.max(...drops) <= 100,
+      `deletion moved in batches of at most 100 jobs (observed counts: ${observed.join(" -> ")})`,
+    );
+    assert.equal(observed[observed.length - 1], 0, "all expired jobs are gone");
+    assert.deepEqual(await daemon.list({ principal: owner }), [], "all expired jobs are gone");
+  } finally {
+    if (savedRetentionEnv === undefined) delete process.env.AGENT_RUNNER_RETENTION_DAYS;
+    else process.env.AGENT_RUNNER_RETENTION_DAYS = savedRetentionEnv;
+    if (service) await service.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

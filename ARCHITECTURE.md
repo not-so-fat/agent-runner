@@ -23,6 +23,11 @@ A dispatcher schedules the job and a pull node runs it.
 - The dispatcher fences stale attempts, commits terminal outcomes and queues
   callbacks in the same transaction. Its sweep runs every five seconds by
   default to expire stale state and retry callbacks. Status and list are reads.
+  The same sweep deletes terminal jobs that finished longer ago than the
+  finished-job retention (`AGENT_RUNNER_RETENTION_DAYS`, default 8 days,
+  `0` off) with their events and per-job rows, in small batches that yield
+  to the event loop, skipping jobs with a pending/held callback or an
+  outstanding deferred publication — so `dispatcher.db` stays bounded.
 - The pull node enrols, sends heartbeats (default 15 seconds), refreshes its
   profile every five minutes and claims jobs. It checks local capacity,
   prepares disposable workspaces, launches and stops agent processes,
