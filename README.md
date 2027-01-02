@@ -28,7 +28,7 @@ state and deployment options.
 | `@not-so-fat/agent-runner/jobs` | Durable SQLite job queue / loopback dispatcher: authenticated submit/status/list/wait/cancel/resume/transfer, idempotent by owner/key, fenced claim/terminal hooks, transactional callback outbox. |
 | `@not-so-fat/agent-runner/failure` | Structured adapter-failure capture: capped (last 64 KiB / last 200 lines per stream) and secret-scrubbed stdout/stderr tails with exit code/signal, sign-in and usage-limit error classification (with provider reset parsing), stored on failed job records and exposed through status snapshots and terminal events. |
 | `@not-so-fat/agent-runner/callback` | Terminal-callback hook invocation: opaque wake target + run id argv, exit-0 acknowledgement, exponential backoff. |
-| `@not-so-fat/agent-runner/leases` | Pull-node client: single-use enrol, identity-bound credential, outbound claim, 15s heartbeat snapshot, 60s fenced lease. |
+| `@not-so-fat/agent-runner/leases` | Pull-node client: single-use enrol, identity-bound credential, outbound claim, 15s heartbeat snapshot, 180s fenced lease. |
 | `@not-so-fat/agent-runner/linux-budget` | Linux worker units with no local throttle: running-job ledger advertising unbounded capacity, worker units as first OOM victims, systemd slice/unit properties, fail-closed transient-unit launcher over an injected runner. |
 | `@not-so-fat/agent-runner/darwin` | Mac process groups, pressure telemetry and shared caffeinate leases. |
 | `@not-so-fat/agent-runner/eligibility` | The one eligibility rule (`eligibility(job, node)`) deciding submit, claim and status, plus node compatibility and version comparison. |
@@ -519,7 +519,7 @@ plus direct async methods: `submit`, `status`, `list`, `wait`, `cancel`,
   upsert remains for pre-registration callers.
 - **Heartbeat and leases** — pull nodes heartbeat every 15s
   (`HEARTBEAT_INTERVAL_MS`) with OS, labels, free CPU/RAM/slots, load and
-  CLI login/account; each heartbeat renews the 60s lease
+  CLI login/account; each heartbeat renews the 180s lease
   (`LEASE_MS`, the dispatcher default) of the jobs it reports running,
   without resurrecting an already-expired lease. `createPullNode`
   (`@not-so-fat/agent-runner/leases`) bundles enrol, outbound claim and
@@ -543,7 +543,7 @@ plus direct async methods: `submit`, `status`, `list`, `wait`, `cancel`,
   secrets). Repeating a retire succeeds idempotently with no duplicate
   transition, count or audit event.
 - **Expiry without replay** — `expireStaleNodes` marks a node `offline`
-  and its running jobs `lost` after 60s without a heartbeat
+  and its running jobs `lost` after 180s without a heartbeat
   (`STALE_AFTER_MS`, boundary inclusive), and likewise expires running
   jobs whose lease lapsed: exactly one terminal record, fence bumped so
   late completion fails, partial logs retained, never requeued or
@@ -551,7 +551,7 @@ plus direct async methods: `submit`, `status`, `list`, `wait`, `cancel`,
 
 Focused evidence: `node --test test/jobs.test.mjs` (three deterministic
 cases on doubles and virtual time) and `node --test test/leases.test.mjs`
-(three deterministic cases for enrolment, drain and the 60s boundary).
+(three deterministic cases for enrolment, drain and the 180s boundary).
 
 ## Durable terminal callbacks and owner transfer
 
@@ -926,7 +926,7 @@ account caps and the Deck grant manager are gone.
 
 `createLocalWorker` (`src/node.js`) runs one local VPS pull worker from
 claim through cleanup. It claims outbound through a `PullNode`
-(identity-bound 15s heartbeat and 60s fenced lease), resolves the job
+(identity-bound 15s heartbeat and 180s fenced lease), resolves the job
 workspace to an authorized local root or an isolated per-run scratch
 directory, writes a per-run grant file beside the scratch dir, reserves
 containment (a `LinuxBudget` ledger, or a unit launcher that reserves and

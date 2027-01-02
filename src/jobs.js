@@ -46,11 +46,11 @@
 // and exchanged for an identity-bound node credential (only its SHA-256
 // hash is stored; the raw credential is returned once). Heartbeats report
 // OS, labels, free CPU/RAM/slots, load and CLI login/account every
-// HEARTBEAT_INTERVAL_MS (15s) and renew the 60s leases of the jobs the
+// HEARTBEAT_INTERVAL_MS (15s) and renew the 180s leases of the jobs the
 // node reports running. Nodes claim work outbound (`claimNext`); no work
 // is pushed to them. `expireStaleNodes` marks a node offline and its
 // running jobs `lost` (exactly one terminal record, partial logs kept)
-// once 60s pass without a heartbeat, and likewise expires running jobs
+// once 180s pass without a heartbeat, and likewise expires running jobs
 // whose lease has lapsed; lost work is never auto-retried or requeued.
 // One exception: a claim the holding worker releases because admission
 // refused it solely for insufficient measured memory returns to
@@ -59,7 +59,7 @@
 // failures.
 // `drainNode` stops new claims while letting the current fence finish;
 // the drain is a separate persistent flag, so it survives the node going
-// offline (60s silence) and heartbeating back — it clears only via an
+// offline (180s silence) and heartbeating back — it clears only via an
 // explicit undrain/reactivation, removal, or re-enrolment. `removeNode`
 // revokes the credential so later heartbeat/claim calls fail. Issuing an
 // enrolment token requires an authenticated principal at the `handle`
@@ -246,10 +246,10 @@ export function deckKeyMissingMessage(deckId) {
 
 /** Pull-node heartbeat cadence in milliseconds (15s). */
 export const HEARTBEAT_INTERVAL_MS = 15_000;
-/** Silence after which a node is offline and its jobs are lost (60s). */
-export const STALE_AFTER_MS = 60_000;
-/** Default fenced lease duration in milliseconds (60s). */
-export const LEASE_MS = 60_000;
+/** Silence after which a node is offline and its jobs are lost (180s). */
+export const STALE_AFTER_MS = 180_000;
+/** Default fenced lease duration in milliseconds (180s). */
+export const LEASE_MS = 180_000;
 /** Default single-use enrolment token lifetime in milliseconds (10m). */
 export const ENROLMENT_TOKEN_TTL_MS = 600_000;
 /**
@@ -3851,7 +3851,7 @@ export class JobDispatcher {
 
   /**
    * Expire stale leases without replay. A node with no heartbeat for
-   * STALE_AFTER_MS (60s; the boundary itself counts) is marked offline,
+   * STALE_AFTER_MS (180s; the boundary itself counts) is marked offline,
    * and every running job it holds — plus any running job whose lease
    * has lapsed on a still-live node — is marked `lost` exactly once:
    * the fence is bumped, one terminal record is committed, partial logs

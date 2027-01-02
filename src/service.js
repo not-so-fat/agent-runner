@@ -42,8 +42,9 @@ import { DEFAULT_DISPATCHER_ENDPOINT, createHttpNodeDispatcher, createRunnerHttp
 import { HEARTBEAT_INTERVAL_MS, createPullNode } from "./leases.js";
 import { createLocalWorker } from "./node.js";
 import { USAGE_LIMIT_DEFAULT_BACKOFF_MS } from "./failure.js";
-import { USAGE_CAP_RECHECK_INTERVAL_MS, createLiveUsageProbe, createLoginFingerprintReader, createUsageCapTracker } from "./usage-caps.js";
-import { BROWSER_EDIT_TOOLS, BROWSER_MCP_SERVER_NAME, BROWSER_TOOL_CAPABILITY, LAUNCH_RUNTIMES, activeCappedUntil, capabilityStringsForView, clientCapApplies, createLaunchAdapter, discoverLocalCapabilities, isValidBrowserTools, localDeckMcpServer, missingCapabilities, readWorkerMcpServers, requiredCapabilitiesForLaunch, sanitizeRuntimeCapabilities } from "./adapters.js";
+import { USAGE_CAP_RECHECK_INTERVAL_MS, createLiveUsageProbe, createUsageCapTracker } from "./usage-caps.js";
+import { BROWSER_EDIT_TOOLS, BROWSER_MCP_SERVER_NAME, BROWSER_TOOL_CAPABILITY, LAUNCH_RUNTIMES, activeCappedUntil, capabilityStringsForView, clientCapApplies, createLaunchAdapter, isValidBrowserTools, localDeckMcpServer, missingCapabilities, readWorkerMcpServers, requiredCapabilitiesForLaunch, sanitizeRuntimeCapabilities } from "./adapters.js";
+import { runNodeCheck } from "./check-worker-client.js";
 import { OUTBOX_ARTIFACT_CHUNK_BYTES, OUTBOX_ARTIFACT_MAX_BYTES, PROTOCOL_VERSION } from "./protocol.js";
 import { DECK_TOKEN_TEMPLATE, claimDeckKey, createLocalDeckPreflightClient, ignoredDeckTokenFileNotice, normalizeDeckMcpUrl, resolveNodeDeckEndpoint } from "./private-features.js";
 import { createLocalAdmissionGate, createOsHeadroomSampler, resolveHeadroomConfig } from "./headroom.js";
@@ -1189,7 +1190,7 @@ export function nodeWorkspacePreparer(env, { runGit, ghTokenFor } = {}) {
  * first signal the node claims nothing new but keeps heartbeating (and
  * renewing leases) while in-flight runs finish, for up to this long;
  * then it terminates the remaining runs. Ten minutes fits inside the
- * dispatcher's 60s stale window many times over at the 15s heartbeat
+ * dispatcher's 180s stale window many times over at the 15s heartbeat
  * cadence, and inside a launchd KeepAlive restart cycle.
  */
 export const DEFAULT_NODE_STOP_GRACE_MS = 600_000;
@@ -1440,25 +1441,70 @@ export async function runNodeService({
   // a usage cap is bound to the login it was observed on, so switching
   // a client to another account/plan clears that client's cap at once
   // (the tracker and each LocalWorker compare against this reader).
-  // Brief cache: heartbeat/claim polls must not exec a status command
-  // every pass, while a login switch is still picked up promptly.
-  // `loginFingerprintFor: null` explicitly disables it; with doubles
-  // (spawnFn / a capabilityDiscovery override) no reader is invented.
-  const resolvedLoginFor = loginFingerprintFor !== null && loginFingerprintFor !== undefined
+  // The reader never blocks its caller (NOT-2007): it returns the last
+  // finished reading and kicks a background refresh when that reading
+  // is older than the brief 5s cache — the production reader runs in
+  // the check worker, so a slow `auth status` exec can no longer stall
+  // a heartbeat that needs a fingerprint while a client is capped or
+  // marked failed. `loginFingerprintFor: null` explicitly disables it;
+  // with doubles (spawnFn / a capabilityDiscovery override) no reader
+  // is invented unless one is supplied.
+  const loginSource = loginFingerprintFor !== null && loginFingerprintFor !== undefined
     ? (typeof loginFingerprintFor === "function" ? loginFingerprintFor : null)
-    : (spawnFn || typeof capabilityDiscovery === "function"
-      ? null
-      : createLoginFingerprintReader({ env, cacheMs: 5_000 }));
+    : (spawnFn || typeof capabilityDiscovery === "function" ? null : "worker");
+  const loginCache = new Map();
+  let loginRefreshInflight = null;
+  const refreshLogins = () => {
+    if (loginSource === null) return Promise.resolve();
+    if (loginRefreshInflight !== null) return loginRefreshInflight;
+    loginRefreshInflight = (async () => {
+      try {
+        if (typeof loginSource === "function") {
+          for (const runtime of LAUNCH_RUNTIMES) {
+            try {
+              const value = loginSource(runtime);
+              loginCache.set(runtime, {
+                value: typeof value === "string" && value.length > 0 ? value : null,
+                at: Date.now(),
+              });
+            } catch {
+              loginCache.set(runtime, { value: null, at: Date.now() });
+            }
+          }
+        } else {
+          const fingerprints = await runNodeCheck({
+            kind: "login",
+            env: { ...env },
+            runtimes: [...LAUNCH_RUNTIMES],
+          });
+          for (const runtime of LAUNCH_RUNTIMES) {
+            const value = fingerprints?.[runtime];
+            loginCache.set(runtime, {
+              value: typeof value === "string" && value.length > 0 ? value : null,
+              at: Date.now(),
+            });
+          }
+        }
+      } catch {
+        // Keep the last finished readings; the next stale read retries.
+      }
+    })().finally(() => { loginRefreshInflight = null; });
+    return loginRefreshInflight;
+  };
+  const resolvedLoginFor = loginSource === null ? null : (runtime) => {
+    const hit = loginCache.get(runtime);
+    if (!hit || Date.now() - hit.at >= 5_000) void refreshLogins();
+    return hit?.value ?? null;
+  };
+  // Capability discovery presence only: the real check runs in the
+  // check worker (see refreshCapabilities below); an injected
+  // `capabilityDiscovery` double still runs on this thread, refreshed
+  // in the background like the real one.
   const rawDiscover = typeof capabilityDiscovery === "function"
     ? capabilityDiscovery
     : spawnFn
       ? null
-      : () => discoverLocalCapabilities({
-        env,
-        loginFor: resolvedLoginFor,
-        workerMcpServers: startupWorkerMcpServers,
-        ...(capabilityProbeTimeoutMs !== undefined ? { probeTimeoutMs: capabilityProbeTimeoutMs } : {}),
-      });
+      : () => null;
   // Launch-time sign-in failures, bound to the login they were
   // observed on: runtime -> login fingerprint (or null when no
   // fingerprint was readable). A real launch failure outranks the
@@ -1509,8 +1555,49 @@ export async function runNodeService({
     nodeId: name,
     loginFor: resolvedLoginFor,
   });
+  // Capability refresh (NOT-2007): the synchronous discovery probes
+  // run in the check worker (or, for an injected double, in the
+  // background) — never on the heartbeat path. `discoverCapabilities`
+  // below only ever returns the last finished report (overlaid with
+  // launch-auth failures and usage caps) and kicks a refresh when it
+  // is stale; the refresh cadence is unchanged
+  // (`capabilityProbeIntervalMs`, five minutes by default). A failed
+  // refresh keeps the last finished report and logs once per attempt.
   let cachedReport = null;
   let cachedReportAt = 0;
+  let capabilityLastAttemptAt = 0;
+  let capabilityRefreshInflight = null;
+  const refreshCapabilities = () => {
+    if (rawDiscover === null) return Promise.resolve(null);
+    if (capabilityRefreshInflight !== null) return capabilityRefreshInflight;
+    capabilityLastAttemptAt = Date.now();
+    capabilityRefreshInflight = (async () => {
+      try {
+        const base = typeof capabilityDiscovery === "function"
+          ? rawDiscover()
+          : await runNodeCheck({
+            kind: "capabilities",
+            env: { ...env },
+            workerMcpServers: startupWorkerMcpServers,
+            ...(capabilityProbeTimeoutMs !== undefined ? { probeTimeoutMs: capabilityProbeTimeoutMs } : {}),
+          });
+        cachedReport = base;
+        cachedReportAt = Date.now();
+        // Do NOT clear launch-auth suppression here: a refreshed
+        // report lifts it only when the login changed since the
+        // failure (applyAuthFailures below). A timed-out (`unknown`),
+        // failing, or same-login passing refresh keeps the runtime
+        // `no` — a real launch outweighs the status probe.
+        return base;
+      } catch (error) {
+        log(`agent-runner node ${name}: capability check failed: ${error?.message ?? error}`);
+        return cachedReport;
+      } finally {
+        capabilityRefreshInflight = null;
+      }
+    })();
+    return capabilityRefreshInflight;
+  };
   const applyAuthFailures = (report) => {
     if (!report || authFailedRuntimes.size === 0) return report;
     const clients = {};
@@ -1544,24 +1631,17 @@ export async function runNodeService({
     const capped = usageCaps.apply(report);
     return capped === report ? report : sanitizeRuntimeCapabilities(capped);
   };
+  // Synchronous and heartbeat-safe: carries the last finished report
+  // (or null before the first one lands) and only kicks the background
+  // refresh when the last attempt finished a probe interval ago.
   const discoverCapabilities = rawDiscover === null ? null : () => {
-    let base;
-    if (typeof capabilityDiscovery === "function") {
-      base = rawDiscover();
-    } else {
-      const t = Date.now();
-      if (cachedReport === null || t - cachedReportAt >= capabilityProbeIntervalMs) {
-        cachedReport = rawDiscover();
-        cachedReportAt = t;
-        // Do NOT clear launch-auth suppression here: a refreshed
-        // report lifts it only when the login changed since the
-        // failure (applyAuthFailures below). A timed-out (`unknown`),
-        // failing, or same-login passing refresh keeps the runtime
-        // `no` — a real launch outweighs the status probe.
-      }
-      base = cachedReport;
+    const t = Date.now();
+    if (capabilityRefreshInflight === null
+      && t - Math.max(cachedReportAt, capabilityLastAttemptAt) >= capabilityProbeIntervalMs) {
+      void refreshCapabilities();
     }
-    return applyAuthFailures(applyUsageLimits(base));
+    if (cachedReport === null) return null;
+    return applyAuthFailures(applyUsageLimits(cachedReport));
   };
   // Account/client attribution for the headroom sample: one row per
   // runtime this node can serve, with usage-cap evidence (capped +
@@ -1606,6 +1686,11 @@ export async function runNodeService({
       ...(profile ? { nodeProfile: profile } : {}),
     };
   };
+  // First finished check results, awaited once at startup before any
+  // heartbeat exists to stall (NOT-2007): enrolment and every later
+  // heartbeat carry these until the background refresh replaces them.
+  if (rawDiscover !== null) await refreshCapabilities();
+  if (resolvedLoginFor !== null) await refreshLogins();
   const enrolFields = {
     capabilities: ["read", "write"],
     labels: defaultLabels(),
@@ -1625,6 +1710,7 @@ export async function runNodeService({
   const pull = createPullNode({
     dispatcher, nodeId: name, credential, snapshot: liveSnapshot,
     heartbeatIntervalMs: resolvedHeartbeatIntervalMs,
+    log,
     ...(resolvedHeadroomSampler
       ? {
         headroomSampler: resolvedHeadroomSampler,
