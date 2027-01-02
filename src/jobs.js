@@ -558,10 +558,24 @@ export class JobDispatcher {
   // across a previous dispatcher process's downtime, when its node
   // could not renew it. For one stale window after start that
   // downtime does not count against such leases or their nodes (see
-  // `#restartGraceLease`); leases whose current term began at or
-  // after start — every lease of a fresh dispatcher — are never
-  // covered, so behaviour without a restart is unchanged.
+  // `#graceLease`); leases whose current term began at or after
+  // start — every lease of a fresh dispatcher — are never covered by
+  // the restart anchor, so behaviour without a restart is unchanged
+  // there.
   #startedAt;
+  // NOT-1973 stall grace: the injected-clock time of the previous
+  // `expireStaleNodes` sweep, and of the first sweep after a gap
+  // longer than one stale window. A running dispatcher that stalls
+  // (frozen event loop, stopped process) cannot heartbeat-sweep its
+  // nodes during the pause, so its next sweep must not count that
+  // pause as node silence: the post-gap sweep anchors one fresh
+  // stale window during which no node goes stale and no lease that
+  // began before the anchor loses its job (see `#graceLease`).
+  // `#lastSweepAt` starts null: before the first sweep there is no
+  // observed gap — the restart anchor above already covers the
+  // downtime before a new dispatcher's first sweep.
+  #lastSweepAt = null;
+  #stallGraceAt = null;
   #closed = false;
   #quotaRegistry = null;
   #headroomLimits = null;
@@ -1310,24 +1324,35 @@ export class JobDispatcher {
     }
   }
 
-  // NOT-1844 restart grace: a lease whose current term began before
-  // this dispatcher started (its term start, `expiresAt - #leaseMs`,
-  // is before `#startedAt` — for a lease claimed or last renewed by a
-  // previous dispatcher process) was live across the restart, so
-  // for one stale window after start the downtime does not count
-  // against it: the sweep does not mark its job lost — whether its
-  // expiry fell during the downtime or shortly after startup, before
-  // the node's next heartbeat — a heartbeat in the window renews it,
-  // and a fenced write in the window is current. At or after
-  // `#startedAt + STALE_AFTER_MS` the lease is treated exactly as
-  // before, so a node that stays silent after the restart still
-  // loses its job at that first sweep. Leases whose current term
-  // began at or after start (issued or renewed by this dispatcher)
-  // are never covered.
-  #restartGraceLease(expiresAt, at) {
-    return expiresAt != null
-      && expiresAt - this.#leaseMs < this.#startedAt
-      && at < this.#startedAt + STALE_AFTER_MS;
+  // Dispatcher-unavailable grace (NOT-1844 restart, NOT-1973 stall):
+  // the latest instant at which this dispatcher resumed observing
+  // its fleet after time it could not sweep — its construction, or
+  // the first sweep after a gap longer than one stale window. For
+  // one stale window after that anchor, dispatcher-unavailable time
+  // does not count against nodes or leases: a lease whose current
+  // term began before the anchor was live across the unavailability
+  // (restart downtime, or a stall during which its node could not
+  // renew it through a frozen dispatcher), so the sweep does not
+  // mark its job lost — whether its expiry fell during the
+  // unavailability or shortly after resumption, before the node's
+  // next heartbeat — a heartbeat in the window renews it, and a
+  // fenced write in the window is current. At or after
+  // `anchor + STALE_AFTER_MS` a lease is treated exactly as before,
+  // so a node that stays silent still loses its job at that first
+  // sweep. Leases whose current term began at or after the anchor
+  // (issued or renewed by this dispatcher while it was observing)
+  // are never covered by that anchor.
+  #graceAnchorAt() {
+    return this.#stallGraceAt != null && this.#stallGraceAt > this.#startedAt
+      ? this.#stallGraceAt
+      : this.#startedAt;
+  }
+
+  #graceLease(expiresAt, at) {
+    if (expiresAt == null) return false;
+    const anchor = this.#graceAnchorAt();
+    return expiresAt - this.#leaseMs < anchor
+      && at < anchor + STALE_AFTER_MS;
   }
 
   close() {
@@ -2100,7 +2125,7 @@ export class JobDispatcher {
     if (row.lease_id == null || row.lease_expires_at == null) {
       fail("stale_fence", `job ${row.job_id} is not held under a current lease; no worker write is current`);
     }
-    if (now >= row.lease_expires_at && !this.#restartGraceLease(row.lease_expires_at, now)) {
+    if (now >= row.lease_expires_at && !this.#graceLease(row.lease_expires_at, now)) {
       fail("stale_fence", `lease ${row.lease_id} for job ${row.job_id} expired at ${row.lease_expires_at} (now ${now}); the fence is no longer current`);
     }
   }
@@ -3801,11 +3826,11 @@ export class JobDispatcher {
         if (!job) continue;
         if (job.current_node_id !== nodeId || job.status !== "running") continue;
         if (job.lease_id == null || job.lease_expires_at == null) continue;
-        // An expired lease is never resurrected — except a pre-restart
-        // lease inside the restart-grace window, whose current term
-        // began before this dispatcher started (NOT-1844; see
-        // `#restartGraceLease`).
-        if (at >= job.lease_expires_at && !this.#restartGraceLease(job.lease_expires_at, at)) continue;
+        // An expired lease is never resurrected — except a lease
+        // inside the dispatcher-unavailable grace window, whose
+        // current term began before the grace anchor (NOT-1844
+        // restart, NOT-1973 stall; see `#graceLease`).
+        if (at >= job.lease_expires_at && !this.#graceLease(job.lease_expires_at, at)) continue;
         this.#db.prepare("UPDATE jobs SET lease_expires_at = ?, updated_at = ? WHERE job_id = ?")
           .run(at + this.#leaseMs, at, jobId);
         renewedJobIds.push(jobId);
@@ -3836,11 +3861,29 @@ export class JobDispatcher {
    * (NOT-1844): no node is marked stale, and a lease whose current
    * term began before the start does not lose its job — a silent
    * node's jobs are lost by the first sweep at or after
-   * start + STALE_AFTER_MS.
+   * start + STALE_AFTER_MS. The same grace follows a stall of the
+   * running dispatcher (NOT-1973): when the gap since the previous
+   * sweep exceeds one stale window, that pause was the dispatcher's,
+   * not the nodes', so the resumed sweep anchors one fresh stale
+   * window — no node is marked stale and no lease begun before the
+   * anchor loses its job inside it, on either the stale-node or the
+   * expired-lease path; a silent node's jobs are lost by the first
+   * sweep at or after anchor + STALE_AFTER_MS.
    */
   async expireStaleNodes() {
     this.#sweepStaleInputFiles();
     const at = this.#now();
+    // Stall grace (NOT-1973): a gap since the previous sweep longer
+    // than one stale window means this dispatcher was not observing
+    // during the gap, so node silence and lease lapses measured
+    // across it are the dispatcher's pause, not the nodes'. Anchor
+    // one fresh window at this resumed sweep. The first sweep ever
+    // (`#lastSweepAt` null) anchors nothing: the restart grace at
+    // `#startedAt` already covers downtime before it.
+    if (this.#lastSweepAt != null && at - this.#lastSweepAt > STALE_AFTER_MS) {
+      this.#stallGraceAt = at;
+    }
+    this.#lastSweepAt = at;
     const lostJobIds = [];
     const lostJobs = [];
     const offlineNodeIds = [];
@@ -3849,16 +3892,18 @@ export class JobDispatcher {
         "SELECT * FROM nodes WHERE state IN ('active', 'draining') ORDER BY node_id ASC",
       ).all();
       const stale = new Set();
-      // Restart grace (NOT-1844): inside the first stale window after
-      // start, heartbeat age measured from before the start is
-      // dispatcher downtime, during which the node could not renew —
-      // no node goes stale yet. (A node first seen after start cannot
-      // be stale inside the window anyway, so this changes nothing
-      // for a dispatcher that was never restarted.)
-      const inRestartGrace = at < this.#startedAt + STALE_AFTER_MS;
+      // Dispatcher-unavailable grace (NOT-1844 restart, NOT-1973
+      // stall): inside one stale window after the grace anchor,
+      // heartbeat age measured from before the anchor is time the
+      // dispatcher could not sweep — the node could not renew
+      // through it either — so no node goes stale yet. (A node first
+      // seen after the anchor cannot be stale inside the window
+      // anyway, so this changes nothing for a dispatcher that was
+      // never unavailable.)
+      const inGrace = at < this.#graceAnchorAt() + STALE_AFTER_MS;
       for (const node of nodes) {
         const lastSeen = node.heartbeat_at ?? node.enrolled_at;
-        if (!inRestartGrace && lastSeen != null && at - lastSeen >= STALE_AFTER_MS) {
+        if (!inGrace && lastSeen != null && at - lastSeen >= STALE_AFTER_MS) {
           stale.add(node.node_id);
           // Only the derived state goes offline; a draining node's flag
           // is left set so the drain survives the offline/online cycle.
@@ -3872,7 +3917,7 @@ export class JobDispatcher {
       for (const candidate of running) {
         const nodeStale = stale.has(candidate.current_node_id);
         const leaseExpired = candidate.lease_expires_at != null && at >= candidate.lease_expires_at
-          && !this.#restartGraceLease(candidate.lease_expires_at, at);
+          && !this.#graceLease(candidate.lease_expires_at, at);
         if (!nodeStale && !leaseExpired) continue;
         const row = { ...candidate };
         const reason = nodeStale ? "node heartbeat expired" : "lease expired";
@@ -4903,12 +4948,13 @@ export class JobDispatcher {
          ORDER BY created_at ASC, job_id ASC`,
       ).all(at);
       for (const candidate of expired) {
-        // Restart grace (NOT-1844): a lease whose current term began
-        // before this dispatcher's start lapsed (or lapses shortly
-        // after start, before the node's next heartbeat) across
-        // dispatcher downtime and is not swept inside the first
-        // stale window after start.
-        if (this.#restartGraceLease(candidate.lease_expires_at, at)) continue;
+        // Dispatcher-unavailable grace (NOT-1844 restart, NOT-1973
+        // stall): a lease whose current term began before the grace
+        // anchor lapsed (or lapses shortly after resumption, before
+        // the node's next heartbeat) across dispatcher
+        // unavailability and is not swept inside the stale window
+        // after the anchor.
+        if (this.#graceLease(candidate.lease_expires_at, at)) continue;
         const row = { ...candidate };
         row.fencing_token += 1;
         const event = this.#commitTerminal(row, { status: "lost", reason });
