@@ -6,9 +6,9 @@
 // wrong-node and removed-credential calls fail, (2) a draining node
 // stops new claims while its current fence finishes, with the 15s
 // heartbeat snapshot (OS, labels, free CPU/RAM/slots, load, CLI
-// login/account) renewing the 60s lease — and the drain survives a 60s
+// login/account) renewing the 180s lease — and the drain survives a 180s
 // offline sweep plus heartbeat until explicitly undrained, (3) at
-// exactly 60s without a heartbeat the node goes offline and its job is
+// exactly 180s without a heartbeat the node goes offline and its job is
 // lost exactly once — late completion is rejected, partial logs are
 // retained, and the lost job is never auto-retried.
 
@@ -283,7 +283,7 @@ test("drain stops claims and allows the current fence to finish; heartbeat snaps
     await d.submit({ principal: OWNER, job: makeJob("job-drain-1", "idem-drain-1") });
     await d.submit({ principal: OWNER, job: makeJob("job-drain-2", "idem-drain-2") });
 
-    // Outbound claim acquires a 60s fenced lease for job-drain-1.
+    // Outbound claim acquires a 180s fenced lease for job-drain-1.
     const claimed = await pull.claimNext();
     assert.equal(claimed.jobId, "job-drain-1");
     assert.equal(claimed.lease.expiresAt - claimed.lease.acquiredAt, LEASE_MS);
@@ -317,7 +317,7 @@ test("drain stops claims and allows the current fence to finish; heartbeat snaps
     await assert.rejects(pull.claimNext(), isCode("node_unavailable"));
     assert.equal((await d.status({ principal: OWNER, jobId: "job-drain-2" })).status, "queued");
 
-    // The drain survives 60s of silence: the sweep marks the node offline
+    // The drain survives 180s of silence: the sweep marks the node offline
     // (flag retained), the heartbeat back revives it as draining — not
     // active — and claims stay refused with the queued job untouched.
     tick(STALE_AFTER_MS);
@@ -345,10 +345,11 @@ test("drain stops claims and allows the current fence to finish; heartbeat snaps
   }
 });
 
-test("at 60s without heartbeat the node goes offline and its job is lost exactly once, never retried", async () => {
+test("at 180s without heartbeat the node goes offline and its job is lost exactly once, never retried", async () => {
   const { dispatcher: d, tick } = harness();
   try {
-    assert.equal(STALE_AFTER_MS, 60_000);
+    assert.equal(STALE_AFTER_MS, 180_000);
+    assert.equal(LEASE_MS, 180_000);
     const enrolled1 = await enrolBoundNode(d, "node-vps-1");
     const enrolled2 = await enrolBoundNode(d, "node-vps-2");
     await d.submit({ principal: OWNER, job: makeJob("job-lost-1", "idem-lost-1") });
@@ -361,14 +362,22 @@ test("at 60s without heartbeat the node goes offline and its job is lost exactly
     };
     await d.appendLog({ ...fence, stream: "stdout", text: "partial output\n" });
 
-    // Last heartbeat at t0; leases renew to t0 + 60s.
+    // Last heartbeat at t0; leases renew to t0 + 180s.
     tick(HEARTBEAT_INTERVAL_MS);
     await d.heartbeatNode({
       nodeId: "node-vps-1", credential: enrolled1.credential, runningJobIds: ["job-lost-1"],
     });
 
-    // 59s of node-vps-1 silence: still online, job still running.
-    // (node-vps-2 never beat after enrolment, so it goes offline here.)
+    // Move past the dispatcher's one-stale-window restart grace, then
+    // heartbeat node-vps-1 again (inside its still-valid lease) so its
+    // silence below is measured from a fresh heartbeat (node-vps-2
+    // never beats after enrolment).
+    tick(STALE_AFTER_MS - HEARTBEAT_INTERVAL_MS);
+    await d.heartbeatNode({
+      nodeId: "node-vps-1", credential: enrolled1.credential, runningJobIds: ["job-lost-1"],
+    });
+
+    // 179s of node-vps-1 silence: still online, job still running.
     tick(STALE_AFTER_MS - 1_000);
     const early = await d.expireStaleNodes();
     assert.deepEqual(early.offlineNodeIds, ["node-vps-2"]);
@@ -376,7 +385,7 @@ test("at 60s without heartbeat the node goes offline and its job is lost exactly
     assert.equal((await d.getNode({ nodeId: "node-vps-1" })).state, "active");
     assert.equal((await d.status({ principal: OWNER, jobId: "job-lost-1" })).status, "running");
 
-    // Exactly 60s of silence: offline + lost, at the boundary.
+    // Exactly 180s of silence: offline + lost, at the boundary.
     tick(1_000);
     const swept = await d.expireStaleNodes();
     assert.deepEqual(swept.offlineNodeIds, ["node-vps-1"]);
@@ -443,5 +452,118 @@ test("Cursor claim waiting for a workspace lock survives beyond the original lea
     assert.deepEqual((await pull.heartbeatNow()).renewedJobIds, reserved);
   } finally {
     d.close();
+  }
+});
+
+test("a node silent for 90s keeps its running job; silence beyond 180s loses it (NOT-2007)", async () => {
+  const { dispatcher: d, tick } = harness();
+  try {
+    const { credential } = await enrolBoundNode(d, "node-vps-1");
+    await d.submit({ principal: OWNER, job: makeJob("job-slow-node-1", "idem-slow-node-1") });
+    const claimed = await d.claimNext({ nodeId: "node-vps-1", credential });
+    assert.equal(claimed.jobId, "job-slow-node-1");
+    assert.equal(claimed.lease.expiresAt - claimed.lease.acquiredAt, 180_000);
+
+    tick(HEARTBEAT_INTERVAL_MS);
+    await d.heartbeatNode({ nodeId: "node-vps-1", credential, runningJobIds: ["job-slow-node-1"] });
+    // Past the dispatcher's restart grace, heartbeat again inside the
+    // still-valid lease so the silence below starts from a fresh beat.
+    tick(STALE_AFTER_MS - HEARTBEAT_INTERVAL_MS);
+    await d.heartbeatNode({ nodeId: "node-vps-1", credential, runningJobIds: ["job-slow-node-1"] });
+
+    // 90s of silence (the busy-node / slow-dispatcher incident window):
+    // the node stays active and the job keeps running.
+    tick(90_000);
+    const at90 = await d.expireStaleNodes();
+    assert.deepEqual(at90.offlineNodeIds, []);
+    assert.deepEqual(at90.lostJobIds, []);
+    assert.equal((await d.getNode({ nodeId: "node-vps-1" })).state, "active");
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-slow-node-1" })).status, "running");
+
+    // Beyond 180s of silence the job is lost.
+    tick(90_001);
+    const at180plus = await d.expireStaleNodes();
+    assert.deepEqual(at180plus.offlineNodeIds, ["node-vps-1"]);
+    assert.deepEqual(at180plus.lostJobIds, ["job-slow-node-1"]);
+    assert.equal((await d.status({ principal: OWNER, jobId: "job-slow-node-1" })).status, "lost");
+  } finally {
+    d.close();
+  }
+});
+
+test("heartbeat log line: failed and over-5s heartbeats log time, duration, blocked and error; a normal one does not (NOT-2007)", async () => {
+  const T0 = 1_700_000_000_000;
+  let nowT = T0;
+  let mode = "ok";
+  const lines = [];
+  const dispatcher = {
+    async heartbeatNode() {
+      if (mode === "slow") nowT += 6_000;
+      if (mode === "fail") { nowT += 20; throw new Error("boom"); }
+      return { state: "active" };
+    },
+    async claimNext() { return null; },
+  };
+  let tickFn = null;
+  const pull = createPullNode({
+    dispatcher, nodeId: "node-log-1", credential: "cred-log",
+    heartbeatIntervalMs: 15_000,
+    setIntervalFn: (fn) => { tickFn = fn; return { unref() {} }; },
+    clearIntervalFn: () => {},
+    snapshot: () => {
+      if (mode === "prep-fail") { nowT += 20; return { runningJobIds: 42 }; }
+      if (mode === "getter-fail") {
+        nowT += 30;
+        return { get os() { throw new Error("snapshot-boom"); } };
+      }
+      return {};
+    },
+    log: (line) => lines.push(line),
+    now: () => nowT,
+  });
+  const iso = (ms) => new Date(ms).toISOString();
+  try {
+    pull.start();
+    const due1 = T0 + 15_000;
+    const due2 = due1 + 15_000;
+    const due3 = due2 + 15_000;
+    const due4 = due3 + 15_000;
+    const due5 = due4 + 15_000;
+    const due6 = due5 + 15_000;
+
+    // Normal heartbeat: no log line.
+    nowT = due1; mode = "ok"; tickFn(); await flush(); await flush();
+    assert.deepEqual(lines, []);
+
+    // Slow heartbeat (6s): one line with due time, duration and blocked.
+    nowT = due2; mode = "slow"; tickFn(); await flush(); await flush();
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], new RegExp(`heartbeat slow at ${iso(due2)} durationMs=6000 blockedMs=0`));
+    assert.doesNotMatch(lines[0], /error=/);
+
+    // Failed heartbeat: one line carrying the error.
+    nowT = due3; mode = "fail"; tickFn(); await flush(); await flush();
+    assert.equal(lines.length, 2);
+    assert.match(lines[1], new RegExp(`heartbeat failed at ${iso(due3)} durationMs=20 blockedMs=0 error=boom`));
+
+    // Late start (main thread blocked 7s past the due time): measured
+    // from when it was due, so it logs with the blocked duration.
+    nowT = due4 + 7_000; mode = "ok"; tickFn(); await flush(); await flush();
+    assert.equal(lines.length, 3);
+    assert.match(lines[2], new RegExp(`heartbeat slow at ${iso(due4)} durationMs=7000 blockedMs=7000`));
+
+    // Failure while preparing the snapshot (runningJobIds spread of a
+    // non-iterable): the failure line is still logged, with the error.
+    nowT = due5; mode = "prep-fail"; tickFn(); await flush(); await flush();
+    assert.equal(lines.length, 4);
+    assert.match(lines[3], new RegExp(`heartbeat failed at ${iso(due5)} durationMs=20 blockedMs=20 error=.*not iterable`));
+
+    // Failure inside pickSnapshot (a throwing snapshot getter): also
+    // logged as a failed heartbeat, never a bare rejection.
+    nowT = due6; mode = "getter-fail"; tickFn(); await flush(); await flush();
+    assert.equal(lines.length, 5);
+    assert.match(lines[4], new RegExp(`heartbeat failed at ${iso(due6)} durationMs=30 blockedMs=30 error=snapshot-boom`));
+  } finally {
+    pull.stop();
   }
 });

@@ -246,7 +246,7 @@ test("cancel commits one terminal record despite a late worker write", async () 
     // At lease expiry (`now >= expiresAt`, the protocol boundary) the old
     // holder is fenced out even with token, node and attempt all matching:
     // no event is appended and no terminal record is committed.
-    tick(120_000); // exactly to the claim's expiresAt (default lease 120_000 ms)
+    tick(180_000); // exactly to the claim's expiresAt (default lease 180_000 ms)
     await assert.rejects(d.appendLog({ ...fence, stream: "stdout", text: "too-late\n" }), isCode("stale_fence"));
     await assert.rejects(d.complete({ ...fence, status: "completed", exitCode: 0 }), isCode("stale_fence"));
     assert.equal((await d.status({ principal: owner, jobId: job.id })).status, "running");
@@ -1090,13 +1090,13 @@ const infraEndings = {
     });
   },
   "lost by heartbeat expiry": async ({ d, tick }) => {
-    tick(60_000);
+    tick(180_000);
     await d.expireStaleNodes();
     await d.heartbeatNode({ nodeId: "node-a" });
     await d.heartbeatNode({ nodeId: "node-b" });
   },
   "lost by lease expiry": async ({ d, tick }) => {
-    tick(61_000);
+    tick(181_000);
     await d.sweepExpiredLeases();
   },
   "lost by node removal": async ({ d, claimed }) => {
@@ -1956,7 +1956,7 @@ test("input files: deleted at every terminal status; unbound staged files expire
           // eslint-disable-next-line no-await-in-loop
           await d.complete({ ...fence, status: "failed", reason: "boom" });
         } else {
-          h.tick(120_000);
+          h.tick(190_000);
           // eslint-disable-next-line no-await-in-loop
           await d.expireStaleNodes();
           assert.equal((await d.status({ principal: owner, jobId: id })).status, "lost");

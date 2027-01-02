@@ -11,9 +11,9 @@
 // single-use enrolment token, keeps the issued identity-bound credential,
 // claims work outbound (`claimNext`), and heartbeats every
 // HEARTBEAT_INTERVAL_MS (15s) with a capacity snapshot — OS, labels, free
-// CPU/RAM/slots, load and CLI login/account — which renews the 60s fenced
+// CPU/RAM/slots, load and CLI login/account — which renews the 180s fenced
 // leases of the jobs it reports running. The dispatcher marks the node
-// offline and those jobs `lost` after STALE_AFTER_MS (60s) of silence;
+// offline and those jobs `lost` after STALE_AFTER_MS (180s) of silence;
 // see `expireStaleNodes` in src/jobs.js. Only local VPS nodes are
 // supported initially.
 //
@@ -29,6 +29,9 @@ import {
 import { evaluateHeadroom, projectHeadroomSample } from "./headroom.js";
 
 export { ENROLMENT_TOKEN_TTL_MS, HEARTBEAT_INTERVAL_MS, LEASE_MS, STALE_AFTER_MS };
+
+/** A heartbeat taking longer than this (measured from when it was due) is logged. */
+export const HEARTBEAT_SLOW_MS = 5_000;
 
 const SNAPSHOT_FIELDS = [
   "os", "labels", "freeCpu", "freeRamMb", "freeSlots",
@@ -76,6 +79,9 @@ export class PullNode {
   #headroomSampler = null;
   #headroomLimits = undefined;
   #headroomFreshAfterMs = undefined;
+  #log = () => {};
+  #now = Date.now;
+  #nextHeartbeatDueAt = null;
 
   constructor({
     dispatcher, nodeId, credential, enrolmentToken, enrol, snapshot, peerId, mcpEndpoint,
@@ -85,6 +91,8 @@ export class PullNode {
     headroomSampler = null,
     headroomLimits = undefined,
     headroomFreshAfterMs = undefined,
+    log = () => {},
+    now = Date.now,
   } = {}) {
     if (!dispatcher || typeof dispatcher.heartbeatNode !== "function"
       || typeof dispatcher.claimNext !== "function") {
@@ -106,6 +114,8 @@ export class PullNode {
     this.#headroomSampler = typeof headroomSampler === "function" ? headroomSampler : null;
     this.#headroomLimits = headroomLimits;
     this.#headroomFreshAfterMs = headroomFreshAfterMs;
+    this.#log = typeof log === "function" ? log : () => {};
+    this.#now = typeof now === "function" ? now : Date.now;
     this.#dispatcher = dispatcher;
     this.#nodeId = nodeId;
     this.#credential = credential;
@@ -191,26 +201,59 @@ export class PullNode {
     return record;
   }
 
-  /** Send one heartbeat snapshot; renews leases of reported running jobs. */
-  async heartbeatNow() {
-    const raw = typeof this.#snapshot === "function" ? this.#snapshot() : this.#snapshot;
-    const snap = pickSnapshot(raw);
-    // Cursor and Muse can wait for a workspace lock before the launcher
-    // reserves a unit. Renew those claims alongside the budget snapshot.
-    const runningJobIds = [...new Set([...this.#running, ...(raw?.runningJobIds ?? [])])];
-    if (snap.headroom === undefined) {
-      const sampled = this.#sampleHeadroom(runningJobIds);
-      if (sampled !== null) snap.headroom = sampled;
+  /**
+   * Send one heartbeat snapshot; renews leases of reported running jobs.
+   * A heartbeat that fails or whose duration — measured from when it
+   * was due (`dueAt`, supplied by the loop; manual calls are due when
+   * invoked) — exceeds HEARTBEAT_SLOW_MS logs one line with the due
+   * time, the duration, the error if any, and how long the main thread
+   * was blocked (late start past the due time plus the synchronous
+   * snapshot/sample time inside this call) (NOT-2007).
+   */
+  async heartbeatNow({ dueAt } = {}) {
+    const startedAt = this.#now();
+    const due = Number.isFinite(dueAt) ? dueAt : startedAt;
+    const snapshotStartedAt = this.#now();
+    let snapshotBlockedMs;
+    let record;
+    try {
+      const raw = typeof this.#snapshot === "function" ? this.#snapshot() : this.#snapshot;
+      const snap = pickSnapshot(raw);
+      // Cursor and Muse can wait for a workspace lock before the launcher
+      // reserves a unit. Renew those claims alongside the budget snapshot.
+      const runningJobIds = [...new Set([...this.#running, ...(raw?.runningJobIds ?? [])])];
+      if (snap.headroom === undefined) {
+        const sampled = this.#sampleHeadroom(runningJobIds);
+        if (sampled !== null) snap.headroom = sampled;
+      }
+      snapshotBlockedMs = this.#now() - snapshotStartedAt;
+      record = await this.#dispatcher.heartbeatNode({
+        nodeId: this.#nodeId,
+        credential: this.#credential,
+        peerId: this.#peerId,
+        ...snap,
+        runningJobIds,
+      });
+    } catch (error) {
+      // One catch around snapshot preparation (snapshot callback,
+      // pickSnapshot, runningJobIds) and the dispatcher call, so every
+      // failure path logs the heartbeat-failed line before rejecting.
+      this.#logHeartbeat(due, startedAt, snapshotBlockedMs ?? this.#now() - snapshotStartedAt, error);
+      throw error;
     }
-    const record = await this.#dispatcher.heartbeatNode({
-      nodeId: this.#nodeId,
-      credential: this.#credential,
-      peerId: this.#peerId,
-      ...snap,
-      runningJobIds,
-    });
     this.lastHeartbeatError = null;
+    this.#logHeartbeat(due, startedAt, snapshotBlockedMs, null);
     return record;
+  }
+
+  #logHeartbeat(dueAt, startedAt, snapshotBlockedMs, error) {
+    const durationMs = this.#now() - dueAt;
+    if (error === null && !(durationMs > HEARTBEAT_SLOW_MS)) return;
+    const blockedMs = Math.max(0, startedAt - dueAt) + Math.max(0, snapshotBlockedMs);
+    const at = new Date(dueAt).toISOString();
+    this.#log(error !== null && error !== undefined
+      ? `agent-runner node ${this.#nodeId}: heartbeat failed at ${at} durationMs=${durationMs} blockedMs=${blockedMs} error=${error?.message ?? String(error)}`
+      : `agent-runner node ${this.#nodeId}: heartbeat slow at ${at} durationMs=${durationMs} blockedMs=${blockedMs}`);
   }
 
   /** Outbound pull claim. Tracks the claimed job for heartbeat renewal. */
@@ -312,8 +355,18 @@ export class PullNode {
   start() {
     if (this.running) return this;
     this.running = true;
+    this.#nextHeartbeatDueAt = this.#now() + this.#heartbeatIntervalMs;
     this.#timer = this.#setIntervalFn(() => {
-      this.heartbeatNow().catch((error) => { this.lastHeartbeatError = error; });
+      const tickAt = this.#now();
+      const dueAt = this.#nextHeartbeatDueAt ?? tickAt;
+      // Advance by one cadence from the due time; beats missed while
+      // the thread was blocked coalesce into this one late start, so
+      // the next due time re-anchors ahead of now instead of firing
+      // catch-up beats back to back.
+      this.#nextHeartbeatDueAt = dueAt + this.#heartbeatIntervalMs <= tickAt
+        ? tickAt + this.#heartbeatIntervalMs
+        : dueAt + this.#heartbeatIntervalMs;
+      this.heartbeatNow({ dueAt }).catch((error) => { this.lastHeartbeatError = error; });
     }, this.#heartbeatIntervalMs);
     this.#timer?.unref?.();
     return this;
@@ -321,6 +374,7 @@ export class PullNode {
 
   stop() {
     this.running = false;
+    this.#nextHeartbeatDueAt = null;
     if (this.#timer !== null) {
       this.#clearIntervalFn(this.#timer);
       this.#timer = null;

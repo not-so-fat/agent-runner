@@ -38,6 +38,7 @@ import { accessSync, constants as fsConstants, existsSync, rmSync, writeFileSync
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
+import { runNodeCheck } from "./check-worker-client.js";
 
 /** The one served profile's id. */
 export const NODE_PROFILE_ID = "node-profile/1";
@@ -473,6 +474,15 @@ export function createNodeProfileChecker({
   let cachedAt = null;
   let inflight = null;
   const nowFn = typeof checkDeps.now === "function" ? checkDeps.now : Date.now;
+  // The synchronous check shells out through `execFileSync` version
+  // probes; on a node's main thread that stalls heartbeats (NOT-2007).
+  // With only plain-data check deps (production wiring) the check runs
+  // in a worker thread instead and `report()` keeps carrying the last
+  // finished result. Function-valued deps (an injected `probeVersion`,
+  // a fake `now` clock) are test seams that cannot cross to a worker,
+  // so they keep the synchronous path.
+  const workerEligible = !("now" in checkDeps)
+    && Object.values(checkDeps).every((value) => typeof value !== "function");
   return {
     intervalMs,
     report() { return cached; },
@@ -487,9 +497,20 @@ export function createNodeProfileChecker({
             if (served === null || served === undefined) fetchFailed = true;
           } catch { fetchFailed = true; }
         }
-        cached = fetchFailed
-          ? runNodeProfileCheck(DEFAULT_NODE_PROFILE, { ...checkDeps, profileFetchFailed: true })
-          : runNodeProfileCheck(served ?? profile ?? DEFAULT_NODE_PROFILE, checkDeps);
+        const profileArg = fetchFailed
+          ? DEFAULT_NODE_PROFILE
+          : (served ?? profile ?? DEFAULT_NODE_PROFILE);
+        if (workerEligible) {
+          cached = await runNodeCheck({
+            kind: "profile",
+            profile: profileArg,
+            options: { ...checkDeps, ...(fetchFailed ? { profileFetchFailed: true } : {}) },
+          });
+        } else {
+          cached = fetchFailed
+            ? runNodeProfileCheck(DEFAULT_NODE_PROFILE, { ...checkDeps, profileFetchFailed: true })
+            : runNodeProfileCheck(profileArg, checkDeps);
+        }
         cachedAt = nowFn();
         return cached;
       })().finally(() => { inflight = null; });

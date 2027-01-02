@@ -4,10 +4,10 @@
 //
 // Restart grace: time the dispatcher itself was down (before the new
 // dispatcher's start) does not count toward node staleness or lease
-// expiry. A node that heartbeats within one stale window (60s) after
+// expiry. A node that heartbeats within one stale window (180s) after
 // the restart renews its pre-restart lease and finishes normally; a
 // node that stays silent is still marked offline/lost, but only by a
-// sweep at or after start + 60s, never earlier.
+// sweep at or after start + 180s, never earlier.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -33,7 +33,7 @@ const BIN = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "agent-ru
 const NOW = 1_700_000_000_000;
 const OWNER = { ownerId: "owner-a", sessionId: "s1" };
 const LEADER_DECK = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-const DOWNTIME_MS = 90_000;
+const DOWNTIME_MS = 270_000;
 
 const ALL_RUNTIME_CAPABILITIES = discoverLocalCapabilities({
   env: {
@@ -148,7 +148,7 @@ async function runningJobStallFixture(root, jobId) {
   };
 }
 
-test("restart grace: a job running across a 90s dispatcher restart completes after the node's next heartbeat", async () => {
+test("restart grace: a job running across a 270s dispatcher restart completes after the node's next heartbeat", async () => {
   const root = mkdtempSync(join(tmpdir(), "agent-runner-restart-grace-"));
   let second;
   try {
@@ -190,10 +190,10 @@ test("restart grace: a pre-restart lease expiring shortly after startup complete
   const root = mkdtempSync(join(tmpdir(), "agent-runner-restart-grace-short-lease-"));
   let second;
   try {
-    // Restart 55s into a 60s lease: the lease is still valid at
+    // Restart 175s into a 180s lease: the lease is still valid at
     // startup and expires 5s after it, while the node's next 15s
     // heartbeat is still well inside the one-stale-window grace.
-    const fx = await runningJobFixture(root, "job-restart-short-lease", 55_000);
+    const fx = await runningJobFixture(root, "job-restart-short-lease", 175_000);
     const restartAt = fx.now();
     assert.equal(fx.leaseExpiresAt - restartAt, 5_000, "lease expires 5s after the restart");
 
@@ -267,7 +267,7 @@ test("dispatcher stall grace: a healthy node heartbeating within one fresh windo
     fx = await runningJobStallFixture(root, "job-stall-1");
     const { d } = fx;
 
-    // The dispatcher stalls: no sweep runs for 90s, past both the
+    // The dispatcher stalls: no sweep runs for 270s, past both the
     // lease and the stale window. No restart — same dispatcher.
     fx.tick(DOWNTIME_MS);
     assert.ok(fx.leaseExpiresAt <= fx.now(), "lease expired while the dispatcher was stalled");

@@ -519,7 +519,7 @@ test("fleet accounts: capability evidence from offline or stale nodes reads unkn
 
     // Silence past the staleness window: stale evidence is unknown,
     // and only a fresh heartbeat brings the account back.
-    t += 61_000;
+    t += 181_000;
     snapshot = await d.fleetSnapshot({ principal: OWNER_A });
     assert.equal(snapshot.accounts[0].status, "unknown", "stale node's capability report implies nothing");
     assert.equal(snapshot.accounts[0].evidence, "unknown");
